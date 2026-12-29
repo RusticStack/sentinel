@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_core::{
     Actor, Event as JobEvent, Fence, JobId, JobState, Outcome, PoolId, RepoId, RunId, TenantId,
     UnixMillis, UserId, WorkerId,
@@ -182,7 +184,7 @@ fn suspension_stops_intake_revokes_scoped_credentials_and_cancels_live_work() {
             )
         }
     });
-    assert!(matches!(refused, Err(Error::StepUpRequired)));
+    assert_matches!(refused, Err(Error::StepUpRequired));
     let done = f
         .store
         .writer()
@@ -202,27 +204,27 @@ fn suspension_stops_intake_revokes_scoped_credentials_and_cancels_live_work() {
         }
     );
 
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| auth::require_repo(c, dev, f.repo, P::READ)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store
             .read(|c| tokens::authenticate(c, &scoped.secret, at(2_100))),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store
             .read(|c| tokens::authenticate(c, &bot_token.secret, at(2_100))),
         Err(Error::NotFound)
-    ));
+    );
     assert!(
         f.store
             .read(|c| tokens::authenticate(c, &unscoped.secret, at(2_100)))
             .is_ok()
     );
-    assert!(matches!(
+    assert_matches!(
         registration::register(
             &f.store,
             registration::Applicant::Local {
@@ -235,7 +237,7 @@ fn suspension_stops_intake_revokes_scoped_credentials_and_cancels_live_work() {
         )
         .unwrap(),
         registration::Admission::Refused(registration::Refusal::InvitationUnusable)
-    ));
+    );
     for (job, expected) in [
         (queued, JobState::Terminal(Outcome::Canceled)),
         (blocked, JobState::Terminal(Outcome::Canceled)),
@@ -276,7 +278,7 @@ fn suspension_stops_intake_revokes_scoped_credentials_and_cancels_live_work() {
         let acme = f.acme;
         move |tx| tenancy::suspend(tx, privileged(root), acme, at(2_200))
     });
-    assert!(matches!(again, Err(Error::NotFound)));
+    assert_matches!(again, Err(Error::NotFound));
     f.store
         .writer()
         .write({
@@ -290,11 +292,11 @@ fn suspension_stops_intake_revokes_scoped_credentials_and_cancels_live_work() {
             .read(|c| auth::require_repo(c, dev, f.repo, P::READ))
             .is_ok()
     );
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| tokens::authenticate(c, &scoped.secret, at(2_400))),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(
         f.store
             .read(|c| jobs::get_job(c, f.acme, queued))
@@ -348,12 +350,10 @@ fn membership_and_grant_changes_are_audited_and_move_the_epoch() {
     let epoch1 = f.store.read(|c| tenancy::epoch(c, f.acme)).unwrap();
     assert!(epoch1 > epoch0);
     let dev = Principal::new(f.dev, P::ALL, None, None);
-    assert!(
-        matches!(
-            f.store
-                .read(|c| auth::require_repo(c, dev, f.repo, P::READ)),
-            Err(Error::NotFound)
-        ),
+    assert_matches!(
+        f.store
+            .read(|c| auth::require_repo(c, dev, f.repo, P::READ)),
+        Err(Error::NotFound),
         "a reader without a grant sees nothing"
     );
     f.store
@@ -377,16 +377,16 @@ fn membership_and_grant_changes_are_audited_and_move_the_epoch() {
             move |tx| auth::remove_membership(tx, admin, acme, dev, at(3_000))
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| auth::require_repo(c, dev, f.repo, P::READ)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store
             .read(|c| tokens::authenticate(c, &scoped.secret, at(3_100))),
         Err(Error::NotFound)
-    ));
+    );
     assert!(
         f.store
             .read(|c| tokens::authenticate(c, &elsewhere.secret, at(3_100)))
@@ -396,7 +396,7 @@ fn membership_and_grant_changes_are_audited_and_move_the_epoch() {
         let (acme, dev) = (f.acme, f.dev);
         move |tx| auth::remove_membership(tx, admin, acme, dev, at(3_200))
     });
-    assert!(matches!(removed_again, Err(Error::NotFound)));
+    assert_matches!(removed_again, Err(Error::NotFound));
 
     let events: Vec<Event> = f
         .store
@@ -416,10 +416,7 @@ fn membership_and_grant_changes_are_audited_and_move_the_epoch() {
         tx.execute("UPDATE tenants SET authz_epoch = 0", [])?;
         Ok(())
     });
-    assert!(
-        matches!(raw, Err(Error::Sqlite(_))),
-        "epoch cannot be rewound"
-    );
+    assert_matches!(raw, Err(Error::Sqlite(_)), "epoch cannot be rewound");
 }
 
 #[test]
@@ -449,30 +446,27 @@ fn pool_access_is_ownership_or_an_explicit_grant_and_never_crosses_tenants() {
             let bad = bad.to_owned();
             move |tx| tenancy::create_pool(tx, root, PoolId::new(), &bad, PoolKind::Shared, NOW)
         });
-        assert!(
-            matches!(refused, Err(Error::InvalidInput("pool name"))),
-            "{bad:?}"
-        );
+        assert_matches!(refused, Err(Error::InvalidInput("pool name")), "{bad:?}");
     }
 
     f.store
         .read(|c| tenancy::require_pool_access(c, f.acme, dedicated))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| tenancy::require_pool_access(c, f.other, dedicated)),
         Err(Error::Forbidden)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store
             .read(|c| tenancy::require_pool_access(c, f.acme, shared)),
         Err(Error::Forbidden)
-    ));
+    );
     let refused = f.store.writer().write({
         let other = f.other;
         move |tx| tenancy::grant_pool(tx, root, dedicated, other, NOW)
     });
-    assert!(matches!(refused, Err(Error::Sqlite(_))));
+    assert_matches!(refused, Err(Error::Sqlite(_)));
     let raw = f.store.writer().write({
         let other = f.other;
         move |tx| {
@@ -483,7 +477,7 @@ fn pool_access_is_ownership_or_an_explicit_grant_and_never_crosses_tenants() {
             Ok(())
         }
     });
-    assert!(matches!(raw, Err(Error::Sqlite(_))));
+    assert_matches!(raw, Err(Error::Sqlite(_)));
 
     let epoch0 = f.store.read(|c| tenancy::epoch(c, f.acme)).unwrap();
     f.store
@@ -497,11 +491,11 @@ fn pool_access_is_ownership_or_an_explicit_grant_and_never_crosses_tenants() {
     f.store
         .read(|c| tenancy::require_pool_access(c, f.acme, shared))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| tenancy::require_pool_access(c, f.other, shared)),
         Err(Error::Forbidden)
-    ));
+    );
     let dev = Authority::credential(Principal::new(f.dev, P::ALL, None, None));
     let pools = f
         .store
@@ -514,11 +508,11 @@ fn pool_access_is_ownership_or_an_explicit_grant_and_never_crosses_tenants() {
         .write(move |tx| provisioning::insert_human(tx, outsider, "Outsider", false, NOW))
         .unwrap();
     let theirs = Authority::credential(Principal::new(outsider, P::ALL, None, None));
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| tenancy::pools_for_tenant(c, theirs, f.acme)),
         Err(Error::NotFound)
-    ));
+    );
     let refused = f.store.writer().write({
         let acme = f.acme;
         move |tx| {
@@ -531,7 +525,7 @@ fn pool_access_is_ownership_or_an_explicit_grant_and_never_crosses_tenants() {
             )
         }
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 
     f.store
         .writer()
@@ -540,16 +534,16 @@ fn pool_access_is_ownership_or_an_explicit_grant_and_never_crosses_tenants() {
             move |tx| tenancy::revoke_pool_grant(tx, root, shared, acme, NOW)
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| tenancy::require_pool_access(c, f.acme, shared)),
         Err(Error::Forbidden)
-    ));
+    );
     let again = f.store.writer().write({
         let acme = f.acme;
         move |tx| tenancy::revoke_pool_grant(tx, root, shared, acme, NOW)
     });
-    assert!(matches!(again, Err(Error::NotFound)));
+    assert_matches!(again, Err(Error::NotFound));
 
     f.store
         .writer()
@@ -558,11 +552,11 @@ fn pool_access_is_ownership_or_an_explicit_grant_and_never_crosses_tenants() {
             move |tx| tenancy::suspend(tx, root, acme, at(5_000))
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| tenancy::require_pool_access(c, f.acme, dedicated)),
         Err(Error::Forbidden)
-    ));
+    );
     let events: Vec<Event> = f
         .store
         .read(|c| local_auth::recent_audit(c, 100))
@@ -658,18 +652,18 @@ fn who_may_use_a_repository_is_for_administrators_and_for_the_person() {
             .read(|c| views::member_repos(c, who, acme, user, None, 100))
     };
     assert_eq!(read(whoever, dev).unwrap().1.len(), 1);
-    assert!(matches!(read(whoever, root), Err(Error::Forbidden)));
-    assert!(matches!(
+    assert_matches!(read(whoever, root), Err(Error::Forbidden));
+    assert_matches!(
         f.store
             .read(|c| views::repo_members(c, whoever, acme, repo, None, 100)),
         Err(Error::Forbidden)
-    ));
+    );
     // Somebody who is no member any more has nothing to read, about themselves either.
     f.store
         .writer()
         .write(move |tx| auth::remove_membership(tx, admin, acme, dev, at(2_000)))
         .unwrap();
-    assert!(matches!(read(whoever, dev), Err(Error::NotFound)));
+    assert_matches!(read(whoever, dev), Err(Error::NotFound));
 }
 
 #[test]

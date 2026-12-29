@@ -1,7 +1,7 @@
 //! What the workflow inventory says of a job, and the label change it leads to: only the bytes of a
 //! chosen label move, and nothing that is not certain is offered.
 
-use std::{fs, path::Path, process::Command};
+use std::{assert_matches, fs, path::Path, process::Command};
 
 use sentinel_core::runner::RunnerClass;
 use sentinel_pipeline::workflow::{
@@ -205,10 +205,10 @@ fn every_label_of_a_set_must_be_served() {
         KeepReason::NoClass,
     );
     // Runner mode serves a set that names one Sentinel class.
-    assert!(matches!(
+    assert_matches!(
         set(&["self-hosted", "sentinel-2vcpu-ubuntu-2404"]),
         Destination::Class(_)
-    ));
+    );
     let group = Declared {
         labels: vec!["ubuntu-latest".to_owned()],
         group: Some("large-runners".to_owned()),
@@ -344,10 +344,7 @@ jobs:
                 assert!(moves_to(guest).is_some());
             }
             id => {
-                assert!(
-                    matches!(&guest.standing, Standing::Movable(to) if to.to.requires_microvm),
-                    "{id}"
-                );
+                assert_matches!(&guest.standing, Standing::Movable(to) if to.to.requires_microvm, "{id}");
                 assert_eq!(container.standing, docker, "{id}");
             }
         }

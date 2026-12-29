@@ -225,6 +225,12 @@ class Verdicts(unittest.TestCase):
             self.assertEqual(spec["runs_on"]["isolation"], "container" if "services" in spec else "microvm")
         self.assertTrue(any("docker" in spec for spec in jobs))
 
+    def test_a_run_in_microvms_needs_no_kept_build_and_everything_else(self):
+        self.assertIn("kept build", verdicts.needed("container", False))
+        self.assertEqual(set(verdicts.needed("container", False)) - set(verdicts.needed("microvm", False)), {"kept build", *verdicts.TAKEN["container"]})
+        self.assertIn("guest killed", verdicts.needed("microvm", False))
+        self.assertEqual(verdicts.needed("microvm", True), ["cache hit", "cache miss", "rebuild"])
+
 
 class Cuts(unittest.TestCase):
     def test_a_link_goes_silent_refuses_and_comes_back(self):

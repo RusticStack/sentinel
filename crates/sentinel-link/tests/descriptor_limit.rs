@@ -2,7 +2,7 @@
 //! when it cannot hold a usable number of sessions. One test: `RLIMIT_NOFILE` belongs to the whole process.
 #![cfg(target_os = "linux")]
 
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_link::{
     Error,
@@ -67,7 +67,7 @@ fn a_low_descriptor_limit_lowers_the_cap_or_refuses_to_start_and_is_never_raised
         Ok(_) => panic!("a 100-descriptor limit must not start a controller"),
         Err(error) => error,
     };
-    assert!(matches!(error, Error::Descriptors(_)), "{error}");
+    assert_matches!(error, Error::Descriptors(_), "{error}");
     let text = error.to_string();
     assert!(text.contains("100"), "{text}");
     assert!(

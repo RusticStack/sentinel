@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use rusqlite::params;
 use sentinel_auth::{sealed::Key, secret::Secret};
@@ -191,10 +191,10 @@ fn an_address_signs_in_only_after_it_is_verified_and_in_any_spelling() {
     assert!(!f.sign_in("ana.lima@example.com"));
 
     let link = f.link(user, None, 20);
-    assert!(matches!(
+    assert_matches!(
         f.confirm(&link, 21),
         Confirmation::Verified { joined: None, .. }
-    ));
+    );
     assert_eq!(
         f.address_of(user),
         Some(("ana.lima@example.com".to_owned(), true))
@@ -245,10 +245,7 @@ fn an_existing_username_account_adds_and_verifies_an_address() {
     assert!(!f.sign_in("old@example.com"), "a claim is not an identity");
 
     let link = f.link(user, None, 11);
-    assert!(matches!(
-        f.confirm(&link, 12),
-        Confirmation::Verified { .. }
-    ));
+    assert_matches!(f.confirm(&link, 12), Confirmation::Verified { .. });
     assert!(f.sign_in("old@example.com"));
     assert!(f.sign_in("oldtimer"), "the username account keeps working");
 }
@@ -261,10 +258,7 @@ fn a_verification_link_is_single_use_and_expires() {
     let first = f.link(user, None, 20);
     let second = f.link(user, None, 30);
     assert_eq!(f.confirm(&first, 31), Confirmation::Refused);
-    assert!(matches!(
-        f.confirm(&second, 32),
-        Confirmation::Verified { .. }
-    ));
+    assert_matches!(f.confirm(&second, 32), Confirmation::Verified { .. });
     assert_eq!(f.confirm(&second, 33), Confirmation::Refused);
 
     let other = f.user_of(f.sign_up("two@example.com", &f.admission(), None));
@@ -310,10 +304,7 @@ fn the_first_account_to_verify_an_address_owns_it_and_a_claim_alone_blocks_nobod
 
     let owners_link = f.link(owner, None, 20);
     let squatters_link = f.link(squatter, None, 21);
-    assert!(matches!(
-        f.confirm(&owners_link, 22),
-        Confirmation::Verified { .. }
-    ));
+    assert_matches!(f.confirm(&owners_link, 22), Confirmation::Verified { .. });
     assert_eq!(f.confirm(&squatters_link, 23), Confirmation::Refused);
     assert_eq!(f.address_of(squatter), None);
     assert_eq!(
@@ -322,10 +313,7 @@ fn the_first_account_to_verify_an_address_owns_it_and_a_claim_alone_blocks_nobod
     );
 
     let again = f.sign_up("VICTIM@example.com", &f.admission(), None);
-    assert!(matches!(
-        again,
-        Admission::Refused(Refusal::AlreadyRegistered)
-    ));
+    assert_matches!(again, Admission::Refused(Refusal::AlreadyRegistered));
     let third = f.user_of(f.sign_up("third@example.com", &f.admission(), None));
     let refused = f
         .store
@@ -340,7 +328,7 @@ fn the_first_account_to_verify_an_address_owns_it_and_a_claim_alone_blocks_nobod
             )
         })
         .map(|_| ());
-    assert!(matches!(refused, Err(Error::Conflict)));
+    assert_matches!(refused, Err(Error::Conflict));
 }
 
 impl Fixture {
@@ -407,10 +395,7 @@ fn a_link_for_a_strangers_account_gives_it_nothing_when_the_mailbox_owner_opens_
         Some(("victim@example.com".to_owned(), false))
     );
 
-    assert!(matches!(
-        f.confirm(&owners_link, 22),
-        Confirmation::Verified { user, .. } if user == owner
-    ));
+    assert_matches!(f.confirm(&owners_link, 22), Confirmation::Verified { user, .. } if user == owner);
     assert_eq!(
         f.address_of(owner),
         Some(("victim@example.com".to_owned(), true))
@@ -430,10 +415,10 @@ fn a_signed_in_account_confirms_its_own_link_without_a_password() {
         signed_in: Some(user),
         password: None,
     };
-    assert!(matches!(
+    assert_matches!(
         email::confirm(&f.store, &link, claimant, Policy::default(), at(21)).unwrap(),
         Confirmation::Verified { .. }
-    ));
+    );
 }
 
 #[test]
@@ -448,14 +433,11 @@ fn wrong_passwords_on_a_link_count_towards_the_accounts_lock() {
             Confirmation::NotOwner
         );
     }
-    assert!(matches!(
-        f.confirm(&link, 22),
-        Confirmation::Locked { until } if until == at(21 + policy.lockout_ms)
-    ));
-    assert!(matches!(
+    assert_matches!(f.confirm(&link, 22), Confirmation::Locked { until } if until == at(21 + policy.lockout_ms));
+    assert_matches!(
         f.confirm(&link, 21 + policy.lockout_ms),
         Confirmation::Verified { .. }
-    ));
+    );
 }
 
 #[test]
@@ -485,10 +467,7 @@ fn a_resend_reaches_the_claimant_whose_password_it_carries() {
     assert_eq!(resend(PASSWORD), Requested::Queued);
     let due = f.store.read(|c| email::due(c, at(later), 10)).unwrap();
     let newest = due.last().expect("the resent message");
-    assert!(matches!(
-        f.confirm(&link_in(newest, &key), later),
-        Confirmation::Verified { user, .. } if user == owner
-    ));
+    assert_matches!(f.confirm(&link_in(newest, &key), later), Confirmation::Verified { user, .. } if user == owner);
 }
 
 #[test]
@@ -496,10 +475,7 @@ fn changing_an_address_keeps_the_old_one_until_the_new_one_is_proved() {
     let f = fixture();
     let user = f.user_of(f.sign_up("old@example.com", &f.admission(), None));
     let first = f.link(user, None, 20);
-    assert!(matches!(
-        f.confirm(&first, 21),
-        Confirmation::Verified { .. }
-    ));
+    assert_matches!(f.confirm(&first, 21), Confirmation::Verified { .. });
 
     let proof = f.link(user, Some("new@example.com"), 30);
     assert_eq!(
@@ -509,10 +485,7 @@ fn changing_an_address_keeps_the_old_one_until_the_new_one_is_proved() {
     assert!(f.sign_in("old@example.com"));
     assert!(!f.sign_in("new@example.com"), "trust does not transfer");
 
-    assert!(matches!(
-        f.confirm(&proof, 31),
-        Confirmation::Verified { .. }
-    ));
+    assert_matches!(f.confirm(&proof, 31), Confirmation::Verified { .. });
     assert_eq!(
         f.address_of(user),
         Some(("new@example.com".to_owned(), true))
@@ -548,7 +521,7 @@ fn resends_are_throttled_per_account_and_never_tell_an_address_apart() {
         email::resend_for_address(&f.store, None, address, PASSWORD, at(10_000_000)).unwrap();
     }
     let error = email::resend_for_address(&f.store, None, "not an address", PASSWORD, at(1));
-    assert!(matches!(error, Err(Error::InvalidInput(_))));
+    assert_matches!(error, Err(Error::InvalidInput(_)));
 }
 
 #[test]
@@ -591,10 +564,7 @@ fn a_queued_message_is_sealed_delivered_once_and_its_body_deleted() {
         .next()
         .unwrap();
     let secret = Secret::parse(token).unwrap();
-    assert!(matches!(
-        f.confirm(&secret, 11),
-        Confirmation::Verified { .. }
-    ));
+    assert_matches!(f.confirm(&secret, 11), Confirmation::Verified { .. });
     let _ = user;
 
     let id = due[0].id;
@@ -620,7 +590,7 @@ fn a_queued_message_is_sealed_delivered_once_and_its_body_deleted() {
         .store
         .writer()
         .write(move |tx| email::delivered(tx, id, at(13)));
-    assert!(matches!(again, Err(Error::Conflict)));
+    assert_matches!(again, Err(Error::Conflict));
 }
 
 #[test]
@@ -778,7 +748,7 @@ fn a_mailbox_cannot_be_buried_in_messages_and_no_requester_learns_of_the_others(
             at(10 + n * (email::RECIPIENT_COOLDOWN_MS + 1)),
         )
         .unwrap();
-        assert!(matches!(admission, Admission::Admitted(_)));
+        assert_matches!(admission, Admission::Admitted(_));
     }
     let queued = f.store.read(email::counts).unwrap().0;
     assert_eq!(queued, email::RECIPIENT_PER_WINDOW + 3);
@@ -832,10 +802,7 @@ fn a_mailbox_gets_one_message_a_minute_whoever_asks_and_a_refusal_keeps_the_mail
     assert_eq!((due(soon), due(soon + 1)), (1, 2));
 
     // The refused requests did not void the link already mailed.
-    assert!(matches!(
-        f.confirm(&mailed, soon),
-        Confirmation::Verified { user, .. } if user == stranger
-    ));
+    assert_matches!(f.confirm(&mailed, soon), Confirmation::Verified { user, .. } if user == stranger);
 
     // A different kind of message is not delayed by it: an invitation to the same mailbox queues.
     let invited = {
@@ -1099,10 +1066,10 @@ fn an_email_invitation_joins_only_when_its_mailbox_is_verified() {
     );
     let secret = &invited.invitation.secret;
 
-    assert!(matches!(
+    assert_matches!(
         f.sign_up("other@example.com", secret, None),
         Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    );
     let wrong_kind = registration::register(
         &f.store,
         Applicant::Local {
@@ -1114,10 +1081,7 @@ fn an_email_invitation_joins_only_when_its_mailbox_is_verified() {
         at(10),
     )
     .unwrap();
-    assert!(matches!(
-        wrong_kind,
-        Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    assert_matches!(wrong_kind, Admission::Refused(Refusal::InvitationUnusable));
 
     let user = match f.sign_up("guest@example.com", secret, None) {
         Admission::Pending(user) => user,
@@ -1134,10 +1098,10 @@ fn an_email_invitation_joins_only_when_its_mailbox_is_verified() {
     assert!(f.sign_in("guest@example.com"));
     assert!(f.events().contains(&Event::RegistrationAdmitted));
 
-    assert!(matches!(
+    assert_matches!(
         f.sign_up("guest@example.com", secret, None),
         Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    );
     let events = f.events();
     assert!(events.contains(&Event::InvitationRedeemed));
     assert!(events.contains(&Event::InvitationCreated));
@@ -1171,7 +1135,7 @@ fn suspending_an_account_before_confirmation_verifies_nothing_and_redeems_no_inv
         .store
         .writer()
         .write(move |tx| email::verify_host_local(tx, Authority::HostLocal, user, at(24)));
-    assert!(matches!(vouched, Err(Error::NotFound)));
+    assert_matches!(vouched, Err(Error::NotFound));
 }
 
 #[test]
@@ -1179,10 +1143,7 @@ fn an_existing_account_accepts_an_invitation_by_proving_the_mailbox() {
     let f = fixture();
     let user = f.user_of(f.sign_up("member@example.com", &f.admission(), None));
     let link = f.link(user, None, 20);
-    assert!(matches!(
-        f.confirm(&link, 21),
-        Confirmation::Verified { .. }
-    ));
+    assert_matches!(f.confirm(&link, 21), Confirmation::Verified { .. });
 
     let own = f.email_invitation("member@example.com");
     let accepted =
@@ -1193,10 +1154,7 @@ fn an_existing_account_accepts_an_invitation_by_proving_the_mailbox() {
     let again =
         registration::accept_invitation(&f.store, user, None, &own.invitation.secret, None, at(31))
             .unwrap();
-    assert!(matches!(
-        again,
-        Accepted::AlreadyMember | Accepted::Unusable
-    ));
+    assert_matches!(again, Accepted::AlreadyMember | Accepted::Unusable);
 
     let other_invitation = f.admission();
     let old = f.user_of(
@@ -1330,10 +1288,7 @@ fn a_github_backed_organization_refuses_email_invitations() {
             )
         })
         .map(|_| ());
-    assert!(
-        matches!(refused, Err(Error::InvalidInput(_))),
-        "{refused:?}"
-    );
+    assert_matches!(refused, Err(Error::InvalidInput(_)));
     let invitations: i64 = f
         .store
         .read(|conn| {
@@ -1366,7 +1321,7 @@ fn an_email_invitation_requires_an_organization_a_valid_address_and_the_inviters
             )
         })
         .map(|_| ());
-    assert!(matches!(orgless, Err(Error::InvalidInput(_))));
+    assert_matches!(orgless, Err(Error::InvalidInput(_)));
     let (tenant, admin) = (f.tenant, f.admin);
     let malformed = f
         .store
@@ -1386,7 +1341,7 @@ fn an_email_invitation_requires_an_organization_a_valid_address_and_the_inviters
             )
         })
         .map(|_| ());
-    assert!(matches!(malformed, Err(Error::InvalidInput(_))));
+    assert_matches!(malformed, Err(Error::InvalidInput(_)));
     let member = f.user_of(f.sign_up("plain@example.com", &f.admission(), None));
     let principal = Principal::new(member, P::REPOSITORY.union(P::TENANT_ADMIN), None, None);
     let tenant = f.tenant;
@@ -1422,10 +1377,10 @@ fn a_revoked_email_invitation_joins_nobody() {
             registration::revoke_invitation(tx, Authority::credential(admin), id, at(4))
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.sign_up("late@example.com", &invited.invitation.secret, None),
         Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    );
 }
 
 #[test]
@@ -1450,7 +1405,7 @@ fn the_tenant_scoped_revoke_does_not_reach_another_tenants_invitation() {
     let result = f.store.writer().write(move |tx| {
         registration::revoke_tenant_invitation(tx, Authority::credential(admin), other, id, at(4))
     });
-    assert!(matches!(result, Err(Error::NotFound)));
+    assert_matches!(result, Err(Error::NotFound));
     let right = f.tenant;
     f.store
         .writer()
@@ -1483,7 +1438,7 @@ fn an_unknown_account_or_one_claiming_no_address_cannot_be_given_a_link() {
             )
         })
         .map(|_| ());
-    assert!(matches!(result, Err(Error::NotFound)));
+    assert_matches!(result, Err(Error::NotFound));
     let invitation = f.admission();
     let local = f.user_of(
         match registration::register(
@@ -1507,7 +1462,7 @@ fn an_unknown_account_or_one_claiming_no_address_cannot_be_given_a_link() {
         .writer()
         .write(move |tx| email::issue_link(tx, Authority::HostLocal, local, None, at(6)))
         .map(|_| ());
-    assert!(matches!(nothing, Err(Error::NotFound)));
+    assert_matches!(nothing, Err(Error::NotFound));
 }
 
 #[test]

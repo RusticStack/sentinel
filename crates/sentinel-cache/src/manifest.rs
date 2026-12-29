@@ -427,6 +427,8 @@ pub fn read_files(generation_dir: &Path) -> Result<FilesBlob, Miss> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use sentinel_protocol::negotiate::Arch;
 
     use super::*;
@@ -491,8 +493,9 @@ mod tests {
         let m = manifest(&scope(), "deps-aa00", deps_compat());
         let bytes = m.encode();
         for len in 0..bytes.len() {
-            assert!(
-                matches!(Manifest::decode(&bytes[..len]), Err(Miss::Corrupt)),
+            assert_matches!(
+                Manifest::decode(&bytes[..len]),
+                Err(Miss::Corrupt),
                 "prefix len {len}"
             );
         }
@@ -793,8 +796,9 @@ mod tests {
         assert_eq!(FilesBlob::decode(&bytes).unwrap(), blob);
         assert_eq!(blob.digest(), *blake3::hash(&bytes).as_bytes());
         for len in 0..bytes.len() {
-            assert!(
-                matches!(FilesBlob::decode(&bytes[..len]), Err(Miss::Corrupt)),
+            assert_matches!(
+                FilesBlob::decode(&bytes[..len]),
+                Err(Miss::Corrupt),
                 "prefix len {len}"
             );
         }

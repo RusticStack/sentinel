@@ -6,13 +6,9 @@ use std::{
 };
 
 pub fn opener() -> OsString {
-    #[cfg(windows)]
-    {
-        system_rundll32()
-    }
-    #[cfg(not(windows))]
-    {
-        OsString::from("xdg-open")
+    cfg_select! {
+        windows => system_rundll32(),
+        _ => OsString::from("xdg-open"),
     }
 }
 

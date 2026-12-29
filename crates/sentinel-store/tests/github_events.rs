@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -264,7 +266,7 @@ fn a_receipt_replays_identically_and_a_changed_body_conflicts() {
     let replay = accept(&mut f, "d-1", 7, &event);
     assert_eq!(replay, (outcome, true));
     let tx = f.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         github_events::accept(
             &tx,
             sentinel_store::github_app::stand_in_id(),
@@ -274,7 +276,7 @@ fn a_receipt_replays_identically_and_a_changed_body_conflicts() {
             NOW
         ),
         Err(Error::Conflict)
-    ));
+    );
     tx.rollback().unwrap();
 }
 

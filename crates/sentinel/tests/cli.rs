@@ -399,7 +399,7 @@ mod linux {
             let output = invoke(&["worker", "--config", file.to_str().unwrap(), "--check"]);
             (
                 output.status.code(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
+                String::from_utf8_lossy_owned(output.stderr),
             )
         };
         if cfg!(feature = "worker") {

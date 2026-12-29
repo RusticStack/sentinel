@@ -157,7 +157,7 @@ fn serve(stream: TcpStream, base: &str, handler: &Handler, log: &Mutex<Vec<Req>>
     let req = Req {
         method,
         path,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: String::from_utf8_lossy_owned(body),
         authorization,
         at: Instant::now(),
     };

@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant},
@@ -82,7 +83,7 @@ fn a_panicking_write_rolls_back_and_the_writer_keeps_serving() {
         #[allow(unreachable_code)]
         Ok(())
     });
-    assert!(matches!(outcome, Err(Error::WriterPanicked)), "{outcome:?}");
+    assert_matches!(outcome, Err(Error::WriterPanicked));
     assert_eq!(
         tenant_count(&store),
         0,
@@ -112,7 +113,7 @@ fn a_stalled_write_is_reported_as_ambiguous_not_as_failed() {
         Ok(())
     });
     let waited = started.elapsed();
-    assert!(matches!(outcome, Err(Error::WriteAmbiguous)), "{outcome:?}");
+    assert_matches!(outcome, Err(Error::WriteAmbiguous));
     // The wait is a lower bound; how far a loaded host overshoots it is not the contract.
     assert!(waited >= WRITE_WAIT, "gave up after {waited:?}");
 
@@ -150,10 +151,7 @@ fn readers_are_bounded_and_an_exhausted_pool_sheds_within_the_admission_window()
     hold.wait();
 
     let started = Instant::now();
-    assert!(matches!(
-        tenant_count_result(&store),
-        Err(Error::Overloaded)
-    ));
+    assert_matches!(tenant_count_result(&store), Err(Error::Overloaded));
     let waited = started.elapsed();
     assert!(waited >= READ_ADMISSION && waited < READ_ADMISSION + Duration::from_secs(1));
 
@@ -217,12 +215,12 @@ fn a_shared_store_drains_while_another_handle_is_alive() {
         .unwrap();
     assert_eq!(shared.shutdown(Duration::from_secs(5)), Shutdown::Drained);
     // The handle that outlived the drain refuses work instead of queueing it behind a stop.
-    assert!(matches!(
+    assert_matches!(
         other
             .writer()
             .write(|tx| jobs::insert_tenant(tx, TenantId::new(), "after", UnixMillis(2))),
         Err(Error::WriterUnavailable)
-    ));
+    );
     drop(other);
     drop(shared);
     let reopened = Store::open(&path, Durability::Normal).unwrap();
@@ -250,7 +248,7 @@ fn shutdown_drains_accepted_work_and_reports_a_stall_honestly() {
         let _ = release_rx.recv();
         Ok(())
     });
-    assert!(matches!(outcome, Err(Error::WriteAmbiguous)));
+    assert_matches!(outcome, Err(Error::WriteAmbiguous));
     assert_eq!(
         reopened.shutdown(Duration::from_millis(300)),
         Shutdown::Stalled

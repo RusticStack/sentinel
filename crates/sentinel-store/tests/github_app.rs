@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::{sealed::Key, secret::Secret};
 use sentinel_core::{
@@ -268,7 +268,7 @@ fn the_app_is_stored_once_sealed_and_opens_only_under_its_own_context() {
         })
     };
     store_app(&key).unwrap();
-    assert!(matches!(store_app(&key), Err(Error::Conflict)));
+    assert_matches!(store_app(&key), Err(Error::Conflict));
     let load = |store: &Store, key: &Key| {
         store
             .read(|c| github_app::load(c, key, github_app::facts(c, id)?.unwrap()))
@@ -432,23 +432,23 @@ fn an_installation_binds_once_to_a_matching_tenant() {
             github_app::bind(tx, admin, app, tenant, &installation, at(50))
         })
     };
-    assert!(
-        matches!(bind(mine, observed(1, false)), Err(Error::Forbidden)),
+    assert_matches!(
+        bind(mine, observed(1, false)),
+        Err(Error::Forbidden),
         "an organization's installation never binds to a personal namespace"
     );
-    assert!(matches!(
+    assert_matches!(bind(acme, observed(1, false)), Ok(Bound::Bound(_)));
+    assert_matches!(
         bind(acme, observed(1, false)),
-        Ok(Bound::Bound(_))
-    ));
-    assert!(
-        matches!(bind(acme, observed(1, false)), Ok(Bound::Already(_))),
+        Ok(Bound::Already(_)),
         "GitHub's setup_action=update returns to the same tenant"
     );
-    assert!(
-        matches!(bind(other, observed(1, false)), Err(Error::Conflict)),
+    assert_matches!(
+        bind(other, observed(1, false)),
+        Err(Error::Conflict),
         "bound elsewhere stays where it is"
     );
-    assert!(matches!(bind(mine, observed(2, true)), Ok(Bound::Bound(_))));
+    assert_matches!(bind(mine, observed(2, true)), Ok(Bound::Bound(_)));
     let (tenant_of, account): (Vec<u8>, i64) = f
         .store
         .read(|c| {
@@ -476,7 +476,7 @@ fn an_installation_binds_once_to_a_matching_tenant() {
         .write(move |tx| provisioning::insert_human(tx, outsider, "Outsider", false, at(1)))
         .unwrap();
     let stranger = Principal::new(outsider, P::REPOSITORY.union(P::TENANT_ADMIN), None, None);
-    assert!(matches!(
+    assert_matches!(
         f.store.writer().write(move |tx| github_app::bind(
             tx,
             stranger,
@@ -486,5 +486,5 @@ fn an_installation_binds_once_to_a_matching_tenant() {
             at(60)
         )),
         Err(Error::Forbidden)
-    ));
+    );
 }

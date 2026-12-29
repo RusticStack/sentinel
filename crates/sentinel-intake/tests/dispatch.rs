@@ -695,8 +695,9 @@ fn out_of_order_pushes_never_dispatch_behind_or_cancel_the_tip() {
     let rewind = f.accept_push("push-rewind", REF, &d, &b);
     let _ = f.validate(rewind);
     let (outcome, _) = f.resolve(rewind);
-    assert!(
-        matches!(outcome, Outcome::Dispatched { .. }),
+    assert_matches!(
+        outcome,
+        Outcome::Dispatched { .. },
         "a forced rewind runs: {outcome:?}"
     );
 }
@@ -1112,16 +1113,10 @@ fn missing_and_invalid_sources_and_unknown_images_settle_explicitly() {
         let accepted = f.accept_push(id, REF, &f.commits[0], commit);
         let _ = f.validate(accepted);
         let (outcome, row) = f.resolve(accepted);
-        assert!(
-            matches!(
-                outcome,
-                Outcome::Failed {
+        assert_matches!(outcome, Outcome::Failed {
                     reason: got,
                     ..
-                } if got == reason
-            ),
-            "{id}: {outcome:?}"
-        );
+                } if got == reason, "{id}: {outcome:?}");
         let detail = outcome.into_detail();
         let expected = match reason {
             "pipeline_invalid" => Some("on: required"),
@@ -1362,9 +1357,9 @@ fn a_private_image_is_resolved_with_the_job_s_credential_however_the_event_came(
         resolver.resolve(&delivery, UnixMillis::now()).unwrap()
     };
     let outcome = resolve("polled-1", 0, false);
-    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+    assert_matches!(outcome, Outcome::Dispatched { .. });
     let outcome = resolve("signed-1", 1, true);
-    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+    assert_matches!(outcome, Outcome::Dispatched { .. });
     let used: Vec<(String, String, bool)> = f
         .store
         .read(|c| {
@@ -1478,7 +1473,7 @@ fn an_unreachable_remote_retries_within_the_attempt_budget() {
     let accepted = f.accept_push("offline-1", REF, &f.commits[0], &f.commits[1]);
     let _ = f.validate(accepted);
     let (outcome, row) = f.resolve(accepted);
-    assert!(matches!(outcome, Outcome::Retried { .. }), "{outcome:?}");
+    assert_matches!(outcome, Outcome::Retried { .. });
     assert_eq!(row.state, State::Ready, "an open delivery is retried later");
     let mut attempts = 1;
     loop {
@@ -1843,15 +1838,12 @@ fn a_fork_or_unmergeable_pull_request_is_refused_before_any_fetch() {
     let accepted = f.accept_pr("pr-unmergeable", GITHUB_REPO_ID, None);
     let _ = f.validate(accepted);
     let (outcome, row) = f.resolve_with(&resolver, accepted);
-    assert!(
-        matches!(
-            outcome,
-            Outcome::Retried {
-                reason: "merge_pending",
-                ..
-            }
-        ),
-        "{outcome:?}"
+    assert_matches!(
+        outcome,
+        Outcome::Retried {
+            reason: "merge_pending",
+            ..
+        }
     );
     assert_eq!(row.state, State::Ready);
     loop {
@@ -2008,7 +2000,7 @@ fn a_redelivered_merge_group_runs_nothing_a_second_time() {
     let first = f.accept_merge_group("mg-dup-1", "checks_requested", &head, &base);
     let _ = f.validate(first);
     let (outcome, _) = f.resolve_with(&resolver, first);
-    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+    assert_matches!(outcome, Outcome::Dispatched { .. });
 
     // The same group delivered again under a new delivery ID — GitHub sends the
     // action again and a relay may replay it — dispatches nothing.
@@ -2025,8 +2017,9 @@ fn a_redelivered_merge_group_runs_nothing_a_second_time() {
     let push = f.accept_push("mg-dup-push", REF, &f.commits[1], &f.commits[2]);
     let _ = f.validate(push);
     let (outcome, _) = f.resolve(push);
-    assert!(
-        matches!(outcome, Outcome::Dispatched { .. }),
+    assert_matches!(
+        outcome,
+        Outcome::Dispatched { .. },
         "a push is its own stream: {outcome:?}"
     );
     let third = f.accept_merge_group("mg-dup-3", "checks_requested", &head, &base);
@@ -2424,7 +2417,7 @@ fn a_permission_the_app_lacks_refuses_the_pipeline_and_says_how_to_grant_it() {
         let _ = f.validate(accepted);
         let (outcome, _) = f.resolve_with(&resolver, accepted);
         if access == "read" {
-            assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+            assert_matches!(outcome, Outcome::Dispatched { .. });
             continue;
         }
         let Outcome::Failed {
@@ -2467,10 +2460,7 @@ fn what_a_job_pushes_starts_no_run_where_jobs_may_write() {
         let _ = f.validate(accepted);
         let (outcome, _) = f.resolve_with(&resolver, accepted);
         if runs {
-            assert!(
-                matches!(outcome, Outcome::Dispatched { .. }),
-                "{name}: {outcome:?}"
-            );
+            assert_matches!(outcome, Outcome::Dispatched { .. }, "{name}: {outcome:?}");
         } else {
             assert_eq!(outcome, Outcome::Ignored("own_token"), "{name}");
         }

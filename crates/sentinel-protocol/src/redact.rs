@@ -551,6 +551,8 @@ impl Drop for Redactor {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn run(redactor: &mut Redactor, chunks: &[&[u8]]) -> Vec<u8> {
@@ -580,10 +582,10 @@ mod tests {
             b"Error: *** and ***".to_vec()
         );
         let mut empty = Redactor::new();
-        assert!(matches!(
+        assert_matches!(
             empty.apply(Stream::Stdout, b"plain"),
             Cow::Borrowed(b"plain")
-        ));
+        );
     }
 
     #[test]
@@ -847,8 +849,8 @@ mod tests {
         assert_eq!(masked(5..8), b"***");
         assert_eq!(masked(8..14), b"*** two");
         assert_eq!(masked(8..16), b"*** two ***");
-        assert!(matches!(mask(text, 0..4, &spans), Cow::Borrowed(b"one ")));
-        assert!(matches!(mask(text, 10..14, &spans), Cow::Borrowed(b" two")));
+        assert_matches!(mask(text, 0..4, &spans), Cow::Borrowed(b"one "));
+        assert_matches!(mask(text, 10..14, &spans), Cow::Borrowed(b" two"));
     }
 
     #[test]

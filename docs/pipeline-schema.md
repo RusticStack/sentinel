@@ -257,10 +257,10 @@ jobs:
 | `event.head_ref` | The branch a pull request wants to merge, else `null` |
 | `event.pr_number` | The number of the pull request, else `null` |
 | `event.base_sha` | The commit of the base branch that GitHub named for a pull request or merge group, else `null` |
-| `event.previous_sha` | The commit the pushed branch had before, or the deleted branch or tag at its end; `null` for a new branch and for every other event |
+| `event.previous_sha` | The commit the pushed branch had before, or the deleted branch or tag at its end; `null` for a new branch and for every other event. [Do not run what it holds](intake.md#deletions) in a job with secrets |
 | `event.deleted_ref` | The full ref that was deleted (`refs/heads/feature/a`), else `null` |
 | `event.actor` | The display name of the account that started a manual run, else `null`. Accounts choose it themselves: show it, do not decide by it |
-| `event.key` | A short name for the event's stream: the branch, the tag, `pr-7`, `manual`; after a deletion the name that is gone |
+| `event.key` | A short name for the event's stream: the branch (`main`), `tag:v1`, `pr-7`, `manual`; after a deletion that of the branch or tag that is gone |
 | `repo.id`, `repo.name`, `run.id`, `job.id`, `job.name` | |
 | `needs.JOB.result` | How a job in `needs` ended |
 | `inputs.NAME`, `matrix.NAME` | See [inputs](#inputs) and [matrices](#matrices) |

@@ -349,7 +349,7 @@ pub struct Effective {
 }
 
 fn blob_repo(repo: Option<RepoId>) -> Vec<u8> {
-    repo.map_or_else(Vec::new, |r| r.as_bytes().to_vec())
+    repo.map_or_default(|r| r.as_bytes().to_vec())
 }
 
 pub fn policy(conn: &Connection, tenant: TenantId, repo: Option<RepoId>) -> Result<Policy> {

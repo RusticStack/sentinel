@@ -1,0 +1,78 @@
+### 4.9 two-mirrors
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: (Mirrors also failed: [mirror-one.corp.invalid:5000/hub/path/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry mirror-one.corp.invalid:5000: Get "https://mirror-one.corp.invalid:5000/v2/": dial tcp: lookup mirror-one.corp.invalid on 127.0.0.53:53: no such host]
+[127.0.0.1:5999/cache/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry 127.0.0.1:5999: Get "http://127.0.0.1:5999/v2/": dial tcp 127.0.0.1:5999: connect: connection refused]): docker.io/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: reading manifest sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 in docker.io/library/busybox: manifest unknown
+### 4.9 moved
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry.corp.invalid: Get "https://registry.corp.invalid/v2/": dial tcp: lookup registry.corp.invalid on 127.0.0.53:53: no such host
+### 4.9 plain-missing
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: reading manifest sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 in docker.io/library/busybox: manifest unknown
+### 4.9 denied
+Error: initializing source docker://acme-none/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: reading manifest sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 in docker.io/acme-none/app: requested access to the resource is denied
+### 4.9 http-server
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry 127.0.0.1:5918: Get "https://127.0.0.1:5918/v2/": tls: first record does not look like a TLS handshake
+### 4.9 opaque-mirror
+Error: initializing source docker://image.invalid/0011@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: (Mirrors also failed: [mirror-one.corp.invalid:5000/hub/path@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry mirror-one.corp.invalid:5000: Get "https://mirror-one.corp.invalid:5000/v2/": dial tcp: lookup mirror-one.corp.invalid on 127.0.0.53:53: no such host]): docker.io/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: reading manifest sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 in docker.io/library/busybox: manifest unknown
+### 4.9 blocked
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry.corp.invalid: Get "https://registry.corp.invalid/v2/": dial tcp: lookup registry.corp.invalid on 127.0.0.53:53: no such host
+### 4.9 broken-conf
+Error: loading registries configuration "/DIR/broken.conf": toml: line 3 (last key "registry.location"): expected value but found '\n' instead
+### 4.9 proxy-refused
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": proxyconnect tcp: dial tcp 127.0.0.1:3199: connect: connection refused
+### 4.9 proxy-unknown
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": proxyconnect tcp: dial tcp: lookup proxy.corp.invalid on 127.0.0.53:53: no such host
+### 4.9 proxy-bare
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": proxyconnect tcp: dial tcp: lookup squid on 127.0.0.53:53: server misbehaving
+### 4.9 helper
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: getting username and password: 1 error occurred:
+	* error getting credentials - err: exec: "docker-credential-corp-vault": executable file not found in $PATH, out: ``
+### 4.9 bad-auth
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: getting username and password: 1 error occurred:
+	* reading JSON file "/DIR/bad.json": unmarshaling JSON at "/DIR/bad.json": invalid character 'o' in literal null (expecting 'u')
+### 4.9 no-auth
+Error: credential file is not accessible: stat /DIR/none.json: no such file or directory
+### 4.9 cert-dir
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": tls: failed to verify certificate: x509: certificate signed by unknown authority
+### 4.9 unknown-host
+Error: initializing source docker://registry.example.invalid/acme/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry.example.invalid: Get "https://registry.example.invalid/v2/": dial tcp: lookup registry.example.invalid on 127.0.0.53:53: no such host
+### 4.9 mirrored-proxy
+Error: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: (Mirrors also failed: [mirror-one.corp.invalid:5000/hub/path/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry mirror-one.corp.invalid:5000: Get "https://mirror-one.corp.invalid:5000/v2/": proxyconnect tcp: dial tcp: lookup proxy.corp.invalid on 127.0.0.53:53: no such host]
+[127.0.0.1:5999/cache/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry 127.0.0.1:5999: Get "http://127.0.0.1:5999/v2/": dial tcp 127.0.0.1:5999: connect: connection refused]): docker.io/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": proxyconnect tcp: dial tcp: lookup proxy.corp.invalid on 127.0.0.53:53: no such host
+### 4.9 ip
+Error: initializing source docker://1.1.1.1/acme/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry 1.1.1.1: StatusCode: 404, "<!doctype html>\n<html>\n  <head>\n    <meta charset=..."
+### 5.7 two-mirrors
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: (Mirrors also failed: [mirror-one.corp.invalid:5000/hub/path/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry mirror-one.corp.invalid:5000: Get "https://mirror-one.corp.invalid:5000/v2/": dial tcp: lookup mirror-one.corp.invalid on 127.0.0.53:53: no such host]
+[127.0.0.1:5999/cache/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry 127.0.0.1:5999: Get "http://127.0.0.1:5999/v2/": dial tcp 127.0.0.1:5999: connect: connection refused]): docker.io/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: reading manifest sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 in docker.io/library/busybox: manifest unknown
+### 5.7 moved
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry.corp.invalid: Get "https://registry.corp.invalid/v2/": dial tcp: lookup registry.corp.invalid on 127.0.0.53:53: no such host
+### 5.7 plain-missing
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: reading manifest sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 in docker.io/library/busybox: manifest unknown
+### 5.7 denied
+Error: unable to copy from source docker://acme-none/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://acme-none/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: reading manifest sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 in docker.io/acme-none/app: requested access to the resource is denied
+### 5.7 http-server
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry 127.0.0.1:5918: Get "https://127.0.0.1:5918/v2/": tls: first record does not look like a TLS handshake
+### 5.7 opaque-mirror
+Error: unable to copy from source docker://image.invalid/0011@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://image.invalid/0011@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: (Mirrors also failed: [mirror-one.corp.invalid:5000/hub/path@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry mirror-one.corp.invalid:5000: Get "https://mirror-one.corp.invalid:5000/v2/": dial tcp: lookup mirror-one.corp.invalid on 127.0.0.53:53: no such host]): docker.io/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: reading manifest sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 in docker.io/library/busybox: manifest unknown
+### 5.7 blocked
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry.corp.invalid: Get "https://registry.corp.invalid/v2/": dial tcp: lookup registry.corp.invalid on 127.0.0.53:53: no such host
+### 5.7 broken-conf
+Error: loading registries configuration "/DIR/broken.conf": toml: line 2 (last key "registry.location"): expected value but found '\n' instead
+### 5.7 proxy-refused
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": proxyconnect tcp: dial tcp 127.0.0.1:3199: connect: connection refused
+### 5.7 proxy-unknown
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": proxyconnect tcp: dial tcp: lookup proxy.corp.invalid on 127.0.0.53:53: no such host
+### 5.7 proxy-bare
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": proxyconnect tcp: dial tcp: lookup squid on 127.0.0.53:53: server misbehaving
+### 5.7 helper
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: getting username and password: error getting credentials - err: exec: "docker-credential-corp-vault": executable file not found in $PATH, out: ``
+### 5.7 bad-auth
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: getting username and password: reading JSON file "/DIR/bad.json": unmarshaling JSON at "/DIR/bad.json": invalid character 'o' in literal null (expecting 'u')
+### 5.7 no-auth
+Error: credential file is not accessible: faccessat /DIR/none.json: no such file or directory
+### 5.7 cert-dir
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": tls: failed to verify certificate: x509: certificate signed by unknown authority
+### 5.7 unknown-host
+Error: unable to copy from source docker://registry.example.invalid/acme/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://registry.example.invalid/acme/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry.example.invalid: Get "https://registry.example.invalid/v2/": dial tcp: lookup registry.example.invalid on 127.0.0.53:53: no such host
+### 5.7 mirrored-proxy
+Error: unable to copy from source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: (Mirrors also failed: [mirror-one.corp.invalid:5000/hub/path/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry mirror-one.corp.invalid:5000: Get "https://mirror-one.corp.invalid:5000/v2/": proxyconnect tcp: dial tcp: lookup proxy.corp.invalid on 127.0.0.53:53: no such host]
+[127.0.0.1:5999/cache/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry 127.0.0.1:5999: Get "http://127.0.0.1:5999/v2/": dial tcp 127.0.0.1:5999: connect: connection refused]): docker.io/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry registry-1.docker.io: Get "https://registry-1.docker.io/v2/": proxyconnect tcp: dial tcp: lookup proxy.corp.invalid on 127.0.0.53:53: no such host
+### 5.7 ip
+Error: unable to copy from source docker://1.1.1.1/acme/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: initializing source docker://1.1.1.1/acme/app@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1: pinging container registry 1.1.1.1: StatusCode: 404, "<!doctype html>\n<html>\n  <head>\n    <meta charset=..."

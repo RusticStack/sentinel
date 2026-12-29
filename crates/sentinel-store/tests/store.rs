@@ -1,4 +1,4 @@
-use std::{sync::Arc, thread, time::Duration};
+use std::{assert_matches, sync::Arc, thread, time::Duration};
 
 use rusqlite::params;
 use sentinel_core::{
@@ -109,12 +109,12 @@ fn full_lifecycle_with_fenced_lease_and_timestamps() {
         f.store.read(|c| jobs::run_state(c, tenant, run)).unwrap(),
         RunState::Terminal(Outcome::Passed)
     );
-    assert!(matches!(
+    assert_matches!(
         w.write(move |tx| jobs::transition(tx, tenant, job, wk, Event::Passed, t(70))),
         Err(Error::Transition(
             sentinel_core::TransitionError::AlreadyTerminal(Outcome::Passed)
         ))
-    ));
+    );
 }
 
 #[test]
@@ -155,14 +155,14 @@ fn stale_worker_fence_and_wrong_tenant_are_rejected() {
             UnixMillis(3),
         )
     });
-    assert!(matches!(
+    assert_matches!(
         stale,
         Err(Error::Transition(
             sentinel_core::TransitionError::StaleFence { .. }
         ))
-    ));
+    );
     let other = TenantId::new();
-    assert!(matches!(
+    assert_matches!(
         w.write(move |tx| jobs::transition(
             tx,
             other,
@@ -172,15 +172,15 @@ fn stale_worker_fence_and_wrong_tenant_are_rejected() {
             UnixMillis(4)
         )),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store.read(|c| jobs::get_job(c, other, job)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         w.write(move |tx| jobs::request_cancel(tx, other, job)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn compare_and_set_detects_out_of_band_change() {
             Ok(())
         }
     });
-    assert!(matches!(result, Err(Error::Conflict)));
+    assert_matches!(result, Err(Error::Conflict));
     let row = f.store.read(|c| jobs::get_job(c, tenant, job)).unwrap();
     assert_eq!(row.fence, Fence::NONE);
     assert_eq!(row.state, JobState::Blocked);
@@ -215,10 +215,10 @@ fn foreign_keys_and_ownership_constraints_hold() {
     let f = fixture();
     let tenant = f.tenant;
     let w = f.store.writer();
-    assert!(matches!(
+    assert_matches!(
         w.write(move |tx| jobs::insert_job(tx, tenant, RunId::new(), JobId::new(), "x", 1, 1)),
         Err(Error::NotFound)
-    ));
+    );
     let other = TenantId::new();
     let other_repo = RepoId::new();
     w.write(move |tx| {
@@ -226,7 +226,7 @@ fn foreign_keys_and_ownership_constraints_hold() {
         jobs::insert_repo(tx, other, other_repo, "theirs", UnixMillis(1))
     })
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         w.write(move |tx| jobs::insert_run(
             tx,
             tenant,
@@ -236,7 +236,7 @@ fn foreign_keys_and_ownership_constraints_hold() {
             UnixMillis(2)
         )),
         Err(Error::NotFound)
-    ));
+    );
     let raw = w.write(|tx| {
         tx.execute(
             "INSERT INTO repos(id, tenant_id, name, created_ms) VALUES (?1, ?2, 'r', 1)",
@@ -244,7 +244,7 @@ fn foreign_keys_and_ownership_constraints_hold() {
         )?;
         Ok(())
     });
-    assert!(matches!(raw, Err(Error::Sqlite(_))));
+    assert_matches!(raw, Err(Error::Sqlite(_)));
 }
 
 #[test]
@@ -437,10 +437,7 @@ fn writer_queue_is_bounded_and_reports_back_pressure() {
     }
     drop(hold_tx);
     let blocked = blocker.join().unwrap();
-    assert!(
-        matches!(blocked, Ok(()) | Err(Error::WriteAmbiguous)),
-        "{blocked:?}"
-    );
+    assert_matches!(blocked, Ok(()) | Err(Error::WriteAmbiguous));
     for handle in handles {
         handle.join().unwrap();
     }

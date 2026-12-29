@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -1208,10 +1209,7 @@ fn a_revoked_binding_refuses_without_calling_github() {
         .read(|c| checks::of_run(c, f.tenant, run))
         .unwrap()
         .remove(0);
-    assert!(matches!(
-        publisher.publish(&publication),
-        Publish::Refused { ref reason } if reason == "binding_revoked"
-    ));
+    assert_matches!(publisher.publish(&publication), Publish::Refused { ref reason } if reason == "binding_revoked");
     assert!(f.stub.records().is_empty(), "no request was made");
 }
 

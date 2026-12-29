@@ -63,6 +63,8 @@ pub enum Notice {
         retry: Duration,
     },
     MirrorsUnavailable(String),
+    /// Podman's whole error, mirrors and proxies included. What the job is told leaves those out.
+    PullFailed(String),
     /// What this machine may not keep any more is gone. It took no job until then.
     Wiped,
     /// It is not, so this machine takes no job; the worker tries again.
@@ -699,6 +701,9 @@ pub struct Inner {
 
 /// How often a publication that waits for a new session looks whether its attempt still counts.
 const RESUME_CHECK: Duration = Duration::from_secs(1);
+/// What an interrupted publication waits while there is a session: it may be the one that is ending, and a publication may
+/// begin again only a few times.
+const RESUME_PAUSE: Duration = Duration::from_millis(250);
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
 
@@ -832,14 +837,24 @@ impl Executor {
         } else {
             None
         };
-        let images = Images::for_worker_data_dir(&root)?;
+        let notify = Arc::new(notify);
+        let images = Images::telling(crate::images::prepare_anonymous_authfile(&root)?, {
+            let notify = Arc::clone(&notify);
+            move |error| notify(Notice::PullFailed(error))
+        });
         let prefetch = crate::prefetch::Prefetcher::new(
             images.clone(),
             crate::prefetch::Bounds::default(),
             crate::prefetch::PodmanProbe::new(),
         );
-        let executor =
-            Executor::assemble(root, worker, images, prefetch, mirrors, Box::new(notify));
+        let executor = Executor::assemble(
+            root,
+            worker,
+            images,
+            prefetch,
+            mirrors,
+            Box::new(move |notice| notify(notice)),
+        );
         // The first try is made here, so a healthy worker states its capacity in its first hello.
         let first = Inner::get_ready(&executor.0, READY_RETRY_MIN);
         let watched = Arc::downgrade(&executor.0);
@@ -2359,6 +2374,7 @@ impl artifacts::Sink for Inner {
 
     fn resume(&self, attempt: AttemptId) -> bool {
         let mut state = self.state();
+        let mut waited = false;
         loop {
             // A lost lease cancels the attempt too, so this ends with it.
             if !state
@@ -2368,12 +2384,14 @@ impl artifacts::Sink for Inner {
             {
                 return false;
             }
-            if state.reporter.is_some() {
+            let linked = state.reporter.is_some();
+            if linked && waited {
                 return true;
             }
+            waited = true;
             (state, _) = self
                 .linked
-                .wait_timeout(state, RESUME_CHECK)
+                .wait_timeout(state, if linked { RESUME_PAUSE } else { RESUME_CHECK })
                 .unwrap_or_else(|p| p.into_inner());
         }
     }

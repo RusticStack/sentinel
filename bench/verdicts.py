@@ -462,7 +462,9 @@ def vanishes(rng, p):
 
 
 def guest_vanishes(rng, p):
-    return taken(p, "guest killed", "systemctl --user kill --signal=KILL $GUEST")
+    # systemctl reports an error although the machine is dead, so what counts is that its scope ends.
+    return taken(p, "guest killed", "systemctl --user is-active -q $GUEST || exit 1; systemctl --user kill --signal=KILL $GUEST; "
+                 "for i in $(seq 100); do systemctl --user is-active -q $GUEST || exit 0; sleep 0.1; done; exit 1")
 
 
 def taken(p, how, end):
@@ -1058,3 +1060,9 @@ CACHE_TRAITS = ("cache hit", "cache miss", "kept build", "rebuild")
 TRAITS = (*CACHE_TRAITS, "served result", "canceled", "canceled before", "passed on a rerun", "service serves", "service step fails",
           "service never ready", "service ends")
 TAKEN = {"container": ("agent killed", "container removed"), "microvm": ("guest killed",)}
+
+
+def needed(isolation, caches):
+    """What the jobs of a run must have met. In a microVM the sources always count as new (docs/cache.md), so no build is kept there."""
+    traits = CACHE_TRAITS if caches else TRAITS + TAKEN[isolation]
+    return [t for t in traits if isolation != "microvm" or t != "kept build"]

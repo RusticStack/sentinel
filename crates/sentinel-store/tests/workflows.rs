@@ -1,6 +1,8 @@
 //! What the runner label pull request may be written with: the installation's last snapshot decides,
 //! so a permission withdrawn on GitHub, or the App removed, stops the next write.
 
+use std::assert_matches;
+
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -141,7 +143,7 @@ fn missing(f: &Fixture) -> Result<&'static [&'static str], Error> {
 #[test]
 fn a_permission_withdrawn_on_github_is_missing_at_the_next_look() {
     let mut f = fixture();
-    assert!(matches!(missing(&f), Err(Error::NotFound)));
+    assert_matches!(missing(&f), Err(Error::NotFound));
     bind(&mut f, WritePermissions::NONE);
     assert_eq!(
         missing(&f).unwrap(),
@@ -152,10 +154,10 @@ fn a_permission_withdrawn_on_github_is_missing_at_the_next_look() {
     reported(&mut f, WritePermissions::grants(true, true, false));
     assert_eq!(missing(&f).unwrap(), ["workflows"]);
     // Another tenant learns nothing about the repository.
-    assert!(matches!(
+    assert_matches!(
         workflows::missing(&f.conn, TenantId::new(), f.repo),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -174,7 +176,7 @@ fn removing_the_app_leaves_nothing_to_write_through() {
     let tx = f.conn.transaction().unwrap();
     github_events::installation_gone(&tx, &work, NOW).unwrap();
     tx.commit().unwrap();
-    assert!(matches!(missing(&f), Err(Error::NotFound)));
+    assert_matches!(missing(&f), Err(Error::NotFound));
 }
 
 #[test]
