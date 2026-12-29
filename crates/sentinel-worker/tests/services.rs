@@ -554,6 +554,142 @@ fn setting(
     }
 }
 
+/// A service of the busybox image and how it came up. `meanwhile` gets the worker it belongs to.
+fn comes_up(
+    store: &Store,
+    limits: Limits,
+    command: &str,
+    ready: &str,
+    meanwhile: impl FnOnce(WorkerId),
+) -> Result<(), services::Failed> {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let workspace = root.join("workspaces").join(attempt.to_string());
+    fs::create_dir_all(&workspace).unwrap();
+    let wanted = vec![Wanted {
+        name: "db".into(),
+        image: BUSYBOX.into(),
+        env: Vec::new(),
+        command: command.split(' ').map(str::to_owned).collect(),
+        ready: Some(ready.into()),
+        timeout: Duration::from_secs(60),
+    }];
+    let setting = Setting {
+        store: store.clone(),
+        limits,
+        ..setting(root, worker, attempt, &workspace, &wanted)
+    };
+    let started = Services::start(setting, wanted).unwrap();
+    meanwhile(worker);
+    let ready = started.ready(&AtomicBool::new(false));
+    started.destroy().unwrap();
+    ready
+}
+
+/// Podman says of a limit that the machine refuses what it says of a command without the permission to be executed.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_limit_that_the_machine_refuses_is_not_the_fault_of_the_services_command() {
+    require();
+    comes_up(&Store::Shared, LIMITS, "sleep 60", "true", |_| {}).unwrap();
+    let hard = 1 << 30;
+    let limit = libc::rlimit {
+        rlim_cur: hard,
+        rlim_max: hard,
+    };
+    // SAFETY: a plain call with a valid structure. nextest runs each test in a process of its own.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
+    let limits = Limits {
+        disk_bytes: 2 * hard,
+        ..LIMITS
+    };
+    let failed = comes_up(&Store::Shared, limits, "sleep 60", "true", |_| {}).unwrap_err();
+    assert_eq!(failed.class, FailureClass::Preparation, "{}", failed.why);
+    assert!(
+        failed.why.contains("operation not permitted"),
+        "{}",
+        failed.why
+    );
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_health_check_that_podman_lost_is_not_the_fault_of_the_service() {
+    require();
+    let failed = comes_up(&Store::Shared, LIMITS, "sleep 60", "exit 1", |worker| {
+        let began = Instant::now();
+        loop {
+            let names = podman::names_in(worker, &Store::Shared).unwrap();
+            let service = names.iter().find(|name| name.contains("service"));
+            let id = service.map_or_default(|name| inspect(name, "{{.Id}}"));
+            // The monitor of the check is told where to attach; that of the container is not.
+            let monitor = fs::read_dir("/proc").unwrap().flatten().find(|entry| {
+                fs::read_to_string(entry.path().join("cmdline")).is_ok_and(|line| {
+                    id.len() == 64 && line.contains(&id) && line.contains("--exec-attach")
+                })
+            });
+            if let Some(monitor) = monitor {
+                std::thread::sleep(Duration::from_secs(1));
+                let pid = monitor.file_name().to_str().unwrap().parse().unwrap();
+                // SAFETY: a plain signal to a process of this account.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                return;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "no health check");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .unwrap_err();
+    assert_eq!(failed.class, FailureClass::Preparation, "{}", failed.why);
+    assert!(failed.why.contains("podman exec"), "{}", failed.why);
+}
+
+/// Seen with Podman 5.7: a call without the option unmounts what it does not know, and a second start fares no better while
+/// such calls go on.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_service_that_lost_its_image_as_it_started_is_not_told_that_its_command_is_missing() {
+    require();
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::private(temp.path(), &StorageKey::from_bytes([0x5f; 32])).unwrap();
+    comes_up(&store, LIMITS, "sleep 60", "true", |_| {}).unwrap();
+    let Store::Private { graph, run, .. } = &store else {
+        unreachable!("a private store")
+    };
+    let done = AtomicBool::new(false);
+    let failed: Vec<_> = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut plain = podman::command();
+                plain.arg("--root").arg(graph).arg("--runroot").arg(run);
+                let _ = plain.args(["--transient-store=false", "ps"]).output();
+            }
+        });
+        let _done = std::mem::DropGuard::new((), |()| {
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        (0..12)
+            .filter_map(|_| comes_up(&store, LIMITS, "sleep 60", "true", |_| {}).err())
+            .collect()
+    });
+    let absent = comes_up(&store, LIMITS, "/nowhere", "true", |_| {}).unwrap_err();
+    let _ = podman::command()
+        .args(["unshare", "rm", "-rf", "--"])
+        .args([graph, run])
+        .output();
+    assert!(
+        failed
+            .iter()
+            .any(|failed| failed.why.contains("without its image")),
+        "it never happened: {failed:?}"
+    );
+    for failed in failed {
+        assert_eq!(failed.class, FailureClass::Preparation, "{}", failed.why);
+    }
+    assert_eq!(absent.class, FailureClass::CommandFailed, "{}", absent.why);
+}
+
 fn inspect(container: &str, format: &str) -> String {
     let output = sentinel_worker::podman::command()
         .args(["inspect", "--format", format, container])

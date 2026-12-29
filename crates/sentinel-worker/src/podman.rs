@@ -2402,6 +2402,23 @@ pub(crate) fn writable_layer(name: &str, store: &Store) -> Result<std::path::Pat
     )))
 }
 
+/// Whether the container with this layer, which does not run, was started while its image was not mounted. Podman without
+/// `--transient-store` takes the image away from a container it does not know while that starts; the runtime then uses the
+/// directory below, and leaves there what it needs for its own mounts. Mounts of Podman are not seen from here, so otherwise
+/// it is empty. It is emptied, because Podman never removes such a container ("replacing mount point: directory not empty").
+pub(crate) fn ran_without_image(layer: &Path) -> bool {
+    let Ok(left) = std::fs::read_dir(layer.with_file_name("merged")) else {
+        return false;
+    };
+    let mut without = false;
+    for entry in left.flatten() {
+        without = true;
+        let path = entry.path();
+        let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+    }
+    without
+}
+
 /// Removes a pod with every container in it. One that is gone when asked is the outcome wanted.
 pub fn remove_pod(name: &str, store: &Store) -> Result<()> {
     let mut cmd = podman_in(store);
