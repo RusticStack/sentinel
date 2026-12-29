@@ -335,7 +335,8 @@ verify() {
     grep -q "^commit: $manifest_commit\$" "$top/BUILD-INFO" \
       || { echo "error: $name.tar.gz was not built from the manifest's commit" >&2; status=1; }
     if [ $kind = worker ]; then
-      if readelf -lW "$top/bin/sentinel-agent" | grep -q INTERP; then
+      # Not a pipe into grep -q: readelf would die of the closed pipe, and pipefail read that as "static".
+      if [[ $(readelf -lW "$top/bin/sentinel-agent") == *INTERP* ]]; then
         echo "error: $name: bin/sentinel-agent is not statically linked" >&2; status=1
       fi
     fi

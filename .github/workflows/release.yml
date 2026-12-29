@@ -158,8 +158,8 @@ jobs:
       matrix:
         # Only x86_64 workers have microVMs, which the guest image is for.
         include:
-          - {arch: x86_64, runner: ubuntu-24.04, flavors: ubuntu-2404 guest}
-          - {arch: aarch64, runner: ubuntu-24.04-arm, flavors: ubuntu-2404}
+          - {arch: x86_64, runner: ubuntu-26.04, flavors: ubuntu-2404 guest}
+          - {arch: aarch64, runner: ubuntu-26.04-arm, flavors: ubuntu-2404}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:

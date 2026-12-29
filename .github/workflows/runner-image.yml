@@ -55,7 +55,10 @@ jobs:
         with:
           persist-credentials: false
       - name: build, and check the toolset
-        run: RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh localhost/sentinel-runner-ubuntu-2404
+        run: |
+          out=$(RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh localhost/sentinel-runner-ubuntu-2404)
+          # What it prints goes into release notes.
+          [ -z "$out" ] || { echo "::error::the script printed more than the line a worker pins"; exit 1; }
       - name: a command the image leaves out is refused by name
         run: |
           version=$(sed -n 's/^ARG RUNNER_VERSION=\(.*\)$/\1/p' examples/Containerfile.runner)

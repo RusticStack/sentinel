@@ -80,7 +80,7 @@ case $flavor in
     echo "RUNNER_IMAGE is '$flavor': runner, ubuntu-2404 or guest" >&2
     exit 2
     ;;
-esac
+esac >&2 # stdout is the line a worker pins and nothing else: callers write it into release notes
 built=$(podman inspect --format '{{index .Config.Labels "io.sentinel.runner.version"}}' "$tag")
 [ "$built" = "$version" ] || {
   echo "the image states runner $built, the Containerfile pins $version" >&2
