@@ -1066,6 +1066,12 @@ fn prepare(
         if matches!(isolation, Isolation::Container) {
             checkout = date_sources(&job.caches, workspace.path());
         }
+        renew_sources(
+            &job.caches,
+            workspace.path(),
+            checkout.as_mut(),
+            checkout_began,
+        )?;
         let (mut files, mut env) = (false, false);
         for target in &job.secret_bundle.targets {
             match target.target {
@@ -1360,6 +1366,22 @@ fn date_sources(caches: &[sentinel_cache::attach::Attached], workspace: &Path) -
         .collect();
     checkout.date(workspace, &built.unwrap_or_default());
     Some(checkout)
+}
+
+/// Whatever class a cache has, it may hold outputs that a tool compares with the sources.
+fn renew_sources(
+    caches: &[sentinel_cache::attach::Attached],
+    workspace: &Path,
+    checkout: Option<&mut Checkout>,
+    began: SystemTime,
+) -> Result<()> {
+    let Some(newest) = caches.iter().filter_map(|c| c.newest).max() else {
+        return Ok(());
+    };
+    let dirs = caches.iter().flat_map(|c| &c.targets);
+    let dirs = dirs.map(|target| target.dir.clone()).collect();
+    crate::sources::renew_all(workspace, checkout, began, newest, &dirs)
+        .map_err(|e| Error::Preparation(format!("file times: {e}")))
 }
 
 /// Exit codes 125-127 also come from the shell, so the runtime's `Error:` line decides.
@@ -3095,7 +3117,8 @@ mod tests {
             );
             let names: Vec<_> = job.caches.iter().map(|c| c.name.as_str()).collect();
             assert_eq!(names, ["out", "deps"], "declaration order is kept");
-            let checkout = date_sources(&job.caches, &ws).unwrap();
+            let mut checkout = date_sources(&job.caches, &ws).unwrap();
+            renew_sources(&job.caches, &ws, Some(&mut checkout), began).unwrap();
             std::thread::sleep(TICK);
             if build {
                 fs::write(ws.join("vendor/lib"), body).unwrap();
@@ -3126,6 +3149,85 @@ mod tests {
 
         let ws = run("reverted", "v1", false, &[]);
         assert!(time(&ws, "src") > time(&ws, "target/app"), "is built again");
+    }
+
+    /// What is restored can be younger than the checkout: from a job that still ran then, or from a machine whose clock
+    /// is ahead. And BusyBox compares whole seconds, so that output of just before looks as new as the checkout.
+    #[test]
+    fn a_changed_source_is_newer_than_what_was_built_after_its_checkout() {
+        let second = |ws: &Path, rel: &str| {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(ws.join(rel)).unwrap().mtime()
+        };
+        for class in ["compiler", "dependencies"] {
+            for ahead in [-100, 0, 10, 1_200] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().join("worker");
+                let yaml = format!(
+                    "schema: 1\non: [push]\njobs:\n  main:\n    image: example.test/i:1\n    cache:\n      - {{name: out, class: {class}, key: \"out-${{{{ hash_files('f.lock') }}}}\", paths: [target]}}\n    steps: [{{id: build, run: make}}]\n"
+                );
+                let spec = RunSpec::new(
+                    PinnedSource::new("file:///nowhere", &"a".repeat(40), Some("main")).unwrap(),
+                    compile_str(&yaml).unwrap(),
+                )
+                .unwrap();
+                let mut job = job(spec);
+                let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+                let image = format!("example.test/i@{}", job.digest);
+                let (notes, flag) = (Notes::default(), Cancel::default());
+                let restore = |job: &mut Job, ws: &Path, began| {
+                    restore_caches(
+                        &root, job, &declared, ws, began, &image, None, None, false, &flag,
+                    );
+                    let mut checkout = date_sources(&job.caches, ws);
+                    renew_sources(&job.caches, ws, checkout.as_mut(), began).unwrap();
+                    checkout
+                };
+
+                let first = built(temp.path(), "first", "v1");
+                let checkout = restore(&mut job, &first, SystemTime::now());
+                let into_second = |at: SystemTime| {
+                    at.duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .subsec_millis()
+                };
+                while !(200..600).contains(&into_second(SystemTime::now())) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let began = SystemTime::now();
+                let later = built(temp.path(), "later", "v2");
+                std::os::unix::fs::symlink("src", later.join("link")).unwrap();
+                fs::write(first.join("target/app"), "v1").unwrap();
+                let written = match u64::try_from(ahead) {
+                    Ok(ahead) => SystemTime::now() + Duration::from_millis(ahead),
+                    Err(_) => began - Duration::from_millis(100),
+                };
+                for dated in ["target/app", "target"] {
+                    let dated = fs::File::open(first.join(dated)).unwrap();
+                    dated.set_modified(written).unwrap();
+                }
+                let sources = checkout.map(|c| c.finish(&first));
+                publish_caches(&root, &mut job, &Verdict::Passed, sources, &notes, &flag);
+
+                let checkout = restore(&mut job, &later, began);
+                let case = format!("{class}, {ahead} ms ahead");
+                assert_eq!(fs::read(later.join("target/app")).unwrap(), b"v1", "{case}");
+                for new in ["src", "link", ".git/HEAD"] {
+                    let (source, output) = (second(&later, new), second(&later, "target/app"));
+                    assert!(source > output, "{case}: {new} {source} {output}");
+                }
+                let unchanged = second(&later, "f.lock") <= second(&later, "target/app");
+                assert_eq!(unchanged, class == "compiler", "{case}");
+                let now = SystemTime::now();
+                assert!(fs::metadata(later.join("src")).unwrap().modified().unwrap() <= now);
+
+                // The new time is on record, so the next build of the same source has nothing to do.
+                if let Some(checkout) = checkout {
+                    let sources = checkout.finish(&later);
+                    assert!(sources.files.iter().all(|s| s.mtime != 0), "{case}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -3344,6 +3446,7 @@ mod tests {
             refused: false,
             basis: Default::default(),
             at: None,
+            newest: None,
             targets: Vec::new(),
             lease: None,
             scope,
