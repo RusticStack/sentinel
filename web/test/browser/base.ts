@@ -1,5 +1,5 @@
 import { test as base, type Page } from "@playwright/test";
-import { freePort, serving } from "../serving.ts";
+import { serving } from "../serving.ts";
 
 export { expect } from "@playwright/test";
 
@@ -23,7 +23,7 @@ export const test = base.extend<Fixtures, { origin: string }>({
   // A test changes what the controller answers, so no two may share one.
   origin: [
     async ({}, use) => {
-      const { origin, stop } = await serving(await freePort(), { NODE_OPTIONS: "--max-old-space-size=80" });
+      const { origin, stop } = await serving(undefined, { NODE_OPTIONS: "--max-old-space-size=80" });
       await use(origin);
       stop();
     },

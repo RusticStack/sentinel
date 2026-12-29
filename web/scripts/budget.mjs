@@ -7,7 +7,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { freePort, serving } from "../test/serving.ts";
+import { serving } from "../test/serving.ts";
 
 /** Script in bytes on the wire. Each limit is the largest page it is for, and one percent. */
 const LIMIT = 178_600;
@@ -20,7 +20,7 @@ const SETUP = 171_200;
 const LATE = ["worker"];
 const DOCUMENT = { bytes: 60 * 1024, elements: 1_500 };
 const web = path.join(import.meta.dirname, "..");
-const { origin, stop } = await serving(await freePort(), { SENTINEL_API: "" });
+const { origin, stop } = await serving(undefined, { SENTINEL_API: "" });
 /** @param {RequestInit} [init] */
 const ask = (/** @type {string} */ address, init) => fetch(origin + address, { signal: AbortSignal.timeout(30_000), ...init });
 try {
