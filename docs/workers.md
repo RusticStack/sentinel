@@ -117,7 +117,7 @@ On such a machine nothing of an organization stays readable once its last job th
 - Podman's database is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
 - The machine is not told which images to fetch ahead.
 
-This needs a file system that can encrypt. The [disk the installer makes](#beside-other-services) can. Without one the machine keeps no cache and no mirror for the next job, and the worker's journal says so (`storage_not_encrypted`). An ext4 file system that you made for the worker learns it while it is not mounted; `/var/lib/sentinel-worker.img` is the file or device it is in:
+This needs a file system that can encrypt. The [disk the installer makes](#beside-other-services) can. Without one the machine keeps no cache and no mirror for the next job, and the worker's journal says so (`storage_not_encrypted`). An ext4 file system that you made for the worker learns it while it is not mounted; `/var/lib/sentinel-worker.img` is the file or device it is in. Go on to the next command only when the one before it succeeded: `tune2fs` can damage a file system that is still mounted.
 
 ```sh
 sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker).service

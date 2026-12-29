@@ -553,12 +553,12 @@ pub fn recover(root: &Path) -> crate::Result<()> {
     Ok(())
 }
 
-/// False while a file is open in it.
 /// Writes out what the file system of `dir` holds back. Whether it could is for others to notice.
 fn sync(dir: &Path) {
     let _ = File::open(dir).map(rustix::fs::syncfs);
 }
 
+/// False while a file is open in it.
 fn lock(dir: &Path, key: KeyId) -> bool {
     // Through the directory above: this one would count as a file that is open.
     dir.parent().is_some_and(|home| {
