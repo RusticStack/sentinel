@@ -441,7 +441,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const slug = query.get("tenant")!;
     if (!roleIn(slug)) return missing();
     if (area === "queue") {
-      const { jobs, total, paused } = it.queue[slug]!;
+      const { jobs, total, paused } = it.queue[slug] ?? { jobs: [], total: 0, paused: null };
       // To a member these would tell of other organizations.
       const vague = new Set(["capacity", "fairness_hold", "locality_wait", "storage", "ready", "held_off"]);
       const told = state.me.super_admin ? jobs : jobs.map((job) => (vague.has(job.reason.code) ? { ...job, reason: { code: "free_worker", text: "waiting for a free worker" } } : job));
