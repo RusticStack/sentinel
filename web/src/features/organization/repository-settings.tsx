@@ -248,11 +248,7 @@ async function Pipeline({ slug, name, platform }: { slug: string; name: string; 
         <Said>There is no {at} yet, so nothing runs. This one fits what is in the repository, and you can change it here.</Said>
         <FirstPipeline key={commit} slug={slug} name={name} platform={platform} of={found.value} />
         {/* Only what comes from GitHub has a pull request to open. */}
-        {found.value.pull_request ? (
-          <Suspense fallback={null}>
-            <WorkflowsHere slug={slug} name={name} />
-          </Suspense>
-        ) : null}
+        {found.value.pull_request ? <Soon fallback={null}>{() => WorkflowsHere({ slug, name })}</Soon> : null}
       </>
     );
   }
