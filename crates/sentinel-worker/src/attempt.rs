@@ -1931,12 +1931,7 @@ fn execute(
                 Some((FailureClass::Canceled, format!("step {index} canceled"))),
             )
         } else if let Some(over) = over_disk(index) {
-            (
-                StepOutcome::Failed {
-                    code: exit.code.unwrap_or(-1),
-                },
-                Some(over),
-            )
+            (StepOutcome::Failed { code: -1 }, Some(over))
         } else if exit.timed_out {
             (
                 StepOutcome::TimedOut,

@@ -69,10 +69,7 @@ pub(crate) fn of(
             index: record.index,
             id: &record.id,
             outcome: step_outcome_name(record.outcome),
-            exit_code: match record.outcome {
-                StepOutcome::Failed { code } => Some(code),
-                _ => None,
-            },
+            exit_code: record.outcome.exit_code(),
             signal: match record.outcome {
                 StepOutcome::Signaled { signal } => Some(signal),
                 _ => None,
@@ -97,6 +94,13 @@ pub(crate) fn of(
             out.message = Some(shown(summary.detail.trim(), MAX_MESSAGE_BYTES));
         }
         Some(record) => {
+            // The worker ended it, for its disk or what it wrote as an output, and only the worker says so.
+            if let StepOutcome::Failed { code: ..0 } = record.outcome
+                && !summary.detail.trim().is_empty()
+            {
+                out.kind = "message";
+                out.message = Some(shown(summary.detail.trim(), MAX_MESSAGE_BYTES));
+            }
             let page = match logs.newest_page(
                 queued.run,
                 queued.job,
@@ -115,7 +119,8 @@ pub(crate) fn of(
             if let Some(page) = &page {
                 out.hint = hint::of(summary, failed, &page.frames);
                 // A step that was killed or ran out of time did not end because of what it printed.
-                let stated = matches!(record.outcome, StepOutcome::Failed { .. })
+                let by_itself = record.outcome.exit_code().is_some();
+                let stated = by_itself
                     .then(|| {
                         let step = StepReference {
                             index: record.index,
@@ -125,7 +130,7 @@ pub(crate) fn of(
                     })
                     .flatten();
                 let mut ends = ending(&page.frames);
-                if !matches!(record.outcome, StepOutcome::Failed { .. }) {
+                if !by_itself {
                     ends.error = None;
                 }
                 let at = match stated {

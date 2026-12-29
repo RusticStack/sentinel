@@ -281,10 +281,17 @@ impl World {
     }
 
     fn end(&self, a: &Attempt, frames: u64, outcome: StepOutcome) {
-        self.end_with(a, frames, outcome, None);
+        self.end_with(a, frames, outcome, None, "");
     }
 
-    fn end_with(&self, a: &Attempt, frames: u64, outcome: StepOutcome, network: Option<bool>) {
+    fn end_with(
+        &self,
+        a: &Attempt,
+        frames: u64,
+        outcome: StepOutcome,
+        network: Option<bool>,
+        detail: &str,
+    ) {
         let event = match outcome {
             StepOutcome::Passed => Event::Passed,
             StepOutcome::TimedOut => Event::Failed(FailureClass::ExecutionTimeout),
@@ -299,6 +306,7 @@ impl World {
                 duration_ns: Some(1),
             }],
             network,
+            detail: detail.into(),
             ..AttemptSummary::default()
         }
         .encode()
@@ -470,7 +478,13 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
         let attempt = w.lease(run, ids[0]);
         let line = b"curl: (6) Could not resolve host: example.com\n";
         let written = w.write(&attempt, &[(Stream::Stderr, line)]);
-        w.end_with(&attempt, written, StepOutcome::Failed { code: 6 }, network);
+        w.end_with(
+            &attempt,
+            written,
+            StepOutcome::Failed { code: 6 },
+            network,
+            "",
+        );
         let job = w.explained(run)["jobs"][0].clone();
         assert_eq!(job["state"], "failed");
         assert_eq!(job["failure_class"], "command_failed");
@@ -553,6 +567,19 @@ fn a_failure_nobody_recognises_gives_the_step_and_where_its_output_ends() {
     assert_eq!(timed_out["message"], Value::Null);
     assert_eq!(timed_out["log_line"], Value::Null);
     assert!(timed_out["end_line"].is_u64(), "{timed_out}");
+
+    // Ended by the worker: its words are the reason, whatever the log has.
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let over = w.lease(run, ids[0]);
+    let written = w.write(&over, &[(Stream::Stdout, CARGO.as_bytes())]);
+    let told = "step 0 exceeded the job's disk limit";
+    w.end_with(&over, written, StepOutcome::Failed { code: -1 }, None, told);
+    let over = w.explained(run)["jobs"][0]["failure"].clone();
+    assert_eq!(over["kind"], "message");
+    assert_eq!(over["message"], told);
+    assert_eq!(over["step"]["exit_code"], Value::Null);
+    assert_eq!(over["log_line"], Value::Null);
+    assert!(over["end_line"].is_u64(), "{over}");
 
     // Equal failures are equal; an exit code alone tells two others apart.
     let (_, again) = of(&[(Stream::Stdout, b"x\n")], StepOutcome::Failed { code: 3 });

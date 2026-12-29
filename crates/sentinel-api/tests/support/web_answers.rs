@@ -297,6 +297,7 @@ fn the_web_interface_is_tested_with_answers_of_this_shape() {
         frames,
         StepOutcome::Failed { code: 6 },
         Some(false),
+        "",
     );
     for run in [told.run, offline.run, w.f.diamond] {
         w.explained(run);
