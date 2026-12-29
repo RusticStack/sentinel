@@ -99,6 +99,17 @@ const NOWHERE = pipeline(`  render:
 ${SMALL}    steps:
       - {id: render, run: "true"}
 `);
+const BY_HAND = `schema: 1
+on: [manual]
+inputs:
+  target: {type: choice, values: [staging, production], description: Where it goes}
+jobs:
+  ship:
+    image: IMAGE
+    env: {TARGET: "\${{ inputs.target }}"}
+${SMALL}    steps:
+      - {id: ship, run: 'echo "shipping to $TARGET"'}
+`.replace("IMAGE", BUSYBOX);
 /** What `cargo test` prints. */
 const TEST_OUTPUT = `
 running 2 tests
@@ -332,6 +343,32 @@ mirror = "https://downloads.example.invalid"
     await picture("overview");
   });
 
+  await step("a run is started by hand with its inputs, and goes again as a whole", async () => {
+    push("by-hand", "Ship by hand", { ".sentinel.yml": BY_HAND });
+    await page.goto("/repositories?open=acme/ledger");
+    const form = page.getByRole("dialog", { name: "Start a run of ledger" });
+    await expect(async () => {
+      await page.getByRole("button", { name: "Start a run" }).click({ timeout: 500 });
+      await expect(form).toBeVisible({ timeout: 1000 });
+    }).toPass({ timeout: 20_000 });
+    await expect(form.getByText(/^No pipeline on main is started by hand/)).toBeVisible({ timeout: 30_000 });
+    await form.getByRole("button", { name: /^Branch/ }).click();
+    await expect(page.getByRole("combobox", { name: "Find the branch" })).toBeFocused();
+    await page.keyboard.type("by-h");
+    await expect(page.getByRole("option", { name: "by-hand" })).toBeVisible();
+    await page.keyboard.press("Enter");
+    await form.getByLabel("target").selectOption("staging", { timeout: 30_000 });
+    await picture("start-a-run");
+    await form.getByRole("button", { name: "Start the run" }).click();
+    await expect(page).toHaveURL(/\/runs\/run_/, { timeout: 30_000 });
+    await expect(page.getByText("shipping to staging").first()).toBeVisible({ timeout: 90_000 });
+    await settled("by-hand", "passed");
+    await page.getByRole("button", { name: "Run again" }).click({ timeout: 30_000 });
+    await page.getByRole("alertdialog").getByRole("button", { name: "Run again" }).click();
+    await expect.poll(async () => (await newest("by-hand")).state, { timeout: 30_000 }).not.toBe("passed");
+    await settled("by-hand", "passed");
+  });
+
   await step("the pages of the organization, the worker and the platform open", async () => {
     await page.goto("/organizations/acme/members");
     await expect(page.locator("main").getByText(/admin/i).first()).toBeVisible();
@@ -398,6 +435,7 @@ async function contract() {
   const reads: [module: string, type: string, path: string][] = [
     ["types", "Me", "/me"],
     ["types", "Tenants", "/tenants"],
+    ["types", "Startable", `${repo}/start?branch=by-hand`],
     ["types", "Repositories", "/tenants/acme/repos"],
     ["types", "RunPage", "/runs?limit=10"],
     ["types", "RunPage", "/runs?tenant=acme&limit=2"],

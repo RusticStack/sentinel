@@ -107,7 +107,8 @@ The fake controller only confirms what its authors believe. Before a release, an
 scripts/verify/on-host.sh NAME '
   pnpm -C web install --frozen-lockfile && pnpm -C web build
   cargo build --locked --all-features -p sentinel
-  node web/test/deployment.ts target/debug/sentinel'
+  cargo build --locked --release -p sentinel-agent --target x86_64-unknown-linux-musl
+  SENTINEL_AGENT=$PWD/target/x86_64-unknown-linux-musl/release/sentinel-agent node web/test/deployment.ts target/debug/sentinel'
 ```
 
 There is no Chromium for Linux on arm64 that they could use.

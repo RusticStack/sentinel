@@ -19,7 +19,7 @@ async function onBranch(page: Page, branch: string) {
   await form(page).getByRole("button", { name: /^Branch/ }).click();
   await expect(page.getByRole("combobox", { name: "Find the branch" })).toBeFocused();
   await page.keyboard.type(branch);
-  await expect(page.getByRole("option")).toHaveCount(1);
+  await expect(page.getByRole("dialog", { name: "Choose the branch" }).getByRole("option")).toHaveCount(1);
   await page.keyboard.press("Enter");
   await expect(form(page).getByRole("button", { name: /^Branch/ })).toContainText(branch);
 }
@@ -88,6 +88,13 @@ test("S opens the form and Escape leaves it, on a phone it fits", async ({ page 
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await page.keyboard.press("Escape");
   await expect(form(page)).toHaveCount(0);
+});
+
+test("somebody who may only read is offered no start", async ({ page, fake }) => {
+  await fake("session", { tenants: [{ slug: "acme", role: "reader", kind: "organization", membership: "app" }] });
+  await page.goto(APP);
+  await expect(page.locator("main li[data-run]").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Start a run" })).toHaveCount(0);
 });
 
 test("a source that cannot be read says so in the form", async ({ page, fake }) => {

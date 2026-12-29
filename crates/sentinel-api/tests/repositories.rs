@@ -651,13 +651,7 @@ pipelines:
         .map(|each| (&each["name"], &each["manual"]))
         .collect();
     let (yes, no) = (json!(true), json!(false));
-    assert_eq!(
-        told,
-        [
-            (&json!("deploy"), &yes),
-            (&json!("test"), &no),
-        ]
-    );
+    assert_eq!(told, [(&json!("deploy"), &yes), (&json!("test"), &no)]);
     assert_eq!(
         body["pipelines"][0]["inputs"],
         json!([
