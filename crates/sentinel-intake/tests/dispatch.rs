@@ -1140,41 +1140,70 @@ fn a_private_image_is_resolved_with_the_job_s_credential_however_the_event_came(
 }
 
 #[test]
-fn a_silent_registry_is_asked_again_and_then_named_to_the_author() {
+fn a_push_waits_as_long_as_the_registry_limits_requests_and_then_runs() {
+    prerequisites();
+    let f = fixture();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    f.registry.tag("library/busybox:latest", &digest);
+    f.registry.limited("retry-after: 2\r\n");
+    let accepted = f.accept_push("limited-1", REF, &f.commits[0], &f.commits[3]);
+    let _ = f.validate(accepted);
+    // More often than any budget of attempts allows.
+    for _ in 0..2 * intake::MAX_ATTEMPTS {
+        let (outcome, row) = f.resolve(accepted);
+        assert_matches!(
+            outcome,
+            Outcome::Retried {
+                reason: "registry_unreachable",
+                pause: Some(_),
+                ..
+            }
+        );
+        assert_eq!((row.state, row.attempts), (State::Ready, 0));
+    }
+    let (tenant, repo) = (f.tenant, f.repo);
+    let told = f
+        .store
+        .read(move |c| intake::records(c, tenant, repo, 1))
+        .unwrap()
+        .remove(0);
+    let why = told.detail.unwrap();
+    assert!(
+        why.contains("limits how often this controller's address may ask"),
+        "{why}"
+    );
+    let next = told.next_attempt.unwrap().0 - UnixMillis::now().0;
+    assert!((0..=60_000).contains(&next), "{next}");
+
+    f.registry.down(None);
+    std::thread::sleep(Duration::from_millis(2_100));
+    let (outcome, _) = f.resolve(accepted);
+    assert_matches!(outcome, Outcome::Dispatched { .. });
+}
+
+#[test]
+fn a_registry_that_stays_silent_is_named_to_the_author_in_the_end() {
     prerequisites();
     let f = fixture();
     f.registry.down(Some(503));
     let accepted = f.accept_push("silent-1", REF, &f.commits[0], &f.commits[3]);
     let _ = f.validate(accepted);
-    for _ in 0..5 {
-        let (outcome, row) = f.resolve(accepted);
-        assert!(
-            matches!(
-                outcome,
-                Outcome::Retried {
-                    reason: "registry_unreachable",
-                    ..
-                }
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(row.state, State::Ready);
-        assert_eq!(
-            f.told("silent-1").1.as_deref(),
-            Some("registry-1.docker.io answered 503"),
-            "whoever looks in between sees what it waits for"
-        );
-    }
     let (outcome, _) = f.resolve(accepted);
-    assert!(
-        matches!(
-            outcome,
-            Outcome::Failed {
-                reason: "image_unresolved",
-                ..
-            }
-        ),
-        "{outcome:?}"
+    assert_matches!(outcome, Outcome::Retried { .. });
+    assert_eq!(
+        f.told("silent-1").1.as_deref(),
+        Some("registry-1.docker.io answered 503"),
+        "whoever looks in between sees what it waits for"
+    );
+    let delivery = f.store.read(move |c| intake::get(c, accepted)).unwrap();
+    let late = UnixMillis(delivery.received.0 + intake::WAIT_MS);
+    let outcome = f.resolver.resolve(&delivery, late).unwrap();
+    assert_matches!(
+        outcome,
+        Outcome::Failed {
+            reason: "image_unresolved",
+            ..
+        }
     );
 }
 
