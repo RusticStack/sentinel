@@ -5,7 +5,10 @@ use std::{
     io::{self, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{fs::PermissionsExt, process::CommandExt},
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -593,18 +596,14 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                 send(&writer, &reply)?;
             }
             Request::Touched { root } => {
-                let Some(before) = noted.get(&root) else {
-                    let message = format!("touched {root}: nothing was noted");
-                    send(&writer, &Reply::Failed { message })?;
-                    continue;
-                };
-                let mut out = DataOut {
-                    writer: &writer,
-                    buf: Vec::with_capacity(agent::CHUNK),
-                };
-                before.write_touched(Path::new(&root), &mut out)?;
-                out.flush()?;
-                send(&writer, &Reply::End)?;
+                tell(&writer, &noted, &root, |before, out| {
+                    before.write_touched(Path::new(&root), out)
+                })?;
+            }
+            Request::Changes { root } => {
+                tell(&writer, &noted, &root, |before, out| {
+                    before.pack_changes(Path::new(&root), out).map(drop)
+                })?;
             }
             Request::Put { root } => {
                 let reply = match put(&mut reader, &root) {
@@ -615,8 +614,8 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                 };
                 send(&writer, &reply)?;
             }
-            Request::Get { root, paths } => {
-                if let Err(e) = get(&writer, &root, &paths) {
+            Request::Get { root, paths, links } => {
+                if let Err(e) = get(&writer, &root, &paths, links) {
                     send(
                         &writer,
                         &Reply::Failed {
@@ -648,7 +647,7 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                     )?;
                 }
                 let id = exec.id;
-                if let Err(e) = start(exec, &writer, children) {
+                if let Err(e) = start(exec, &writer, children, &mut noted) {
                     let (code, why) = crate::not_started(&e);
                     send(
                         &writer,
@@ -901,7 +900,31 @@ impl Write for DataOut<'_> {
     }
 }
 
-fn get(writer: &Writer, root: &str, paths: &[String]) -> io::Result<()> {
+/// Answers with the stream `write` makes from what was noted of `root`.
+fn tell(
+    writer: &Writer,
+    noted: &HashMap<String, touched::Noted>,
+    root: &str,
+    write: impl FnOnce(&touched::Noted, &mut DataOut<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut out = DataOut {
+        writer,
+        buf: Vec::with_capacity(agent::CHUNK),
+    };
+    let told = match noted.get(root) {
+        Some(before) => write(before, &mut out).and_then(|()| out.flush()),
+        None => Err(io::Error::other("nothing was noted")),
+    };
+    let reply = match told {
+        Ok(()) => Reply::End,
+        Err(e) => Reply::Failed {
+            message: format!("changes of {root}: {e}"),
+        },
+    };
+    send(writer, &reply)
+}
+
+fn get(writer: &Writer, root: &str, paths: &[String], links: bool) -> io::Result<()> {
     let root = Path::new(root);
     let mut out = DataOut {
         writer,
@@ -909,6 +932,9 @@ fn get(writer: &Writer, root: &str, paths: &[String]) -> io::Result<()> {
     };
     {
         let mut packer = archive::Packer::new(&mut out);
+        if links {
+            packer = packer.keep_links();
+        }
         for rel in paths {
             let rel = rel.trim_start_matches('/');
             if rel.split('/').any(|c| c == "..") {
@@ -1038,24 +1064,38 @@ fn resolve_identity(root: &str, spec: &str) -> io::Result<Option<Identity>> {
 }
 
 /// Gives `path` and everything below it (symlinks themselves, never their targets) to the step's user.
-fn chown_tree(path: &Path, identity: &Identity) {
-    let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return;
-    };
-    // SAFETY: a valid NUL-terminated path.
-    unsafe { libc::lchown(c.as_ptr(), identity.uid, identity.gid) };
+fn chown_tree(
+    path: &Path,
+    identity: &Identity,
+    noted: &mut Option<(&String, &mut touched::Noted)>,
+) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
+    if (meta.uid(), meta.gid()) != (identity.uid, identity.gid) {
+        let change = || {
+            let _ = std::os::unix::fs::lchown(path, Some(identity.uid), Some(identity.gid));
+        };
+        match noted {
+            Some((root, noted)) => noted.through(Path::new(root), path, change),
+            None => change(),
+        }
+    }
     if meta.is_dir()
         && let Ok(entries) = std::fs::read_dir(path)
     {
         for entry in entries.flatten() {
-            chown_tree(&entry.path(), identity);
+            chown_tree(&entry.path(), identity, noted);
         }
     }
 }
-fn start(exec: Exec, writer: &Writer, children: &Arc<Mutex<Children>>) -> io::Result<()> {
+
+fn start(
+    exec: Exec,
+    writer: &Writer,
+    children: &Arc<Mutex<Children>>,
+    noted: &mut HashMap<String, touched::Noted>,
+) -> io::Result<()> {
     let program = exec
         .argv
         .first()
@@ -1066,10 +1106,9 @@ fn start(exec: Exec, writer: &Writer, children: &Arc<Mutex<Children>>) -> io::Re
     let identity = resolve_identity(&exec.root, &exec.user)?;
     if let Some(identity) = &identity {
         // The workspace was unpacked by root; the step's user has to be able to write it.
-        chown_tree(
-            Path::new(&format!("{}{}", exec.root, exec.workdir)),
-            identity,
-        );
+        let workdir = PathBuf::from(format!("{}{}", exec.root, exec.workdir));
+        let mut noted = noted.iter_mut().find(|(root, _)| workdir.starts_with(root));
+        chown_tree(&workdir, identity, &mut noted);
     }
     let mut command = Command::new(&resolved);
     command
@@ -1372,7 +1411,7 @@ mod tests {
                 workdir: "/no/such/directory".into(),
                 user: String::new(),
             };
-            assert!(start(exec, &writer, &children).is_err());
+            assert!(start(exec, &writer, &children, &mut HashMap::new()).is_err());
         }
         assert!(children.lock().unwrap().by_pid.is_empty());
     }
@@ -1395,6 +1434,7 @@ mod tests {
             &writer,
             dir.to_str().unwrap(),
             &["dist".into(), "dist/socket".into()],
+            false,
         );
         std::fs::remove_dir_all(&dir).unwrap();
         sent.unwrap();

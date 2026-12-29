@@ -1,17 +1,21 @@
-//! Tells what a job wrote in the workspace it was given. The worker's copy cannot show it, and a source that a job changed
-//! before it built would otherwise pass for the one its output was made from.
+//! Tells what a job wrote in a tree it was given. The worker's copy cannot show it: a source that a job changed before it
+//! built would pass for the one its output was made from, and of a cache only the changes are sent back.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     fs, io,
     io::Write,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
+use sentinel_protocol::archive::Packer;
+
 /// A job can set a file's modification time, but its change time moves with every write and rename. The inode number is
 /// left out: an overlay may give a directory another one when it is looked up again.
 #[derive(PartialEq, Eq)]
 struct Stamp {
+    dir: bool,
     size: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
@@ -21,6 +25,7 @@ impl Stamp {
     fn of(path: &Path) -> io::Result<Self> {
         let meta = fs::symlink_metadata(path)?;
         Ok(Self {
+            dir: meta.is_dir(),
             size: meta.size(),
             mtime: (meta.mtime(), meta.mtime_nsec()),
             ctime: (meta.ctime(), meta.ctime_nsec()),
@@ -29,24 +34,31 @@ impl Stamp {
 }
 
 /// Everything below a directory as it was, the directory itself under the empty path.
-pub(super) struct Noted(Vec<(PathBuf, Stamp)>);
+pub(super) struct Noted(HashMap<PathBuf, Stamp>);
 
 impl Noted {
     pub(super) fn take(root: &Path) -> io::Result<Self> {
-        let mut noted = vec![(PathBuf::new(), Stamp::of(root)?)];
-        let mut pending = vec![PathBuf::new()];
-        while let Some(dir) = pending.pop() {
-            for entry in fs::read_dir(root.join(&dir))? {
-                let entry = entry?;
-                let path = dir.join(entry.file_name());
-                if entry.file_type()?.is_dir() {
-                    pending.push(path.clone());
-                }
-                let stamp = Stamp::of(&entry.path())?;
-                noted.push((path, stamp));
-            }
-        }
+        let mut noted = HashMap::new();
+        walk(root, |path, stamp| {
+            noted.insert(path, stamp);
+        })?;
         Ok(Self(noted))
+    }
+
+    /// Makes a change to a file that is not the job's, such as of its owner: what was as noted before stays so.
+    pub(super) fn through(&mut self, root: &Path, path: &Path, change: impl FnOnce()) {
+        let same = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|name| self.0.get_mut(name))
+            .filter(|then| Stamp::of(path).is_ok_and(|now| now == **then));
+        change();
+        if let Some(then) = same
+            && let Ok(now) = Stamp::of(path)
+        {
+            // Only this, so that a write in the meantime still shows.
+            then.ctime = now.ctime;
+        }
     }
 
     pub(super) fn write_touched(&self, root: &Path, out: &mut impl Write) -> io::Result<()> {
@@ -59,11 +71,218 @@ impl Noted {
         }
         Ok(())
     }
+
+    /// Packs what an overlay's upper layer over the noted tree would hold: every file and directory that is new or was
+    /// written, the directories above them, and what is gone.
+    pub(super) fn pack_changes<W: Write>(&self, root: &Path, out: W) -> io::Result<W> {
+        let mut packer = Packer::new(out).keep_links();
+        if !fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
+            for path in self.0.keys().filter(|path| path.components().count() == 1) {
+                packer.append_removed(path)?;
+            }
+            return packer.finish();
+        }
+        let mut now = HashMap::new();
+        walk(root, |path, stamp| {
+            now.insert(path, stamp);
+        })?;
+        let mut changed: BTreeSet<&Path> = BTreeSet::new();
+        let mut above = |path: &Path| {
+            for dir in path.ancestors().skip(1) {
+                // The rest were added with it.
+                if !changed.insert(
+                    now.get_key_value(dir)
+                        .expect("walked before what it holds")
+                        .0,
+                ) {
+                    break;
+                }
+            }
+        };
+        let is_dir =
+            |tree: &HashMap<PathBuf, Stamp>, path: &Path| tree.get(path).is_some_and(|s| s.dir);
+        let mut gone = Vec::new();
+        for path in self.0.keys().filter(|path| !now.contains_key(*path)) {
+            // Below something that is gone or was replaced, nothing of the old tree shows anyway.
+            if path
+                .parent()
+                .is_some_and(|dir| is_dir(&now, dir) && is_dir(&self.0, dir))
+            {
+                gone.push(path);
+                above(path);
+            }
+        }
+        let written: Vec<&PathBuf> = now
+            .iter()
+            .filter(|(path, stamp)| self.0.get(*path) != Some(*stamp))
+            .map(|(path, _)| path)
+            .collect();
+        for path in &written {
+            above(path);
+        }
+        changed.extend(written.iter().map(|path| path.as_path()));
+
+        for path in changed {
+            let (name, full) = (name(path), root.join(path));
+            if is_dir(&now, path) && !is_dir(&self.0, path) {
+                packer.append_hiding(name, &full)?;
+            } else {
+                packer.append(name, &full)?;
+            }
+        }
+        for path in gone {
+            packer.append_removed(path)?;
+        }
+        packer.finish()
+    }
+}
+
+/// An archive has no empty name.
+fn name(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
+
+/// Hands `root`, as the empty path, and everything below it to `seen`, each directory before what it holds.
+fn walk(root: &Path, mut seen: impl FnMut(PathBuf, Stamp)) -> io::Result<()> {
+    seen(PathBuf::new(), Stamp::of(root)?);
+    let mut pending = vec![PathBuf::new()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(root.join(&dir))? {
+            let entry = entry?;
+            let path = dir.join(entry.file_name());
+            let stamp = Stamp::of(&entry.path())?;
+            if stamp.dir {
+                pending.push(path.clone());
+            }
+            seen(path, stamp);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    use sentinel_protocol::archive;
+
     use super::*;
+
+    /// A layer holds exactly the changes, in the form in which the kernel's overlay reads them.
+    #[test]
+    fn a_layer_holds_what_changed_and_what_is_gone_and_nothing_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, layer) = (temp.path().join("root"), temp.path().join("layer"));
+        for name in [
+            "same/a",
+            "deep/er/edited",
+            "deep/er/same",
+            "deep/gone",
+            "gone/x/y",
+            "file",
+            "dir/x",
+            "mode",
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "one").unwrap();
+        }
+        let noted = Noted::take(&root).unwrap();
+        let unpacked = || {
+            let _ = fs::remove_dir_all(&layer);
+            let stream = noted.pack_changes(&root, Vec::new()).unwrap();
+            archive::unpack_layer(stream.as_slice(), &layer).unwrap();
+            let mut names = Vec::new();
+            walk(&layer, |path, _| {
+                names.push(path.to_str().unwrap().to_owned())
+            })
+            .unwrap();
+            names.sort();
+            names
+        };
+        assert_eq!(unpacked(), [""]);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        fs::write(root.join("deep/er/edited"), "two").unwrap();
+        fs::remove_file(root.join("deep/gone")).unwrap();
+        fs::remove_dir_all(root.join("gone")).unwrap();
+        fs::remove_file(root.join("file")).unwrap();
+        fs::create_dir(root.join("file")).unwrap();
+        fs::write(root.join("file/new"), "new").unwrap();
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir"), "now a file").unwrap();
+        fs::set_permissions(root.join("mode"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("first"), "linked").unwrap();
+        fs::hard_link(root.join("first"), root.join("second")).unwrap();
+
+        let expected = [
+            "",
+            "deep",
+            "deep/er",
+            "deep/er/edited",
+            "deep/gone",
+            "dir",
+            "file",
+            "file/new",
+            "first",
+            "gone",
+            "mode",
+            "second",
+        ];
+        assert_eq!(unpacked(), expected);
+        for gone in ["deep/gone", "gone"] {
+            let meta = fs::symlink_metadata(layer.join(gone)).unwrap();
+            assert!(
+                meta.file_type().is_char_device() && meta.rdev() == 0,
+                "{gone}"
+            );
+        }
+        assert_eq!(fs::read(layer.join("deep/er/edited")).unwrap(), b"two");
+        assert_eq!(fs::read(layer.join("dir")).unwrap(), b"now a file");
+        assert_eq!(
+            fs::metadata(layer.join("mode"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        let ino = |name: &str| fs::metadata(layer.join(name)).unwrap().ino();
+        assert_eq!(ino("first"), ino("second"));
+        for name in ["", "deep", "deep/er", "deep/er/edited", "first", "second"] {
+            let time = |tree: &Path| fs::metadata(tree.join(name)).unwrap().modified().unwrap();
+            assert_eq!(time(&layer), time(&root), "{name:?}");
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+        let top = ["", "deep", "dir", "file", "gone", "mode", "same"];
+        assert_eq!(unpacked(), top, "the job removed the directory itself");
+    }
+
+    #[test]
+    fn a_change_that_is_not_the_jobs_is_not_told_and_hides_none_that_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for name in ["same", "edited"] {
+            fs::write(root.join(name), "one").unwrap();
+        }
+        let mut noted = Noted::take(root).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(root.join("edited"), "two").unwrap();
+        for name in ["same", "edited"] {
+            let path = root.join(name);
+            noted.through(root, &path, || {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            });
+        }
+        let mut out = Vec::new();
+        noted.write_touched(root, &mut out).unwrap();
+        assert_eq!(out, b"edited\0");
+    }
 
     #[test]
     fn whatever_was_written_replaced_or_removed_is_told_and_nothing_else() {

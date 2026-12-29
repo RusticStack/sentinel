@@ -64,9 +64,12 @@ pub enum Request {
     End,
     /// Packs `paths` (relative to `root`; missing ones are skipped) into a tar stream sent back as `Data`
     /// frames ended by `End`, or `Failed`.
+    ///
+    /// With `links`, a file with several names comes once and as links to it.
     Get {
         root: String,
         paths: Vec<String>,
+        links: bool,
     },
     /// Starts a command in its own process group; its output comes as `Output` and its end as `Exited`.
     Exec(Exec),
@@ -122,6 +125,11 @@ pub enum Request {
     /// Sends back, as `Data` frames ended by `End`, the path below `root` of everything noted there that has been written,
     /// replaced or removed since, each ended by a NUL byte; that of `root` itself is empty. `Failed` when nothing was noted.
     Touched {
+        root: String,
+    },
+    /// Packs what changed below `root` since it was noted, as `Data` frames ended by `End`: the upper layer that an overlay
+    /// over the noted tree would have (`archive::unpack_layer`). `Failed` when nothing was noted.
+    Changes {
         root: String,
     },
 }

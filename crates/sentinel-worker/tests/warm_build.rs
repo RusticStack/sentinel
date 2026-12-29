@@ -154,10 +154,10 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         open: None,
         prepare_hold: recipe.hold.clone(),
         network: Network::None,
-        runtime: isolation::runtime().unwrap_or_else(|| Runtime {
+        runtime: Runtime {
             overlays: podman::mounts_overlays(worker_dir),
-            ..Runtime::default()
-        }),
+            ..isolation::runtime().unwrap_or_default()
+        },
         store: Store::Shared,
     };
     let printed = Arc::new(Printed::default());
@@ -313,6 +313,84 @@ fn a_source_that_the_job_before_changed_is_built_again_as_it_was_committed() {
     );
 }
 
+/// Every job changes what the one before left, each time in another way.
+const CHANGING_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  change:
+    image: docker.io/library/rust:1-alpine
+    resources: { cpu: 1, memory: 256MiB }
+    timeout: 10m
+    cache:
+      - { name: kept, class: compiler, key: "kept-1", paths: [/cache/kept, held] }
+    steps:
+      - id: change
+        run: |
+          set -e
+          for dir in /cache/kept held; do
+            cd $dir
+            case $(ls) in
+              '')
+                mkdir -p tree/deep swapped
+                echo same >tree/same; echo old >tree/deep/edited; echo old >tree/gone; echo old >swapped/file
+                echo old >file; ln tree/same linked ;;
+              *edited*) echo unchanged ;;
+              *linked*)
+                echo new >tree/deep/edited; rm tree/gone linked; rm -r swapped; echo new >swapped
+                rm file; mkdir file; echo new >file/below; touch edited ;;
+            esac
+            find . -type f | sort | while read name; do echo "$dir $name $(cat $name)"; done
+            cd /workspace
+          done
+"#;
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_cache_holds_what_the_last_job_left_whatever_it_wrote_or_removed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let sha = commit(&origin, &[(".gitignore", "held/\n")]);
+    let recipe = Recipe {
+        digest: DIGEST,
+        pipeline: CHANGING_PIPELINE,
+        hold: None,
+    };
+    let repo = RepoId::new();
+    let run = || build(&recipe, &worker, &origin, &sha, repo);
+    let shown = |files: &[(&str, &str)]| -> String {
+        let dirs = ["/cache/kept", "held"].into_iter();
+        dirs.flat_map(|dir| {
+            files
+                .iter()
+                .map(move |(name, text)| format!("{dir} ./{name} {text}\n"))
+        })
+        .collect()
+    };
+    let first = [
+        ("file", "old"),
+        ("linked", "same"),
+        ("swapped/file", "old"),
+        ("tree/deep/edited", "old"),
+        ("tree/gone", "old"),
+        ("tree/same", "same"),
+    ];
+    assert_eq!(run(), shown(&first));
+    let second = [
+        ("edited", ""),
+        ("file/below", "new"),
+        ("swapped", "new"),
+        ("tree/deep/edited", "new"),
+        ("tree/same", "same"),
+    ];
+    assert_eq!(run(), shown(&second));
+    let third = format!("unchanged\n{}", shown(&second[..]));
+    let third = third.replacen("held ", "unchanged\nheld ", 1);
+    assert_eq!(run(), third);
+    assert_eq!(run(), third);
+}
+
 const GO_DIGEST: &str = "sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80";
 const GO_PIPELINE: &str = r#"
 schema: 1
@@ -387,7 +465,7 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
     let same = run(&first);
     assert!(
         same.contains("word=one entries=1") && cached(&same),
-        "{same}"
+        "{cold}\n{same}"
     );
 
     // As long as before, so only its time tells Go that it changed.

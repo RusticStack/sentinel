@@ -1028,6 +1028,14 @@ impl Client {
         }
     }
 
+    /// Has the guest note how `guest_root` looks now.
+    fn note(&self, guest_root: &str) -> Result<()> {
+        self.send(&Request::Note {
+            root: guest_root.to_owned(),
+        })?;
+        self.expect_done("note")
+    }
+
     /// What was written below `guest_root` since [`Request::Note`], as NUL-ended paths; at most `max` bytes of them.
     fn touched(&self, guest_root: &str, max: usize) -> Result<Vec<u8>> {
         let request = Request::Touched {
@@ -1074,7 +1082,7 @@ impl Client {
                 client: self,
                 buf: Vec::with_capacity(agent::CHUNK),
             };
-            let mut packer = archive::Packer::new(&mut out);
+            let mut packer = archive::Packer::new(&mut out).keep_links();
             pack(&mut packer)?;
             packer.finish()?;
             out.flush()
@@ -1097,7 +1105,7 @@ impl Client {
         budget: &mut u64,
     ) -> Result<()> {
         self.get(guest_root, paths, |stream| {
-            unpack_bounded(stream, host, budget)
+            unpack_bounded(stream, host, budget, false)
         })
     }
 
@@ -1123,6 +1131,7 @@ impl Client {
         let request = Request::Get {
             root: guest_root.to_owned(),
             paths,
+            links: false,
         };
         self.receive(guest_root, &request, read)
     }
@@ -1355,9 +1364,13 @@ impl<R: Read> Read for Capped<R> {
 /// boundary, taking at most `*budget` bytes from it; the bytes taken are subtracted. Every entry costs at least
 /// its 512-byte header, so the budget bounds the entry count and the length of the names as well as the data
 /// written. Past the budget the result is `ErrorKind::FileTooLarge` whatever the unpacker made of the cut stream.
-fn unpack_bounded(source: impl Read, host: &Path, budget: &mut u64) -> io::Result<()> {
+fn unpack_bounded(source: impl Read, host: &Path, budget: &mut u64, layer: bool) -> io::Result<()> {
     let mut capped = Capped::new(source, *budget);
-    let unpacked = archive::unpack(&mut capped, host);
+    let unpacked = if layer {
+        archive::unpack_layer(&mut capped, host)
+    } else {
+        archive::unpack(&mut capped, host)
+    };
     let drained = io::copy(&mut capped, &mut io::sink());
     *budget = capped.left;
     if capped.exceeded {
@@ -1401,6 +1414,15 @@ pub struct StartReport {
     pub fallback: Option<String>,
 }
 
+/// A directory of the host that the guest got a copy of and may change.
+struct Writable {
+    /// Where the copy is.
+    root: String,
+    host: PathBuf,
+    /// `host` takes only what the job changes, over the sealed tree that was copied.
+    layer: bool,
+}
+
 /// A running job VM; the counterpart of [`crate::podman::Container`].
 pub struct Vm {
     attempt: AttemptId,
@@ -1417,7 +1439,7 @@ pub struct Vm {
     user: String,
     next_id: AtomicU32,
     /// Writable mounts: their guest path and the host directory they come back to.
-    writable: Vec<(String, PathBuf)>,
+    writable: Vec<Writable>,
     /// What one sync may take from the guest's stream ([`stream_budget`]).
     stream_budget: u64,
     /// Keeps image GC off this VM's root file system until the VM is gone.
@@ -2019,11 +2041,19 @@ impl Vm {
                 &[sentinel_cache::attach::PRIVATE_DIR],
             )?;
             for mount in mounts {
-                vm.client
-                    .put_dir(&mount.host, &guest_path(&mount.container), &[])?;
+                let root = guest_path(&mount.container);
+                let layer = mount.overlay.is_some();
+                let host = mount.overlay.as_ref().map_or(&mount.host, |o| &o.lower);
+                vm.client.put_dir(host, &root, &[])?;
+                if layer {
+                    vm.client.note(&root)?;
+                }
                 if !mount.read_only {
-                    vm.writable
-                        .push((guest_path(&mount.container), mount.host.clone()));
+                    vm.writable.push(Writable {
+                        root,
+                        host: mount.host.clone(),
+                        layer,
+                    });
                 }
             }
             if cancel.load(Ordering::Acquire) {
@@ -2276,10 +2306,7 @@ impl Vm {
 
     /// Has the guest note how its workspace looks, for [`Vm::touched_sources`]. Before the first step.
     pub fn note_sources(&self) -> Result<()> {
-        self.client.send(&Request::Note {
-            root: guest_path(WORKSPACE_MOUNT),
-        })?;
-        self.client.expect_done("note")
+        self.client.note(&guest_path(WORKSPACE_MOUNT))
     }
 
     /// The paths in the workspace, each ended by a NUL byte, that the job has written since. The word of a guest: a false
@@ -2298,23 +2325,36 @@ impl Vm {
     ) -> Result<()> {
         // One budget for all: they come off the guest's one disk.
         let mut left = self.stream_budget;
-        let mut bring = |root: &str, path: &str, host: &Path| {
-            self.client.get(root, vec![path.to_owned()], |stream| {
+        let mut bring = |root: &str, path: &str, host: &Path, layer: bool| {
+            let root = root.to_owned();
+            let request = if layer {
+                Request::Changes { root: root.clone() }
+            } else {
+                Request::Get {
+                    root: root.clone(),
+                    paths: vec![path.to_owned()],
+                    links: true,
+                }
+            };
+            self.client.receive(&root, &request, |stream| {
                 let stream = Cancelable { stream, cancel };
-                unpack_bounded(stream, host, &mut left)
+                unpack_bounded(stream, host, &mut left, layer)
             })
         };
         for rel in &caches.views {
             // Only a real directory is replaced: a path the job's checkout made a link or a file, or one that
             // lies behind such a link, is left to publication, which resolves it without following links.
             if clear_view(workspace, rel)? {
-                bring(&guest_path(WORKSPACE_MOUNT), rel, workspace)?;
+                bring(&guest_path(WORKSPACE_MOUNT), rel, workspace, false)?;
             }
         }
-        for (guest, host) in &self.writable {
+        for Writable { root, host, layer } in &self.writable {
             if caches.mounts.contains(host) {
-                clear_dir(host)?;
-                bring(guest, ".", host)?;
+                // The layer's own time stands for the tree below it, until the guest says that the job changed it.
+                if !layer {
+                    clear_dir(host)?;
+                }
+                bring(root, ".", host, *layer)?;
             }
         }
         Ok(())
@@ -2346,15 +2386,11 @@ impl Vm {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _ = self.client.send(&Request::Shutdown);
         let mut child = self
             .child
             .lock()
             .map_err(|_| Error::Runtime("vm child".into()))?;
-        let until = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
-            thread::sleep(Duration::from_millis(10));
-        }
+        // Not asked to stop by itself: it would first write to its disk what nobody will read again.
         let _ = child.kill();
         let _ = child.wait();
         // A scope that is still running keeps its directory: startup reconciliation finds the VM by it.
@@ -4222,7 +4258,7 @@ mod tests {
         use std::os::unix::fs::FileTypeExt;
         let host = tempfile::tempdir().unwrap();
         let fifo = archive(tar::EntryType::Fifo, 0, io::empty());
-        unpack_bounded(io::Cursor::new(fifo), host.path(), &mut (1 << 20)).unwrap();
+        unpack_bounded(io::Cursor::new(fifo), host.path(), &mut (1 << 20), false).unwrap();
         let left = fs::symlink_metadata(host.path().join("step.out")).unwrap();
         assert!(left.file_type().is_fifo());
     }
@@ -4258,7 +4294,8 @@ mod tests {
             io::repeat(b'n').take(size),
         );
         let mut budget = 1 << 30;
-        let error = unpack_bounded(io::Cursor::new(name), host.path(), &mut budget).unwrap_err();
+        let error =
+            unpack_bounded(io::Cursor::new(name), host.path(), &mut budget, false).unwrap_err();
         assert!(error.to_string().contains("without end"), "{error}");
         assert_eq!(fs::read_dir(host.path()).unwrap().count(), 0);
     }
@@ -4621,7 +4658,13 @@ mod tests {
         let host = tempfile::tempdir().unwrap();
         let tar = small_tar();
         let mut budget = tar.len() as u64 + 4096;
-        unpack_bounded(io::Cursor::new(tar.clone()), host.path(), &mut budget).unwrap();
+        unpack_bounded(
+            io::Cursor::new(tar.clone()),
+            host.path(),
+            &mut budget,
+            false,
+        )
+        .unwrap();
         assert_eq!(fs::read(host.path().join("one.txt")).unwrap(), b"first");
         assert_eq!(
             fs::read(host.path().join("dir/two.txt")).unwrap(),
@@ -4630,10 +4673,11 @@ mod tests {
         assert_eq!(budget, 4096, "the whole archive was charged");
         // Exactly the budget is allowed; one byte less is not.
         let mut exact = tar.len() as u64;
-        unpack_bounded(io::Cursor::new(tar.clone()), host.path(), &mut exact).unwrap();
+        unpack_bounded(io::Cursor::new(tar.clone()), host.path(), &mut exact, false).unwrap();
         assert_eq!(exact, 0);
         let mut short = tar.len() as u64 - 1;
-        let error = unpack_bounded(io::Cursor::new(tar), host.path(), &mut short).unwrap_err();
+        let error =
+            unpack_bounded(io::Cursor::new(tar), host.path(), &mut short, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
     }
 
@@ -4644,7 +4688,7 @@ mod tests {
         // `truncate -s 1T` in the guest: a header that claims a terabyte, then zeros for as long as it is read.
         let stream = io::Cursor::new(claiming("big", 1 << 40)).chain(io::repeat(0));
         let mut budget = 1 << 20;
-        let error = unpack_bounded(stream, host.path(), &mut budget).unwrap_err();
+        let error = unpack_bounded(stream, host.path(), &mut budget, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
         assert_eq!(error.to_string(), STREAM_EXCEEDED);
         let written = fs::metadata(host.path().join("big"))
@@ -4662,7 +4706,7 @@ mod tests {
         // A well-formed archive followed by a stream that never stops, which a drain-to-the-end would follow forever.
         let stream = io::Cursor::new(small_tar()).chain(io::repeat(0));
         let mut budget = 1 << 20;
-        let error = unpack_bounded(stream, host.path(), &mut budget).unwrap_err();
+        let error = unpack_bounded(stream, host.path(), &mut budget, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
         assert_eq!(budget, 0);
     }
@@ -4683,7 +4727,8 @@ mod tests {
         let tar = builder.into_inner().unwrap();
         // 2000 headers of 512 bytes are a megabyte: a budget of 100 KiB admits about 200 of them, no more.
         let mut budget = 100 << 10;
-        let error = unpack_bounded(io::Cursor::new(tar), host.path(), &mut budget).unwrap_err();
+        let error =
+            unpack_bounded(io::Cursor::new(tar), host.path(), &mut budget, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
         assert!(fs::read_dir(host.path()).unwrap().count() <= 200);
     }

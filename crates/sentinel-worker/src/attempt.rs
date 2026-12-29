@@ -101,7 +101,8 @@ pub type Hold = Arc<dyn Fn(std::time::Duration) -> bool + Send + Sync>;
 pub struct Runtime {
     pub default: Option<Isolation>,
     pub microvm: Option<Arc<microvm::Setup>>,
-    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]).
+    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]). The host can then
+    /// also keep what a microVM changed as the upper layer of one.
     pub overlays: bool,
 }
 
@@ -1246,7 +1247,7 @@ fn prepare(
             &image,
             remote,
             report.seals(),
-            job.runtime.overlays && matches!(isolation, Isolation::Container),
+            job.runtime.overlays,
             cancel,
         );
         checkout = date_sources(&job.caches, workspace.path());
@@ -2695,7 +2696,9 @@ fn settle(
                 None => Some(checkout.finish(workspace.path())),
                 Some(names) => {
                     let names = names.ok()?;
-                    let names = names.split(|byte| *byte == 0);
+                    // Every name ends in its NUL: the workspace itself is a lone one, and nothing after the last is a name.
+                    let names = names.split_inclusive(|byte| *byte == 0);
+                    let names = names.map(|name| &name[..name.len() - 1]);
                     Some(checkout.finish_without(&names.collect()))
                 }
             });
