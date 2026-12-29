@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
-# Writes the version of the next release everywhere it stands, or checks that a tag names it.
+# Writes the version of the next release everywhere it stands, checks that a tag names it, or prints its notes. A release
+# candidate has the notes of its release.
 #
 #   scripts/release/set-version.sh 0.1.0
 #   scripts/release/set-version.sh --check v0.1.0
+#   scripts/release/set-version.sh --notes
 set -euo pipefail
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 
 old=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)
 if [ "${1:-}" = --check ]; then
   [ "${2:?--check needs a tag}" = "v$old" ] || { echo "the tag is $2, and Cargo.toml says $old" >&2; exit 1; }
+  # From the first release on databases have to survive, so its schema must be one that cannot change unnoticed.
+  if [[ $old != *-* ]] && grep -q 'FROZEN: .* = &\[\];' crates/sentinel-store/src/schema.rs; then
+    echo "the database schema is not frozen: docs/releasing.md#make-a-release" >&2
+    exit 1
+  fi
+  exit
+fi
+if [ "${1:-}" = --notes ]; then
+  cat "docs/releases/${old%%-*}.md"
   exit
 fi
 new=${1:?a version, as in 0.1.0}

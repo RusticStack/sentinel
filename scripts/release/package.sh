@@ -350,6 +350,13 @@ verify() {
     fi
     echo "ok  $name.tar.gz"
   done
+  # Archives of other machines cannot run here, but have to be of the same commit.
+  for file in "$out"/sentinel-"$version"-*; do
+    name=$(basename "$file"); name=${name%.tar.gz}; name=${name%.zip}
+    info=$(member "$file" "$name/BUILD-INFO")
+    grep -q "^commit: $manifest_commit" <<<"$info" \
+      || { echo "error: $(basename "$file") was not built from the manifest's commit" >&2; status=1; }
+  done
   # Windows CLI archives from package.ps1: checked by content only; they cannot run here.
   for file in "$out"/sentinel-"$version"-*-windows-cli.zip; do
     [ -f "$file" ] || continue

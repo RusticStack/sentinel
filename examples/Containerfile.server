@@ -6,8 +6,7 @@
 #
 # The build context is the unpacked package (bin/sentinel, workers/). The binary is
 # dynamically linked against glibc: BASE must carry the glibc of the host the
-# package was built on, or newer (the Ubuntu 26.04 default matches the release
-# builders). It is pinned to the multi-platform index digest of the tag.
+# package was built on, or newer; releases need 2.39. It is pinned to the multi-platform index digest of the tag.
 # git resolves sources, and openssh-client is its transport for ssh:// remotes.
 # See docs/deployment.md#container-examples.
 ARG BASE=docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
