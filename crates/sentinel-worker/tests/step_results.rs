@@ -652,6 +652,38 @@ fn a_job_that_asks_for_docker_has_an_engine_in_every_step() {
     assert_eq!(ran.verdict, Verdict::AllowedFailure, "{:?}", ran.summary);
 }
 
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_docker_job_names_the_engine_image_that_cannot_be_pulled() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let real = Images::for_worker_data_dir(temp.path()).unwrap();
+    let images = Images::with_download(move |image, _, _, limit, cancel| {
+        if image == sentinel_worker::microvm::ENGINE_IMAGE {
+            return Err(sentinel_worker::Error::Preparation("out of reach".into()));
+        }
+        real.pull(
+            image,
+            limit,
+            &Arc::new(AtomicBool::new(
+                cancel.load(std::sync::atomic::Ordering::Acquire),
+            )),
+        )
+    });
+    let job = "    docker: true\n    steps:\n      - {id: use, run: docker version}\n";
+    let yaml = yaml(&format!("{IMAGE}:1.36"), job);
+    let ran = run(temp.path(), &yaml, DIGEST, Some(images.clone()));
+    assert_ne!(ran.verdict, Verdict::Passed);
+    let engine = sentinel_worker::microvm::ENGINE_IMAGE;
+    assert!(ran.summary.detail.contains(engine), "{:?}", ran.summary);
+    assert!(
+        ran.summary.detail.contains("out of reach"),
+        "{:?}",
+        ran.summary
+    );
+    assert_eq!(images.missing(), [engine]);
+}
+
 /// The engine answered before the first step, so a job that has none later has broken it. That is no fault of the
 /// worker's, which would run the job again, and a step without Docker does not mind.
 #[test]

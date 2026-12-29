@@ -21,7 +21,7 @@ import { useNow } from "@/lib/clock";
 import { bytes, count, duration } from "@/lib/format";
 import { workersHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
-import { Command } from "./command";
+import { Address, Command } from "./command";
 import { useWorkerActions } from "./controls";
 import { troubleOf } from "./fleet";
 import { CoreLanes, LaneScale } from "./lanes";
@@ -197,6 +197,17 @@ function Notes({ host, upgrade, trouble, offline, heldOff }: { host: Host | null
         <Note title="No job can run here">
           The machine is connected, but its sandbox does not work. The reason is on the machine:
           <Command text="systemctl status sentinel-worker" />
+        </Note>
+      ) : null}
+      {host?.connected && host.missing_images.length && !removing ? (
+        <Note title={host.missing_images.length === 1 ? "An image cannot be used" : "Images cannot be used"}>
+          {host.missing_images.map((image) => (
+            <p key={image}>
+              <Address>{image}</Address>
+            </p>
+          ))}
+          The worker could not fetch or prepare what Docker or GitHub's runner starts from. A job with Docker fails here and says why, and a runner does not start. Other jobs run. The reason is in the worker's log:
+          <Command text="journalctl -u sentinel-worker -n 100" />
         </Note>
       ) : null}
       {host?.outdated && upgrade && !removing ? (

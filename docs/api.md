@@ -394,7 +394,7 @@ Platform admin.
 | `POST /admin/pools` | `{name, kind: "shared"}` or `{name, kind: "dedicated", tenant}` |
 | `PUT\|DELETE /admin/pools/{pool}/grants/{slug}` | Open a shared pool to an organization, or close it. `PUT` takes `{cpu_millis, memory_bytes, disk_bytes}` for a [share](tenancy.md#give-each-a-share), or `{}` |
 | `PUT /admin/pools/{pool}/shares` | `{shares: {"{slug}": {cpu_millis, memory_bytes, disk_bytes}}}` gives every organization of the pool its share at once. It names all of them; `{}` takes all shares away |
-| `GET /admin/workers?pool` | Every machine with its limits, size and version |
+| `GET /admin/workers?pool` | Every machine with its limits, size and version. `missing_images`: what it needs for Docker or for runners and could not fetch or prepare |
 | `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |
 | `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |
 | `PUT /admin/workers/{wrk}/exposed` | `{exposed}`: whether [other people can get root](workers.md#a-machine-where-others-have-root) on it. Step-up |

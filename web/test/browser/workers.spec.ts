@@ -49,6 +49,8 @@ test("a worker that lost several jobs says so, and an administrator lets it try 
   await page.getByRole("link", { name: "flaky-machine-1" }).click();
   await expect(page.locator("#main").getByText("It lost several jobs in a row")).toBeVisible();
   await expect(page.locator("#main")).toContainText(/It gets no job for another \d+ s, and then one job at a time until the steps of one start/);
+  await expect(page.locator("#main").getByText("An image cannot be used")).toBeVisible();
+  await expect(page.locator("#main").getByText(/registry\.example\.com\/library\/docker@sha256:/)).toBeVisible();
   await page.getByRole("button", { name: "Take jobs again" }).click();
   await expect(page.locator("#main").getByText("It lost several jobs in a row")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Drain" })).toBeVisible();

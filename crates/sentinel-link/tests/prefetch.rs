@@ -222,6 +222,7 @@ impl Executor for Recorder {
                 images: self.store.keys.lock().unwrap().clone(),
                 cache_bytes: 0,
                 load_ns: 0,
+                missing_images: Vec::new(),
             },
         ))
     }
