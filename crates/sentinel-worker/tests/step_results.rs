@@ -195,7 +195,7 @@ fn run_with(
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        prepare_hold: Duration::ZERO,
+        prepare_hold: None,
         network: sentinel_worker::podman::Network::None,
         runtime: isolation::runtime().unwrap_or_default(),
         store: sentinel_worker::podman::Store::Shared,

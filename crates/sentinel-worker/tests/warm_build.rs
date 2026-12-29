@@ -13,7 +13,10 @@ use std::{
     fs,
     path::Path,
     process::Command,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -34,7 +37,7 @@ struct Recipe {
     digest: &'static str,
     pipeline: &'static str,
     /// How long the job waits between its checkout and its caches.
-    hold: Duration,
+    hold: Option<attempt::Hold>,
 }
 
 const DIGEST: &str = "sha256:1716b3aa042d735f4566d14dc54e8037de9d69556e2d5dd58131d93a613d173d";
@@ -148,7 +151,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        prepare_hold: recipe.hold,
+        prepare_hold: recipe.hold.clone(),
         network: Network::None,
         runtime: isolation::runtime().unwrap_or_else(|| Runtime {
             overlays: podman::mounts_overlays(worker_dir),
@@ -216,7 +219,7 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     let cargo = Recipe {
         digest: DIGEST,
         pipeline: PIPELINE,
-        hold: Duration::ZERO,
+        hold: None,
     };
     let run = |sha: &str| build(&cargo, &worker, &origin, sha, repo);
 
@@ -299,7 +302,7 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
     let go = Recipe {
         digest: GO_DIGEST,
         pipeline: GO_PIPELINE,
-        hold: Duration::ZERO,
+        hold: None,
     };
     let files = [
         ("go.mod", "module example.test/words\n\ngo 1.27\n"),
@@ -387,7 +390,7 @@ fn a_build_over_a_cache_is_the_build_of_the_sources_whatever_changed() {
     let make = Recipe {
         digest: GO_DIGEST,
         pipeline: MAKE_PIPELINE,
-        hold: Duration::ZERO,
+        hold: None,
     };
     let mut tree: BTreeMap<String, String> = ["a", "b", "d/x", "d/y", "d/e/z"]
         .into_iter()
@@ -491,7 +494,6 @@ jobs:
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn output_of_a_build_that_ran_beside_the_checkout_does_not_hide_a_change() {
     isolation::require();
-    const HOLD: Duration = Duration::from_secs(25);
     let cargo = [
         (".gitignore", "target/\n"),
         (
@@ -537,12 +539,25 @@ fn output_of_a_build_that_ran_beside_the_checkout_does_not_hide_a_change() {
                 };
                 let old = commit(&origin, files);
                 let new = commit(&origin, &[edit]);
+                // Dropped once the older build is over, also when that fails.
+                let (over, waits) = (Arc::new(()), Arc::new(AtomicBool::new(false)));
+                let hold: attempt::Hold = {
+                    let (over, waits) = (Arc::downgrade(&over), Arc::clone(&waits));
+                    Arc::new(move |_| {
+                        waits.store(true, Ordering::Release);
+                        over.strong_count() > 0
+                    })
+                };
+                let newer = recipe(Some(hold));
                 std::thread::scope(|scope| {
-                    let held = scope.spawn(|| build(&recipe(HOLD), &worker, &origin, &new, repo));
-                    let started = std::time::Instant::now();
+                    let held = scope.spawn(|| build(&newer, &worker, &origin, &new, repo));
+                    while !waits.load(Ordering::Acquire) {
+                        assert!(!held.is_finished(), "the newer build did not wait");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                     std::thread::sleep(Duration::from_secs(2));
-                    let first = build(&recipe(Duration::ZERO), &worker, &origin, &old, repo);
-                    assert!(started.elapsed() < HOLD, "the newer build did not wait");
+                    let first = build(&recipe(None), &worker, &origin, &old, repo);
+                    drop(over);
                     assert!(first.contains("says old"), "{first}");
                     let second = held.join().unwrap();
                     assert!(second.contains("says new"), "{pipeline}\n{second}");
