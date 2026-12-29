@@ -11,7 +11,7 @@ import { Timeline } from "@/components/time/timeline";
 import { Link } from "@/components/ui/link";
 import { overUsual } from "@/features/runs/compare";
 import { cellOf, type FailureGroup, jobsOf, MATRIX } from "@/features/runs/failures";
-import { lostBefore } from "@/features/runs/fault";
+import { lostBefore } from "@/features/runs/lost";
 import { tookOf } from "@/features/runs/names";
 import { useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
