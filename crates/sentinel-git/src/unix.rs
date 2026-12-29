@@ -8,6 +8,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    slice,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -429,11 +430,9 @@ fn remote_failure(output: &Output, what: &'static str, secrets: &[String]) -> Er
 /// Git says why only in words, which `LC_ALL=C` keeps the same everywhere. What is missing is looked for first and
 /// the connection last, because a server that refuses something also hangs up.
 fn cause(stderr: &str) -> Cause {
-    const SIGNS: [(Cause, &[&str]); 4] = [
-        (
-            Cause::ObjectMissing,
-            &["not our ref", "unadvertised object", "not a valid object"],
-        ),
+    const SIGNS: [(Cause, &[&str]); 5] = [
+        (Cause::Unadvertised, &["unadvertised object"]),
+        (Cause::ObjectMissing, &["not our ref", "not a valid object"]),
         (
             Cause::RefMissing,
             &["couldn't find remote ref", "no such remote ref"],
@@ -544,6 +543,61 @@ fn fetch(
         extra,
         deadline,
     )
+}
+
+/// What to fetch for a commit whose ref nobody named. Git takes no pattern without a place for what it finds.
+pub(crate) const EVERY_REF: [&str; 2] = [
+    "+refs/heads/*:refs/sentinel/heads/*",
+    "+refs/tags/*:refs/sentinel/tags/*",
+];
+
+/// To Git, a depth without a limit; unlike the absence of one it also deepens what is shallow.
+const WHOLE: Option<u32> = Some(i32::MAX as u32);
+
+/// Fetches the commit `sha` by its id. A server that Git reaches over protocol version 0 gives out only what a ref names,
+/// unless `uploadpack.allowReachableSHA1InWant` is set, and an sshd that does not accept `GIT_PROTOCOL` always leads
+/// there. Then the commit comes with `ref_name`, or with every ref: with the newest commit of each if that is enough, and
+/// else with the whole history.
+#[allow(clippy::too_many_arguments)]
+fn fetch_commit(
+    work: &Path,
+    remote: &str,
+    sha: &str,
+    ref_name: Option<&str>,
+    private: Option<&Private>,
+    credential: Option<&Credential>,
+    pin: Option<&str>,
+    depth: Option<u32>,
+    deadline: Instant,
+) -> Result<()> {
+    let ask = |wants: &[&str], depth| {
+        fetch(
+            work, remote, wants, private, credential, pin, depth, deadline,
+        )
+    };
+    let refused = match ask(&[sha], depth) {
+        Err(
+            refused @ Error::Remote {
+                cause: Cause::Unadvertised,
+                ..
+            },
+        ) => refused,
+        done => return done,
+    };
+    let named = ref_name.filter(|name| advertised(name) && !name.contains([':', '*']));
+    let wants = match &named {
+        Some(name) => slice::from_ref(name),
+        None => &EVERY_REF[..],
+    };
+    // Counted from the tip of a ref, any other depth would leave out some of the past that was asked for.
+    let first = (depth == SHALLOW).then_some(SHALLOW);
+    for depth in first.into_iter().chain([WHOLE]) {
+        ask(wants, depth)?;
+        if object_present(work, sha, deadline) {
+            return Ok(());
+        }
+    }
+    Err(refused)
 }
 
 /// `name` is what stands for `remote` in the arguments: [`given`], or a remote of the scratch repository.
@@ -746,10 +800,11 @@ fn checkout_inner(
     } else {
         None
     };
-    match fetch(
+    match fetch_commit(
         workspace,
         &source.repo,
-        &[&source.sha],
+        &source.sha,
+        source.ref_name.as_deref(),
         private.as_ref(),
         credential,
         pin.as_deref(),
@@ -766,7 +821,7 @@ fn checkout_inner(
 
     let post_started = Instant::now();
     let mut detach = git(workspace);
-    detach.args(["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    detach.args(["checkout", "-q", "--detach", &source.sha]);
     step(detach, deadline, "git checkout", &[])?;
 
     let mut head = git(workspace);
@@ -785,11 +840,14 @@ fn checkout_inner(
     })
 }
 
+/// `ref_name` is the ref that `sha` is or was on, for a server that has to be asked for that instead.
+#[allow(clippy::too_many_arguments)]
 pub fn file_at(
     work: &Path,
     remote: &str,
     access: Option<&Access>,
     sha: &str,
+    ref_name: Option<&str>,
     path: &str,
     max_bytes: usize,
     timeout: Duration,
@@ -826,10 +884,11 @@ pub fn file_at(
     )
     .is_ok();
     if !filtered {
-        fetch(
+        fetch_commit(
             work,
             remote,
-            &[sha],
+            sha,
+            ref_name,
             private.as_ref(),
             None,
             None,
@@ -837,7 +896,7 @@ pub fn file_at(
             deadline,
         )?;
     }
-    let commit = fetch_head(work, deadline, &secrets)?;
+    let commit = commit_of(work, sha, deadline, &secrets)?;
     if filtered
         && let Some(blob) = path_blob(work, &commit, path, deadline, &secrets)?
         && !object_present(work, &blob, deadline)
@@ -854,10 +913,11 @@ pub fn file_at(
         )
         .is_err()
     {
-        fetch(
+        fetch_commit(
             work,
             remote,
-            &[sha],
+            sha,
+            ref_name,
             private.as_ref(),
             None,
             None,
@@ -882,7 +942,9 @@ pub fn file_at_parent(
     timeout: Duration,
 ) -> Result<FetchedFile> {
     let parent = first_parent(work, commit, Instant::now() + timeout)?;
-    file_at(work, remote, access, &parent, path, max_bytes, timeout)
+    file_at(
+        work, remote, access, &parent, None, path, max_bytes, timeout,
+    )
 }
 
 /// The remote's default branch now. `None` for a repository without a commit.
@@ -899,7 +961,7 @@ pub fn overview(
         return Ok(None);
     };
     let left = deadline.saturating_duration_since(Instant::now());
-    let (commit, file) = match file_at(work, remote, access, &tip, path, max_bytes, left) {
+    let (commit, file) = match file_at(work, remote, access, &tip, None, path, max_bytes, left) {
         Ok(found) => (found.commit, Some(found.bytes)),
         Err(Error::Missing) => (tip, None),
         Err(error) => return Err(error),
@@ -1373,7 +1435,7 @@ pub fn is_ancestor(
     if !output.success() {
         return match remote_failure(&output, "git fetch", &secrets) {
             Error::Remote {
-                cause: Cause::RefMissing | Cause::ObjectMissing,
+                cause: Cause::RefMissing | Cause::ObjectMissing | Cause::Unadvertised,
                 ..
             } => Ok(false),
             error => Err(error),
@@ -1823,7 +1885,7 @@ mod tests {
             ),
             (
                 "error: Server does not allow request for unadvertised object 0123",
-                Cause::ObjectMissing,
+                Cause::Unadvertised,
             ),
             (
                 "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",
