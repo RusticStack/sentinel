@@ -111,9 +111,10 @@ On a worker that several organizations share, a job sees no process, file, name 
 | Where the worker keeps its data and images, and the number of its account | yes | no |
 | The addresses of the machine and its name servers, with `egress` | yes | the address it goes out with |
 | That an image without credentials is already there, because another job used it | yes | yes |
+| That the machine ran a job with `docker: true` in the same image and size before, and when: the engine's ID, its networks and the dates of its files are the ones of the snapshot that all of them start from | no such jobs | yes |
 | That it runs slower, or waits, because the machine is busy | yes | yes |
 
-`isolation = "microvm"` closes the first four, except for the address a job goes out with. The last two cannot be hidden on one machine. Images pulled without credentials are kept once for everybody, because a store for each organization would download and hold every image again; images pulled with credentials are kept apart. A pool of its own closes both.
+`isolation = "microvm"` closes the first four, except for the address a job goes out with. The last three are not hidden on one machine: an engine of its own would start each such job half a second later. Images pulled without credentials are kept once for everybody, because a store for each organization would download and hold every image again; images pulled with credentials are kept apart. A pool of its own closes all three.
 
 ## Caches
 

@@ -869,7 +869,11 @@ fn a_weakened_web_service_is_refused() {
         "service `server`",
     );
 
-    let image = "image: localhost/sentinel-web:${SENTINEL_VERSION:-0.1.0-dev}";
+    let image = concat!(
+        "image: localhost/sentinel-web:${SENTINEL_VERSION:-",
+        env!("CARGO_PKG_VERSION"),
+        "}"
+    );
     rejects(
         &mutate_web(&compose, image, "image: localhost/sentinel-web:${TAG}"),
         &toml,

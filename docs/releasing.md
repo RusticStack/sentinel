@@ -14,9 +14,22 @@ For whoever builds a release, and for whoever wants to check one. There has been
 
 `ARCH` is `x86_64` or `aarch64`. The packages are different binaries: a worker's machine carries no controller code. Every archive has `LICENSE`, `THIRD-PARTY-LICENSES.md` and a `BUILD-INFO` with the version, commit and compiler.
 
+## Make a release
+
+A tag `v0.1.0` starts [`release.yml`](../.github/workflows/release.yml). It builds the packages of both architectures and the Windows command line, puts them together, attests where they were built and leaves a **draft** on GitHub. The packages are not public until somebody publishes the draft. The [runner images](runner-images.md), the one with toolchains for both architectures and the one for microVMs for x86_64, are pushed to `ghcr.io` when everything else is built, and the draft names their digests; GitHub makes a new package private, so its owner has to make the first ones public.
+
+1. Write `docs/releases/0.1.0.md`: the text of the release, the same for its candidates.
+2. Before the first release, [freeze the schema](#install-a-build-of-your-own). A tag without `-rc.1` or the like is refused until then.
+3. `scripts/release/set-version.sh 0.1.0` writes the version everywhere it stands. Merge that to `main` and wait for CI, which the tag asks for.
+4. [Build](#build) the packages by hand and [qualify](#qualify-a-release) them.
+5. Push the tag of a candidate first, such as `v0.1.0-rc.1`. Then push the tag, look at the draft, and publish it.
+6. `scripts/release/set-version.sh 0.2.0-dev`.
+
+A version with a dash becomes a pre-release. To repeat a release that failed, run the failed jobs again; to change it, delete the draft and the tag.
+
 ## Build
 
-From a clean checkout of the release commit, on one x86_64 and one arm64 Linux machine, because nothing is cross-compiled:
+The same by hand, from a clean checkout of the release commit, on one x86_64 and one arm64 Linux machine, because nothing is cross-compiled:
 
 ```sh
 rustup target add "$(uname -m)-unknown-linux-musl"
@@ -112,7 +125,13 @@ sha256sum --check --ignore-missing --strict SHA256SUMS
 (Get-FileHash .\sentinel-VERSION-x86_64-windows-cli.zip -Algorithm SHA256).Hash.ToLower()   # compare with its line in SHA256SUMS
 ```
 
-This finds a damaged file. It does not protect against somebody who can replace the archive and the sums together, because releases are not signed.
+This finds a damaged file, but not one that somebody replaced together with its sum. For that, ask GitHub whether the release workflow of this repository built the file:
+
+```sh
+gh attestation verify sentinel-VERSION-x86_64-linux-server.tar.gz --repo RusticStack/sentinel
+```
+
+There is no other signature. The worker packages inside a server package are the ones that the release also lists by themselves.
 
 ### The release manifest
 
