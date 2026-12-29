@@ -164,6 +164,15 @@ The controller decides how much of a machine it uses. A machine reports its size
 
 A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
+### Which job goes first
+
+The organization whose jobs hold the fewest cores has the next turn, and in it the repository that holds the fewest. Among equals it is the one that was served longest ago, so the turn goes round also where there are fewer free places than organizations. There the job that has waited longest starts, if it fits what is free. Two kinds of jobs are preferred to that, each for 3 minutes:
+
+- While a pull request waits, other jobs leave a quarter of the machine's cores free.
+- While a job of 8 cores or more waits, jobs that came later and are smaller leave the room it needs.
+
+A job that has waited for 3 minutes no longer gives way to pull requests. If it does not fit, room is kept for it, whatever its size: on every machine that could run it, jobs that came later start only if they leave the cores, memory and disk it asks for. That goes for its own repository and for those whose turn comes after it. A long job may stand in the way, so room is kept only for half of the time, in spells that get longer: from 3 minutes to 4½, from 6 to 9, from 12 to 18. An organization with a [share](tenancy.md#give-each-a-share) keeps room only from its own jobs.
+
 ## Beside other services
 
 On a machine that also runs other things, jobs share processors, memory and disk with them. The [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered. The limits here hold whatever a job does.

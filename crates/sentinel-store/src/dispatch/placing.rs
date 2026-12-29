@@ -1,9 +1,13 @@
 //! Which queued job a worker gets next.
 //!
 //! The tenant that holds the least CPU goes first, then its repository that holds the least, so a long backlog takes
-//! turns.
+//! turns. Of those that hold the same it is the one that was served longest ago. Pull requests and large jobs are preferred to what is waiting beside them for [`PATIENCE_MS`]. From then on a
+//! job's age decides within its turn, whatever its size: see [`Turns`].
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use sentinel_core::{
@@ -17,14 +21,18 @@ use super::{
         room_in_share, share_of, worker_facts,
     },
     health,
+    waiting::First,
 };
 use crate::{Error, Result, codec::TERMINAL_BASE, jobs, runs::ResolvedImage};
 
-/// In thousandths of a core. A waiting job of at least this size reserves a path: a worker that could run it takes no
-/// younger, smaller job that would leave too little room for it.
+/// In thousandths of a core. A waiting job of at least this size reserves a path at once: a worker that could run it takes
+/// no younger, smaller job that would leave too little room for it.
 pub const LARGE_JOB_CPU: i64 = 8_000;
 /// The part of a host's CPU kept free while a pull-request job waits that it could run.
 pub const PR_RESERVE_DIVISOR: i64 = 4;
+/// How long a job gives way to pull requests and to large jobs, and is passed over by smaller ones that fit. Most jobs end
+/// sooner, so a preference that lasts as long has found a free place by then. A person who waits for a push notices more.
+pub const PATIENCE_MS: i64 = 3 * 60 * 1000;
 /// The longest a job waits for a worker that already has its image, so a warm cache never strands work.
 pub const LOCALITY_WAIT_MS: i64 = 30_000;
 
@@ -94,6 +102,15 @@ macro_rules! locks_free_sql {
     };
 }
 
+/// A job that was lost rests, and leaves the worker that lost it to others for a while longer.
+macro_rules! rested_sql {
+    () => {
+        "(j.lost_reruns = 0
+              OR j.queued_ms + :lost_pause * j.lost_reruns * j.lost_reruns
+                 + CASE WHEN j.lost_worker IS :worker THEN :lost_elsewhere ELSE 0 END <= :now)"
+    };
+}
+
 macro_rules! pool_access_sql {
     () => {
         "JOIN tenants t ON t.id = j.tenant_id AND t.active = 1
@@ -133,17 +150,19 @@ macro_rules! candidates_sql {
             "
                AND (j.priority, j.queued_ms, j.created_seq)
                    > (:after_priority, :after_queued, :after_seq)
-               AND NOT (j.cpu_millis < :large AND :cpu - j.cpu_millis < :large
-                        AND j.queued_ms >= :large_since)
-               AND NOT (j.pull_request = 0 AND :cpu - j.cpu_millis < :pr_reserve)
+               AND NOT (j.queued_ms >= :path_since AND j.cpu_millis < :path_below
+                        AND (:cpu - j.cpu_millis < :path_cpu OR :memory - j.memory_bytes < :path_memory
+                             OR :disk - j.disk_bytes < :path_disk))
+               AND NOT (j.pull_request = 0 AND j.queued_ms > :overdue
+                        AND :cpu - j.cpu_millis < :pr_reserve)
                AND (:exclusive = 0 OR j.cpu_millis > :far_cpu OR j.memory_bytes > :far_memory
                     OR j.disk_bytes > :far_disk)
                AND ",
             group_free_sql!(),
             "
-               AND (j.lost_reruns = 0
-                    OR j.queued_ms + :lost_pause * j.lost_reruns * j.lost_reruns
-                       + CASE WHEN j.lost_worker IS :worker THEN :lost_elsewhere ELSE 0 END <= :now)
+               AND ",
+            rested_sql!(),
+            "
                AND ",
             locks_free_sql!(),
             "
@@ -216,16 +235,61 @@ pub(super) const TENANT_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FR
 pub(super) const REPO_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FROM attempts
      WHERE tenant_id = ?1 AND repo_id = ?2 AND freed_ms IS NULL AND released_ms IS NULL";
 
+/// When an organization, and a repository of it, last got a job offered, in turns and not in time. It only decides between
+/// those that hold the same, so it is worth no write and no read of the database: after a restart their age decides until
+/// each has had a turn.
+#[derive(Default)]
+struct Served {
+    turn: u64,
+    tenants: HashMap<TenantId, u64>,
+    repos: HashMap<[u8; 16], u64>,
+}
+
+/// More than ever wait at once. Beyond it everybody is forgotten, which costs one round.
+const MAX_SERVED: usize = 1 << 16;
+
+static SERVED: LazyLock<Mutex<Served>> = LazyLock::new(Mutex::default);
+
+impl Served {
+    fn note(&mut self, tenant: TenantId, repo: Option<[u8; 16]>) {
+        if self.repos.len() >= MAX_SERVED || self.tenants.len() >= MAX_SERVED {
+            self.repos.clear();
+            self.tenants.clear();
+        }
+        self.turn += 1;
+        self.tenants.insert(tenant, self.turn);
+        if let Some(repo) = repo {
+            self.repos.insert(repo, self.turn);
+        }
+    }
+}
+
+fn served() -> MutexGuard<'static, Served> {
+    SERVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone, Debug)]
 struct Stream {
     tenant: TenantId,
     repo: [u8; 16],
-    key: (i64, i64, i64, i64),
+    key: Order,
+}
+
+/// Who holds little comes first, and of equals who was served longest ago: with fewer free places than organizations
+/// their age would let the oldest backlog go first each time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Order {
+    tenant_held: i64,
+    tenant_served: Option<u64>,
+    repo_held: i64,
+    repo_served: Option<u64>,
+    priority: i64,
+    queued: i64,
 }
 
 fn streams(conn: &Connection, tenants: &[ReadyTenant]) -> Result<Vec<Stream>> {
     let mut repos_stmt = conn.prepare_cached(READY_REPOS_SQL)?;
-    let mut out = Vec::new();
+    let mut out: Vec<Stream> = Vec::new();
     for ReadyTenant { id: tenant, .. } in tenants {
         let tenant_held: i64 = if tenants.len() > 1 {
             conn.prepare_cached(TENANT_HELD_SQL)?
@@ -246,20 +310,27 @@ fn streams(conn: &Connection, tenants: &[ReadyTenant]) -> Result<Vec<Stream>> {
             out.push(Stream {
                 tenant: *tenant,
                 repo,
-                key: (
+                key: Order {
                     tenant_held,
-                    0,
-                    priority.unwrap_or(i64::MAX),
-                    queued.unwrap_or(i64::MAX),
-                ),
+                    priority: priority.unwrap_or(i64::MAX),
+                    queued: queued.unwrap_or(i64::MAX),
+                    ..Order::default()
+                },
             });
         }
         if out.len() - first > 1 {
             let mut held = conn.prepare_cached(REPO_HELD_SQL)?;
             for stream in &mut out[first..] {
-                stream.key.1 =
+                stream.key.repo_held =
                     held.query_row(params![tenant.as_bytes(), stream.repo], |r| r.get(0))?;
             }
+        }
+    }
+    if out.len() > 1 {
+        let served = served();
+        for stream in &mut out {
+            stream.key.tenant_served = served.tenants.get(&stream.tenant).copied();
+            stream.key.repo_served = served.repos.get(&stream.repo).copied();
         }
     }
     out.sort_by(|a, b| {
@@ -271,17 +342,175 @@ fn streams(conn: &Connection, tenants: &[ReadyTenant]) -> Result<Vec<Stream>> {
     Ok(out)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Room kept for a waiting job: no job that was queued at `since` or later and asks for less CPU than `below` may leave
+/// less than `need`.
+#[derive(Clone, Copy, Debug)]
+struct Path {
+    job: JobId,
+    need: Capacity,
+    since: i64,
+    below: i64,
+    first: First,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Fairness {
-    large: Option<(i64, i64)>,
+    large: Option<Path>,
     pr_reserve: i64,
+    /// A job queued at this time or earlier has waited for [`PATIENCE_MS`].
+    overdue: i64,
+}
+
+pub(super) const OVERDUE_SQL: &str = concat!(
+    "SELECT j.id, j.cpu_millis, j.memory_bytes, j.disk_bytes, j.queued_ms
+     FROM jobs j INDEXED BY jobs_ready_repo
+     WHERE j.tenant_id = :tenant AND j.repo_id = :repo AND j.priority = :priority
+       AND j.queued_ms <= :overdue AND ",
+    eligible_sql!(),
+    "
+       AND ",
+    group_free_sql!(),
+    "
+       AND ",
+    rested_sql!(),
+    "
+       AND ",
+    locks_free_sql!(),
+    "
+     ORDER BY j.queued_ms, j.created_seq LIMIT 1"
+);
+
+/// Whether room is kept for a job of this age. A worker with long jobs would stand idle for as long as they run, so the
+/// path is kept for half of the time, in spells that double with the age: from 3 minutes to 4½, from 6 to 9, from 12 to 18.
+/// One of them is longer than whatever is in the way.
+fn keeps_path(age_ms: i64) -> bool {
+    let halves = age_ms.max(0) / (PATIENCE_MS / 2);
+    halves >= 2 && halves >> (halves.ilog2() - 1) == 2
+}
+
+/// The repositories with a waiting job in the order in which they are served, each with the path that jobs of it have to
+/// leave. A repository's oldest overdue job keeps one from the jobs behind it: those of its own repository, and those of
+/// repositories whose turn comes later. Whoever holds less goes before it all the same, so a long backlog has no more of
+/// the workers than its turns.
+struct Turns<'a> {
+    left: std::slice::Iter<'a, Stream>,
+    path: Option<Path>,
+}
+
+struct Turn<'a> {
+    stream: &'a Stream,
+    path: Option<Path>,
+    /// A job of the repository waits for longer than [`PATIENCE_MS`] and could run here.
+    overdue: Option<JobId>,
+    /// The path without that job's.
+    others: Option<Path>,
+}
+
+impl<'a> Turns<'a> {
+    fn new(streams: &'a [Stream]) -> Turns<'a> {
+        Turns {
+            left: streams.iter(),
+            path: None,
+        }
+    }
+
+    fn next(
+        &mut self,
+        conn: &Connection,
+        worker: WorkerId,
+        facts: &WorkerFacts,
+        size: Capacity,
+        fairness: &Fairness,
+        now: UnixMillis,
+    ) -> Result<Option<Turn<'a>>> {
+        let Some(stream) = self.left.next() else {
+            return Ok(None);
+        };
+        let others = self.path;
+        let mut oldest = None;
+        if stream.key.queued <= fairness.overdue {
+            oldest = overdue(conn, worker, facts, size, fairness, stream, now)?;
+        }
+        let kept = oldest.filter(|path| keeps_path(now.0.saturating_sub(path.since - 1)));
+        self.path = [others, kept]
+            .into_iter()
+            .flatten()
+            .min_by_key(|path| path.since);
+        Ok(Some(Turn {
+            stream,
+            path: self.path,
+            overdue: oldest.map(|path| path.job),
+            others,
+        }))
+    }
+}
+
+fn overdue(
+    conn: &Connection,
+    worker: WorkerId,
+    facts: &WorkerFacts,
+    size: Capacity,
+    fairness: &Fairness,
+    stream: &Stream,
+    now: UnixMillis,
+) -> Result<Option<Path>> {
+    conn.prepare_cached(OVERDUE_SQL)?
+        .query_row(
+            named_params! {
+                ":tenant": stream.tenant.as_bytes(),
+                ":repo": stream.repo,
+                ":priority": stream.key.priority,
+                ":overdue": fairness.overdue,
+                ":arch": facts.arch,
+                ":cpu": size.cpu_millis,
+                ":memory": size.memory_bytes,
+                ":disk": size.disk_bytes,
+                ":labels": facts.labels,
+                ":worker_runtime": facts.runtime,
+                ":now": now.0,
+                ":worker": worker.as_bytes(),
+                ":lost_pause": LOST_PAUSE_MS,
+                ":lost_elsewhere": LOST_ELSEWHERE_MS,
+            },
+            |r| {
+                // Everything behind it, and never itself.
+                path_row(r, First::Older, |_, queued| {
+                    (queued.saturating_add(1), i64::MAX)
+                })
+            },
+        )
+        .optional()?
+        .transpose()
+}
+
+fn path_row(
+    r: &rusqlite::Row<'_>,
+    first: First,
+    keeps_from: impl FnOnce(i64, i64) -> (i64, i64),
+) -> rusqlite::Result<Result<Path>> {
+    let need = Capacity {
+        cpu_millis: r.get(1)?,
+        memory_bytes: r.get(2)?,
+        disk_bytes: r.get(3)?,
+    };
+    let (since, below) = keeps_from(need.cpu_millis, r.get(4)?);
+    Ok(JobId::from_bytes(r.get(0)?)
+        .map(|job| Path {
+            job,
+            need,
+            since,
+            below,
+            first,
+        })
+        .map_err(|_| Error::Corrupt("job_id")))
 }
 
 pub(super) const LARGE_WAITING_SQL: &str = concat!(
-    "SELECT j.cpu_millis, j.queued_ms FROM jobs j INDEXED BY jobs_ready_large ",
+    "SELECT j.id, j.cpu_millis, j.memory_bytes, j.disk_bytes, j.queued_ms
+     FROM jobs j INDEXED BY jobs_ready_large ",
     pool_access_sql!(),
     "
-     WHERE j.cpu_millis >= 8000 AND ",
+     WHERE j.cpu_millis >= 8000 AND j.queued_ms > :overdue AND ",
     eligible_sql!(),
     "
        AND (p.owner_tenant_id = j.tenant_id OR g.tenant_id IS NOT NULL)
@@ -319,7 +548,8 @@ pub(super) const PR_WAITING_SQL: &str = concat!(
 
 /// Judged against the worker's size, not its free room: a path is reserved for a job that does not fit yet. One that
 /// could not start in that room either, because its group or a resource it needs is taken, reserves nothing. Within a
-/// share, which is `own` and its size, only the organization's own jobs make room for each other.
+/// share, which is `own` and its size, only the organization's own jobs make room for each other. A large job that has
+/// waited for [`PATIENCE_MS`] keeps its path like any other, in its turn.
 pub(super) fn waiting_fairness(
     conn: &Connection,
     pool: PoolId,
@@ -328,6 +558,7 @@ pub(super) fn waiting_fairness(
     own: Option<TenantId>,
     now: UnixMillis,
 ) -> Result<Fairness> {
+    let overdue = now.0.saturating_sub(PATIENCE_MS);
     let bounds = named_params! {
         ":pool": pool.as_bytes(),
         ":arch": facts.arch,
@@ -338,14 +569,19 @@ pub(super) fn waiting_fairness(
         ":worker_runtime": facts.runtime,
         ":own": own.as_ref().map(TenantId::as_bytes),
         ":now": now.0,
+        ":overdue": overdue,
     };
-    let large: Option<(i64, i64)> = conn
+    let large = conn
         .prepare_cached(LARGE_WAITING_SQL)?
-        .query_row(bounds, |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
+        .query_row(bounds, |r| {
+            path_row(r, First::Larger, |cpu, queued| (queued, cpu))
+        })
+        .optional()?
+        .transpose()?;
+    // Only the probe for large jobs asks when they came, the last of these.
     let pr: bool = conn
         .prepare_cached(PR_WAITING_SQL)?
-        .query_row(bounds, |r| r.get(0))?;
+        .query_row(&bounds[..bounds.len() - 1], |r| r.get(0))?;
     Ok(Fairness {
         large,
         pr_reserve: if pr {
@@ -353,20 +589,67 @@ pub(super) fn waiting_fairness(
         } else {
             0
         },
+        overdue,
     })
 }
 
-/// The two holds of the candidate statement, for explaining a wait: both must say the same.
-pub(super) fn fairness_hold(fairness: &Fairness, pick: &Pick, free_cpu: i64) -> bool {
-    let after = free_cpu.saturating_sub(pick.cpu_millis);
-    if let Some((need, since)) = fairness.large
-        && pick.cpu_millis < need
-        && after < need
-        && since <= pick.queued_ms
-    {
-        return true;
+/// What an organization's jobs have to leave on a worker, for explaining a wait.
+pub(super) struct Standing {
+    fairness: Fairness,
+    paths: Vec<([u8; 16], Option<Path>)>,
+}
+
+/// With `own` as if the worker were the organization's alone.
+pub(super) fn standing(
+    conn: &Connection,
+    worker: WorkerId,
+    facts: &WorkerFacts,
+    tenant: TenantId,
+    own: bool,
+    now: UnixMillis,
+) -> Result<Standing> {
+    let size = facts.size();
+    let mut tenants = ready_tenants(conn, facts.pool)?;
+    if own {
+        tenants.retain(|t| t.id == tenant);
     }
-    !pick.pull_request && after < fairness.pr_reserve
+    let own = own.then_some(tenant);
+    let fairness = waiting_fairness(conn, facts.pool, facts, size, own, now)?;
+    let streams = streams(conn, &tenants)?;
+    let mut turns = Turns::new(&streams);
+    let mut paths = Vec::new();
+    while let Some(turn) = turns.next(conn, worker, facts, size, &fairness, now)? {
+        if turn.stream.tenant == tenant {
+            paths.push((turn.stream.repo, turn.path));
+        }
+    }
+    Ok(Standing { fairness, paths })
+}
+
+/// The two holds of the candidate statement, for explaining a wait: both must say the same.
+pub(super) fn fairness_hold(standing: &Standing, pick: &Pick, free: Capacity) -> Option<First> {
+    let left = free.without(Capacity {
+        cpu_millis: pick.cpu_millis,
+        memory_bytes: pick.memory_bytes,
+        disk_bytes: pick.disk_bytes,
+    });
+    let path = standing
+        .paths
+        .iter()
+        .find(|(repo, _)| Some(*repo) == pick.repo)
+        .and_then(|(_, path)| *path)
+        .or(standing.fairness.large);
+    if let Some(path) = path
+        && pick.queued_ms >= path.since
+        && pick.cpu_millis < path.below
+        && left.within(Some(path.need)) != path.need
+    {
+        return Some(path.first);
+    }
+    (!pick.pull_request
+        && pick.queued_ms > standing.fairness.overdue
+        && left.cpu_millis < standing.fairness.pr_reserve)
+        .then_some(First::PullRequest)
 }
 
 struct LocalityWorker {
@@ -547,6 +830,7 @@ pub fn place_in_fleet(
                 tx,
                 worker,
                 facts: &facts,
+                size: own,
                 free: room,
                 fairness: waiting_fairness(tx, pool, &facts, own, Some(tenant.id), now)?,
                 locality: None,
@@ -570,6 +854,7 @@ pub fn place_in_fleet(
         tx,
         worker,
         facts: &facts,
+        size,
         free,
         fairness,
         locality: Some(LocalityCache::default()),
@@ -587,6 +872,7 @@ struct Placement<'a, 't> {
     tx: &'a Transaction<'t>,
     worker: WorkerId,
     facts: &'a WorkerFacts,
+    size: Capacity,
     free: Capacity,
     fairness: Fairness,
     /// `None` within a share: the machine that is about to be free is one others make free, so waiting for it would tell
@@ -602,10 +888,18 @@ impl Placement<'_, '_> {
         far: Option<Capacity>,
         lease_ms: i64,
     ) -> Result<Option<Offer>> {
-        for stream in streams {
+        let mut turns = Turns::new(streams);
+        while let Some(mut turn) = turns.next(
+            self.tx,
+            self.worker,
+            self.facts,
+            self.size,
+            &self.fairness,
+            self.now,
+        )? {
             let mut after = (i64::MIN, i64::MIN, i64::MIN);
             for _ in 0..MAX_PAGES {
-                let (found, full) = self.scan_page(stream, far, &mut after)?;
+                let (found, full) = self.scan_page(&turn, far, &mut after)?;
                 let Some(pick) = found else {
                     if full {
                         continue;
@@ -619,7 +913,11 @@ impl Placement<'_, '_> {
                     // damaged one would leave it at the head of every later query, stalling the queue behind
                     // it, so it is passed over, counted and named, and the scan resumes past it.
                     Err(e) if e.is_row_specific() => {
-                        crate::skipped::note_blob("jobs", job.as_bytes())
+                        crate::skipped::note_blob("jobs", job.as_bytes());
+                        if turn.overdue == Some(job) {
+                            turn.path = turn.others;
+                            turns.path = turn.others;
+                        }
                     }
                     Err(e) => return Err(e),
                 }
@@ -631,20 +929,27 @@ impl Placement<'_, '_> {
     /// Rows are dropped before a pick is returned, so the lease's writes never run under a live read cursor.
     fn scan_page(
         &mut self,
-        stream: &Stream,
+        turn: &Turn<'_>,
         far: Option<Capacity>,
         after: &mut (i64, i64, i64),
     ) -> Result<(Option<Pick>, bool)> {
         let tx = self.tx;
-        let (large, large_since) = self.fairness.large.unwrap_or((0, 0));
+        let stream = turn.stream;
+        let path = turn.path.or(self.fairness.large);
+        // Below nothing there is no job, so that is no path.
+        let (since, below, need) = path.map_or((0, 0, Capacity::default()), |path| {
+            (path.since, path.below, path.need)
+        });
         let far = far.map(|far| (1i64, far));
         let (exclusive, far) = far.unwrap_or((0, Capacity::default()));
-        let sql =
-            if self.fairness.pr_reserve > 0 && self.free.cpu_millis <= self.fairness.pr_reserve {
-                PR_CANDIDATES_SQL
-            } else {
-                CANDIDATES_SQL
-            };
+        let pull_requests_only = turn.overdue.is_none()
+            && self.fairness.pr_reserve > 0
+            && self.free.cpu_millis <= self.fairness.pr_reserve;
+        let sql = if pull_requests_only {
+            PR_CANDIDATES_SQL
+        } else {
+            CANDIDATES_SQL
+        };
         let mut stmt = tx.prepare_cached(sql)?;
         let mut rows = stmt.query(named_params! {
             ":tenant": stream.tenant.as_bytes(),
@@ -658,8 +963,12 @@ impl Placement<'_, '_> {
             ":after_priority": after.0,
             ":after_queued": after.1,
             ":after_seq": after.2,
-            ":large": large,
-            ":large_since": large_since,
+            ":path_since": since,
+            ":path_below": below,
+            ":path_cpu": need.cpu_millis,
+            ":path_memory": need.memory_bytes,
+            ":path_disk": need.disk_bytes,
+            ":overdue": self.fairness.overdue,
             ":pr_reserve": self.fairness.pr_reserve,
             ":exclusive": exclusive,
             ":far_cpu": far.cpu_millis,
@@ -721,6 +1030,7 @@ impl Placement<'_, '_> {
             lease_until,
             self.now,
         )?;
+        served().note(pick.tenant, pick.repo);
         Ok(Offer {
             attempt,
             tenant: pick.tenant,
@@ -768,4 +1078,26 @@ pub(super) const ANY_QUEUED_SQL: &str = "SELECT 1 FROM jobs WHERE state_code = 1
 pub fn any_in_motion(conn: &Connection) -> Result<bool> {
     Ok(conn.prepare_cached(ANY_HELD_SQL)?.exists([])?
         || conn.prepare_cached(ANY_QUEUED_SQL)?.exists([])?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_kept_for_half_of_the_time_in_spells_that_double() {
+        let minutes = |from: i64, to: i64| (from..to).map(|half| keeps_path(half * 30_000));
+        assert!(minutes(0, 6).all(|kept| !kept));
+        for (from, to, kept) in [
+            (6, 9, true),
+            (9, 12, false),
+            (12, 18, true),
+            (18, 24, false),
+            (24, 36, true),
+            (36, 48, false),
+        ] {
+            assert!(minutes(from, to).all(|k| k == kept), "{from}..{to}");
+        }
+        assert!(!keeps_path(-1));
+    }
 }

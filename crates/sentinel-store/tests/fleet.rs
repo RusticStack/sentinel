@@ -1,4 +1,4 @@
-use std::assert_matches;
+use std::{assert_matches, collections::VecDeque};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -10,7 +10,7 @@ use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersi
 use sentinel_store::{
     Durability, Error, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
-    dispatch::{self, Capacity, Machine, Machines, WaitReason},
+    dispatch::{self, Capacity, First, Machine, Machines, WaitReason},
     jobs,
     provenance::{self, Provenance},
     runs,
@@ -374,6 +374,13 @@ fn named(f: &Fixture, run: RunId, name: &str) -> JobId {
         .unwrap()
 }
 
+fn cancel_job(f: &Fixture, tenant: TenantId, job: JobId, now: UnixMillis) {
+    f.store
+        .writer()
+        .write(move |tx| dispatch::cancel(tx, tenant, job, now).map(|_| ()))
+        .unwrap();
+}
+
 fn finish(f: &Fixture, w: WorkerId, offer: &dispatch::Offer, now: UnixMillis) {
     let (attempt, fence) = (offer.attempt, offer.fence);
     f.store
@@ -660,7 +667,7 @@ jobs:
 
 #[test]
 fn a_waiting_large_job_keeps_its_path() {
-    let f = fixture();
+    let (f, start) = (fixture(), UnixMillis::steady().0);
     let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
     let (tenant, repo, pool) = (f.tenant, f.repo, f.pool);
     let (_, first) = run(
@@ -668,35 +675,38 @@ fn a_waiting_large_job_keeps_its_path() {
         tenant,
         repo,
         single_job(2, "2GiB", "2GiB").as_str(),
-        at(2_000),
+        at(start),
     );
     let (_, large) = run(
         &f,
         tenant,
         repo,
         single_job(8, "8GiB", "8GiB").as_str(),
-        at(2_100),
+        at(start + 100),
     );
     let (_, small) = run(
         &f,
         tenant,
         repo,
         single_job(1, "1GiB", "1GiB").as_str(),
-        at(2_200),
+        at(start + 200),
     );
-    let offer = place(&f, w, pool, at(2_300)).unwrap();
+    let offer = place(&f, w, pool, at(start + 300)).unwrap();
     assert_eq!(offer.job, first[0]);
-    assert_eq!(place(&f, w, pool, at(2_400)), None);
-    assert_eq!(reason(&f, small[0], &[w]), WaitReason::FairnessHold);
-    finish(&f, w, &offer, at(2_500));
-    let placed = place(&f, w, pool, at(3_000)).unwrap();
+    assert_eq!(place(&f, w, pool, at(start + 400)), None);
+    assert_eq!(
+        reason(&f, small[0], &[w]),
+        WaitReason::FairnessHold(First::Larger)
+    );
+    finish(&f, w, &offer, at(start + 500));
+    let placed = place(&f, w, pool, at(start + 1000)).unwrap();
     assert_eq!(placed.job, large[0]);
     assert_eq!(placed.cpu_millis, 8_000);
 }
 
 #[test]
 fn pull_request_feedback_keeps_a_quarter_of_the_host() {
-    let f = fixture();
+    let (f, start) = (fixture(), UnixMillis::steady().0);
     let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
     let (tenant, repo, pool) = (f.tenant, f.repo, f.pool);
     let (_, manual) = run(
@@ -704,18 +714,23 @@ fn pull_request_feedback_keeps_a_quarter_of_the_host() {
         tenant,
         repo,
         single_job(7, "7GiB", "7GiB").as_str(),
-        at(2_000),
+        at(start),
     );
     let (pr, pr_jobs) = run(
         &f,
         tenant,
         repo,
         single_job(4, "4GiB", "4GiB").as_str(),
-        at(2_100),
+        at(start + 100),
     );
     record_event(&f, tenant, repo, pr, "pull_request");
-    assert_eq!(reason(&f, manual[0], &[w]), WaitReason::FairnessHold);
-    let offer = place(&f, w, pool, at(2_200)).unwrap();
+    let first = First::PullRequest;
+    assert_eq!(reason(&f, manual[0], &[w]), WaitReason::FairnessHold(first));
+    assert_eq!(
+        told(&f, &[w]),
+        [WaitReason::OwnFirst(first), WaitReason::FreeWorker]
+    );
+    let offer = place(&f, w, pool, at(start + 200)).unwrap();
     assert_eq!(offer.job, pr_jobs[0]);
 }
 
@@ -746,6 +761,213 @@ fn no_room_is_kept_for_a_job_that_waits_for_a_held_resource() {
         let offer = place(&f, w, pool, at(2_300));
         assert_eq!(offer.map(|offer| offer.job), Some(theirs[0]), "{waiting}");
     }
+}
+
+const MINUTE: i64 = 60_000;
+
+fn another_repo(f: &Fixture, tenant: TenantId, name: &str) -> RepoId {
+    let (repo, name) = (RepoId::new(), name.to_owned());
+    f.store
+        .writer()
+        .write(move |tx| jobs::insert_repo(tx, tenant, repo, &name, NOW))
+        .unwrap();
+    repo
+}
+
+/// One worker of 12 cores with three jobs of 4 on it, of which one ends every minute, and always more of them waiting.
+/// Says after how many minutes `job`, queued at the start, is offered.
+fn minutes_in_the_stream(job: &str, others: &str, pull_requests: bool) -> Option<i64> {
+    let f = fixture();
+    let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    let repos = ["a", "b", "c", "d"].map(|name| another_repo(&f, f.tenant, name));
+    let arrives = |index: usize, now: i64| {
+        let (id, _) = run(&f, f.tenant, repos[index % repos.len()], others, at(now));
+        if pull_requests {
+            record_event(&f, f.tenant, repos[index % repos.len()], id, "pull_request");
+        }
+    };
+    let mut held = VecDeque::new();
+    for index in 0..3 {
+        arrives(index, 1_000);
+        held.push_back(place(&f, w, f.pool, at(1_100)).unwrap());
+    }
+    let (_, wanted) = run(&f, f.tenant, f.repo, job, at(2_000));
+    arrives(3, 2_100);
+    arrives(4, 2_200);
+    for minute in 1..60 {
+        let now = 2_000 + minute * MINUTE;
+        arrives(4 + minute as usize, now - 100);
+        if let Some(ended) = held.pop_front() {
+            finish(&f, w, &ended, at(now));
+        }
+        while let Some(offer) = place(&f, w, f.pool, at(now + 10)) {
+            if offer.job == wanted[0] {
+                return Some(minute);
+            }
+            held.push_back(offer);
+        }
+    }
+    None
+}
+
+#[test]
+fn a_push_starts_although_pull_requests_keep_coming() {
+    let others = single_job(4, "8GiB", "2GiB");
+    assert_eq!(minutes_in_the_stream(&others, &others, true), Some(3));
+}
+
+#[test]
+fn a_job_of_any_size_starts_although_smaller_ones_keep_coming() {
+    let others = single_job(4, "8GiB", "20GiB");
+    for (what, job) in [
+        ("memory", single_job(4, "34GiB", "2GiB")),
+        ("disk", single_job(1, "1GiB", "190GiB")),
+        ("cores", single_job(7, "1GiB", "2GiB")),
+        ("a whole machine", single_job(12, "40GiB", "200GiB")),
+    ] {
+        for pull_requests in [false, true] {
+            let minutes = minutes_in_the_stream(&job, &others, pull_requests);
+            assert!(
+                minutes.is_some_and(|m| m <= 9),
+                "{what}, {pull_requests}: {minutes:?}"
+            );
+        }
+    }
+}
+
+/// The path of a job that waits for one that takes hours is not kept all the time.
+#[test]
+fn an_old_job_holds_a_worker_up_for_half_of_the_time() {
+    let f = fixture();
+    let (other, other_repo) = other_tenant(&f, "beta");
+    let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+    let (_, long) = run(
+        &f,
+        f.tenant,
+        f.repo,
+        &single_job(2, "2GiB", "2GiB"),
+        at(1_000),
+    );
+    let held = place(&f, w, f.pool, at(1_100)).unwrap();
+    assert_eq!(held.job, long[0]);
+    let (third, third_repo) = other_tenant(&f, "gamma");
+    run(
+        &f,
+        third,
+        third_repo,
+        &single_job(7, "2GiB", "2GiB"),
+        at(2_000),
+    );
+    let small = single_job(1, "1GiB", "1GiB");
+    for (minute, starts) in [(3, false), (4, false), (5, true), (7, false), (10, true)] {
+        let now = 2_000 + minute * MINUTE;
+        let (_, job) = run(&f, other, other_repo, &small, at(now - 1_000));
+        let offer = place(&f, w, f.pool, at(now));
+        assert_eq!(offer.is_some(), starts, "after {minute} minutes");
+        match offer {
+            Some(offer) => finish(&f, w, &offer, at(now + 100)),
+            None => cancel_job(&f, other, job[0], at(now + 100)),
+        }
+    }
+}
+
+#[test]
+fn an_old_backlog_does_not_take_the_turn_of_a_quiet_organization() {
+    let f = fixture();
+    let (other, other_repo) = other_tenant(&f, "beta");
+    let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+    for index in 0..6 {
+        run(
+            &f,
+            f.tenant,
+            f.repo,
+            &single_job(4, "2GiB", "2GiB"),
+            at(1_000 + index),
+        );
+    }
+    let mut held = VecDeque::new();
+    for _ in 0..2 {
+        held.push_back(place(&f, w, f.pool, at(2_000)).unwrap());
+    }
+    let now = 2_000 + 7 * MINUTE / 2;
+    let (_, quiet) = run(
+        &f,
+        other,
+        other_repo,
+        &single_job(1, "1GiB", "1GiB"),
+        at(now),
+    );
+    finish(&f, w, &held.pop_front().unwrap(), at(now + 100));
+    assert_eq!(place(&f, w, f.pool, at(now + 200)).unwrap().job, quiet[0]);
+}
+
+#[test]
+fn the_turn_goes_round_when_there_are_fewer_places_than_organizations() {
+    for places in [1, 2] {
+        let f = fixture();
+        let w = worker(
+            &f,
+            f.pool,
+            places * 4_000,
+            16 << 30,
+            20 << 30,
+            &[],
+            None,
+            &[],
+        );
+        let (beta, gamma) = (other_tenant(&f, "beta"), other_tenant(&f, "gamma"));
+        let another = another_repo(&f, f.tenant, "another");
+        let job = single_job(4, "2GiB", "2GiB");
+        for index in 0..6 {
+            run(&f, f.tenant, f.repo, &job, at(1_000 + index));
+            run(&f, beta.0, beta.1, &job, at(1_100 + index));
+        }
+        let (_, second) = run(&f, f.tenant, another, &job, at(1_900));
+        run(&f, gamma.0, gamma.1, &job, at(2_000));
+        let mut held = VecDeque::new();
+        let mut served = Vec::new();
+        for round in 0..8 {
+            let now = 10_000 + round * 1_000;
+            while let Some(offer) = place(&f, w, f.pool, at(now)) {
+                served.push((offer.tenant, offer.job));
+                held.push_back(offer);
+            }
+            finish(&f, w, &held.pop_front().unwrap(), at(now + 100));
+        }
+        let turn = |found: &dyn Fn(&(TenantId, JobId)) -> bool| served.iter().position(found);
+        assert_eq!(turn(&|(tenant, _)| *tenant == gamma.0), Some(2), "{places}");
+        // Its repositories take turns as well.
+        assert!(
+            turn(&|(_, job)| *job == second[0]).is_some_and(|at| at <= 4),
+            "{places}"
+        );
+    }
+}
+
+#[test]
+fn what_an_old_job_holds_up_is_told_so() {
+    let f = fixture();
+    let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+    let start = UnixMillis::steady().0 - 7 * MINUTE / 2;
+    let of = |cpu, now| run(&f, f.tenant, f.repo, &single_job(cpu, "1GiB", "1GiB"), now).1[0];
+    of(3, at(start));
+    let held = place(&f, w, f.pool, at(start + 10)).unwrap();
+    let old = of(6, at(start + 20));
+    let young = of(1, at(start + 3 * MINUTE));
+    let now = UnixMillis::steady();
+    assert_eq!(place(&f, w, f.pool, now), None);
+    assert_eq!(reason(&f, old, &[w]), WaitReason::Capacity);
+    assert_eq!(
+        reason(&f, young, &[w]),
+        WaitReason::FairnessHold(First::Older)
+    );
+    assert_eq!(
+        told(&f, &[w]),
+        [WaitReason::OwnJobs, WaitReason::OwnFirst(First::Older)]
+    );
+    finish(&f, w, &held, now);
+    assert_eq!(place(&f, w, f.pool, now).unwrap().job, old);
+    assert_eq!(place(&f, w, f.pool, now).unwrap().job, young);
 }
 
 #[test]
@@ -831,17 +1053,17 @@ fn told(f: &Fixture, connected: &[WorkerId]) -> Vec<WaitReason> {
 #[test]
 fn a_member_is_told_the_same_of_a_wait_whatever_another_organization_does() {
     let told_beside = |theirs: &[(u32, &str)]| {
-        let f = fixture();
+        let (f, start) = (fixture(), UnixMillis::steady().0);
         let (other, other_repo) = other_tenant(&f, "beta");
         let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
         for (cpu, memory) in theirs {
             let job = single_job(*cpu, memory, "1GiB");
-            run(&f, other, other_repo, &job, at(1_500));
-            place(&f, w, f.pool, at(1_600));
+            run(&f, other, other_repo, &job, at(start + 500));
+            place(&f, w, f.pool, at(start + 600));
         }
         for cpu in [2, 7, 9] {
             let job = single_job(cpu, "1GiB", "1GiB");
-            run(&f, f.tenant, f.repo, &job, at(2_000 + i64::from(cpu)));
+            run(&f, f.tenant, f.repo, &job, at(start + i64::from(cpu)));
         }
         // The workers of two fixtures have other identifiers.
         let words = |reasons: Vec<WaitReason>| -> Vec<String> {

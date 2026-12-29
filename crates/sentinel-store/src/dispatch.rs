@@ -38,15 +38,15 @@ pub use endings::{
     reconcile_startup, release_after, revocations, revoked_among, sweep_queue_timeouts,
 };
 pub use placing::{
-    HELD_COUNT_SQL, LARGE_JOB_CPU, LOCALITY_WAIT_MS, Offer, PR_RESERVE_DIVISOR, any_in_motion,
-    any_ready, disk_wanted, place, place_in_fleet,
+    HELD_COUNT_SQL, LARGE_JOB_CPU, LOCALITY_WAIT_MS, Offer, PATIENCE_MS, PR_RESERVE_DIVISOR,
+    any_in_motion, any_ready, disk_wanted, place, place_in_fleet,
 };
 pub use prefetch::{
     MAX_PREFETCH_HINTS, PREFETCH_FANOUT, PREFETCH_SCAN, prefetch_hints, prefetch_name,
 };
 pub use queue::{Fault, QueuePage, QueuedJob, list_queue, never_fits, wait_reason};
 pub use release::release_dependents;
-pub use waiting::{Machine, Machines, NETWORK_LABEL, WaitReason, runtime_names};
+pub use waiting::{First, Machine, Machines, NETWORK_LABEL, WaitReason, runtime_names};
 
 /// Workers time their own lease from their heartbeat, never by comparing wall clocks.
 pub const DEFAULT_LEASE_MS: i64 = sentinel_protocol::limits::LEASE_MS;
@@ -74,9 +74,9 @@ mod tests {
         capacity::{FREE_CAPACITY_SQL, HELD_BY_TENANT_SQL},
         endings::QUEUED_TOO_LONG_SQL,
         placing::{
-            ANY_HELD_SQL, ANY_QUEUED_SQL, CANDIDATES_SQL, DISK_WANTED_SQL, LARGE_WAITING_SQL, PAGE,
-            PR_CANDIDATES_SQL, PR_WAITING_SQL, READY_REPOS_SQL, READY_TENANTS_SQL, REPO_HELD_SQL,
-            TENANT_HELD_SQL,
+            ANY_HELD_SQL, ANY_QUEUED_SQL, CANDIDATES_SQL, DISK_WANTED_SQL, LARGE_WAITING_SQL,
+            OVERDUE_SQL, PAGE, PR_CANDIDATES_SQL, PR_WAITING_SQL, READY_REPOS_SQL,
+            READY_TENANTS_SQL, REPO_HELD_SQL, TENANT_HELD_SQL,
         },
         prefetch::PREFETCH_HEAD_SQL,
         queue::{
@@ -104,6 +104,11 @@ mod tests {
         ),
         ("large-job probe", LARGE_WAITING_SQL, "jobs_ready_large"),
         ("pull-request probe", PR_WAITING_SQL, "jobs_ready_pr"),
+        (
+            "overdue probe",
+            OVERDUE_SQL,
+            "jobs_ready_repo (tenant_id=? AND repo_id=? AND priority=? AND queued_ms<?)",
+        ),
         ("ready tenants", READY_TENANTS_SQL, "jobs_ready_repo"),
         ("ready repositories", READY_REPOS_SQL, "jobs_ready_repo"),
         ("held count", HELD_COUNT_SQL, "attempts_held_by_"),
@@ -309,8 +314,12 @@ mod tests {
             ":after_priority": i64::MIN,
             ":after_queued": i64::MIN,
             ":after_seq": i64::MIN,
-            ":large": 0i64,
-            ":large_since": 0i64,
+            ":path_since": 0i64,
+            ":path_below": 0i64,
+            ":path_cpu": 0i64,
+            ":path_memory": 0i64,
+            ":path_disk": 0i64,
+            ":overdue": 0i64,
             ":pr_reserve": 0i64,
             ":exclusive": 0i64,
             ":far_cpu": 0i64,
@@ -349,7 +358,27 @@ mod tests {
         }
         assert_eq!(run("candidate page", CANDIDATES_SQL, page), PAGE);
         assert_eq!(run("pull-request page", PR_CANDIDATES_SQL, page), 0);
-        assert_eq!(run("large-job probe", LARGE_WAITING_SQL, bounds), 0);
+        let large: Vec<_> = bounds
+            .iter()
+            .copied()
+            .chain([(":overdue", &0i64 as &dyn rusqlite::ToSql)])
+            .collect();
+        assert_eq!(run("large-job probe", LARGE_WAITING_SQL, &large), 0);
+        let overdue: Vec<_> = page
+            .iter()
+            .copied()
+            .filter(|(name, _)| {
+                !["after", "path", "pr_", "excl", "far"]
+                    .iter()
+                    .any(|part| name[1..].starts_with(part))
+                    && *name != ":overdue"
+            })
+            .chain([
+                (":priority", &runs::DEFAULT_PRIORITY as &dyn rusqlite::ToSql),
+                (":overdue", &1_000i64 as &dyn rusqlite::ToSql),
+            ])
+            .collect();
+        assert_eq!(run("overdue probe", OVERDUE_SQL, &overdue), 1);
         assert_eq!(run("pull-request probe", PR_WAITING_SQL, bounds), 1);
         assert_eq!(
             run(

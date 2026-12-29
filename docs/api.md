@@ -369,9 +369,9 @@ Org admin, unless marked.
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
 | `POST /workers/{wrk}/undrain` | platform admin | Give it jobs again, also when it was held off |
 
-Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `runs_again` (a fault ended its last attempt and it rests for a moment), `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `own_jobs` (its organization's own jobs use the machines that could run it), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
+Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `runs_again` (a fault ended its last attempt and it rests for a moment), `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `own_jobs` (its organization's own jobs use the machines that could run it), `own_first` (there is room, and [another job of its organization goes first](workers.md#which-job-goes-first)), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
 
-Platform admins get the exact reason instead of the last two: `capacity`, `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `storage` (the controller's disk is too full; also as `placement_paused`), and `ready` when it starts next. They get `held_off` for every machine; others only for machines nobody else uses, and `free_worker` otherwise. To anybody else these would tell of [other organizations](tenancy.md).
+Platform admins get the exact reason instead of the last three: `capacity`, `fairness_hold` ([others go first](workers.md#which-job-goes-first)), `locality_wait` (a machine with its caches is about to be free), `storage` (the controller's disk is too full; also as `placement_paused`), and `ready` when it starts next. They get `held_off` for every machine; others only for machines nobody else uses, and `free_worker` otherwise. To anybody else these would tell of [other organizations](tenancy.md).
 
 When no machine fits, waiting does not help, and the reason says what was asked and what there is. It speaks only of machines in pools the organization may use:
 
