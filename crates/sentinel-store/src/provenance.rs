@@ -20,6 +20,7 @@ pub struct Provenance {
     pub base_sha: Option<String>,
     pub merge_sha: Option<String>,
     pub pipeline_sha: String,
+    /// `None` when whoever started the run sent the pipeline along: [`basis`] goes by it.
     pub pipeline_path: Option<String>,
     pub pipeline_digest: [u8; 16],
     pub pr_number: Option<u64>,
@@ -270,34 +271,69 @@ pub fn cache_trust(
     Ok(Trust::derive(&trigger, verified, exact))
 }
 
-/// A run may receive secrets only when its provenance names a stored delivery that was authenticated at intake (a
-/// verified webhook signature or the repository's hook secret). The fact is read from the delivery row, which only the
-/// ingest adapter writes, never from the trigger text the run's provenance carries. A manual run (no delivery), a polled
-/// transition (observed, never authenticated) and a run without provenance fail closed.
-pub fn may_receive_secrets(conn: &Connection, run: RunId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT p.trigger != 'manual' AND d.authentication IN (1, 2)
-             FROM run_provenance p JOIN webhook_deliveries d ON d.id = p.delivery_id
-             WHERE p.run_id = ?1",
-        )?
-        .query_row([run.as_bytes()], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
+/// Whose word it is that a run's commit is on its ref and its pipeline is the file of that commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Word {
+    /// Whoever started the run sent the pipeline along.
+    Caller,
+    /// The holder of the repository's hook secret.
+    HookSecret,
+    /// The Git server's: it signed the event, or the controller read both from it with the repository's own access.
+    Server,
 }
 
-/// Whether the forge itself signed the event the run was made for, so that its ref and commit are the forge's word. A hook
-/// secret proves only that its holder sent them.
-pub fn signed(conn: &Connection, run: RunId) -> Result<bool> {
-    Ok(conn
+impl Word {
+    /// Whether the run's code is the repository's, which is what its jobs need to get stored secrets and a GitHub token.
+    /// Nobody but whoever started the run vouches for a pipeline that came along with it.
+    pub fn of_repository(self) -> bool {
+        self != Word::Caller
+    }
+}
+
+/// What a run was made from, as far as it decides what its jobs may do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Basis {
+    pub word: Word,
+    pub manual: bool,
+    /// Who started a manual run.
+    pub actor: Option<UserId>,
+}
+
+/// A run without a delivery has a pipeline path only when the controller read the file: a schedule's, or a manual run's
+/// for which nobody sent a pipeline.
+pub fn basis(conn: &Connection, run: RunId) -> Result<Basis> {
+    let row = conn
         .prepare_cached(
-            "SELECT d.authentication = 2
-             FROM run_provenance p JOIN webhook_deliveries d ON d.id = p.delivery_id
+            "SELECT p.trigger = 'manual', p.delivery_id IS NOT NULL, d.authentication,
+                    p.pipeline_path IS NOT NULL, p.actor_user_id
+             FROM run_provenance p LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
              WHERE p.run_id = ?1",
         )?
-        .query_row([run.as_bytes()], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
+        .query_row([run.as_bytes()], |r| {
+            let word = match (r.get(1)?, r.get::<_, Option<i64>>(2)?) {
+                (true, Some(0 | 2)) => Word::Server,
+                (true, Some(1)) => Word::HookSecret,
+                (false, _) if r.get(3)? => Word::Server,
+                _ => Word::Caller,
+            };
+            Ok((word, r.get(0)?, r.get::<_, Option<[u8; 16]>>(4)?))
+        })
+        .optional()?;
+    let Some((word, manual, actor)) = row else {
+        return Ok(Basis {
+            word: Word::Caller,
+            manual: true,
+            actor: None,
+        });
+    };
+    Ok(Basis {
+        word,
+        manual,
+        actor: actor
+            .map(UserId::from_bytes)
+            .transpose()
+            .map_err(|_| Error::Corrupt("actor_user_id"))?,
+    })
 }
 
 pub fn of_run(conn: &Connection, run: RunId) -> Result<Option<RunProvenance>> {

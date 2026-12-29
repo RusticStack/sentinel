@@ -631,20 +631,16 @@ fn a_refused_delivery_is_explained_and_audited() {
 }
 
 #[test]
-fn only_a_run_from_an_authenticated_delivery_receives_secrets() {
+fn only_a_run_of_the_repositorys_own_pipeline_receives_secrets() {
     // (provenance trigger, authentication of the delivery it names, expected to receive)
     let cases = [
         (Some("push"), Some(Authentication::SignedWebhook), true),
         (Some("push"), Some(Authentication::HookToken), true),
-        // A polled transition is the controller's own observation, never an authenticated delivery.
-        (Some("push"), Some(Authentication::Observed), false),
-        // A provenance row that merely says "push" without a stored delivery proves nothing.
-        (Some("push"), None, false),
-        (Some("tag"), None, false),
-        (Some("pull_request"), None, false),
+        // The controller read these from the Git server itself.
+        (Some("push"), Some(Authentication::Observed), true),
+        (Some("schedule"), None, true),
+        // The pipeline came from whoever started the run.
         (Some("manual"), None, false),
-        // Even a signed delivery cannot make a run a manual one.
-        (Some("manual"), Some(Authentication::SignedWebhook), false),
         (None, None, false),
     ];
     for (trigger, authentication, receives) in cases {
@@ -674,11 +670,12 @@ fn only_a_run_from_an_authenticated_delivery_receives_secrets() {
         }
         assert!(
             matches!(delivered, Err(Error::Forbidden)),
-            "{label}: delivered without a verified delivery"
+            "{label}: delivered to a pipeline of the caller's"
         );
         assert_eq!(
             refusal.expect("an explanation").detail,
-            "secret OCI_AUTH: withheld from a run without a verified webhook delivery",
+            "secret OCI_AUTH: withheld from a run whose pipeline was sent along with it; start the run without one, \
+             and it takes the file of the commit",
             "{label}"
         );
         assert_eq!(
@@ -841,10 +838,19 @@ fn a_token_follows_the_rule_for_secrets_and_writes_only_on_the_refs_an_administr
     for reference in [main, topic, tag] {
         assert_eq!(withheld(&f, "push", signed, "read", reference), None);
         assert_eq!(withheld(&f, "push", hook, "read", reference), None);
-        for (trigger, delivery) in [("push", polled), ("manual", None), ("schedule", None)] {
-            for access in ["read", "write"] {
-                assert!(withheld(&f, trigger, delivery, access, reference).is_some());
-            }
+        // The controller read these from the Git server itself.
+        for (trigger, delivery) in [("push", polled), ("schedule", None)] {
+            assert_eq!(withheld(&f, trigger, delivery, "read", reference), None);
+            assert_eq!(
+                withheld(&f, trigger, delivery, "write", reference).is_some(),
+                reference == topic,
+                "{trigger} {reference}"
+            );
+        }
+        // Here the pipeline came from whoever started the run.
+        for access in ["read", "write"] {
+            let told = withheld(&f, "manual", None, access, reference).unwrap();
+            assert!(told.contains("start the run without one"), "{told}");
         }
         // Whoever holds the hook secret can name any ref with it.
         assert!(withheld(&f, "push", hook, "write", reference).is_some());
@@ -881,6 +887,102 @@ fn a_token_follows_the_rule_for_secrets_and_writes_only_on_the_refs_an_administr
     for bad in ["main", "refs/heads/*x", "refs/pull/7/merge"] {
         assert!(choose(Some(vec![bad.into()])).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_run_started_by_hand_writes_only_for_somebody_who_may_publish() {
+    let f = fixture();
+    let (tenant, repo) = (f.tenant, f.repo);
+    let admin = Principal::new(f.root, Permissions::ALL, None, None);
+    let (person, service) = (UserId::new(), UserId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE repos SET default_branch = 'main' WHERE id = ?1",
+                [repo.as_bytes()],
+            )?;
+            provisioning::insert_human(tx, person, "Ada", false, NOW)?;
+            auth::set_membership(tx, admin, tenant, person, Role::Operator)?;
+            auth::create_service_account(
+                tx,
+                auth::Authority::Credential {
+                    principal: admin,
+                    stepped_up: true,
+                },
+                tenant,
+                service,
+                "nightly",
+                Role::Operator,
+                None,
+                NOW,
+            )
+        })
+        .unwrap();
+    let grant = |user, permissions| {
+        f.store
+            .writer()
+            .write(move |tx| auth::set_repo_grant(tx, admin, repo, user, permissions))
+            .unwrap();
+    };
+    let started = |user: Option<UserId>, access: &str, reference: &'static str| {
+        let yaml = PUBLISHES.replace("ACCESS", access);
+        let (run, _) = create_run_of(&f, UnixMillis(2_000), None, None, &yaml, reference);
+        f.store
+            .writer()
+            .write(move |tx| {
+                provenance::insert_with_actor(
+                    tx,
+                    &Provenance {
+                        tenant,
+                        repo,
+                        trigger: "manual".into(),
+                        provider: None,
+                        delivery: None,
+                        ref_name: Some(reference.into()),
+                        old_sha: None,
+                        new_sha: Some(SHA.into()),
+                        head_sha: None,
+                        base_sha: None,
+                        merge_sha: None,
+                        pipeline_sha: SHA.into(),
+                        pipeline_path: Some(".sentinel.yml".into()),
+                        pipeline_digest: [0; 16],
+                        pr_number: None,
+                        group_ref: None,
+                    },
+                    run,
+                    NOW,
+                    user,
+                )
+            })
+            .unwrap();
+        let permissions = compile_str(&yaml).unwrap().jobs[0].spec.permissions.clone();
+        f.store
+            .read(|conn| job_tokens::withheld(conn, run, repo, &permissions))
+            .unwrap()
+    };
+    let main = "refs/heads/main";
+    let runs = Permissions::READ.union(Permissions::RUN);
+    for user in [person, service] {
+        grant(user, runs);
+        assert_eq!(started(Some(user), "read", main), None);
+        let told = started(Some(user), "write", main).unwrap();
+        assert!(told.contains("`publish`"), "{told}");
+        // Without the right to start runs it is worth nothing.
+        grant(user, Permissions::READ.union(Permissions::PUBLISH));
+        assert!(started(Some(user), "write", main).is_some());
+        grant(user, runs.union(Permissions::PUBLISH));
+        assert_eq!(started(Some(user), "write", main), None);
+        assert!(started(Some(user), "write", "refs/heads/topic").is_some());
+    }
+    f.store
+        .writer()
+        .write(move |tx| auth::set_membership(tx, admin, tenant, person, Role::Reader))
+        .unwrap();
+    assert!(started(Some(person), "write", main).is_some());
+    assert_eq!(started(Some(f.root), "write", main), None);
+    assert!(started(None, "write", main).is_some());
 }
 
 #[test]

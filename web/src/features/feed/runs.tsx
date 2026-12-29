@@ -14,7 +14,7 @@ import { readRuns } from "./read";
 import { RunList } from "./run-list";
 
 /** The runs that a filter means, on the page `page`. */
-export async function runs({ filter, page }: { filter: RunsFilter; page: Route }) {
+export async function runs({ filter, page, none }: { filter: RunsFilter; page: Route; /** What to say of a repository that never ran. */ none?: ReactNode }) {
   const { narrow } = await scope();
   const at = Date.now();
   const feed = await required(await readRuns(read, filter, narrow));
@@ -25,21 +25,21 @@ export async function runs({ filter, page }: { filter: RunsFilter; page: Route }
       {feed.ok ? (
         <>
           <Refresh on={["runs"]} at={at} />
-          <Nothing filter={filter} page={page} among={feed.value.among} />
+          <Nothing filter={filter} page={page} among={feed.value.among} none={none} />
         </>
       ) : <Problem fault={feed.error} what="your runs" />}
     </>
   );
 }
 
-function Nothing({ filter, page, among }: { filter: RunsFilter; page: Route; among: number | null }) {
+function Nothing({ filter, page, among, none }: { filter: RunsFilter; page: Route; among: number | null; none: ReactNode }) {
   const names = namesOf(filter);
   const say = (title: string, children: ReactNode, action?: ReactNode) => (
     <Empty title={title} action={action} className="border-t">
       {children}
     </Empty>
   );
-  if (names.length === 1 && filter.repository) return say("No runs yet", "Push to this repository, or start a run of it from the command line.");
+  if (names.length === 1 && filter.repository) return none ?? say("No runs yet", "A push starts the first one, where the repository has a pipeline.");
   if (names.length || filter.after) {
     return say(
       "No run matches",

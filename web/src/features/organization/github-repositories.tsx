@@ -45,10 +45,12 @@ export function GithubRepositories({ slug, installations, repositories }: { slug
     return () => clearTimeout(later);
   }, [followed, router]);
 
-  function choose(id: number, on: boolean) {
+  function choose(ids: number[], on: boolean) {
     const next = new Set(chosen);
-    if (on) next.add(id);
-    else next.delete(id);
+    for (const id of ids) {
+      if (on) next.add(id);
+      else next.delete(id);
+    }
     setChosen(next);
   }
 
@@ -65,8 +67,8 @@ export function GithubRepositories({ slug, installations, repositories }: { slug
     }
     const [first] = added;
     if (!first) return;
-    toast("done", added.length === 1 ? `${first.name} is added.` : `${added.length} repositories are added. Their next push starts a run where there is a pipeline.`);
-    router.push(added.length === 1 ? repositoryHref(first.repository, "settings") : organizationHref(slug, "repositories"));
+    toast("done", added.length === 1 ? `${first.name} is added.` : `${added.length} repositories are added. `);
+    router.push(added.length === 1 ? repositoryHref(first.repository, "settings") : organizationHref(slug, "repositories", { show: "waiting" }));
   }
 
   return (
@@ -160,14 +162,31 @@ export function GithubRepositories({ slug, installations, repositories }: { slug
   );
 }
 
-function Rows({ slug, account, repositories, filtered, chosen, onChoose }: { slug: string; account: string; repositories: GithubRepository[]; filtered: boolean; chosen: ReadonlySet<number>; onChoose: (id: number, on: boolean) => void }) {
+function Rows({ slug, account, repositories, filtered, chosen, onChoose }: { slug: string; account: string; repositories: GithubRepository[]; filtered: boolean; chosen: ReadonlySet<number>; onChoose: (ids: number[], on: boolean) => void }) {
   const [drawn, setDrawn] = useState(PAGE);
   // The controller sends the newest push first. What can be chosen comes before what cannot.
   const rank = ({ added, archived }: GithubRepository) => (archived ? 2 : added ? 1 : 0);
   const sorted = repositories.toSorted((a, b) => rank(a) - rank(b));
+  const open = sorted.filter((each) => rank(each) === 0).map(({ id }) => id);
+  const on = open.filter((id) => chosen.has(id)).length;
   if (!sorted.length) return <p className="border-t px-(--gutter) py-3 text-muted-foreground">{filtered ? "No name matches." : "GitHub shows the App no repository of this account."}</p>;
   return (
     <>
+      {open.length > 1 ? (
+        <label className="flex min-h-9 cursor-pointer items-center gap-2.5 border-t bg-well px-(--gutter) text-xs text-muted-foreground hover:text-foreground pointer-coarse:min-h-10">
+          <Checkbox
+            ref={(box) => {
+              if (box) box.indeterminate = on > 0 && on < open.length;
+            }}
+            checked={on === open.length}
+            onChange={() => onChoose(open, on < open.length)}
+          />
+          <span>
+            Choose {filtered ? "these" : "all"} {open.length}
+            <span className="sr-only"> of {account}</span>
+          </span>
+        </label>
+      ) : null}
       <ul className="border-t">
         {sorted.slice(0, drawn).map(({ id, full_name, added, known, archived, fork, private: hidden, pushed_ms }) => {
           const name = full_name.startsWith(`${account}/`) ? full_name.slice(account.length + 1) : full_name;
@@ -177,7 +196,7 @@ function Rows({ slug, account, repositories, filtered, chosen, onChoose }: { slu
           return (
             <li key={id} className="border-b last:border-b-0">
               <Row className={`flex min-h-10 items-center gap-2.5 px-(--gutter) py-2 ${open ? "cursor-pointer transition-colors hover:bg-muted has-checked:bg-accent" : ""}`}>
-                {open ? <Checkbox checked={chosen.has(id)} onChange={(event) => onChoose(id, event.currentTarget.checked)} /> : <span className="size-4 shrink-0" />}
+                {open ? <Checkbox checked={chosen.has(id)} onChange={(event) => onChoose([id], event.currentTarget.checked)} /> : <span className="size-4 shrink-0" />}
                 <span className="min-w-0 flex-1 md:flex md:items-baseline md:gap-3">
                   <span title={full_name} className={`block truncate ${open ? "font-medium" : "text-muted-foreground"}`}>
                     {name}

@@ -978,6 +978,61 @@ fn a_share_is_there_whatever_the_others_run_and_is_never_exceeded() {
 }
 
 #[test]
+fn a_pool_is_shared_out_at_once_or_not_at_all() {
+    let f = fixture();
+    let (other, _) = other_tenant(&f, "beta");
+    worker(&f, f.pool, 12_000, 32 << 30, 40 << 30, &[], None, &[]);
+    let pool = f.pool;
+    let out = |shares: Vec<(TenantId, Capacity)>| {
+        f.store
+            .writer()
+            .write(move |tx| tenancy::share_pool_out(tx, Authority::HostLocal, pool, &shares, NOW))
+    };
+    let share_of = |tenant| {
+        f.store
+            .read(|c| tenancy::pools_for_tenant(c, Authority::HostLocal, tenant))
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == pool)
+            .unwrap()
+            .share
+    };
+    let (half, quarter) = (share(6, 16, 20), share(3, 8, 10));
+    out(vec![(f.tenant, half), (other, quarter)]).unwrap();
+    assert_eq!(
+        (share_of(f.tenant), share_of(other)),
+        (Some(half), Some(quarter))
+    );
+
+    // Left out, a stranger, twice the same, and more than there is: nothing changes.
+    let stranger = TenantId::new();
+    for (wrong, said) in [
+        (vec![(f.tenant, half)], tenancy::SHARE_FOR_ALL),
+        (
+            vec![(f.tenant, half), (stranger, half)],
+            tenancy::SHARE_FOR_ALL,
+        ),
+        (
+            vec![(f.tenant, half), (f.tenant, half)],
+            tenancy::SHARE_FOR_ALL,
+        ),
+        (
+            vec![(f.tenant, half), (other, share(7, 16, 20))],
+            tenancy::SHARES_TOO_LARGE,
+        ),
+    ] {
+        assert_matches!(out(wrong), Err(Error::InvalidInput(why)) if why == said);
+    }
+    assert_eq!(
+        (share_of(f.tenant), share_of(other)),
+        (Some(half), Some(quarter))
+    );
+
+    out(Vec::new()).unwrap();
+    assert_eq!((share_of(f.tenant), share_of(other)), (None, None));
+}
+
+#[test]
 fn a_share_is_one_of_the_machine_however_many_workers_run_on_it() {
     let f = fixture();
     let on_host = || worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], Some(HOST), &[]);

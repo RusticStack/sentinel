@@ -1148,7 +1148,7 @@ fn access_to_repositories_can_be_read_by_administrators_and_by_the_person() {
         .iter()
         .find(|m| m["user"] == w.f.root.to_string())
         .unwrap();
-    assert_eq!(root["may"], json!(["read", "run", "secrets"]));
+    assert_eq!(root["may"], json!(["read", "run", "publish", "secrets"]));
 
     let root = Principal::new(w.f.root, P::ALL, None, None);
     w.f.store

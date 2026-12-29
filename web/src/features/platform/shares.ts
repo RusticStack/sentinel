@@ -37,6 +37,14 @@ export function readShare(values: Record<string, string>, left: Room, now?: Shar
   return Object.keys(problems).length ? { share: null, problems } : { share, problems: null };
 }
 
+/** The same for each of `many`, in whole cores and GiB where there are enough. */
+export const evenly = (room: Room, many: number): Room =>
+  each((key) => {
+    const { unit } = PARTS.find((part) => part.key === key)!;
+    const part = (room[key] ?? 0) / many;
+    return room[key] === null ? null : part >= unit ? Math.floor(part / unit) * unit : Math.floor(part);
+  });
+
 export const startOf = (share: Room, key: keyof Share, unit: number) => (share[key] ? shown(share[key], unit) : "");
 
 /** "8 GiB": beside whole numbers a zero after the point says nothing. */
