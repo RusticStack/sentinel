@@ -57,6 +57,8 @@ for (const theme of ["light", "dark"] as const) {
 const DIALOG = "dialog[open], [role=dialog], [role=alertdialog]";
 
 test("so do their dialogs", async ({ page, fake }) => {
+  // Thirteen pages one after another.
+  test.setTimeout(90_000);
   await fake("office", { admin: true, platform: true, proven: false });
   const found: string[] = [];
   for (const [address, opener, entry] of [
