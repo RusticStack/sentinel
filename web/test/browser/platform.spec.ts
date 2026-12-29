@@ -224,6 +224,20 @@ test("the organization for a pool is neither typed nor chosen until it is known 
   await expect(dialog.getByRole("button", { name: "Allow" })).toBeEnabled();
 });
 
+test("a backup by hand that worked does not hide that the schedule's fail", async ({ page, fake }) => {
+  const HOUR = 3_600_000;
+  const past = { last_success_ms: null, last_backup: null, last_failure_ms: null, last_failure: null };
+  const scheduler = { target: "/mnt/backup/sentinel", interval_secs: 3000, keep: 24, running: false, stored_bytes: null, same_disk: false };
+  await fake("office", {
+    set: { backups: { configured: true, backups: [], scheduler: { ...scheduler, schedule: { ...past, last_failure_ms: Date.now() - 2 * HOUR, last_failure: "the disk is full" }, by_hand: { ...past, last_success_ms: Date.now() - HOUR } } } },
+  });
+  await page.goto("/platform/storage");
+  await expect(page.getByText("The schedule's last backup failed")).toBeVisible();
+  await expect(page.getByText("The disk is full.")).toBeVisible();
+  await expect(page.getByText(/None of the schedule has worked since the controller started\. The last by hand: 1 h ago\./)).toBeVisible();
+  await expect(page.getByText("The last backup by hand failed")).toHaveCount(0);
+});
+
 test("only what was changed of the limits is sent, after saying what goes", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   const form = page.getByRole("form", { name: "Limits for everybody" });

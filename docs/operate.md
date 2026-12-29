@@ -21,7 +21,7 @@ For whoever keeps Sentinel running: is it healthy, what to watch, how much it st
 | Code | Meaning | Do |
 |---|---|---|
 | `disk_below_watermark` | Too little free space: no new jobs, uploads or artifacts until it recovers | [Free space](#storage) |
-| `backup_failing` | The last scheduled backup failed | Read the backups page, or the log |
+| `backup_failing` | The schedule's last backup failed, even if one by hand has worked since | Read the backups page, or the log |
 | `backup_incomplete` | The last backup is usable, but some stored files were missing or damaged and are not in it | `sudo sentinel admin objects verify` names them |
 | `no_workers_connected` | No machine is connected | [Workers](workers.md) |
 
@@ -76,7 +76,8 @@ A token lasts at most 90 days, so plan to replace it. No metric names an organiz
 | `sentinel_storage_free_bytes`, `_reserve_bytes`, `_metadata_bytes`, `_stored_bytes`, `_inflight_bytes`, `_admission_open` | The disk; `_admission_open` is 0 when new work waits for space |
 | `sentinel_storage_class_bytes{class}` | `artifacts`, `uploads`, `logs`, `remote_cache`, `worker_cache` |
 | `sentinel_storage_tenants{state}` | Organizations that are `ok`, `soft` or `hard` against their quota |
-| `sentinel_backup_last_success_seconds`, `_last_failed`, `_last_objects_lost` | Backups, when configured |
+| `sentinel_backup_last_success_seconds`, `_last_failed` | Backups of the schedule, when configured. Those by hand do not count |
+| `sentinel_backup_last_objects_lost` | What the newest backup lacks, whoever asked for it |
 | `sentinel_github_check_publications{state}`, `sentinel_github_oldest_pending_seconds` | Results on their way to GitHub |
 | `sentinel_mail_outbox{state}`, `sentinel_mail_oldest_pending_seconds` | Mail, when configured |
 | `sentinel_http_requests_total{class}`, `_request_duration_seconds`, `_rate_limited_total`, `_streams`, `_parked_polls` | The API |

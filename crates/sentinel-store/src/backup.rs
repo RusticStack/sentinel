@@ -1377,11 +1377,41 @@ struct SchedulerState {
     running: bool,
     requested: bool,
     stop: bool,
-    last_success: Option<Report>,
     stored_bytes: Option<u64>,
+    schedule: Past,
+    by_hand: Past,
+}
+
+/// What became of the backups of one kind since the start. Apart, because one by hand that works says nothing about a
+/// schedule that fails.
+#[derive(Default)]
+struct Past {
+    last_success: Option<Report>,
     last_success_ms: Option<i64>,
     last_failure: Option<String>,
     last_failure_ms: Option<i64>,
+}
+
+impl Past {
+    fn status(&self) -> Value {
+        json!({
+            "last_success_ms": self.last_success_ms,
+            "last_backup": self.last_success.as_ref().map(|r| json!({
+                "id": r.id,
+                "took_ms": r.took_ms,
+                "metadata_bytes": r.metadata_bytes,
+                "objects": r.objects,
+                "objects_copied": r.objects_copied,
+                "object_bytes_copied": r.object_bytes_copied,
+                "objects_corrupt": r.objects_corrupt.len(),
+                "objects_missing": r.objects_missing.len(),
+                "log_bytes_copied": r.log_bytes_copied,
+                "target_open_to_others": r.target_open_to_others,
+            })),
+            "last_failure_ms": self.last_failure_ms,
+            "last_failure": self.last_failure,
+        })
+    }
 }
 
 impl Scheduler {
@@ -1489,15 +1519,19 @@ impl Scheduler {
             let now = UnixMillis::now().0;
             let mut state = self.state();
             state.running = false;
+            let past = match made {
+                Made::BySchedule => &mut state.schedule,
+                Made::ByHand => &mut state.by_hand,
+            };
             match outcome {
                 Ok(report) => {
-                    state.last_success = Some(report);
-                    state.last_success_ms = Some(now);
-                    state.last_failure = None;
+                    past.last_success = Some(report);
+                    past.last_success_ms = Some(now);
+                    past.last_failure = None;
                 }
                 Err(e) => {
-                    state.last_failure = Some(e.to_string());
-                    state.last_failure_ms = Some(now);
+                    past.last_failure = Some(e.to_string());
+                    past.last_failure_ms = Some(now);
                 }
             }
             drop(state);
@@ -1532,21 +1566,8 @@ impl Control for Scheduler {
             // Measured with each backup, so unknown from a start to the first one.
             "stored_bytes": state.stored_bytes,
             "same_disk": same_disk,
-            "last_success_ms": state.last_success_ms,
-            "last_backup": state.last_success.as_ref().map(|r| json!({
-                "id": r.id,
-                "took_ms": r.took_ms,
-                "metadata_bytes": r.metadata_bytes,
-                "objects": r.objects,
-                "objects_copied": r.objects_copied,
-                "object_bytes_copied": r.object_bytes_copied,
-                "objects_corrupt": r.objects_corrupt.len(),
-                "objects_missing": r.objects_missing.len(),
-                "log_bytes_copied": r.log_bytes_copied,
-                "target_open_to_others": r.target_open_to_others,
-            })),
-            "last_failure_ms": state.last_failure_ms,
-            "last_failure": state.last_failure,
+            "schedule": state.schedule.status(),
+            "by_hand": state.by_hand.status(),
         })
     }
 

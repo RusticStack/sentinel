@@ -1425,7 +1425,11 @@ mod linux {
         assert_eq!(by_hand, [true, true, true, false], "the newest first");
         assert_eq!(listed["configured"], true);
         assert_eq!(listed["backups"][0]["key_required"], false);
-        assert!(listed["scheduler"]["last_failure"].is_null(), "{listed}");
+        for kind in ["schedule", "by_hand"] {
+            let past = &listed["scheduler"][kind];
+            assert!(past["last_success_ms"].is_i64(), "{kind}: {listed}");
+            assert!(past["last_failure"].is_null(), "{kind}: {listed}");
+        }
         server.terminate();
 
         let verified: serde_json::Value = serde_json::from_str(
