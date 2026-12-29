@@ -2,10 +2,10 @@
  * What lists, dashboards and the run page read beside a run itself: its times, its usual time, why it failed, how the
  * repositories do, what a worker ran, the outline of a log, lines of a file. Worked out from the world where it can be.
  */
-import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes } from "../../src/api/types.ts";
+import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes, Summaries } from "../../src/api/types.ts";
 import type { Host } from "../../src/api/administration.ts";
 import type { Worker, WorkerJob } from "../../src/api/work.ts";
-import type { HeldJob, HeldRun, World } from "./data.ts";
+import { FAILED as FAILED_RUN, type HeldJob, type HeldRun, type World } from "./data.ts";
 import type { FakeLog } from "./log.ts";
 import type { Asked, Office } from "./office.ts";
 
@@ -189,7 +189,7 @@ function summaries(state: World): RepositorySummary[] {
     .flatMap(([tenant, repos]) =>
       repos.map(({ id, name }): RepositorySummary => {
         const all = [...state.runs.values()].map(({ run }) => run).filter((run) => run.repo === id).sort((a, b) => a.created_ms - b.created_ms);
-        const main = all.filter((run) => run.pr === null && !LIVE.includes(run.state) && run.state !== "skipped");
+        const main = all.filter((run) => run.pr === null && run.ref === "refs/heads/main" && !LIVE.includes(run.state) && run.state !== "skipped");
         const passed = main.filter((run) => run.state === "passed").map((run) => took(run)!);
         const days = Array.from({ length: 14 }, (_, i) => today - (14 - i) * DAY).flatMap((day_ms) => {
           const on = main.filter((run) => finished(run)! >= day_ms && finished(run)! < day_ms + DAY);
@@ -301,4 +301,20 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     return ok({ attempt: a, sha: found.run.sha, path, line, first_line, lines: lines.slice(first_line - 1, line + 5).map((text) => text.slice(0, 512)), total_lines: lines.length });
   }
   return false;
+}
+
+/** What two steps of the failed run wrote about themselves; the other runs wrote nothing. */
+export function summariesOf(run: HeldRun, only: string | null): Summaries {
+  const texts: Record<string, string[]> = {
+    test: [
+      '<h4>211 of 212 tests passed</h4><table><thead><tr><th>Suite</th><th data-align="right">Passed</th><th data-align="right">Failed</th></tr></thead><tr><td><code>intake</code></td><td data-align="right">140</td><td data-align="right">1</td></tr><tr><td><code>store</code></td><td data-align="right">71</td><td data-align="right">0</td></tr></table>',
+      '<p>Coverage is <strong>87.4 %</strong>, <em>0.2 points</em> less than on main. <a href="https://ci.example/coverage" target="_blank" rel="nofollow noopener noreferrer">Full report</a></p><ul><li>☑ unit</li><li>☐ browser</li></ul><pre><code>cargo llvm-cov --workspace\n</code></pre>',
+    ],
+  };
+  const jobs = run.id === FAILED_RUN ? run.jobs.filter(({ name, attempt }) => attempt && texts[name] && (only ?? name) === name) : [];
+  return {
+    tenant: run.repository.tenant,
+    untrusted: true,
+    jobs: jobs.map(({ id, name, attempt }) => ({ job: id, name, attempt: attempt!, bytes: 400, steps: texts[name]!.map((html, index) => ({ index, id: `step-${index}`, bytes: 200, html })) })),
+  };
 }

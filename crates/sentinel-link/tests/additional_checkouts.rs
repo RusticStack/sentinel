@@ -392,6 +392,29 @@ fn first_spec(d: &Deployment) -> (Option<session::JobContext>, Vec<u8>) {
 }
 
 #[test]
+fn the_access_of_a_private_submodule_is_delivered_without_a_commit_and_only_when_it_is_the_tenants()
+{
+    let pipeline = PIPELINE.replace(
+        "repositories: [{repo: shared, path: vendor/shared, ref: refs/heads/main}]",
+        "submodules: {private: [shared]}",
+    );
+    let d = deployment(Shared::MainOnly, &pipeline, None);
+    let (context, _) = first_spec(&d);
+    let checkouts = context.unwrap().checkouts;
+    assert_eq!(checkouts.len(), 1);
+    assert_eq!(checkouts[0].repo, d.shared);
+    assert_eq!(checkouts[0].revision, None);
+    assert_eq!(checkouts[0].access.binding.remote, SHARED_REMOTE);
+    for shared in [Shared::Absent, Shared::Unbound, Shared::OutsideDestinations] {
+        let d = deployment(shared, &pipeline, None);
+        assert!(
+            first_spec(&d).0.is_none(),
+            "{shared:?}: a spec was delivered"
+        );
+    }
+}
+
+#[test]
 fn an_unauthorized_additional_repository_is_refused_rather_than_fetched() {
     // A repository this tenant does not hold, one with no binding, one bound outside the deployment's
     // destinations and one whose ref its binding excludes: every one is refused at once, in the same
@@ -436,7 +459,8 @@ fn a_job_with_additional_checkouts_is_told_the_recorded_revision_and_its_manifes
     assert_eq!(checkout.index, 1, "index 0 is the run's own checkout");
     assert_eq!(checkout.repo, d.shared);
     assert_eq!(
-        checkout.revision, recorded,
+        checkout.revision.as_deref(),
+        Some(recorded.as_str()),
         "the rerun resolves the run's recorded revision, not the branch's tip"
     );
     assert!(checkout.recorded);

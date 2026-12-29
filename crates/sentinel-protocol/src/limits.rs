@@ -21,6 +21,9 @@ pub const MAX_ARTIFACT_ENTRIES: usize = 4096;
 pub const MAX_ARTIFACT_BYTES: u64 = 4 << 30;
 pub const MAX_RUN_ARTIFACT_BYTES: u64 = 16 << 30;
 pub const MAX_OAUTH_FORM_BYTES: usize = 8 << 10;
+/// The Markdown one step may write about itself, and what the steps of one job may write together.
+pub const MAX_STEP_SUMMARY_BYTES: usize = 256 << 10;
+pub const MAX_JOB_SUMMARY_BYTES: usize = 512 << 10;
 pub const MAX_ARTIFACT_NAME_BYTES: usize = 64;
 pub const MAX_ARTIFACT_PATH_BYTES: usize = 1024;
 /// The text one artifact entry may hand to an MCP client. A longer entry is refused with the bound named rather

@@ -27,7 +27,7 @@ async function onBranch(page: Page, branch: string) {
 test("a run is started from the form its pipeline declares, and its page opens", async ({ page }) => {
   const dialog = await open(page);
   await expect(dialog.getByRole("button", { name: /^Branch/ })).toContainText("main");
-  // One that wants secrets or does not say `manual` is no choice.
+  // One that does not say `manual` is no choice.
   await expect(dialog.getByLabel("Pipeline").getByRole("option")).toHaveText(["deploy", "nightly"]);
   await expect(dialog.getByLabel("target")).toHaveAccessibleDescription("Where it goes");
   await expect(dialog.getByLabel("workers")).toHaveValue("2");
@@ -53,7 +53,8 @@ test("a run is started from the form its pipeline declares, and its page opens",
   await page.keyboard.press("Enter");
   const body = (await sent).postDataJSON();
   expect(body.name).toBe("deploy");
-  expect(body.source.ref).toBe("refs/heads/main");
+  expect(body.source).toEqual({ ref: "refs/heads/main", sha: "41f0c2e9".repeat(5) });
+  expect(body.pipeline).toBeUndefined();
   expect(body.inputs).toEqual({ note: "", slow_tests: true, target: "staging", version: "v2.1", workers: 4 });
   await expect(page).toHaveURL(/\/runs\/run_/);
   await expect(page.getByRole("heading", { level: 1 })).toContainText("main");
@@ -66,8 +67,6 @@ test("another branch brings its own pipelines, and one without any says what to 
   await onBranch(page, "only-pushes");
   await expect(dialog.getByText("No pipeline on only-pushes is started by hand. Add manual to its on in .sentinel.yml, for example on: [push, manual].")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Start the run" })).toHaveCount(0);
-  await onBranch(page, "only-secrets");
-  await expect(dialog.getByText(/a run started by hand never gets any/)).toBeVisible();
   await onBranch(page, "broken");
   await expect(dialog.getByText(/not valid\. Line 7: jobs\.test\.timeuot/)).toBeVisible();
   await onBranch(page, "bare");

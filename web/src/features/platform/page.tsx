@@ -14,7 +14,7 @@ const SECTIONS: { label: string; section: PlatformSection }[] = [
   { label: "Registration", section: "registration" },
   { label: "Pools", section: "pools" },
   { label: "Storage and backups", section: "storage" },
-  { label: "Servers and runners", section: "servers" },
+  { label: "Git servers and runners", section: "servers" },
   { label: "Audit", section: "audit" },
 ];
 

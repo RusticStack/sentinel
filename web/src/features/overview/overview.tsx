@@ -114,7 +114,9 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
         ) : null}
         {!looked.length && !shown.length && !missing.length ? (
           <div className="border-t px-(--gutter) py-6 text-muted-foreground">
-            <p>No default branch is failing, and nothing of yours is. Nothing runs at the moment.</p>
+            <p>
+              {total !== null && repositories?.ok && total > repositories.value.repositories.length ? `Of the ${repositories.value.repositories.length} repositories used last, no default branch is failing` : "No default branch is failing"}, and nothing of yours is. Nothing runs at the moment.
+            </p>
             <Link href={runsHref()} className={buttonVariants({ size: "sm", className: "mt-3" })}>
               See the last runs
             </Link>

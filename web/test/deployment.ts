@@ -9,26 +9,17 @@
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import { chromium, expect, type Page } from "@playwright/test";
 import { type Answer, events, json, judge } from "./contract.ts";
-import { serving } from "./serving.ts";
+import { freePort, serving } from "./serving.ts";
 
 const binary = path.resolve(process.argv[2] ?? "");
 if (!process.argv[2] || !existsSync(binary)) throw new Error("usage: node test/deployment.ts <path of the sentinel binary>");
 const BUSYBOX = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 const PASSWORD = "correct horse battery staple";
 const ROOT = "root@example.invalid";
-
-const freePort = () =>
-  new Promise<number>((resolve) => {
-    const probe = createServer().listen(0, "127.0.0.1", () => {
-      const { port } = probe.address() as { port: number };
-      probe.close(() => resolve(port));
-    });
-  });
 
 const dir = mkdtempSync(path.join(tmpdir(), "sentinel-web-"));
 const at = (...parts: string[]) => path.join(dir, ...parts);

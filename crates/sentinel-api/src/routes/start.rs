@@ -1,12 +1,13 @@
 //! What somebody can start by hand from a repository: its branches, and the pipelines of the file at the tip of one of them
 //! with the inputs each asks for. The run itself is made by `POST /tenants/{slug}/repos/{name}/runs`, which gets back
-//! `pipeline` and `source` as they are here, so it runs the commit whose form the person filled in.
+//! `source` as it is here, so it runs the commit whose form the person filled in.
 
 use std::time::{Duration, Instant};
 
 use sentinel_core::auth::{Permissions, Scopes};
 use sentinel_git::Error as GitError;
 use sentinel_pipeline::{CompiledPipeline, InputKind, InputSpec, InputValue};
+use sentinel_protocol::source::ref_matches;
 use sentinel_store::{auth as authz, lookup};
 use serde_json::{Value, json};
 
@@ -47,10 +48,23 @@ pub(super) fn view(state: &State, request: &Request, slug: &str, name: &str, que
         .0
         .branches(&binding, READ_BUDGET)
         .map(|mut branches| {
-            let wanted = asked.as_ref().or(branches.default.as_ref());
-            let tip = wanted
-                .and_then(|wanted| branches.tips.iter().find(|(name, _)| name == wanted))
-                .cloned();
+            // A run of any other one would be refused.
+            branches.tips.retain(|(name, _)| {
+                let name = format!("refs/heads/{name}");
+                bound
+                    .allowed_refs
+                    .iter()
+                    .any(|allowed| ref_matches(allowed, &name))
+            });
+            // The default one first, where a person looks for it.
+            branches
+                .tips
+                .sort_by_key(|(name, _)| Some(name) != branches.default.as_ref());
+            let tip = match &asked {
+                Some(asked) => branches.tips.iter().find(|(name, _)| name == asked),
+                None => branches.tips.first(),
+            }
+            .cloned();
             let file = tip.as_ref().map(|(_, sha)| {
                 sources.0.source_file(
                     &binding,
@@ -60,10 +74,6 @@ pub(super) fn view(state: &State, request: &Request, slug: &str, name: &str, que
                     deadline.saturating_duration_since(Instant::now()),
                 )
             });
-            // The default one first, where a person looks for it.
-            branches
-                .tips
-                .sort_by_key(|(name, _)| Some(name) != branches.default.as_ref());
             (branches, tip, file)
         });
     drop(slot);
@@ -72,7 +82,7 @@ pub(super) fn view(state: &State, request: &Request, slug: &str, name: &str, que
     if let (Some(asked), None) = (&asked, &tip) {
         return Err(conflict(
             "no_branch",
-            format!("the repository has no branch `{asked}`"),
+            format!("the repository has no branch `{asked}` that its source builds"),
         ));
     }
     let mut answer = json!({
@@ -89,7 +99,6 @@ pub(super) fn view(state: &State, request: &Request, slug: &str, name: &str, que
         "state": "empty",
         "error": null,
         "pipelines": [],
-        "pipeline": null,
         "source": null,
     });
     let (Some((branch, sha)), Some(file)) = (tip, file) else {
@@ -97,7 +106,6 @@ pub(super) fn view(state: &State, request: &Request, slug: &str, name: &str, que
     };
     answer["branch"] = json!(branch);
     answer["source"] = json!({
-        "repo": bound.remote,
         "sha": sha,
         "ref": format!("refs/heads/{branch}"),
     });
@@ -110,10 +118,9 @@ pub(super) fn view(state: &State, request: &Request, slug: &str, name: &str, que
         Err(error) => return Err(refused(error)),
     };
     match compile(&bytes) {
-        Ok((text, pipelines)) => {
+        Ok(pipelines) => {
             answer["state"] = json!("valid");
             answer["pipelines"] = pipelines.iter().map(pipeline).collect();
-            answer["pipeline"] = json!(text);
         }
         Err(error) => {
             answer["state"] = json!("invalid");
@@ -127,8 +134,6 @@ fn pipeline(pipeline: &CompiledPipeline) -> Value {
     json!({
         "name": pipeline.name,
         "manual": pipeline.on.manual,
-        // A run that somebody starts by hand gets none, so it is refused.
-        "secrets": pipeline.jobs.iter().any(|job| job.spec.requires_secret_delivery()),
         "jobs": pipeline.jobs.iter().map(|job| &job.name).collect::<Vec<_>>(),
         "inputs": pipeline.inputs.iter().map(|(name, spec)| input(name, spec)).collect::<Vec<_>>(),
     })

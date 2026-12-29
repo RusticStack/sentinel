@@ -1,0 +1,198 @@
+/**
+ * What the owner of ninety repositories does, from the first page on, and how many presses it takes. Typing is none.
+ * A number that goes up is a decision, not a detail.
+ */
+import type { Locator, Page } from "@playwright/test";
+import { expect, test } from "./base.ts";
+
+test.beforeEach(async ({ page, fake }) => {
+  await fake("ninety");
+  await page.goto("/");
+  await expect(page.locator("h1")).toContainText("failed");
+});
+
+function counted() {
+  let presses = 0;
+  return {
+    async press(...on: Locator[]) {
+      for (const each of on) {
+        await each.click();
+        presses++;
+      }
+    },
+    presses: () => presses,
+  };
+}
+
+const side = (page: Page, name: string) => page.getByRole("complementary", { name: "Sidebar" }).getByRole("link", { name, exact: true });
+/** Its name says the state of the default branch first. */
+const repository = (page: Page, name: string) => page.getByRole("list", { name: "Repositories" }).getByRole("link", { name: new RegExp(` ${name}$`) });
+async function jumpTo(page: Page, text: string) {
+  await page.getByRole("button", { name: /^Jump to/ }).click();
+  await page.getByRole("dialog").getByRole("combobox").fill(text);
+}
+const link = (page: Page, name: string | RegExp) => page.locator("main").getByRole("link", { name }).first();
+const button = (page: Page, name: string | RegExp) => page.getByRole("button", { name }).first();
+
+test("my last push, why it failed, and again", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(link(page, "Take the voucher off before the tax"));
+  await expect(page.getByText("test failed, to rerun pass `-p store`").first()).toBeVisible();
+  expect(presses(), "to the error").toBe(1);
+  await press(button(page, "Run failed jobs again"));
+  await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
+  expect(presses(), "again").toBe(2);
+});
+
+test("a run is canceled", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(link(page, "Split an order by warehouse"), button(page, "Cancel run"), page.getByRole("alertdialog").getByRole("button", { name: "Cancel run" }));
+  await expect(page.getByRole("button", { name: "Canceling…" })).toBeVisible();
+  expect(presses()).toBe(3);
+});
+
+test("the file that a run made", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(repository(page, "shop"), link(page, "Show the delivery date in the cart"));
+  await expect(page.locator("main").getByText("release-binaries").first()).toBeVisible();
+  expect(presses(), "to the list of its files").toBe(2);
+});
+
+test("thirty repositories at once, and which have no pipeline yet", async ({ page, fake }) => {
+  const { press, presses } = counted();
+  await press(side(page, "All repositories"), button(page, "Add repositories"), page.getByRole("menuitem", { name: "To acme" }), page.getByRole("checkbox", { name: "Choose all 30 of acme" }), button(page, "Add 30 repositories"));
+  await expect(page.getByRole("rowheader", { name: /^No pipeline yet/ })).toContainText("29");
+  await expect(page.getByRole("rowheader", { name: /^Ready/ })).toContainText("9");
+  expect(presses()).toBe(5);
+  expect((await fake("changes"))[0].body.repositories).toHaveLength(30);
+  await press(page.getByRole("table").getByRole("link", { name: "tax-tables" }));
+  await expect(page.getByLabel("Contents of .sentinel.yml")).toBeVisible();
+});
+
+test("one of them says itself what it lacks", async ({ page }) => {
+  await page.goto("/repositories/repo_acme_docs");
+  await expect(page.getByText("There is no .sentinel.yml on main, so a push starts nothing.")).toBeVisible();
+  await page.getByRole("link", { name: "Write its pipeline" }).click();
+  await expect(page.getByLabel("Contents of .sentinel.yml")).toBeVisible();
+});
+
+test("a server is added", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(side(page, "Workers"), page.getByRole("link", { name: "Add a worker" }), page.getByRole("radio", { name: /^Yes/ }), button(page, "Create command"));
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Run this command on the machine");
+  expect(presses()).toBe(4);
+});
+
+test("a server is found under the name its owner has for it", async ({ page }) => {
+  await jumpTo(page, "server");
+  await expect(page.getByRole("dialog").getByRole("option", { name: /^Workers/ })).toBeVisible();
+});
+
+test("one organization gets a share", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(side(page, "Platform"), page.getByRole("link", { name: "Pools" }), button(page, /^Change who may use/), button(page, "Divide into shares"), page.getByRole("form", { name: "Shares of default" }).getByRole("button", { name: "Divide" }));
+  await expect(page.getByRole("list", { name: "Organizations that may use default" })).toContainText("2 cores, 10 GiB, 66 GiB disk");
+  expect(presses()).toBe(5);
+});
+
+test("a secret for one repository", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(repository(page, "shop"), link(page, "Settings"), link(page, "Secrets"), button(page, "Add a secret"));
+  const dialog = page.getByRole("dialog", { name: "Add a secret to shop" });
+  await dialog.getByLabel("Name").fill("SENTRY_KEY");
+  await dialog.getByLabel("Value").fill("not a real one");
+  await press(dialog.getByRole("button", { name: "Add secret" }));
+  await expect(page.getByRole("row", { name: /SENTRY_KEY/ })).toContainText("every job that names it");
+  expect(presses()).toBe(5);
+});
+
+test("a secret for a whole organization", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(side(page, "Settings"), link(page, /^acme/), page.getByRole("link", { name: "Secrets", exact: true }), button(page, "Add a secret"));
+  const adding = page.getByRole("dialog", { name: "Add a secret to acme" });
+  await adding.getByLabel("Name").fill("SENTRY_KEY");
+  await adding.getByLabel("Value").fill("not a real one");
+  await press(adding.getByRole("button", { name: "Add secret" }), page.getByRole("button", { name: "Allow all 41" }));
+  await expect(page.getByText("41 of 41 may use it. One that is added later is not among them.")).toBeVisible();
+  expect(presses()).toBe(6);
+});
+
+test("a coworker who sees one organization", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(side(page, "Settings"), link(page, /^northwind/), page.getByRole("link", { name: "Members", exact: true }), button(page, "Add people"));
+  const adding = page.getByRole("dialog", { name: "Add people to northwind" });
+  await adding.getByLabel("Email address or user ID").fill("sam@example.test");
+  await press(adding.getByRole("button", { name: "Add", exact: true }));
+  await expect(page.getByRole("dialog")).toContainText("Once they have joined, give them repositories under Members");
+  expect(presses(), "invited").toBe(5);
+});
+
+test("what uses the disk", async ({ page }) => {
+  const { press, presses } = counted();
+  await press(side(page, "Platform"), page.getByRole("link", { name: "Storage and backups" }));
+  await expect(page.getByText(/TiB free/)).toBeVisible();
+  await press(page.getByRole("link", { name: "By organization" }));
+  await expect(page.getByRole("row", { name: /acme/ })).toContainText("GiB");
+  expect(presses()).toBe(3);
+});
+
+test("a run of last week by its branch", async ({ page }) => {
+  await jumpTo(page, "fix/invoice-rounding");
+  await page.getByRole("dialog").getByRole("option", { name: /Round each line and not the sum/ }).first().click();
+  await expect(page.locator("h1")).toHaveText("Round each line and not the sum");
+  await page.goto("/");
+  const { press, presses } = counted();
+  await press(side(page, "Runs"));
+  await page.getByPlaceholder("Branch, #pull request, commit").fill("fix/invoice-rounding");
+  await page.keyboard.press("Enter");
+  await press(link(page, "Round each line and not the sum"));
+  await expect(page.locator("h1")).toHaveText("Round each line and not the sum");
+  expect(presses()).toBe(2);
+});
+
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  test("whether my deployment is through", async ({ page }) => {
+    const { press, presses } = counted();
+    await press(button(page, /sidebar|menu/i), page.getByRole("dialog").getByRole("link", { name: / shop$/ }));
+    await expect(page.locator("main li[data-run]").first()).toContainText("Show the delivery date in the cart");
+    await press(link(page, "Show the delivery date in the cart"));
+    await expect(page.locator("main").getByText("Passed", { exact: true }).first()).toBeVisible();
+    expect(presses(), "to the run").toBe(3);
+  });
+
+  test("ninety repositories are searched without scrolling sideways", async ({ page }) => {
+    await page.goto("/repositories");
+    await page.getByLabel("Find a repository").fill("sdk");
+    await expect(page.locator("main").getByRole("listitem").filter({ hasText: "sdk-" })).toHaveCount(3);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  });
+});
+
+test("ninety repositories: what fails first, one organization, a name", async ({ page }) => {
+  await page.goto("/repositories");
+  await expect(page.locator("main h2").first()).toHaveText(/^Failing on the default branch\d+$/);
+  await page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: /^northwind/ }).click();
+  await expect(page).toHaveURL("/repositories?org=northwind");
+  await expect(page.getByRole("link", { name: /^Passed orders/ }).last()).toBeVisible();
+  await expect(page.locator("main").getByRole("link", { name: /checkout-api/ })).toHaveCount(0);
+  await page.getByLabel("Find a repository").fill("rout");
+  await expect(page.locator("main").getByRole("listitem").filter({ hasText: "route-planner" })).toHaveCount(1);
+  await expect(page).toHaveURL("/repositories?org=northwind&q=rout");
+  await page.reload();
+  await expect(page.getByLabel("Find a repository")).toHaveValue("rout");
+});
+
+test("a coworker learns of one organization only", async ({ page, fake }) => {
+  await fake("ninety", { as: "reader" });
+  for (const path of ["/", "/repositories", "/runs", "/queue", "/workers", "/organizations/northwind"]) {
+    await page.goto(path);
+    await expect(page.locator("h1").first()).toBeVisible();
+    const text = await page.locator("body").innerText();
+    expect(text, path).not.toMatch(/acme|dana|checkout-api|dotfiles/);
+  }
+  await page.goto("/repositories");
+  await expect(page.getByRole("navigation", { name: "Organization" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Add/ }).or(page.getByRole("link", { name: /^Add/ }))).toHaveCount(0);
+});

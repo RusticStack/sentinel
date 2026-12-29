@@ -124,6 +124,13 @@ impl Installation {
     }
 }
 
+/// The account that moved a ref.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mover {
+    /// The App whose bot it is; `None` for a person.
+    pub app: Option<String>,
+}
+
 pub struct Token {
     pub secret: String,
     pub expires_ms: i64,
@@ -583,6 +590,43 @@ impl App {
         }
         let installation = installed.id;
         self.repository_token(installation, account, repo, remote, now_ms, permissions)
+    }
+
+    /// Who moved this ref to this commit, as GitHub's list of the repository's activity says. `None` when the list has no
+    /// such move or names nobody for it: it is of branches alone, and nothing says how soon a move is in it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mover(
+        &self,
+        installation: u64,
+        account: u64,
+        repo: u64,
+        remote: &str,
+        now_ms: i64,
+        reference: &str,
+        commit: &str,
+    ) -> Result<Option<Mover>> {
+        let read = [("contents", "read")];
+        let token = self.repository_token(installation, account, repo, remote, now_ms, &read)?;
+        let listed = self.http.get_authenticated(
+            &format!(
+                "{}/repositories/{repo}/activity?ref={}&per_page=30",
+                self.endpoint,
+                crate::checks::percent_encode(reference)
+            ),
+            &token.secret,
+        )?;
+        let listed = listed
+            .as_array()
+            .ok_or(Error::Response("repository activity"))?;
+        // The newest move comes first, and a branch can come back to a commit it had.
+        Ok(listed
+            .iter()
+            .find(|move_| move_["ref"] == reference && move_["after"] == commit)
+            .map(|move_| &move_["actor"])
+            .filter(|actor| actor.is_object())
+            .map(|actor| Mover {
+                app: crate::webhook::app_of(actor),
+            }))
     }
 
     /// Ends an installation token. One that GitHub no longer knows has ended already.

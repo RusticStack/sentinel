@@ -114,7 +114,7 @@ impl Sandbox {
         self.guard_storage_with(workspace, limit, None)
     }
 
-    /// The same guard, also measuring the directory the steps write their outputs into: it is on the host's disk
+    /// The same guard, also measuring the directory of the steps' outputs and summaries: it is on the host's disk
     /// beside the workspace, so it is charged to the same declared disk.
     pub(crate) fn guard_storage_with(
         &self,

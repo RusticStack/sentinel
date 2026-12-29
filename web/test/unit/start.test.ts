@@ -24,9 +24,8 @@ test("a refusal stands at the input it names, and any other at the form", () => 
 
 test("nothing to start always has a reason", () => {
   const of = (extra: Partial<Startable>) => nothingToStart({ path: ".sentinel.yml", branch: "main", state: "valid", error: null, pipelines: [], ...extra } as Startable);
-  const pipeline = { name: null, manual: true, secrets: false, jobs: [], inputs: [] };
+  const pipeline = { name: null, manual: true, jobs: [], inputs: [] };
   assert.equal(of({ pipelines: [pipeline] }), null);
-  assert.match(of({ pipelines: [{ ...pipeline, secrets: true }] })!, /secrets/);
   assert.match(of({ pipelines: [{ ...pipeline, manual: false }] })!, /Add `manual`/);
   assert.match(of({ state: "missing" })!, /main has no/);
   assert.match(of({ state: "invalid", error: { line: 3, message: "x: unknown key" } })!, /Line 3: x/);

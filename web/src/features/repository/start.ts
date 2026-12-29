@@ -2,7 +2,7 @@ import type { RunInput, Startable, StartablePipeline } from "@/api/types.ts";
 
 export const startPath = (slug: string, name: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/repos/${encodeURIComponent(name)}`;
 
-export const startable = ({ manual, secrets }: StartablePipeline) => manual && !secrets;
+export const startable = ({ manual }: StartablePipeline) => manual;
 export const pipelineName = ({ name }: Pick<StartablePipeline, "name">) => name ?? "Main pipeline";
 
 /** What a control holds when nobody has touched it. A choice without a default holds nothing, so that nobody deploys by not looking. */
@@ -35,10 +35,9 @@ export function refusedInput(message: string, inputs: RunInput[]): Record<string
 
 /** Why nothing can be started at a branch, and what to write there. Null when something can. */
 export function nothingToStart({ state, path, branch, pipelines, error }: Startable): string | null {
-  if (state === "empty") return "The repository has no commit yet.";
+  if (state === "empty") return "There is no branch to start from. The repository has no commit yet, or its settings allow none of its branches.";
   if (state === "missing") return `${branch} has no ${path}. A pipeline is started from here once that file has one with \`on: [push, manual]\`.`;
   if (state === "invalid") return `${path} on ${branch} is not valid. ${error?.line ? `Line ${error.line}: ` : ""}${error?.message ?? ""}`;
   if (pipelines.some(startable)) return null;
-  if (pipelines.some(({ manual }) => manual)) return "The pipelines that can be started by hand use secrets or a GitHub token, and a run started by hand never gets any. Push to start them.";
   return `No pipeline on ${branch} is started by hand. Add \`manual\` to its \`on\` in ${path}, for example \`on: [push, manual]\`.`;
 }

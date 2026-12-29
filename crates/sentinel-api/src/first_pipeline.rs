@@ -249,11 +249,11 @@ fn new_file_url(remote: &str, branch: &str, path: &str) -> Option<String> {
     Some(url.into())
 }
 
-/// A file as text with its pipelines, or its error with the line it is on.
-pub(crate) fn compile(bytes: &[u8]) -> Result<(&str, Vec<CompiledPipeline>), Value> {
+/// The pipelines of a file, or its error with the line it is on.
+pub(crate) fn compile(bytes: &[u8]) -> Result<Vec<CompiledPipeline>, Value> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| json!({"line": null, "message": "the file is not UTF-8"}))?;
-    let pipelines = sentinel_pipeline::compile_document(text).map_err(|error| {
+    sentinel_pipeline::compile_document(text).map_err(|error| {
         let report = error.report(text);
         let (line, message) = report
             .strip_prefix("line ")
@@ -263,13 +263,11 @@ pub(crate) fn compile(bytes: &[u8]) -> Result<(&str, Vec<CompiledPipeline>), Val
                 (Some(line), message)
             });
         json!({"line": line, "message": message})
-    })?;
-    Ok((text, pipelines))
+    })
 }
 
 fn compiled(bytes: &[u8]) -> Result<Vec<Value>, Value> {
-    let (_, pipelines) = compile(bytes)?;
-    Ok(pipelines
+    Ok(compile(bytes)?
         .iter()
         .map(|pipeline| {
             json!({

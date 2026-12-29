@@ -8,9 +8,10 @@ import { accountRoute, type Answer, publicRoute } from "./account.ts";
 import { FAILED, runId, type HeldRun, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
-import { read, row, whole } from "./reads.ts";
+import { read, row, summariesOf, whole } from "./reads.ts";
 import { addPast } from "./history.ts";
 import { dispatch, start } from "./start.ts";
+import { ninety } from "./ninety.ts";
 import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
@@ -277,6 +278,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     if (what === "artifacts" && !name) {
       return send(200, { tenant: held.run.repository.tenant, artifacts: artifacts.map(({ manifest: _, tenant: __, ...row }) => row) });
     }
+    if (what === "summaries") return send(200, summariesOf(held.run, query.get("job")));
     const artifact = artifacts.find((each) => each.id === name);
     if (!artifact) return refuse(404, "not_found", "not found");
     if (!last) return send(200, artifact);
@@ -382,6 +384,9 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       cut();
     } else if (what === "ugly") {
       uglify(state, books, input);
+      touch();
+    } else if (what === "ninety") {
+      ninety(state, books, input);
       touch();
     } else if (what === "history") {
       addPast(state, input);

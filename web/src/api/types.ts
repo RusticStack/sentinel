@@ -277,6 +277,22 @@ export interface Artifacts {
   artifacts: Artifact[];
 }
 
+/** What the steps of a run wrote about themselves, as the controller made HTML of it. Its markup is the controller's own. */
+export interface Summaries {
+  tenant: string;
+  untrusted: boolean;
+  jobs: JobSummary[];
+}
+
+export interface JobSummary {
+  job: JobId;
+  name: string;
+  attempt: AttemptId;
+  bytes: number;
+  /** Null when the answer had no room for it. */
+  steps: { index: number; id: string; bytes: number; html: string }[] | null;
+}
+
 export interface ArtifactFile {
   path: string;
   digest: string;
@@ -464,13 +480,11 @@ export interface StartablePipeline {
   name: string | null;
   /** It says `manual` in its `on`. */
   manual: boolean;
-  /** It needs secrets or a GitHub token, which a run that somebody starts by hand never gets. */
-  secrets: boolean;
   jobs: string[];
   inputs: RunInput[];
 }
 
-/** `GET …/start`: what somebody can start by hand at the tip of a branch. `POST …/runs` gets `pipeline` and `source` back as they are. */
+/** `GET …/start`: what somebody can start by hand at the tip of a branch. `POST …/runs` gets `source` back as it is. */
 export interface Startable {
   path: string;
   default_branch: string | null;
@@ -478,12 +492,11 @@ export interface Startable {
   branches: string[];
   more_branches: boolean;
   branch: string | null;
-  /** `empty`: the repository has no commit. */
+  /** `empty`: no branch has a commit that may be built. */
   state: "valid" | "invalid" | "missing" | "empty";
   error: { line: number | null; message: string } | null;
   pipelines: StartablePipeline[];
-  pipeline: string | null;
-  source: { repo: string; sha: string; ref: string } | null;
+  source: { sha: string; ref: string } | null;
 }
 
 /** What became of `POST /runs/{id}/rerun`. */

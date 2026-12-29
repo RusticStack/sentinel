@@ -13,6 +13,7 @@ test("an organization is suspended with a warning and reactivated", async ({ pag
   await expect(dialog).toContainText("Its tokens and open invitations are revoked for good");
   await dialog.getByRole("button", { name: "Suspend" }).click();
   await expect(page.getByText("northwind is suspended: 2 jobs stopped, 3 tokens revoked.")).toBeVisible();
+  await expect(page.getByRole("rowheader", { name: /^Suspended/ })).toBeVisible();
   await row.getByRole("button", { name: "More about northwind" }).click();
   await page.getByRole("menuitem", { name: "Reactivate" }).click();
   await expect(page.getByText("northwind is active again.")).toBeVisible();
@@ -145,10 +146,32 @@ test("each organization of a pool gets a share that fits its smallest worker", a
   // Taking a withdrawal back brings the share back too.
   await dialog.getByRole("button", { name: "Withdraw spare from acme" }).click();
   await expect(users.getByRole("listitem")).toHaveCount(1);
-  await dialog.getByRole("button", { name: "Undo" }).click();
+  // The offer lies beside the dialog and above it: it can be pressed, and the dialog stays.
+  await page.getByRole("button", { name: "Undo" }).click();
   await expect(users).toContainText("20 cores, 64 GiB, 100 GiB disk");
   await dialog.getByRole("button", { name: "Close" }).last().click();
   await expect(row).toContainText("northwind: 12 cores");
+});
+
+test("a pool that several use is divided among all of them at once", async ({ page, fake }) => {
+  await fake("ninety");
+  await page.goto("/platform/pools");
+  await page.getByRole("button", { name: "Change who may use default" }).click();
+  const dialog = page.getByRole("dialog", { name: "Who may use default" });
+  await dialog.getByRole("button", { name: "Divide into shares" }).click();
+  const form = dialog.getByRole("form", { name: "Shares of default" });
+  const acme = form.getByRole("group", { name: "acme" });
+  // The smallest worker has 8 cores, for three.
+  await expect(acme.getByLabel("Cores")).toHaveValue("2");
+  await acme.getByLabel("Cores").fill("5");
+  await form.getByRole("button", { name: "Divide" }).click();
+  await expect(form.getByRole("alert")).toContainText("larger than the smallest worker");
+  await acme.getByLabel("Cores").fill("4");
+  await form.getByRole("button", { name: "Divide" }).click();
+  await expect(dialog.getByRole("list", { name: "Organizations that may use default" })).toContainText("4 cores");
+  const [made] = await fake("changes");
+  expect(made).toMatchObject({ method: "PUT", path: "/admin/pools/pool_shared/shares" });
+  expect(Object.keys(made.body.shares).sort()).toEqual(["acme", "dana", "northwind"]);
 });
 
 test("the audit says by name who did what to whom", async ({ page }) => {

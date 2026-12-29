@@ -68,7 +68,7 @@ export default function StartRunDialog({ slug, name, onClose }: { slug: string; 
       else inputs[input.name] = judged.value;
     }
     if (Object.keys(wrong).length) return wrong;
-    const result = await change<Run>(`${base}/runs`, { body: { pipeline: found.pipeline, source: found.source, ...(pipeline.name === null ? null : { name: pipeline.name }), inputs }, headers: { "idempotency-key": key } });
+    const result = await change<Run>(`${base}/runs`, { body: { source: found.source, ...(pipeline.name === null ? null : { name: pipeline.name }), inputs }, headers: { "idempotency-key": key } });
     if (!result.ok) {
       // It is told to somebody who then changes something, and that is another request.
       if (result.error.status !== 0) setKey(newKey());
