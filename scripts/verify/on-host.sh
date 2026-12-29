@@ -19,8 +19,8 @@
 # this script makes, mounts again after a restart of the machine, and fills with the tools of the account. The limit on
 # writes is on its loop device alone, and must never be on the disk of the machine: the journal of the shared file system
 # would wait for the data that the limit holds back, and with it every fsync of every database there.
-# Beside every run a watcher measures what an fsync on the machine's own file system takes. A run that writes while they
-# take long is ended with exit code 143 and a line that says so.
+# Beside every run a watcher measures what an fsync on the machine's own file system takes. When they
+# take long and the tests write more than the rest of the machine, the run is ended with exit code 143 and a line that says so.
 #
 # Needs in .env (git-ignored): SENTINEL_KVM_SSH, SENTINEL_REFERENCE_SSH or SENTINEL_ARM64_SSH, an ssh
 # destination each; SENTINEL_LOCAL_SSH for a machine of your own, which can be wsl:DISTRIBUTION on Windows;
@@ -400,7 +400,7 @@ import os, subprocess, sys, time
 unit, bound = sys.argv[1], float(sys.argv[3])
 groups = ["/sys/fs/cgroup/sentinelverify.slice/" + unit, "/sys/fs/cgroup/user.slice/user-%s.slice" % sys.argv[2]]
 
-def written():
+def bytes_of(groups):
     total = 0
     for group in groups:
         try:
@@ -412,6 +412,9 @@ def written():
             pass
     return total
 
+written = lambda: bytes_of(groups)
+all_written = lambda: bytes_of(["/sys/fs/cgroup"])
+
 running = lambda: os.path.isdir(groups[0])
 patience = time.monotonic() + 60
 while not running() and time.monotonic() < patience:
@@ -419,14 +422,13 @@ while not running() and time.monotonic() < patience:
 path = "/var/lib/sentinel-verify.watch.%d" % os.getpid()
 file = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
 os.unlink(path)
-worst = longest = seen = 0
-ended = False
+worst, longest, seen, ended, who = 0, 0, 0, False, ""
 while running() and not ended:
     before = written()
     time.sleep(1)
     if written() - before < 1e6:
         continue
-    before, begin, waits = written(), time.monotonic(), []
+    before, before_all, begin, waits = written(), all_written(), time.monotonic(), []
     while time.monotonic() - begin < 10 and running():
         start = time.monotonic()
         os.pwrite(file, b"x" * 4096, 0)
@@ -437,14 +439,19 @@ while running() and not ended:
         break
     waits.sort()
     p99, ours = waits[int(len(waits) * 0.99)], written() - before
+    others = max(0, all_written() - before_all - ours)
+    if p99 >= worst:
+        who = "the tests wrote %.0f MB and everything else %.0f" % (ours / 1e6, others / 1e6)
     seen, worst, longest = seen + len(waits), max(worst, p99), max(longest, waits[-1])
-    if p99 > bound and ours > 20e6 and running():
+    # Who writes less than the rest of the machine is not what holds it up.
+    if p99 > bound and ours > 20e6 and ours > others and running():
         ended = True
         print("on-host: this run was ENDED BY THE WATCHER: 1 of 100 fsyncs on the disk of the machine took over %.0f ms (at most %.0f) "
-              "while the tests wrote %.0f MB in 10 s" % (p99, waits[-1], ours / 1e6), flush=True)
+              "within 10 s, in which %s" % (p99, waits[-1], who), flush=True)
         subprocess.run(["systemctl", "stop", unit])
 if seen and not ended:
-    print("on-host: beside this run an fsync on the disk of the machine took at most %.0f ms, 99 of 100 within 10 s at most %.0f" % (longest, worst))
+    print("on-host: beside this run an fsync on the disk of the machine took at most %.0f ms, 99 of 100 within 10 s at most %.0f, "
+          "in which %s" % (longest, worst, who))
 WATCH
 )
   watcher="$as_root systemd-run -q --pipe --wait --collect --unit=sentinel-verify.watch.$name --description=sentinel-verify.watch.$name \

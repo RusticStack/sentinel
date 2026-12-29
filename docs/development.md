@@ -66,7 +66,7 @@ The script ships the working tree, uncommitted changes included, and runs the co
 
 On `reference` and `arm64` a command sees a file system of its own as `/var/tmp` and as its home, and the rest of the machine is read-only to it. The script makes that file system in `/var/lib/sentinel-verify.img`, a file of a fixed size, and mounts it again after a restart. Its loop device has a limit on writes. The machine's own disk must never have one, because there a limit holds up every database of the machine. When the file system is full, remove names with `-d`. The home starts as a copy of the account's; [`align-toolchain.sh`](../bench/hosts/align-toolchain.sh) has it copied again.
 
-Beside every run on a server a watcher measures how long an `fsync` on the machine's own disk takes, while the run writes. If 1 in 100 takes longer than 50 ms within ten seconds, it ends the run with a line that says so and exit code 143. Start it again later, or let it write less.
+Beside every run on a server a watcher measures how long an `fsync` on the machine's own disk takes, while the run writes. If 1 in 100 takes longer than 50 ms within ten seconds in which the tests wrote more than everything else on the machine, it ends the run with exit code 143 and a line that says so. Start it again later, or let it write less. A run that goes on says at its end how long an `fsync` took at worst and who wrote at the time.
 
 The addresses are in `.env`, which Git ignores; [`.env.example`](../.env.example) lists the names. The hosts also run production services, so nothing on them is touched any other way.
 
