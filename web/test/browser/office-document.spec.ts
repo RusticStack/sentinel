@@ -62,7 +62,7 @@ for (const [address, opener, entry] of [
   ["/repositories?open=acme/app&tab=settings", "Set access"],
   ["/repositories?open=acme/storefront-web&tab=settings", "Change"],
   ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
-  ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that may use it"],
+  ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that get it"],
   ["/organizations/acme/secrets?repo=app", "Add a secret"],
   [`/organizations/acme/service-accounts/${BOT}`, "Issue a token"],
   ["/platform", "Create an organization"],

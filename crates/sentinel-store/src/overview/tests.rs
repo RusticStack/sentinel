@@ -670,9 +670,10 @@ fn a_worker_shows_what_it_ran_and_only_counts_what_the_reader_may_not_see() {
 
 fn row(w: &World) -> Summary {
     let now = UnixMillis(NOON + 5 * HOUR);
-    let (mut rows, total) = summary(&w.conn, w.admin, 10, now).unwrap();
+    let page = summary(&w.conn, w.admin, Asked::newest(10), now).unwrap();
+    let mut rows = page.repositories;
     assert_eq!(
-        (rows.len(), total),
+        (rows.len(), page.total),
         (1, 1),
         "the other organization's is not there"
     );
@@ -909,10 +910,121 @@ fn a_failure_is_told_of_the_newest_attempt_and_goes_with_its_log() {
 }
 
 #[test]
+fn a_list_of_many_repositories_goes_on_and_is_counted_by_how_they_stand() {
+    let mut w = world();
+    let now = UnixMillis(NOON + 5 * HOUR);
+    let (tenant, admin, foreign) = (w.tenant, w.admin, w.foreign);
+    w.finished(&PUSH, 100, 16);
+    let mut names = vec!["acme/app".to_owned()];
+    for i in 0..9i64 {
+        let repo = RepoId::new();
+        let name = format!("Part-{i}");
+        w.conn
+            .execute(
+                "INSERT INTO repos(id, tenant_id, name, created_ms, default_branch) VALUES (?1, ?2, ?3, 1, 'main')",
+                params![repo.as_bytes(), tenant.as_bytes(), name],
+            )
+            .unwrap();
+        names.push(format!("acme/{name}"));
+        // Three fail, three pass, three never ran. Two of a kind at one time.
+        if i < 6 {
+            let made = Made {
+                at: NOON + 10 + i / 2,
+                ..PUSH
+            };
+            let (run, _) = w.create_in(tenant, repo, &made, None);
+            w.conn
+                .execute(
+                    "UPDATE runs SET state = ?2 WHERE id = ?1",
+                    params![run.as_bytes(), if i % 2 == 0 { 21 } else { 16 }],
+                )
+                .unwrap();
+        }
+    }
+    let walk = |asked: Asked<'_>| {
+        let (mut after, mut seen, mut pages) = (None, Vec::new(), 0);
+        loop {
+            let page = summary(&w.conn, admin, Asked { after, ..asked }, now).unwrap();
+            pages += 1;
+            seen.extend(page.repositories.iter().map(|r| {
+                let failing = r.state == Some(RunState::Terminal(Outcome::Failed));
+                (format!("{}/{}", r.tenant, r.name), failing, r.last_run)
+            }));
+            after = page.next;
+            if after.is_none() {
+                return (seen, page.total, pages, page.counts);
+            }
+        }
+    };
+    let (newest, total, pages, counts) = walk(Asked::newest(3));
+    assert_eq!((total, pages, counts), (10, 4, None));
+    assert!(newest.is_sorted_by(|a, b| a.2 >= b.2), "{newest:?}");
+    let mut found: Vec<_> = newest.iter().map(|row| row.0.clone()).collect();
+    found.sort();
+    names.sort();
+    assert_eq!(found, names, "each once");
+
+    let standing = Asked {
+        by_standing: true,
+        ..Asked::newest(4)
+    };
+    let (by_standing, total, pages, counts) = walk(standing);
+    assert_eq!((total, pages), (10, 3));
+    let failing: Vec<bool> = by_standing.iter().map(|row| row.1).collect();
+    assert_eq!(failing, [&[true; 3][..], &[false; 7]].concat());
+    assert!(by_standing[3..7].is_sorted_by(|a, b| a.2 >= b.2));
+    assert!(by_standing[7..].iter().all(|row| row.2.is_none()));
+    let (all, organizations) = counts.unwrap();
+    assert_eq!(all.standing, [3, 4, 3, 0]);
+    assert_eq!(organizations.keys().collect::<Vec<_>>(), ["acme"]);
+
+    let searched = Asked {
+        search: "ME/PART",
+        ..standing
+    };
+    let (seen, total, _, counts) = walk(searched);
+    assert_eq!((seen.len(), total), (9, 9));
+    let (found, organizations) = counts.unwrap();
+    assert_eq!(found.standing, [3, 3, 3, 0]);
+    assert_eq!(
+        organizations["acme"].standing,
+        [3, 4, 3, 0],
+        "an organization is counted whole"
+    );
+    let wildcard = Asked {
+        search: "part%",
+        ..Asked::newest(3)
+    };
+    assert_eq!(walk(wildcard).1, 0);
+
+    // The other organization's administrator has one repository and hears of no other.
+    let theirs = summary(&w.conn, w.stranger, standing, now).unwrap();
+    assert_eq!(
+        theirs
+            .repositories
+            .iter()
+            .map(|r| r.repo)
+            .collect::<Vec<_>>(),
+        [foreign]
+    );
+    assert_eq!(
+        theirs.counts.unwrap().1.keys().collect::<Vec<_>>(),
+        ["other"]
+    );
+    let elsewhere = Asked {
+        organization: Some("acme"),
+        ..standing
+    };
+    let none = summary(&w.conn, w.stranger, elsewhere, now).unwrap();
+    assert_eq!((none.repositories.len(), none.total), (0, 0));
+}
+
+#[test]
 fn every_new_read_goes_through_an_index() {
     let w = world();
     let bound: &[(&str, &str, &[&str])] = &[
-        ("repositories", REPOS_SQL, &["runs_by_repo"]),
+        ("repositories", NEWEST_REPOS_SQL, &["runs_by_repo"]),
+        ("all repositories", ALL_REPOS_SQL, &["runs_by_repo"]),
         ("branch", BRANCH_NEWEST_SQL, &["provenance_by_branch"]),
         ("repository", REPO_NEWEST_SQL, &["runs_by_repo"]),
         ("branch day", BRANCH_DAY_SQL, &["provenance_by_branch"]),
@@ -956,7 +1068,9 @@ fn every_new_read_goes_through_an_index() {
         for index in *indexes {
             assert!(text.contains(index), "{name}: {index}\n{text}");
         }
-        let own = ["visible", "v", "s", "h", "held", "states", "constant"];
+        let own = [
+            "visible", "every", "v", "s", "h", "held", "states", "constant",
+        ];
         for step in plan.iter().filter_map(|step| step.strip_prefix("SCAN ")) {
             let table = step.split(' ').next().unwrap_or_default();
             assert!(
@@ -1113,7 +1227,17 @@ fn what_the_reads_cost() {
         status::run_version(c, tenant, last).unwrap().version as usize & 1
     });
     measure("12 repositories", &|| {
-        summary(c, admin, 12, now).unwrap().0.len()
+        summary(c, admin, Asked::newest(12), now)
+            .unwrap()
+            .repositories
+            .len()
+    });
+    measure("100 repositories by standing", &|| {
+        let asked = Asked {
+            by_standing: true,
+            ..Asked::newest(100)
+        };
+        summary(c, admin, asked, now).unwrap().repositories.len()
     });
     measure("histogram of 24 h", &|| {
         let since = UnixMillis(now.0 - DAY_MS);

@@ -38,5 +38,8 @@ export const addRepositoriesHref = (slug: string, from?: "git") => address(`/org
 
 export const serviceAccountHref = (slug: string, user: string) => address(`/organizations/${slug}/service-accounts/${user}`);
 
+/** What a member can see and do, for an administrator to look at. */
+export const memberHref = (slug: string, user: string) => address(`/organizations/${slug}/members/${user}`);
+
 export type PlatformSection = "" | "applications" | "registration" | "pools" | "storage" | "servers" | "audit";
 export const platformHref = (section: PlatformSection = "", query?: Query) => address(`/platform${section && `/${section}`}`, query);

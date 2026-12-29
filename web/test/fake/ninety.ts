@@ -11,6 +11,8 @@ import { fromGithub, NO_PIPELINE, pipeline } from "./sources.ts";
 export interface Ninety {
   /** Looks through the eyes of somebody who may only read, in one of the organizations. */
   as?: "reader";
+  /** Repositories of acme beside the ninety, which never ran. */
+  more?: number;
 }
 
 const MINUTE = 60_000;
@@ -43,12 +45,13 @@ const WORK: [subject: string, author: string][] = [
   ["Remove the old export", "Ines Carvalho"],
 ];
 
-export function ninety(state: World, books: Office, { as }: Ninety = {}): void {
+export function ninety(state: World, books: Office, { as, more = 0 }: Ninety = {}): void {
   const now = Date.now();
   const ago = (minutes: number) => now - minutes * MINUTE;
   const idOf = (slug: string, name: string) => `repo_${slug}_${name}`;
   state.repositories = Object.fromEntries(Object.entries(NAMES).map(([slug, names]) => [slug, names.map((name) => ({ id: idOf(slug, name), name }))]));
-  for (const [tenant, names] of Object.entries(NAMES)) for (const name of names) PLACES[idOf(tenant, name)] = { tenant, name };
+  for (let i = 1; i <= more; i++) state.repositories.acme!.push({ id: idOf("acme", `old-${i}`), name: `old-${i}` });
+  for (const [tenant, repositories] of Object.entries(state.repositories)) for (const { id, name } of repositories) PLACES[id] = { tenant, name };
   for (const map of [state.runs, state.pipelines, state.artifacts, state.reasons, state.usual]) map.clear();
 
   // By repository, counted down: the newest is added first.
