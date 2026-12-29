@@ -390,7 +390,7 @@ export interface StorageOfRepositories {
   repos: { id: string; name: string; logs: number; artifacts: number; shared_cache: number | null }[];
 }
 
-/** What became of the backups of one kind since the controller started. */
+/** What became of the backups of one kind since the controller started, without those the command made. */
 export interface PastBackups {
   last_success_ms: number | null;
   last_backup: {
