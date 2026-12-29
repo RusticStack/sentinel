@@ -397,6 +397,12 @@ fn executor(
                     "others have root on this machine and its file system cannot encrypt, so no cache is kept for the next job; docs/workers.md says how to change that"
                 );
             }
+            Notice::KeyRefused => {
+                tracing::warn!(
+                    event = "storage_key_refused",
+                    "the kernel did not take an organization's key, so its caches here go with this job; the worker's account may have as many keys as kernel.keys.maxkeys says, and keys that jobs left count until the file system is mounted again"
+                );
+            }
             Notice::SpoolRefused { attempt, refused } => {
                 tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
             }

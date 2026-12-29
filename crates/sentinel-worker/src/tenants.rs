@@ -96,6 +96,8 @@ struct State {
     bytes: HashMap<String, u64>,
     /// A directory could not be locked, which nobody was told yet.
     stuck: bool,
+    /// The same of one that could not be encrypted although the file system can.
+    plain: bool,
 }
 
 pub struct Tenants {
@@ -193,16 +195,37 @@ impl Tenants {
     fn unlock(&self, dir: &Path, keys: &StorageKey) -> io::Result<Option<KeyId>> {
         crate::private_dir_all(&self.home())?;
         let home = File::open(self.home())?;
-        let key = if fscrypt::supported(&home) {
-            Some(fscrypt::add_key(&home, &keys.directory())?)
-        } else {
-            None
-        };
-        let failed = DropGuard::new((), |()| {
-            if let Some(key) = key {
-                let _ = fscrypt::remove_key(&home, key);
+        let encrypts = fscrypt::supported(&home);
+        // A job's processes can be the worker's account to the kernel and use up the keys it may have. No other tenant's
+        // job may fail for that: its directory then goes with its last job.
+        let key = encrypts
+            .then(|| fscrypt::add_key(&home, &keys.directory()).ok())
+            .flatten();
+        // What is damaged is a cache, and gives way to a new one.
+        let made = self.fill(dir, key).or_else(|_| self.renew(dir, key));
+        let key = match (made, key) {
+            (Err(_), Some(added)) => {
+                let _ = fscrypt::remove_key(&home, added);
+                self.renew(dir, None)?;
+                None
             }
-        });
+            (made, key) => made.map(|()| key)?,
+        };
+        if encrypts && key.is_none() {
+            held(&self.state).plain = true;
+        }
+        Ok(key)
+    }
+
+    fn renew(&self, dir: &Path, key: Option<KeyId>) -> io::Result<()> {
+        if dir.symlink_metadata().is_ok() {
+            self.put_aside(dir)?;
+        }
+        self.fill(dir, key)
+    }
+
+    /// Makes a tenant's directory ready for its jobs, under a key that was added.
+    fn fill(&self, dir: &Path, key: Option<KeyId>) -> io::Result<()> {
         // Another key's is from before the controller got a new one, one without a key from before the file system could encrypt.
         if let Ok(found) = File::open(dir)
             && (key.is_none() || fscrypt::policy(&found)? != key)
@@ -224,9 +247,7 @@ impl Tenants {
         }
         // Of a worker that was killed, or what could not be removed then.
         let _ = workspace::reap_leftovers(dir, |_| false);
-        sentinel_cache::distrust(&dir.join(sentinel_cache::CACHE_DIR))?;
-        DropGuard::dismiss(failed);
-        Ok(key)
+        sentinel_cache::distrust(&dir.join(sentinel_cache::CACHE_DIR))
     }
 
     /// Takes a directory out of its place at once and removes it then. It needs no key.
@@ -323,6 +344,11 @@ impl Tenants {
     /// Whether a directory stayed readable because a file in it is still open, once for each.
     pub fn stuck(&self) -> bool {
         std::mem::take(&mut held(&self.state).stuck)
+    }
+
+    /// Whether a directory was not encrypted because the kernel refused, once for each time.
+    pub fn plain(&self) -> bool {
+        std::mem::take(&mut held(&self.state).plain)
     }
 
     /// Keeps an open directory within its budgets and returns its bytes.
@@ -587,6 +613,47 @@ mod tests {
             drop(again);
             assert_eq!(dirs_in(&tenants.home()), Vec::<PathBuf>::new());
         }
+    }
+
+    #[test]
+    fn a_damaged_directory_costs_its_caches_and_no_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let tenants = Tenants::new(temp.path().to_owned());
+        let place = tenants.enter(&keys(1)).unwrap();
+        fs::remove_dir_all(place.dir().join("cache")).unwrap();
+        fs::write(place.dir().join("cache"), "").unwrap();
+        drop(place);
+        let again = tenants.enter(&keys(1)).unwrap();
+        assert!(again.dir().join("cache").is_dir());
+        assert!(!tenants.plain());
+    }
+
+    /// Says something only where the file system encrypts and the account may have few keys.
+    #[test]
+    fn keys_that_a_job_used_up_fail_no_other_tenants_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let tenants = Tenants::new(temp.path().to_owned());
+        if !tenants.encrypts() {
+            return;
+        }
+        let root = File::open(temp.path()).unwrap();
+        let taken: Vec<KeyId> = (0u32..2000)
+            .map_while(|n| {
+                let mut raw = [7; 64];
+                raw[..4].copy_from_slice(&n.to_le_bytes());
+                fscrypt::add_key(&root, &raw).ok()
+            })
+            .collect();
+        let refused = taken.len() < 2000;
+        let place = tenants.enter(&keys(1));
+        for key in taken {
+            fscrypt::remove_key(&root, key).unwrap();
+        }
+        let place = place.unwrap();
+        assert_eq!(tenants.plain(), refused);
+        publish(&place, BODY);
+        drop(place);
+        assert!(!holds(temp.path(), "whose"));
     }
 
     #[test]

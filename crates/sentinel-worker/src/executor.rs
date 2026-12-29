@@ -74,6 +74,8 @@ pub enum Notice {
     StillReadable,
     /// The machine is one where others have root, and its file system cannot encrypt.
     KeepsNothing,
+    /// It can, but the kernel did not take a tenant's key, so this time nothing of the tenant is kept.
+    KeyRefused,
     SpoolRefused {
         attempt: AttemptId,
         refused: Refused,
@@ -1279,6 +1281,9 @@ impl Executor {
         } else {
             Ok(None)
         };
+        if self.tenants.plain() {
+            (self.notify)(Notice::KeyRefused);
+        }
         // Decided once: the cancel, stop, lease-loss and shutdown paths run podman against this store, so the
         // attempt must run in the same one. A store that cannot be prepared fails the attempt; it never falls back.
         let prepared = home.map_err(crate::Error::from).and_then(|home| {

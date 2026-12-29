@@ -134,6 +134,7 @@ Not covered:
 - Root sees everything of a job while it runs, and can change it.
 - Sizes, times and the number of files and directories stay visible.
 - An older encrypted copy of the same files that somebody puts back opens. A job then works with what an earlier one left.
+- Where the kernel refuses an organization's key, its directory is not encrypted and is removed with its last job. The worker writes `storage_key_refused` to the journal.
 - A file that a process still has open stays readable until it is closed. The worker tries again after every job and writes `storage_still_readable` to the journal.
 - Podman's database keeps for some minutes or until the next job the random id of a container that is gone, when it ended and its exit code. Of a GitHub runner it also keeps its random name and the runner image, until a job of a pipeline ends there.
 - What is removed is not overwritten. Until the disk reuses the space, somebody who reads the raw disk can find parts of it. That is so for private images and a microVM's disks, which are outside the encrypted directory. Put `/var/lib/sentinel-worker` on a disk you encrypt if the machine may be taken away; it does not help against root while it is mounted.

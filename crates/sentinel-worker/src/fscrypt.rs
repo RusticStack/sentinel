@@ -15,7 +15,6 @@ const AES_256_CTS: u8 = 4;
 /// Names are padded to 32 bytes, so that their length says little.
 const PAD_32: u8 = 3;
 const IDENTIFIER: u32 = 2;
-const FILES_BUSY: u32 = 2;
 
 /// `struct fscrypt_policy_v2`
 #[repr(C)]
@@ -146,7 +145,7 @@ pub fn add_key(dir: &File, raw: &RawKey) -> io::Result<KeyId> {
 }
 
 /// Takes the key back, and with it every page and name the kernel holds in plain. False while a file is still open: that one
-/// stays readable until this is asked again after it was closed.
+/// stays readable until this is asked again after it was closed. False too while another account gave the same key.
 pub fn remove_key(dir: &File, key: KeyId) -> io::Result<bool> {
     let mut argument = RemoveKey {
         specifier: Specifier {
@@ -157,7 +156,7 @@ pub fn remove_key(dir: &File, key: KeyId) -> io::Result<bool> {
         ..RemoveKey::default()
     };
     match ioctl(dir, REMOVE_KEY, &mut argument) {
-        Ok(()) => Ok(argument.left & FILES_BUSY == 0),
+        Ok(()) => Ok(argument.left == 0),
         Err(e) if e.raw_os_error() == Some(libc::ENOKEY) => Ok(true),
         Err(e) => Err(e),
     }
