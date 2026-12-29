@@ -1,6 +1,6 @@
 /**
- * Pictures of every page in both themes at two widths, for looking at: `node test/shots.ts <directory> [name pattern]`
- * after `pnpm build`. The browser tests judge behaviour; how it looks takes eyes.
+ * Pictures of every page in both themes, for looking at: `node test/shots.ts <directory> [name pattern] [widths]` after
+ * `pnpm build`. The browser tests judge behaviour; how it looks takes eyes.
  */
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
@@ -8,10 +8,10 @@ import { chromium, type Page } from "@playwright/test";
 import { FAILED, FAILED_ATTEMPT, LIVE } from "./fake/data.ts";
 import { officeShots } from "./shots-office.ts";
 import { accountShots } from "./shots-account.ts";
-import { serving } from "./serving.ts";
+import { freePort, serving } from "./serving.ts";
 
-const [out = "shots", only = ""] = process.argv.slice(2);
-const { origin, stop } = await serving(4395);
+const [out = "shots", only = "", widths = "390,1440"] = process.argv.slice(2);
+const { origin, stop } = await serving(await freePort());
 const fake = (what: string, body: object = {}) => fetch(`${origin}/__fake/${what}`, { method: "POST", body: JSON.stringify(body) });
 
 export interface Shot {
@@ -97,10 +97,10 @@ try {
   for (const [name, shot] of Object.entries(SHOTS)) {
     if (only && !new RegExp(only).test(name)) continue;
     for (const theme of ["light", "dark"] as const) {
-      for (const width of [390, 1440]) {
+      for (const width of widths.split(",").map(Number)) {
         await fake("reset");
         await shot.before?.();
-        const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 900 }, colorScheme: theme });
+        const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : Math.round(width / 1.6) }, colorScheme: theme });
         if (!shot.signedOut) await context.addCookies([{ name: "sentinel-scope", value: "*", url: "http://127.0.0.1" }, { name: "__Host-sentinel_session", value: "fake", url: "https://127.0.0.1", secure: true }]);
         for (const [name, value] of Object.entries(shot.cookies ?? {})) await context.addCookies([{ name, value: encodeURIComponent(value), url: origin }]);
         const page = await context.newPage();
@@ -112,6 +112,8 @@ try {
         await page.waitForTimeout(400);
         const sideways = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         if (sideways > 0) console.log(name, theme, width, `scrolls sideways by ${sideways} px`);
+        // What is fixed to the window is as high as the window, also in a picture of the whole page.
+        if (shot.whole) await page.setViewportSize({ width, height: await page.evaluate(() => Math.max(innerHeight, document.documentElement.scrollHeight)) });
         await page.screenshot({ path: path.join(out, `${name}-${theme}-${width}.png`), fullPage: shot.whole });
         await context.close();
       }
