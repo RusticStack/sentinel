@@ -996,6 +996,27 @@ fn a_run_started_by_hand_may_name_an_image_by_tag() {
         .tag("library/busybox:1", &format!("sha256:{}", "b".repeat(64)));
     let (status, created) = d.call(&who, "POST", &runs, body);
     assert_eq!(status, 201, "{created}");
+
+    // An image of a service is asked for like a job's own.
+    let pipeline = "schema: 1\non: [manual]\njobs:\n  a:\n    image: \"busybox:1\"\n    services: {db: {image: \"postgres:18\"}}\n    steps: [{id: s, run: 'true'}]\n";
+    let body = json!({"pipeline": pipeline, "source": {"repo": remote("widget"), "sha": COMMIT}});
+    let (status, refused) = d.call(&who, "POST", &runs, body.clone());
+    assert_eq!(status, 400, "{refused}");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("jobs.a.services.db.image"), "{refused}");
+    let digest = format!("sha256:{}", "c".repeat(64));
+    d.registry.tag("library/postgres:18", &digest);
+    let (status, created) = d.call(&who, "POST", &runs, body);
+    assert_eq!(status, 201, "{created}");
+    let run = created["id"].as_str().unwrap().parse().unwrap();
+    let spec = d
+        .store
+        .read(move |c| {
+            let tenant = sentinel_store::lookup::tenant_by_slug(c, "acme")?;
+            sentinel_store::runs::get_run_spec(c, tenant, run)
+        })
+        .unwrap();
+    assert!(format!("{:?}", spec.services).contains(&digest), "{spec:?}");
 }
 
 /// Whoever names a Git server decides how long a lookup takes.

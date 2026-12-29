@@ -318,9 +318,20 @@ fn resolve_tags(
     from: Option<&Committed>,
     spec: &mut RunSpec,
 ) -> Result<(), ApiError> {
-    use sentinel_intake::images::{Error as Image, Wanted};
-    use sentinel_store::secrets::{Login, guarded_login};
-    if spec.images.iter().all(|image| image.is_pinned()) {
+    use sentinel_intake::{
+        images::Error as Image,
+        pin::{Questions, Unpinned},
+    };
+    use sentinel_store::secrets::Login;
+    let mut questions = Questions::default();
+    let open = questions
+        .of(spec, |job, secret| match (from, &state.sources) {
+            (Some(from), Some(sources)) => sources.0.registry_auth(from.repo, job, secret),
+            _ => Ok(Login::Missing),
+        })
+        .map_err(store_error)?
+        .map_err(|why| err(ErrorCode::InvalidRequest, format!("pipeline: {why}")))?;
+    if open.is_empty() {
         return Ok(());
     }
     // Judged again with the run: this one only decides whether to ask a registry for the caller.
@@ -332,74 +343,34 @@ fn resolve_tags(
             authz::require_repo(c, who.principal, repo, Permissions::RUN)
         })
         .map_err(store_error)?;
-    let mut wanted: Vec<Wanted> = Vec::new();
-    // For each job whose image is asked for, its position and that of the question.
-    let mut asked: Vec<(usize, usize)> = Vec::new();
-    for (index, (image, job)) in spec.images.iter().zip(&spec.pipeline.jobs).enumerate() {
-        if image.is_pinned() {
-            continue;
-        }
-        let auth = match (from, &state.sources, &job.spec.registry_auth) {
-            (Some(from), Some(sources), Some(secret)) => match sources
-                .0
-                .registry_auth(from.repo, &job.name, secret)
-                .map_err(store_error)?
-            {
-                Login::Given(auth) => Some(auth),
-                Login::Missing => None,
-                Login::Guarded => {
-                    return Err(err(
-                        ErrorCode::InvalidRequest,
-                        format!("pipeline: {}", guarded_login(&job.name, secret)),
-                    ));
-                }
-            },
-            _ => None,
-        };
-        let same = wanted
-            .iter()
-            .position(|known| known.image == *image && known.auth == auth);
-        asked.push((
-            index,
-            same.unwrap_or_else(|| {
-                wanted.push(Wanted {
-                    image: image.clone(),
-                    auth,
-                });
-                wanted.len() - 1
-            }),
-        ));
-    }
     let slot = crate::repositories::lookup(state, tenant)?;
     request.yield_handler();
-    let answers = state.images.digests(&wanted);
+    let answers = state.images.digests(questions.wanted());
     drop(slot);
     request.resume_handler();
-    for (index, answer) in asked {
-        let (image, job) = (&mut spec.images[index], &spec.pipeline.jobs[index]);
-        match &answers[answer] {
-            Ok(digest) => image
-                .pin(digest)
-                .map_err(|_| err(ErrorCode::Internal, "controller fault"))?,
-            Err(Image::Refused(why)) => {
-                return Err(err(
-                    ErrorCode::InvalidRequest,
-                    format!("pipeline: jobs.{}.image: {why}", job.name),
-                ));
-            }
-            Err(Image::Unavailable { why, pause }) => {
-                let again = match pause.as_secs().div_ceil(60) {
-                    0 | 1 => "shortly".to_owned(),
-                    minutes => format!("in {minutes} minutes"),
-                };
-                return Err(err(
-                    ErrorCode::UpstreamFailed,
-                    format!("jobs.{}.image: {why}; retry {again}", job.name),
-                ));
-            }
+    match open.settle(spec, &answers).map_err(store_error)? {
+        Ok(()) => Ok(()),
+        Err(Unpinned {
+            field,
+            why: Image::Refused(why),
+        }) => Err(err(
+            ErrorCode::InvalidRequest,
+            format!("pipeline: {field}: {why}"),
+        )),
+        Err(Unpinned {
+            field,
+            why: Image::Unavailable { why, pause },
+        }) => {
+            let again = match pause.as_secs().div_ceil(60) {
+                0 | 1 => "shortly".to_owned(),
+                minutes => format!("in {minutes} minutes"),
+            };
+            Err(err(
+                ErrorCode::UpstreamFailed,
+                format!("{field}: {why}; retry {again}"),
+            ))
         }
     }
-    Ok(())
 }
 
 pub(super) fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
