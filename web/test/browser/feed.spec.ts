@@ -47,6 +47,20 @@ test("a filter takes what is typed as soon as it opens, the first time too", asy
   await expect(page).toHaveURL(/state=allowed_failure/);
 });
 
+test("a filter that opens again at once has nothing typed in it", async ({ page }) => {
+  await page.goto("/runs");
+  await ready(page);
+  const button = page.getByRole("button", { name: /^Status/ });
+  const field = page.getByRole("combobox", { name: "Find the status" });
+  await button.click();
+  await expect(field).toBeFocused();
+  await page.keyboard.type("Failed");
+  await page.keyboard.press("Escape");
+  await button.click();
+  await expect(field).toHaveValue("");
+  await expect(field).toBeFocused();
+});
+
 test("a press anywhere in a row opens the run, on every width", async ({ page }) => {
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 800 });

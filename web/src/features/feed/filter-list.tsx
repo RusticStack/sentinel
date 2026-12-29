@@ -35,6 +35,8 @@ export default function FilterList({ open, onClose, button, what, any, chosen, c
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
   useEffect(() => {
+    // What was typed the last time is still there when it opens again while it fades.
+    if (open) setTyped("");
     if (open && typeof choices === "function") void choices().then(setRead);
   }, [open]);
   const list = typeof choices === "function" ? read : choices;
@@ -56,7 +58,7 @@ export default function FilterList({ open, onClose, button, what, any, chosen, c
   return (
     <Popover open={open && mounted} onOpenChange={(next) => next || onClose()}>
       <PopoverContent anchor={button.current} finalFocus={() => button.current} aria-label={`Choose the ${what}`} className="w-72! p-0!">
-        <Command onAction={(value) => choose(value as string)} onQueryChange={setTyped}>
+        <Command query={typed} onAction={(value) => choose(value as string)} onQueryChange={setTyped}>
           <CommandInput aria-label={`Find the ${what}`} placeholder={free ? "Find, or type a name" : "Find"} className="text-sm!" />
           <CommandEmpty className="data-empty:px-4!">{typeof choices === "function" && !read ? "Reading…" : "Nothing has this name."}</CommandEmpty>
           <CommandList className="max-h-80!">
