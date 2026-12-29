@@ -188,10 +188,7 @@ impl Services {
     pub fn logs(&self, mut write: impl FnMut(&[u8])) {
         for (index, service) in self.wanted.iter().enumerate() {
             let container = podman::service_name(self.shared.setting.attempt, index);
-            let state = self
-                .shared
-                .inspect(&container)
-                .unwrap_or_else(|| "never started".to_owned());
+            let state = self.shared.inspect(&container);
             write(format!("--- service {}: {state}\n", service.name).as_bytes());
             let mut cmd = podman::podman_in(&self.shared.setting.store);
             cmd.args(["logs", "--tail", LOG_LINES, "--", &container]);
@@ -206,7 +203,7 @@ impl Services {
             };
             let read = process::run_with(
                 cmd,
-                Instant::now() + podman::STOP_TIMEOUT,
+                Instant::now() + CONTAINER_START_TIMEOUT,
                 "podman logs",
                 Some(sink),
             );
@@ -439,17 +436,19 @@ impl Shared {
             ))),
             Err(error) => Err(error),
             // The check only ends by itself when it succeeds: the container ended, or it has no shell.
-            Ok(output) => Err(Error::Runtime(match self.inspect(container) {
-                Some(state) if !state.starts_with("running") => {
+            Ok(output) => {
+                let state = self.inspect(container);
+                Err(Error::Runtime(if state.starts_with("ended") {
                     format!("{state} before it was ready")
-                }
-                _ => format!("its health check cannot run: {}", output.stderr_excerpt()),
-            })),
+                } else {
+                    format!("its health check cannot run: {}", output.stderr_excerpt())
+                }))
+            }
         }
     }
 
     /// What became of a container, in words.
-    fn inspect(&self, container: &str) -> Option<String> {
+    fn inspect(&self, container: &str) -> String {
         let mut cmd = podman::podman_in(&self.setting.store);
         cmd.args([
             "inspect",
@@ -458,19 +457,21 @@ impl Shared {
             "--",
             container,
         ]);
-        let output =
-            process::run(cmd, Instant::now() + podman::STOP_TIMEOUT, "podman inspect").ok()?;
-        if !output.success() {
-            return None;
-        }
+        let deadline = Instant::now() + CONTAINER_START_TIMEOUT;
+        let output = match process::run(cmd, deadline, "podman inspect") {
+            Ok(output) if output.success() => output,
+            Ok(_) => return "never started".to_owned(),
+            Err(error) => return format!("in an unknown state ({error})"),
+        };
         let text = String::from_utf8_lossy(&output.stdout);
         let mut fields = text.split_whitespace();
-        let (status, code, oom) = (fields.next()?, fields.next()?, fields.next()?);
-        Some(match status {
+        let mut next = || fields.next().unwrap_or_default();
+        let (status, code, oom) = (next(), next(), next());
+        match status {
             "exited" | "stopped" if oom == "true" => "ended for want of memory".to_owned(),
             "exited" | "stopped" => format!("ended with {code}"),
             other => other.to_owned(),
-        })
+        }
     }
 }
 
