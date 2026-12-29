@@ -109,7 +109,7 @@ def g2(pilots, github):
 
 def g3(a):
     stamped = stamp(a.source, a.binary)
-    runs, inputs = verdicts.deal(a.seed, a.jobs, verdicts.CACHES if a.caches else verdicts.MIX_OF)
+    runs, inputs = verdicts.deal(a.seed, a.jobs, verdicts.CACHES if a.caches else verdicts.GUESTS if a.isolation == "microvm" else verdicts.MIX_OF)
     runs = [verdicts.Run(pieces, n, a.seed, text) for n, (pieces, text) in enumerate(zip(runs, inputs))]
     say(f"seed {a.seed}: {sum(len(r.want) for r in runs)} jobs in {len(runs)} runs")
     # Every run starts from nothing, so a verdict can only come from this run.
@@ -130,6 +130,8 @@ def g3(a):
             divide(worker.group)
     for i, worker in enumerate(workers):
         worker.config["labels"] = [f"bench-{i}"]
+        if a.isolation == "microvm":
+            worker.config |= {"microvm.firecracker": os.environ["SENTINEL_FIRECRACKER"], "microvm.kernel": os.environ["SENTINEL_GUEST_KERNEL"]}
     # A copy: it is started again and again, and a build beside this may replace or clean up the original.
     os.makedirs(os.path.join(a.root, fresh), mode=0o700)
     binary = shutil.copy2(a.binary, os.path.join(a.root, fresh, "sentinel"))
@@ -138,14 +140,16 @@ def g3(a):
     d = Deployment(os.path.join(a.root, fresh), binary, workers)
     d.faults = []
     d.seed()
-    d.publish({"main": verdicts.pipeline(runs[0].pieces, a.arch, len(workers))})
+    d.publish({"main": verdicts.pipeline(runs[0].pieces, a.arch, len(workers), a.isolation)})
     with d:
+        for worker in workers:
+            worker.guests = f"sentinel-vm-{verdicts.blake3(f'{worker.root}/data'.encode())[:8]}-*.scope"
         faults = verdicts.Faults(d, a.fault_every, a.seed)
         if a.fault_every:
             faults.start()
         started = time.monotonic()
         try:
-            problems = verdicts.drive(d, runs, a.at_once, a.patience, a.arch, faults)
+            problems = verdicts.drive(d, runs, a.at_once, a.patience, a.arch, faults, a.isolation)
         finally:
             faults.ending.set()
             if a.fault_every:
@@ -167,7 +171,7 @@ def g3(a):
     for w in wrong[:40]:
         say(f"  {w}")
     emit(record("g3", stamped, params={"jobs": a.jobs, "workers": len(workers), "machines": len(workers) if a.fleet else 1, "seed": a.seed,
-                                       "fault_every_s": a.fault_every, "runs_at_once": a.at_once, "caches": a.caches},
+                                       "fault_every_s": a.fault_every, "runs_at_once": a.at_once, "caches": a.caches, "isolation": a.isolation},
                 result={"seconds": round(took), "attempts_by_worker": by_worker, "faults": by_kind, "met": dict(traits),
                         "kinds": {k: dict(c) for k, c in rows.items()}, **{k: total[k] for k in ("right", "infra", "wrong")},
                         "problems": wrong}), a.out)
@@ -180,7 +184,7 @@ def g3(a):
     if faults.error:
         missing.append(f"the fault injector stopped: {faults.error}")
     missing += [f"no fault of the kind '{k}' struck" for k in faults.KINDS if k not in by_kind]
-    missing += [f"no job met: {t}" for t in verdicts.TRAITS[:4 if a.caches else None] if t not in traits]
+    missing += [f"no job met: {t}" for t in (verdicts.CACHE_TRAITS if a.caches else verdicts.TRAITS + verdicts.TAKEN[a.isolation]) if t not in traits]
     failed = [f"{len(wrong)} wrong verdicts"] if wrong else []
     code = report("G3 right verdicts under faults", missing, failed)
     # Nothing excuses a wrong verdict, not even a run too short to pass.
@@ -203,6 +207,8 @@ def main():
     three.add_argument("--at-once", type=int, default=6, help="runs in flight")
     three.add_argument("--fault-every", type=float, default=15, help="seconds between one fault's end and the next, 0 for none")
     three.add_argument("--caches", action="store_true", help="only jobs whose input changes under the same caches")
+    three.add_argument("--isolation", default="container", choices=["container", "microvm"],
+                       help="of the jobs; a microVM needs /dev/kvm, SENTINEL_FIRECRACKER and SENTINEL_GUEST_KERNEL")
     three.add_argument("--arch", default="amd64", choices=["amd64", "arm64"], help="of the jobs")
     three.add_argument("--patience", type=float, default=900, help="seconds to wait for the last runs")
     three.add_argument("--seed", type=int, default=1)

@@ -147,6 +147,7 @@ class Worker:
     binary: str = ""  # on that machine; default the deployment's
     root: str = ""
     group: str = ""  # a cgroup of its own, for a worker on this machine: the worker in one below it, its containers beside that
+    guests: str = ""  # the systemd scopes of its microVMs, with * for the attempt; they are outside its cgroup
     life: int = 0
     enrolled: bool = False
     link: Link = None
@@ -202,8 +203,13 @@ class Worker:
         self.process.wait(60)
         self.life += 1
         if containers:
+            self.kill_guests()
             self.group = f"{self.group}-{self.life}"
             divide(self.group)
+
+    def kill_guests(self):
+        if "microvm.firecracker" in self.config:
+            self.shell(f"systemctl --user kill --signal=KILL {shlex.quote(self.guests)}", check=False)
 
     def events(self, name):
         return int(self.shell(f"grep -c '\"event\":\"{name}\"' {shlex.quote(self.root)}/log || true").strip() or 0)
@@ -386,6 +392,7 @@ class Deployment:
         for worker in self.workers:
             if worker.process and worker.process.poll() is None:
                 worker.signal("TERM")
+            worker.kill_guests()
             if worker.link:
                 worker.link.close()
         for process in (self.server, self.git_server):
