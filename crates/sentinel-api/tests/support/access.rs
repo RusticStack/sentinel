@@ -329,6 +329,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "DELETE /api/v1/tenants/{}/github/installations/{}",
             "POST /api/v1/tenants/{}/github/app/manifest",
             "DELETE /api/v1/tenants/{}/github/app",
+            "POST /api/v1/tenants/{}/github/app/sign-in-address",
             "PUT /api/v1/tenants/{}/membership-source",
             "POST /api/v1/tenants/{}/service-accounts",
             "PUT /api/v1/tenants/{}/service-accounts/{}/repos/{}",

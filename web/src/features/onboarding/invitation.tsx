@@ -103,7 +103,7 @@ function Accept({ me, token, onLeave, onDone }: { me: string; token: string; onL
     const result = await post("/api/v1/logout");
     if (!result.ok && result.error.status !== 401) return setProblems({ form: `You are still signed in. ${explain(result.error)}` });
     onLeave();
-    location.assign(HERE);
+    location.assign(HERE + location.search);
   }
 
   return (

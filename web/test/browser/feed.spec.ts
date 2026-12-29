@@ -24,7 +24,8 @@ test("a press anywhere in a row opens the run, on every width", async ({ page })
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 800 });
     await page.goto("/runs");
-    const row = page.locator(`[data-run="${FAILED}"]`);
+    const row = page.locator(`main [data-run="${FAILED}"]`);
+    await expect(row).toBeVisible();
     const { width: across, height } = (await row.boundingBox())!;
     // Its reason, and the empty end of its last line.
     for (const position of [{ x: 120, y: height - 12 }, { x: across - 8, y: 8 }]) {

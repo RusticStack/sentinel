@@ -2573,16 +2573,25 @@ fn terminate_named_with(
         })?;
         client.expect_done_within("terminate", reply_wait)?;
         // The grace period ends as soon as the steps have: a step that stops on SIGTERM is a graceful stop.
-        client.send(&Request::WaitIdle {
-            timeout_ms: u32::try_from(grace.as_millis()).unwrap_or(u32::MAX),
-        })?;
-        match client.control(grace + reply_wait)? {
-            Reply::Idle(true) => return Ok(Terminated::Graceful),
-            Reply::Idle(false) => {}
-            Reply::Failed { message } => {
+        let waited = client
+            .send(&Request::WaitIdle {
+                timeout_ms: u32::try_from(grace.as_millis()).unwrap_or(u32::MAX),
+            })
+            .and_then(|()| client.control(grace + reply_wait));
+        match waited {
+            Ok(Reply::Idle(true)) => return Ok(Terminated::Graceful),
+            Ok(Reply::Idle(false)) => {}
+            Ok(Reply::Failed { message }) => {
                 return Err(Error::Runtime(format!("terminate: {message}")));
             }
-            other => return Err(client.unexpected("terminate", &other)),
+            Ok(other) => return Err(client.unexpected("terminate", &other)),
+            Err(e @ Error::Timeout(_)) => return Err(e),
+            // The attempt destroys the VM as soon as its step has ended, which can be before the guest is asked or
+            // answers here. The connection ended within the grace period, so nothing was forced.
+            Err(_) => {
+                remove_named_with(systemctl, root, attempt)?;
+                return Ok(Terminated::Graceful);
+            }
         }
         client.send(&Request::SignalAll {
             signal: libc::SIGKILL,
@@ -4046,6 +4055,33 @@ mod tests {
             "nothing is killed that stopped by itself"
         );
         assert_eq!(systemctl.calls(), "");
+    }
+
+    #[test]
+    fn a_vm_its_attempt_destroys_within_the_grace_period_is_a_graceful_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("d");
+        let systemctl = FakeSystemctl::new(temp.path(), "inactive", "", 0);
+        for asked in [false, true] {
+            let attempt = AttemptId::new();
+            let dir = vm_files(&root, attempt);
+            let agent = serve_agent(&dir.join("vsock.sock"), move |mut stream| {
+                let request = agent::read::<Request>(&mut stream).unwrap();
+                assert!(matches!(request, Some(Request::SignalAll { .. })));
+                if !asked {
+                    // Nothing more can be sent once the signal is confirmed.
+                    stream.shutdown(std::net::Shutdown::Read).unwrap();
+                }
+                agent::write(&mut stream, &Reply::Done).unwrap();
+                if asked {
+                    let request = agent::read::<Request>(&mut stream).unwrap();
+                    assert!(matches!(request, Some(Request::WaitIdle { .. })));
+                }
+            });
+            let outcome = terminate(&systemctl, &root, attempt, Duration::from_secs(30)).unwrap();
+            assert_eq!(outcome, Terminated::Graceful, "asked: {asked}");
+            agent.join().unwrap();
+        }
     }
 
     #[test]

@@ -126,7 +126,7 @@ sudo sentinel admin github remove --app gha_...
  "client_id": "Iv23…", "client_secret": "…", "web_url": "https://github.example", "api_url": "https://github.example/api/v3"}
 ```
 
-`webhook_secret`, the client pair (sign-in) and the two addresses (github.com) can be left out. The controller asks GitHub who the App is, so it has to be reachable. The answer names the `webhook_path` to enter on GitHub; the callback address for sign-in is `{public_url}/auth/github/callback`, the setup address `{public_url}/setup/github/installed`. Adding an App that is there already replaces all its credentials. Delete `app.json` afterwards.
+`webhook_secret`, the client pair (sign-in) and the two addresses (github.com) can be left out. The controller asks GitHub who the App is, so it has to be reachable. The answer names the `webhook_path` to enter on GitHub, and `list` also the `sign_in_path` at which the organization's people sign in; the callback address for sign-in is `{public_url}/auth/github/callback`, the setup address `{public_url}/setup/github/installed`. Adding an App that is there already replaces all its credentials. Delete `app.json` afterwards.
 
 ## Failure modes and recovery
 
@@ -147,9 +147,10 @@ Paths are under `/api/v1`. All need a browser session, not an API credential; a 
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /tenants/{slug}/github/app` | | Member: `{app: {id, github_id, slug, name, html_url, owner, shared, usable}, public_url, webhook_url, webhook_reachable, reason, can_create, create_refusal, install_url}`, `app` null when there is none. Only an administrator sees the two addresses and `create_refusal` (`configured`, `no_public_url`, `public_url_has_path`, `no_master_key`, `forbidden`). `shared` means that every organization that shares the App sees its name and owner |
+| `GET /tenants/{slug}/github/app` | | Member: `{app: {id, github_id, slug, name, html_url, owner, shared, usable}, public_url, webhook_url, sign_in_url, webhook_reachable, reason, can_create, create_refusal, install_url}`, `app` null when there is none. Only an administrator sees the three addresses and `create_refusal` (`configured`, `no_public_url`, `public_url_has_path`, `no_master_key`, `forbidden`). `shared` means that every organization that shares the App sees its name and owner |
 | `POST /tenants/{slug}/github/app/manifest` | `{"owner": {"kind": "organization", "login"}}` or `{"owner": {"kind": "user"}}`, optional `public` (default no), `reason` | `{action_url, manifest, state, expires_ms}`. The page posts a form with the field `manifest` to `action_url` |
 | `DELETE /tenants/{slug}/github/app` | optional `{reason}` | `{removed, html_url}`: the organization's own App only |
+| `POST /tenants/{slug}/github/app/sign-in-address` | optional `{reason}` | Another [sign-in address](accounts.md#sign-in) for the organization's own App; the answer is as for `GET` |
 | `GET\|DELETE /github/app`, `POST /github/app/manifest` | as above, `public` by default | The same for the shared App. Platform administrators |
 | `GET /github/apps` | | `{apps}`: every App with its `organization`. Platform administrators |
 | `POST /github/app/conversion` | `{code, state}` | `{app, install_url}`. The state says whose App it is |

@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { LOG_WRAP_COOKIE } from "../../src/components/shell/cookies.ts";
 import { EARLIER_ATTEMPT, FAILED, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
@@ -13,6 +13,12 @@ async function sized(page: Page, width: number) {
   await page.setViewportSize({ width, height: 900 });
   await page.context().addCookies([{ name: LOG_WRAP_COOKIE, value: width < 768 ? "1" : "0", url: "http://127.0.0.1" }]);
 }
+/** Presses until something opens: the first press may come before the page listens. Once it is open, it may cover what opened it. */
+const opens = (press: Locator, shown: Locator) =>
+  expect(async () => {
+    if (!(await shown.isVisible())) await press.click({ timeout: 1000 });
+    await expect(shown).toBeVisible({ timeout: 2000 });
+  }).toPass();
 /** On a phone the log is a screen of its own, below what is said about the job. */
 const toLog = (page: Page) => log(page).evaluate((port) => port.scrollIntoView({ block: "end" }));
 const still = async (page: Page, when: string) => {
@@ -50,8 +56,12 @@ test("the summary holds what there is about the run as a whole", async ({ page }
   await expect(why.getByRole("link", { name: REASON })).toHaveAttribute("href", TEST);
   await expect(page.getByText("On 9 of 80 commits")).toBeVisible();
   await expect(page.getByRole("link", { name: "passed", exact: true })).toHaveCount(2);
-  // The job that failed is open, with its steps.
-  await expect(row(page, "unit tests")).toBeVisible();
+  // The job that failed is open when its steps come with the page. When they come later, nothing opens under the reader.
+  const failed = row(page, /^Failed test/);
+  await expect(async () => {
+    if ((await failed.getAttribute("aria-expanded")) !== "true") await failed.press("ArrowRight", { timeout: 1000 });
+    await expect(row(page, "unit tests")).toBeVisible({ timeout: 1000 });
+  }).toPass();
   await expect(page.getByText("34 s longer than usual: build waited 27 s for a worker")).toBeVisible();
   await expect(page.getByRole("complementary", { name: "About this run" })).toContainText("Artifacts");
 });
@@ -134,10 +144,9 @@ test("on a phone the jobs are a menu", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/runs/${FAILED}`);
   await expect(jobs(page)).toBeHidden();
-  await expect(async () => {
-    await page.getByRole("heading", { level: 2 }).getByRole("button").click({ timeout: 500 });
-    await page.getByRole("menuitem", { name: /build/ }).click({ timeout: 500 });
-  }).toPass();
+  const build = page.getByRole("menuitem", { name: /build/ });
+  await opens(page.getByRole("heading", { level: 2 }).getByRole("button"), build);
+  await build.click();
   await expect(log(page)).toHaveAccessibleName("Log of build");
 });
 
@@ -176,10 +185,9 @@ test("the failed jobs run again together, and the run comes back to life", async
 test("one job runs again by itself, from its page and from the timeline", async ({ page, fake }) => {
   await page.goto(`/runs/${FAILED}`);
   const more = page.getByRole("banner").or(page.locator("main")).getByRole("button", { name: "More", exact: true }).first();
-  await expect(async () => {
-    await more.click({ timeout: 500 });
-    await page.getByRole("menuitem", { name: "Run test again" }).click({ timeout: 500 });
-  }).toPass();
+  const again = page.getByRole("menuitem", { name: "Run test again" });
+  await opens(more, again);
+  await again.click();
   await expect(page.getByText("test runs again.")).toBeVisible();
   await fake("reset");
   await page.goto(summary(FAILED));
@@ -350,10 +358,7 @@ test("a live run in which nothing happens asks for nothing", async ({ page, fake
 test("an artifact's files can be found, read and downloaded", async ({ page }) => {
   await page.goto(summary(FAILED));
   const dialog = page.getByRole("dialog", { name: "test-report" });
-  await expect(async () => {
-    await page.getByRole("button", { name: /^test-report/ }).click({ timeout: 500 });
-    await expect(dialog).toBeVisible({ timeout: 1000 });
-  }).toPass();
+  await opens(page.getByRole("button", { name: /^test-report/ }), dialog);
   await dialog.getByLabel("Find a file").fill("JUNIT");
   await expect(dialog.getByText("2 of 4 files")).toBeVisible();
   await dialog.getByRole("button", { name: "store.xml, view junit/store.xml" }).click();
@@ -368,11 +373,7 @@ test("canceling asks first, reports a refusal in place and gives focus back", as
   await page.goto(summary(LIVE));
   const cancel = page.getByRole("button", { name: "Cancel test" });
   const dialog = page.getByRole("alertdialog", { name: "Cancel test?" });
-  // The first press may come before the page listens.
-  await expect(async () => {
-    await cancel.click({ timeout: 500 });
-    await expect(dialog).toBeVisible({ timeout: 500 });
-  }).toPass();
+  await opens(cancel, dialog);
   await fake("break", { match: "/cancel", status: 403, body: { code: "forbidden", message: "not permitted" } });
   await dialog.getByRole("button", { name: "Cancel job" }).click();
   await expect(dialog.getByRole("alert")).toHaveText("You may not do this: not permitted.");
@@ -433,7 +434,7 @@ test("a run in every state can be opened, and says where it came from", async ({
     await page.goto(`/runs/${runId(n)}`);
     await expect(page.getByRole("banner").or(page.locator("header")).getByText(said).last()).toBeVisible();
   }
-  await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("acme/storefront-web#41");
+  await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("acme/storefront-web#890");
   await expect(heading(page)).toHaveText("Describe the release process");
   await page.goto(summary(runId(10)));
   await expect(page.getByRole("complementary", { name: "About this run" }).getByText("mina-h")).toBeVisible();

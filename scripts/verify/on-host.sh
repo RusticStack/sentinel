@@ -9,7 +9,7 @@
 # line of work, and -d removes it once the work is merged. What one name has compiled, the others reuse (mbx).
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
 # exclusively, for measurements.
-# -f runs even when the host is under CPU pressure. A machine takes one run per four cores, and the others
+# -f runs even when the host is under CPU pressure. A machine takes one run per three cores, and the others
 # wait in the order they came. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
 #
@@ -78,7 +78,6 @@ export GIT_AUTHOR_NAME=verify GIT_AUTHOR_EMAIL=verify@sentinel.invalid
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 snapshot=$(git commit-tree "$tree" -p HEAD -m "snapshot on $(git rev-parse --short HEAD)")
 git update-ref "refs/verify/$name" "$snapshot"
-git bundle create -q "$work/bundle" "refs/verify/$name"
 
 remote=$(cat <<'REMOTE'
 set -uo pipefail
@@ -92,6 +91,21 @@ if [ "${pressure:-0}" -ge 40 ] && [ "$force" = 0 ]; then
   echo "host is busy (CPU pressure ${pressure}%); try later or pass -f" >&2
   exit 75
 fi
+# Podman's pause process, microVMs and Chromium run in scopes of the account's service manager, which outlive this
+# unit. The unit runs this at its end, however it ends. A scope is this name's when a process in it works in its
+# directory or was started with one below it; Chromium wipes its environment and keeps the arguments.
+cat >"$root/clean-up" <<'CLEAN' || exit 90
+root=$1/
+manager=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service
+find "$manager" -type d -name '*.scope' ! -name init.scope 2>/dev/null | while read -r scope; do
+  while read -r pid; do
+    case $(readlink "/proc/$pid/cwd" 2>/dev/null)/ in "$root"*) ours=1 ;; *) ours= ;; esac
+    [ -n "$ours" ] || ! grep -qszF "=$root" "/proc/$pid/environ" "/proc/$pid/cmdline" || ours=1
+    [ -z "$ours" ] || { echo 1 >"$scope/cgroup.kill"; break; }
+  done <"$scope/cgroup.procs"
+done 2>/dev/null
+exit 0
+CLEAN
 # Every name has its own Podman storage, and every run a fresh runtime directory, like a reboot. With
 # the unit's private /dev/shm, where Podman keeps one lock table per account, no run can block another.
 rm -rf "${root:?}/run"
@@ -137,10 +151,15 @@ export GIT_CONFIG_COUNT=3
 export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=verify
 export GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=verify@sentinel.invalid
 export GIT_CONFIG_KEY_2=init.defaultBranch GIT_CONFIG_VALUE_2=main
+# One store of commits for all names, so that only what is new travels. 93 asks for everything.
+commits=/var/tmp/sv/.git
+[ -d "$commits/objects" ] || git init -q --bare "$commits" || exit 91
+git -C "$commits" -c gc.auto=0 -c maintenance.auto=false fetch -q --no-write-fetch-head "$root/bundle" "+refs/verify/$1:refs/verify/$1" 2>"$root/fetch.log" || exit 93
 [ -d "$root/src/.git" ] || git init -q "$root/src" || exit 91
+echo "$commits/objects" >"$root/src/.git/objects/info/alternates"
 # What the cache put there is not a build from nothing.
 [ "$plain" = 0 ] || rm -rf "$root/src/target"
-cd "$root/src" && git fetch -q "$root/bundle" "refs/verify/$1" && git checkout -q -f --detach FETCH_HEAD && git clean -qfd || exit 91
+cd "$root/src" && git checkout -q -f --detach "$(git -C "$commits" rev-parse "refs/verify/$1")" && git clean -qfd || exit 91
 # Read-only, because the lock file can belong to another account. The command does not inherit it.
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
 exec 9</var/tmp/sentinel-verify.lock || exit 92
@@ -153,7 +172,7 @@ flock -x 8
 # So many runs share the machine, and the next one waits with the turn in its hand: more of them only make
 # every test that measures time fail.
 if [ "$lock" = -s ]; then
-  places=$((($(nproc) + 3) / 4))
+  places=$((($(nproc) + 2) / 3))
   while :; do
     for place in $(seq "$places"); do
       place=/var/tmp/sentinel-verify.place.$place
@@ -204,8 +223,23 @@ REMOTE
 
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
-on_host "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-  $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
-  -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
-  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
-  /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain $encoded" <"$work/bundle"
+run_on_host() {
+  git bundle create -q "$work/bundle" "refs/verify/$name" "$@"
+  on_host "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
+    $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
+    -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
+    -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
+    -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain $encoded" <"$work/bundle"
+}
+# What the host has already stays here.
+sent=refs/verify-sent/$host code=0
+mapfile -t known < <(git for-each-ref --format='^%(objectname)' "$sent/" | grep -v "$snapshot")
+run_on_host "${known[@]}" || code=$?
+if [ $code = 93 ]; then
+  git for-each-ref --format='delete %(refname)' "$sent/" | git update-ref --stdin
+  code=0
+  run_on_host || code=$?
+fi
+case $code in 75 | 9[0-3] | 255) ;; *) git update-ref "$sent/$name" "$snapshot" ;; esac
+exit $code

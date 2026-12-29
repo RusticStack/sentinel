@@ -58,6 +58,8 @@ test("the sidebar folds, and stays so from the first byte", async ({ page }) => 
   await page.goto("/runs");
   await listening(page);
   const bar = page.getByRole("complementary", { name: "Sidebar" });
+  // They come after the frame, and what is below them then moves.
+  await expect(bar.getByRole("link", { name: /storefront-web/ })).toBeVisible();
   await page.keyboard.press("[");
   await expect.poll(async () => (await bar.boundingBox())!.width).toBe(48);
   expect(await (await page.request.get("/runs")).text()).toContain('data-sidebar="collapsed"');

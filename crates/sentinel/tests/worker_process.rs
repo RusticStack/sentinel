@@ -94,6 +94,11 @@ impl Drop for Worker {
     }
 }
 
+/// Where no controller listens, and no test beside this one can: opening a port this low takes root.
+fn away() -> std::net::SocketAddr {
+    ([127, 0, 0, 1], 1).into()
+}
+
 fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
@@ -147,9 +152,6 @@ fn told(socket: &UnixDatagram, mut until: impl FnMut(&[String]) -> bool) -> Vec<
 /// A worker that runs and cannot run a job is not ready, and its status line says why.
 #[test]
 fn a_worker_without_a_working_runtime_says_so_and_never_that_it_is_ready() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap();
-    drop(free);
     let root = tempfile::tempdir().unwrap();
     let socket = UnixDatagram::bind(root.path().join("notify")).unwrap();
     let bin = root.path().join("bin");
@@ -161,7 +163,7 @@ fn a_worker_without_a_working_runtime_says_so_and_never_that_it_is_ready() {
     )
     .unwrap();
     fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
-    let _worker = Worker::run(root, addr, &"ab".repeat(32));
+    let _worker = Worker::run(root, away(), &"ab".repeat(32));
     let said = told(&socket, |said| said.len() >= 4);
     assert!(
         said.iter()
@@ -177,13 +179,10 @@ fn a_worker_without_a_working_runtime_says_so_and_never_that_it_is_ready() {
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_worker_is_ready_when_it_can_run_jobs_and_then_reports_its_link() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap();
-    drop(free);
     let root = tempfile::tempdir().unwrap();
     let socket = UnixDatagram::bind(root.path().join("notify")).unwrap();
     fs::create_dir(root.path().join("bin")).unwrap();
-    let mut worker = Worker::run(root, addr, &"ab".repeat(32));
+    let mut worker = Worker::run(root, away(), &"ab".repeat(32));
     let ready = |said: &[String]| said.iter().filter(|l| l.starts_with("READY=1\n")).count();
     let said = told(&socket, |said| {
         ready(said) > 0
@@ -192,7 +191,10 @@ fn a_worker_is_ready_when_it_can_run_jobs_and_then_reports_its_link() {
                 .is_some_and(|line| line.contains("STATUS=retrying"))
     });
     assert_eq!(ready(&said), 1, "{said:?}");
-    assert!(said.last().unwrap().contains(&addr.to_string()), "{said:?}");
+    assert!(
+        said.last().unwrap().contains(&away().to_string()),
+        "{said:?}"
+    );
     // SAFETY: signals the child this test started and has not reaped.
     unsafe { libc::kill(worker.process.id() as i32, libc::SIGTERM) };
     assert_eq!(worker.exit(), Some(0), "{}", worker.log());
@@ -201,10 +203,7 @@ fn a_worker_is_ready_when_it_can_run_jobs_and_then_reports_its_link() {
 /// Neither a controller that is away nor a container runtime that does not answer ends the worker.
 #[test]
 fn a_worker_keeps_trying_while_its_controller_and_its_runtime_are_away() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap();
-    drop(free);
-    let mut worker = Worker::start(addr, &"ab".repeat(32));
+    let mut worker = Worker::start(away(), &"ab".repeat(32));
     let deadline = Instant::now() + Duration::from_secs(30);
     let tried = |log: &str, event: &str| log.matches(event).count();
     loop {

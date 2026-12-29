@@ -1,7 +1,7 @@
-import { cache, type ReactNode, Suspense } from "react";
+import { type ReactNode, Suspense } from "react";
 import type { RepositoryGrants } from "@/api/administration";
 import type { Fault } from "@/api/loaded";
-import type { BoundSource, Deliveries, Installations, PipelineState, Source } from "@/api/sources";
+import type { BoundSource, Deliveries, Installations, PipelineState } from "@/api/sources";
 import { WithRail } from "@/components/page/layouts";
 import { Problem, sentence } from "@/components/page/load";
 import { Note } from "@/components/page/note";
@@ -16,10 +16,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { count } from "@/lib/format";
 import { addRepositoriesHref } from "@/lib/places";
 import { repositoryHref, runHref } from "@/lib/routes";
-import { read, required } from "@/server/controller";
+import { read } from "@/server/controller";
 import { syncOf } from "@/server/exchange";
 import { membersOf, organization, repositoryPath, standing, tenantPath } from "@/server/organizations";
 import { readAll } from "@/server/pages";
+import { sourceOf } from "@/server/repositories";
 import { DeliveryTable } from "./deliveries";
 import { FirstPipeline } from "./first-pipeline";
 import { ReasonField } from "./reason";
@@ -30,9 +31,6 @@ import { every, refsSentence } from "./source-words";
 
 /** Events shown. Older ones have their run in the list of runs. */
 const SHOWN = 20;
-
-/** Read once per page render: its heading names it too. */
-export const sourceOf = cache(async (slug: string, name: string) => required(await read<Source>(`${repositoryPath(slug, name)}/source`)));
 
 /** Where a repository's code comes from, what starts its runs, and who may use it. Needs the organization's `ReasonKeeper` around it. */
 export async function RepositorySettings({ id, slug, name }: { id: string; slug: string; name: string }) {
