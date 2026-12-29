@@ -14,7 +14,7 @@ use std::{
 
 use sentinel_core::{AttemptId, Event, Fence, UnixMillis};
 use sentinel_link::session::{
-    ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
+    ArtifactCode, Capacity, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
 };
 use sentinel_pipeline::RunSpec;
 use sentinel_protocol::{
@@ -241,6 +241,10 @@ pub const LEASE_GUARD: Duration = Duration::from_secs(5);
 const LEASE: Duration = Duration::from_millis(sentinel_protocol::limits::LEASE_MS as u64);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long a job that was to end at once may take before the controller is told what it still holds. That costs a
+/// session, and most are gone before.
+const WITHHOLD_AFTER: Duration = Duration::from_secs(5);
+
 /// The wait before a leftover the controller could not be told of is tried again.
 const ABANDON_RETRY: Duration = Duration::from_secs(1);
 pub const SPEC_RETRY: Duration = Duration::from_secs(10);
@@ -256,8 +260,10 @@ struct Live {
     /// The verdict is out: what still runs here is this worker's own cleanup, which no cancel and no lost lease is
     /// about.
     settling: bool,
-    /// The controller has given its capacity to others, and processes of it may still run here.
-    overdue: bool,
+    /// Since when the controller may give its capacity to others although processes of it may still run here.
+    overdue: Option<Instant>,
+    /// What it asked for.
+    asked: Capacity,
     /// What of its containers takes memory.
     footprint: Option<podman::Footprint>,
     store: podman::Store,
@@ -273,7 +279,11 @@ impl Live {
         if let Some(footprint) = &self.footprint {
             footprint.kill();
         }
-        (!std::mem::replace(&mut self.overdue, true)).then(|| self.store.clone())
+        if self.overdue.is_some() {
+            return None;
+        }
+        self.overdue = Some(Instant::now());
+        Some(self.store.clone())
     }
 }
 
@@ -577,15 +587,25 @@ struct State {
     /// Runner-mode leases this worker holds. A lease stays here until nothing of its sandbox is left, because
     /// the controller gives its capacity away once this worker stops naming it.
     runners: HashMap<[u8; 16], HeldRunner>,
+    /// The overdue attempts whose share the capacity of this session leaves out.
+    withheld: HashSet<AttemptId>,
 }
 
 impl State {
+    /// The controller places jobs by the capacity the session stated. While that includes what an overdue attempt still
+    /// holds, any offer may be for that room, and none says so.
+    fn overcommitted(&self) -> bool {
+        self.live
+            .iter()
+            .any(|(attempt, live)| live.overdue.is_some() && !self.withheld.contains(attempt))
+    }
+
     fn takes_offers(&self) -> bool {
         !self.draining
             && self.cleaning == Cleaning::Done
             && self.live.len() + self.awaiting.len() < MAX_LIST_ITEMS
             && self.reporter.is_some()
-            && !self.live.values().any(|live| live.overdue)
+            && !self.overcommitted()
     }
 }
 
@@ -1016,6 +1036,7 @@ impl Executor {
                 exposed: None,
                 cleaning: Cleaning::Done,
                 runners: HashMap::new(),
+                withheld: HashSet::new(),
             }),
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
             measured_disk: std::sync::atomic::AtomicBool::new(false),
@@ -1330,7 +1351,11 @@ impl Executor {
                     canceling: false,
                     lost: false,
                     settling: false,
-                    overdue: false,
+                    overdue: None,
+                    asked: Capacity {
+                        cpu_millis: offer.cpu_millis,
+                        memory_bytes: offer.memory_bytes,
+                    },
                     footprint: None,
                     store: podman::Store::Shared,
                 },
@@ -1783,7 +1808,7 @@ impl Inner {
     fn remove_beside(inner: &Arc<Inner>, attempt: AttemptId, store: podman::Store) {
         let over = move |inner: &Inner| {
             if let Some(live) = inner.state().live.get_mut(&attempt) {
-                live.overdue = false;
+                live.overdue = None;
             }
         };
         let work = {
@@ -2433,7 +2458,7 @@ impl Report for Inner {
         };
         if let Some(live) = self.state().live.get_mut(&attempt) {
             live.footprint = Some(footprint);
-            if live.overdue {
+            if live.overdue.is_some() {
                 let _ = live.end();
             }
         }
@@ -2720,6 +2745,44 @@ impl LinkExecutor for Executor {
         self.ready.load(Ordering::Acquire)
     }
 
+    fn withhold(&self) -> Capacity {
+        let mut state = self.state();
+        let overdue: Vec<(AttemptId, Capacity)> = state
+            .live
+            .iter()
+            .filter(|(_, live)| live.overdue.is_some())
+            .map(|(attempt, live)| (*attempt, live.asked))
+            .collect();
+        state.withheld = overdue.iter().map(|(attempt, _)| *attempt).collect();
+        drop(state);
+        overdue
+            .into_iter()
+            .fold(Capacity::default(), |sum, (attempt, asked)| Capacity {
+                cpu_millis: sum.cpu_millis.saturating_add(asked.cpu_millis),
+                memory_bytes: sum.memory_bytes.saturating_add(
+                    if crate::microvm::exists(&self.root, attempt) {
+                        sentinel_protocol::microvm::reserved_bytes(asked.memory_bytes)
+                    } else {
+                        asked.memory_bytes
+                    },
+                ),
+            })
+    }
+
+    fn withholds_otherwise(&self) -> bool {
+        let state = self.state();
+        let since = |attempt| state.live.get(attempt).and_then(|live| live.overdue);
+        state
+            .withheld
+            .iter()
+            .any(|attempt| since(attempt).is_none())
+            || state.live.iter().any(|(attempt, live)| {
+                live.overdue
+                    .is_some_and(|since| since.elapsed() >= WITHHOLD_AFTER)
+                    && !state.withheld.contains(attempt)
+            })
+    }
+
     fn availability(&self) -> Option<(u64, sentinel_protocol::negotiate::Availability)> {
         let version = self.images.version().wrapping_add(
             self.cache_version
@@ -2802,7 +2865,11 @@ impl LinkExecutor for Executor {
         if state.runners.contains_key(&lease.lease) {
             return true;
         }
-        if state.draining || state.runners.len() >= MAX_RUNNERS || state.reporter.is_none() {
+        if state.draining
+            || state.runners.len() >= MAX_RUNNERS
+            || state.reporter.is_none()
+            || state.overcommitted()
+        {
             return false;
         }
         // A microVM runner on a worker whose microVM setup is absent or failed its check would be
@@ -3046,7 +3113,10 @@ impl LinkExecutor for Executor {
         let state = self.state();
         state
             .live
-            .keys()
+            .iter()
+            // Named again, a lost attempt would get its lease back and its job would look as if it ran.
+            .filter(|(_, live)| !live.lost)
+            .map(|(attempt, _)| attempt)
             .chain(state.awaiting.keys())
             .chain(state.unconfirmed.keys())
             .copied()
@@ -3681,7 +3751,11 @@ mod bookkeeping_tests {
                 canceling: false,
                 lost: false,
                 settling: false,
-                overdue: false,
+                overdue: None,
+                asked: Capacity {
+                    cpu_millis: 1000,
+                    memory_bytes: 1 << 30,
+                },
                 footprint: None,
                 store: podman::Store::Shared,
             },
@@ -3878,6 +3952,44 @@ mod bookkeeping_tests {
         executor.await_spec(executor.state(), offer(AttemptId::new(), TenantId::new()));
         executor.0.watch_lease();
         assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_job_that_does_not_end_is_left_out_of_the_capacity_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let share = |cpu_millis, memory_bytes| Capacity {
+            cpu_millis,
+            memory_bytes,
+        };
+        let [stuck, runs] = [(); 2].map(|()| AttemptId::new());
+        live(&executor, stuck);
+        live(&executor, runs);
+        assert_eq!(executor.withhold(), Capacity::default());
+
+        let ended = |ago| {
+            executor.state().live.get_mut(&stuck).unwrap().overdue = Instant::now().checked_sub(ago)
+        };
+        ended(Duration::ZERO);
+        assert!(executor.state().overcommitted());
+        assert!(
+            !executor.withholds_otherwise(),
+            "it ends in a moment as a rule"
+        );
+        ended(WITHHOLD_AFTER);
+        assert!(executor.withholds_otherwise());
+
+        assert_eq!(executor.withhold(), share(1000, 1 << 30));
+        assert!(!executor.state().overcommitted() && !executor.withholds_otherwise());
+        let vm = dir.path().join("microvm/vms").join(stuck.to_string());
+        std::fs::create_dir_all(vm).unwrap();
+        let reserved = sentinel_protocol::microvm::reserved_bytes(1 << 30);
+        assert_eq!(executor.withhold(), share(1000, reserved));
+
+        executor.state().live.remove(&stuck);
+        assert!(executor.withholds_otherwise(), "its share comes back");
+        assert_eq!(executor.withhold(), Capacity::default());
+        assert!(!executor.withholds_otherwise());
     }
 
     #[test]
