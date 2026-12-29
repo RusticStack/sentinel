@@ -694,6 +694,10 @@ fn head(
             }
             expect_continue = true;
         } else if header.field.equiv("host") {
+            // RFC 9112, 3.2: a request with more than one is answered 400.
+            if host {
+                return Err(HeadErr::Status(400));
+            }
             host = true;
         }
         headers.push(header);
@@ -1558,6 +1562,7 @@ mod tests {
             b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: gzip\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nhost: h\r\nhost: i\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: +5\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: -0\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length:\r\n\r\n",
