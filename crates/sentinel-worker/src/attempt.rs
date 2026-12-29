@@ -101,7 +101,8 @@ pub type Hold = Arc<dyn Fn(std::time::Duration) -> bool + Send + Sync>;
 pub struct Runtime {
     pub default: Option<Isolation>,
     pub microvm: Option<Arc<microvm::Setup>>,
-    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]).
+    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]). The host can then
+    /// also keep what a microVM changed as the upper layer of one.
     pub overlays: bool,
 }
 
@@ -653,6 +654,22 @@ pub fn run(
             verdict
         })
         .collect();
+    let mut unready = None;
+    let prepared = match prepared {
+        Ok(Prepared::Executed(executed)) => {
+            unready = await_services(executed.services.as_ref(), cancel, &mut summary);
+            match unready.take_if(|(class, _)| *class == FailureClass::Preparation) {
+                // Not the job's doing, and no step ran: it ends as any other preparation that failed, with nothing left,
+                // so that it can run again.
+                Some((_, why)) => {
+                    executed.discard(report, job.attempt);
+                    Err(Error::Runtime(why))
+                }
+                None => Ok(Prepared::Executed(executed)),
+            }
+        }
+        prepared => prepared,
+    };
     let (verdict, remains) = match prepared {
         Err(e) => {
             if output.complete() {
@@ -670,12 +687,6 @@ pub fn run(
             (verdict, None)
         }
         Ok(prepared) => {
-            let unready = match &prepared {
-                Prepared::Executed(executed) => {
-                    await_services(job, executed.services.as_ref(), cancel, &mut summary)
-                }
-                Prepared::Served { .. } => None,
-            };
             report.event(job.attempt, job.fence, Event::StepsStarted);
             let started = Instant::now();
             let mut publications = artifacts::StepPublications::default();
@@ -994,6 +1005,7 @@ fn prepare(
     let has_token = !compiled.spec.permissions.is_empty();
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
     let mut checkout: Option<Checkout> = None;
+    let mut services: Option<(Services, podman::Mount)> = None;
     let outcome: Result<Option<Started>> = (|| {
         // Everything that can fail on a plain error happens before the checkout thread exists: a return after
         // the spawn would destroy the workspace under a git process still writing into it.
@@ -1030,9 +1042,7 @@ fn prepare(
             lifetime_secs: timeout_secs.max(1),
         };
         let wanted = wanted_services(job)?;
-        let services = if wanted.is_empty() {
-            None
-        } else {
+        if !wanted.is_empty() {
             let hosts = crate::services::hosts_mount(workspace.path(), &wanted)?;
             let setting = crate::services::Setting {
                 worker: job.worker,
@@ -1046,8 +1056,8 @@ fn prepare(
                 credential,
                 hosts: hosts.clone(),
             };
-            Some((Services::start(setting, wanted)?, hosts))
-        };
+            services = Some((Services::start(setting, wanted)?, hosts));
+        }
         let checkout_began = SystemTime::now();
         let spawned = std::thread::Builder::new()
             .name(format!("sentinel-checkout-{}", job.attempt))
@@ -1246,12 +1256,10 @@ fn prepare(
             &image,
             remote,
             report.seals(),
-            job.runtime.overlays && matches!(isolation, Isolation::Container),
+            job.runtime.overlays,
             cancel,
         );
-        if matches!(isolation, Isolation::Container) {
-            checkout = date_sources(&job.caches, workspace.path());
-        }
+        checkout = date_sources(&job.caches, workspace.path());
         renew_sources(
             &job.caches,
             workspace.path(),
@@ -1359,6 +1367,10 @@ fn prepare(
                 )?;
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
+                if let Some(checkout) = &mut checkout {
+                    checkout.recheck(workspace.path());
+                    vm.note_sources()?;
+                }
                 Sandbox::Vm(Box::new(vm))
             }
         };
@@ -1367,14 +1379,13 @@ fn prepare(
             sandbox,
             outputs,
             summaries,
-            services: services.map(|(services, _)| services),
         }))
     })();
     match outcome {
         Ok(Some(started)) => Ok(Prepared::Executed(Box::new(PreparedExecution {
             workspace,
             sandbox: started.sandbox,
-            services: started.services,
+            services: services.map(|(services, _)| services),
             secret_directory,
             outputs: started.outputs,
             summaries: started.summaries,
@@ -1388,6 +1399,12 @@ fn prepare(
             }
         },
         Err(e) => {
+            if matches!(e, Error::Unremoved(_)) {
+                report.cleanup_failed(job.attempt, "sandbox", &e.to_string());
+            }
+            if let Some((services, _)) = services {
+                remove_services(report, job.attempt, services);
+            }
             discard_workspace(report, job.attempt, workspace);
             Err(e)
         }
@@ -1398,6 +1415,7 @@ fn prepare(
 fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
     let declared = &job.spec.pipeline.jobs[job.job_index].spec.services;
     let images = job.spec.services.get(job.job_index);
+    let job_timeout = job.spec.pipeline.jobs[job.job_index].spec.timeout_secs;
     let images = images.map_or_default(Vec::as_slice);
     declared
         .iter()
@@ -1415,7 +1433,7 @@ fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
                 env: service.env.clone(),
                 command: service.command.clone(),
                 ready: service.ready.clone(),
-                timeout: Duration::from_secs(service.timeout_secs),
+                timeout: Duration::from_secs(service.timeout_secs.min(job_timeout)),
             })
         })
         .collect()
@@ -1423,15 +1441,13 @@ fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
 
 /// Waits for the services once everything else is prepared, and answers why the steps cannot run.
 fn await_services(
-    job: &Job,
     services: Option<&Services>,
     cancel: &Cancel,
     summary: &mut AttemptSummary,
 ) -> Option<(FailureClass, String)> {
     let services = services?;
     let started = Instant::now();
-    let limit = Duration::from_secs(job.spec.pipeline.jobs[job.job_index].spec.timeout_secs);
-    match services.ready(cancel, limit) {
+    match services.ready(cancel) {
         Ok(()) => {
             summary.services_ns = ns(started);
             None
@@ -2511,6 +2527,7 @@ fn publish_caches(
     job: &mut Job,
     verdict: &Verdict,
     sources: Option<sentinel_cache::Sources>,
+    finished: bool,
     report: &dyn Report,
     cancel: &Cancel,
 ) -> Vec<SealedCache> {
@@ -2533,6 +2550,7 @@ fn publish_caches(
         if !cache_worthy(verdict, attached.scope.class) {
             continue;
         }
+        attached.finished = finished;
         let compiler = attached.scope.class == Class::Compiler;
         if compiler {
             attached.basis = basis.clone();
@@ -2613,8 +2631,16 @@ struct PreparedExecution {
     outputs: Option<OutputExchange>,
     /// Absent for a microVM.
     summaries: Option<SummaryDirectory>,
-    /// Kept when the job declares a compiler cache and builds in this very checkout.
+    /// Kept when the job declares a compiler cache.
     checkout: Option<Checkout>,
+}
+
+impl PreparedExecution {
+    /// Removes everything again before a step ran.
+    fn discard(self, report: &dyn Report, attempt: AttemptId) {
+        remove_sandbox(report, attempt, Some(self.sandbox), self.services);
+        discard_workspace(report, attempt, self.workspace);
+    }
 }
 
 /// The sandbox a job runs in, with what it needs beside it.
@@ -2622,7 +2648,6 @@ struct Started {
     sandbox: Sandbox,
     outputs: Option<OutputExchange>,
     summaries: Option<SummaryDirectory>,
-    services: Option<Services>,
 }
 
 /// What preparation produced: a sandbox to run in, or a result already served into the workspace.
@@ -2668,11 +2693,19 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
-    if let Some(services) = services
-        && let Err(error) = services.destroy()
-    {
-        report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
-    }
+    // Asked before the guest stops. Without an answer every source counts as new.
+    let sources = sources
+        .filter(|_| (synced || keeps_caches) && cache_worthy(verdict, Class::Compiler))
+        .and_then(|mut checkout| {
+            let told = sandbox
+                .as_ref()
+                .filter(|_| keeps_caches)
+                .and_then(|sandbox| sandbox.touched_sources(&mut |name| checkout.touched(name)));
+            match told {
+                None => Some(checkout.finish(workspace.path())),
+                Some(told) => told.is_ok().then(|| checkout.into_sources()),
+            }
+        });
     let synced = match &sandbox {
         Some(sandbox) if keeps_caches => {
             bring_caches(job, verdict, report, sandbox, workspace.path(), cancel)
@@ -2680,12 +2713,12 @@ fn settle(
         _ => synced,
     };
     // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
-    // the verdict, and nothing else can write to what is sealed here. Sealing only reads it.
+    // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
+    // reads it.
     let sealed = if synced {
-        let sources = sources
-            .filter(|_| cache_worthy(verdict, Class::Compiler))
-            .map(|checkout| checkout.finish(workspace.path()));
-        publish_caches(root, job, verdict, sources, report, cancel)
+        // A job can hand an open file to a service, which still runs.
+        let finished = services.is_none();
+        publish_caches(root, job, verdict, sources, finished, report, cancel)
     } else {
         Vec::new()
     };
@@ -2696,13 +2729,31 @@ fn settle(
     } else {
         job.reuse_seal = None;
     }
-    if let Some(sandbox) = sandbox
-        && let Err(error) = sandbox.destroy()
-    {
-        report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
-    }
+    remove_sandbox(report, job.attempt, sandbox, services);
     discard_workspace(report, job.attempt, workspace);
     sealed
+}
+
+/// The job's container is in the pod of its services and goes with it.
+fn remove_sandbox(
+    report: &dyn Report,
+    attempt: AttemptId,
+    sandbox: Option<Sandbox>,
+    services: Option<Services>,
+) {
+    if let Some(services) = services {
+        remove_services(report, attempt, services);
+    } else if let Some(sandbox) = sandbox
+        && let Err(error) = sandbox.destroy()
+    {
+        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+    }
+}
+
+fn remove_services(report: &dyn Report, attempt: AttemptId, services: Services) {
+    if let Err(error) = services.destroy() {
+        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+    }
 }
 
 /// Seals this attempt's task result, so the next run of the same task serves it instead of running.
@@ -3329,7 +3380,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
         assert_eq!(sealed.len(), 1, "one sealed generation is one offer");
         assert_eq!(sealed[0].index, 0);
         assert!(sealed[0].generation.starts_with("gen-"));
@@ -3397,7 +3448,15 @@ mod tests {
             scope.spawn(|| restore(&mut second, &temp.path().join("second")));
             std::thread::sleep(Duration::from_millis(200));
             let flag: Cancel = Arc::new(AtomicBool::new(false));
-            publish_caches(&root, &mut first, &Verdict::Passed, None, &notes, &flag);
+            publish_caches(
+                &root,
+                &mut first,
+                &Verdict::Passed,
+                None,
+                true,
+                &notes,
+                &flag,
+            );
         });
         assert!(began.elapsed() < steps / 8);
         std::assert_matches!(second.caches[0].outcome, sentinel_cache::Outcome::Hit(_));
@@ -3431,7 +3490,7 @@ mod tests {
         huge.set_len(BUDGET / 4 + 1).unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
 
         assert!(sealed.is_empty());
         assert!(matches!(
@@ -3539,7 +3598,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
         let generation = sealed[0].generation.clone();
 
         offer_caches(&root, &job, &sealed, None, &flag);
@@ -3639,7 +3698,15 @@ mod tests {
             }
             job.caches.retain(|c| publish.contains(&c.scope.class));
             let sources = Some(checkout.finish(&ws));
-            publish_caches(&root, &mut job, &Verdict::Passed, sources, &notes, &flag);
+            publish_caches(
+                &root,
+                &mut job,
+                &Verdict::Passed,
+                sources,
+                true,
+                &notes,
+                &flag,
+            );
             std::thread::sleep(TICK);
             ws
         };
@@ -3720,7 +3787,15 @@ mod tests {
                     dated.set_modified(written).unwrap();
                 }
                 let sources = checkout.map(|c| c.finish(&first));
-                publish_caches(&root, &mut job, &Verdict::Passed, sources, &notes, &flag);
+                publish_caches(
+                    &root,
+                    &mut job,
+                    &Verdict::Passed,
+                    sources,
+                    true,
+                    &notes,
+                    &flag,
+                );
 
                 let checkout = restore(&mut job, &later, began);
                 let case = format!("{class}, {ahead} ms ahead");
@@ -3804,7 +3879,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"half an install").unwrap();
         let (notes, flag) = (Notes::default(), Cancel::default());
         let failed = Verdict::Failed(FailureClass::CommandFailed, String::new());
-        assert!(publish_caches(&root, &mut job, &failed, None, &notes, &flag).is_empty());
+        assert!(publish_caches(&root, &mut job, &failed, None, true, &notes, &flag).is_empty());
         restore_caches(
             &root,
             &mut job,
@@ -3997,6 +4072,7 @@ mod tests {
             at: None,
             newest: None,
             targets: Vec::new(),
+            finished: false,
             lease: None,
             scope,
             compat,

@@ -125,6 +125,7 @@ fn page_json(
             "usual_ms": r.usual_ms,
             "state": super::run_state(r.state),
             "trigger": r.trigger,
+            "waits_for_approval": r.asks,
         });
         include.read(conn, r, &mut run)?;
         runs.push(run);

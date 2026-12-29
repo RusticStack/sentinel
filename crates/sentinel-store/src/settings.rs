@@ -115,6 +115,8 @@ pub struct Storage {
     pub artifact_retention_secs: u64,
     /// Artifact bytes one run may store.
     pub run_artifact_bytes: u64,
+    /// What the controller fetches of a repository to read its pipeline at one commit.
+    pub source_fetch_bytes: u64,
 }
 
 impl Default for Storage {
@@ -129,6 +131,7 @@ impl Default for Storage {
             log_retention_secs: (d.log_retention_ms / 1_000).unsigned_abs(),
             artifact_retention_secs: (d.artifact_retention_ms / 1_000).unsigned_abs(),
             run_artifact_bytes: d.run_artifact_bytes,
+            source_fetch_bytes: 512 << 20,
         }
     }
 }
@@ -224,6 +227,9 @@ impl Settings {
         }
         if !(1 << 20..=1 << 40).contains(&s.run_artifact_bytes) {
             return refuse("storage.run_artifact_bytes: 1 MiB to 1 TiB");
+        }
+        if !(16 << 20..=64 << 30).contains(&s.source_fetch_bytes) {
+            return refuse("storage.source_fetch_bytes: 16 MiB to 64 GiB");
         }
         let joins = auto_join::parse(&self.auto_join.join(","));
         match joins.ignored.first() {
@@ -444,6 +450,10 @@ mod tests {
             (
                 json!({ "storage": { "run_artifact_bytes": 1 } }),
                 "run_artifact_bytes",
+            ),
+            (
+                json!({ "storage": { "source_fetch_bytes": 1 } }),
+                "source_fetch_bytes",
             ),
             (json!({ "storage": { "quota_bytes": u64::MAX } }), "quotas"),
             (

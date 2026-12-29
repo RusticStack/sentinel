@@ -402,6 +402,7 @@ pub enum ServerMessage {
         images: Vec<String>,
     },
     /// Whether other people can get root on the worker's machine: first of all after the welcome, and on every change.
+    /// Said again unchanged it asks for the free disk as it is now, which a worker from before that takes for nothing.
     Exposed(bool),
 
     Offer(WireOffer),
@@ -3457,6 +3458,7 @@ pub struct Link {
     remote_cache: bool,
     profile: Option<Profile>,
     availability_sent: u64,
+    exposed: Option<bool>,
 }
 
 impl std::fmt::Debug for Link {
@@ -3541,6 +3543,7 @@ pub fn connect(
             remote_cache: true,
             profile: None,
             availability_sent: 0,
+            exposed: None,
         }),
         ServerMessage::Reject(why) => Err(Error::Rejected(why)),
         ServerMessage::Pong { .. }
@@ -3910,7 +3913,8 @@ impl Link {
         self.availability_sent = version;
     }
 
-    fn refresh_profile(&mut self, executor: &dyn Executor) -> Result<()> {
+    /// States what changed enough to matter. `asked` for the disk, it states every change of that.
+    fn refresh_profile(&mut self, executor: &dyn Executor, asked: bool) -> Result<()> {
         let availability = executor
             .availability()
             .filter(|(version, _)| *version != self.availability_sent);
@@ -3923,7 +3927,7 @@ impl Link {
         };
         let disk = executor
             .disk_room()
-            .filter(|room| disk_moved(sent.0, *room));
+            .filter(|room| disk_moved(sent.0, *room) || (asked && sent.0 != *room));
         let load = self
             .load_source
             .as_ref()
@@ -3985,7 +3989,7 @@ impl Link {
     }
 
     fn ping(&mut self, executor: &dyn Executor) -> Result<()> {
-        self.refresh_profile(executor)?;
+        self.refresh_profile(executor, false)?;
         self.seq += 1;
         let held: Vec<[u8; 16]> = executor
             .held()
@@ -4097,7 +4101,11 @@ impl Link {
                 Ok(false)
             }
             ServerMessage::Exposed(exposed) => {
-                executor.exposed(exposed);
+                if self.exposed.replace(exposed) == Some(exposed) {
+                    self.refresh_profile(executor, true)?;
+                } else {
+                    executor.exposed(exposed);
+                }
                 Ok(false)
             }
             ServerMessage::Cancel { attempts } => {
@@ -4600,7 +4608,12 @@ const DISK_REFRESH_MIN_BYTES: u64 = 256 << 20;
 const LOAD_REFRESH_NS: u64 = 50_000_000;
 
 fn disk_moved(sent: u64, now: u64) -> bool {
-    sent.abs_diff(now) >= DISK_REFRESH_MIN_BYTES.max(sent / 16)
+    sent.abs_diff(now) >= disk_slack(sent)
+}
+
+/// How far the disk of a worker that stated `sent` can be from that without another word of it.
+pub(crate) fn disk_slack(sent: u64) -> u64 {
+    DISK_REFRESH_MIN_BYTES.max(sent / 16)
 }
 
 /// The key a worker states for the physical host it runs on: identities that state the same key are charged

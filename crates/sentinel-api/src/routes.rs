@@ -42,6 +42,7 @@ use crate::{
 
 pub(crate) mod account;
 pub(crate) mod admin;
+mod approvals;
 mod email;
 mod evidence;
 mod failure;
@@ -831,6 +832,13 @@ pub(crate) fn route(
             state.controller.cancel_hint();
             ok(json!({ "job": job.to_string(), "outcome": format!("{outcome:?}").to_lowercase() }))
         }
+        ("GET", ["api", "v1", "approvals"]) => approvals::open(state, request, query),
+        ("POST", ["api", "v1", "jobs", job, "approve"]) => {
+            approvals::answer(state, request, job, true)
+        }
+        ("POST", ["api", "v1", "jobs", job, "refuse"]) => {
+            approvals::answer(state, request, job, false)
+        }
         ("POST", ["api", "v1", "jobs", job, "rerun"]) => {
             let who = identify(state, request, true)?;
             auth::require_scope(&who, Scopes::RUNS_WRITE)?;
@@ -1547,7 +1555,11 @@ fn committed(
     request.resume_handler();
     let found = found.map_err(|error| match error {
         Uncommitted::NoRef => refused("ref_missing", format!("the repository has no {ref_name}")),
-        Uncommitted::NotOnRef => refused(
+        Uncommitted::NotOnRef
+        | Uncommitted::Git(Git::Remote {
+            cause: Cause::NotOnRef,
+            ..
+        }) => refused(
             "commit_not_on_ref",
             format!("the commit is not among the newest ones of {ref_name}; name the ref it is on"),
         ),
@@ -1558,6 +1570,11 @@ fn committed(
         Uncommitted::Git(Git::TooLarge(_)) => {
             refused("too_large", "the pipeline file is over the size limit")
         }
+        Uncommitted::Git(error @ Git::FetchLimit(_)) => refused("too_large", error.to_string()),
+        Uncommitted::Git(Git::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull => err(
+            ErrorCode::StorageFull,
+            "the controller's disk is too full to read a repository",
+        ),
         Uncommitted::Git(Git::Remote {
             cause: Cause::Auth, ..
         }) => refused(
@@ -1651,6 +1668,7 @@ fn resolve_tags(
     spec: &mut RunSpec,
 ) -> Result<(), ApiError> {
     use sentinel_intake::images::{Error as Image, Wanted};
+    use sentinel_store::secrets::{Login, guarded_login};
     if spec.images.iter().all(|image| image.is_pinned()) {
         return Ok(());
     }
@@ -1671,10 +1689,20 @@ fn resolve_tags(
             continue;
         }
         let auth = match (from, &state.sources, &job.spec.registry_auth) {
-            (Some(from), Some(sources), Some(secret)) => sources
+            (Some(from), Some(sources), Some(secret)) => match sources
                 .0
                 .registry_auth(from.repo, &job.name, secret)
-                .map_err(store_error)?,
+                .map_err(store_error)?
+            {
+                Login::Given(auth) => Some(auth),
+                Login::Missing => None,
+                Login::Guarded => {
+                    return Err(err(
+                        ErrorCode::InvalidRequest,
+                        format!("pipeline: {}", guarded_login(&job.name, secret)),
+                    ));
+                }
+            },
             _ => None,
         };
         let same = wanted

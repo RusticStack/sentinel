@@ -233,9 +233,7 @@ impl Page {
                 '"' => self.out.push_str("&quot;"),
                 '\'' => self.out.push_str("&#39;"),
                 '\n' | '\t' => self.out.push(c),
-                // Marks that change the direction make a line read as something it is not.
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
-                c if c.is_control() => {}
+                c if c.is_control() || sentinel_core::text::misleads(c) => {}
                 c => self.out.push(c),
             }
         }

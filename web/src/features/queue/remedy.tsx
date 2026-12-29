@@ -5,7 +5,7 @@ import { workersHref } from "@/lib/places";
 /** What ends a wait that time alone does not. Null of the others. */
 const REMEDIES: Record<string, string> = {
   no_worker: "Whoever administers this Sentinel adds one.",
-  label_missing: "Give a worker the label, or change runs_on in the pipeline.",
+  label_missing: "Label a worker so, or change runs_on in the pipeline.",
   arch_mismatch: "Add such a worker, or change runs_on in the pipeline.",
   runtime_missing: "Add such a worker, or change runs_on in the pipeline.",
   no_matching_worker: "Add a larger worker, or give the job less under resources in the pipeline.",

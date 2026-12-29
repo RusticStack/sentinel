@@ -1,7 +1,16 @@
 //! Remote work never runs inside a writer transaction, so the writer is never held over the network.
 //! A pull request whose head lives in another repository is refused: Git refs alone do not prove fork trust.
 
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    mem::DropGuard,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{Labelled, RunId, UnixMillis};
@@ -13,8 +22,11 @@ use sentinel_pipeline::{
 use sentinel_store::{
     Error as StoreError, Store,
     intake::{self, Delivery, MergeDelivery, PrDelivery},
+    overview,
     provenance::Provenance,
     runner, runs,
+    secrets::{Login, guarded_login},
+    space,
 };
 
 use crate::{
@@ -88,6 +100,8 @@ pub struct FileRequest<'a> {
     pub remote: &'a str,
     pub access: Option<&'a sentinel_protocol::source::Access>,
     pub sha: &'a str,
+    /// The ref that `sha` is or was on, if one is known.
+    pub ref_name: Option<&'a str>,
     pub path: &'a str,
     pub max_bytes: usize,
     pub budget: Duration,
@@ -137,6 +151,14 @@ pub trait Fetch: Send + Sync {
         &self,
         request: MergeRequest<'_>,
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error>;
+    /// The file as the first parent of `sha` has it, where `sha` was read into `work` before.
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
     fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error>;
     /// An error means that nobody knows what changed, never that nothing did.
     fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
@@ -160,6 +182,99 @@ pub trait Fetch: Send + Sync {
         Err(sentinel_git::Error::UnsupportedPlatform)
     }
 }
+
+/// What a repository makes the controller store while it is read is bounded, and a disk that is short of space takes none.
+struct Bounded {
+    fetch: Arc<dyn Fetch>,
+    store: Arc<Store>,
+    space: Option<Arc<space::Admission>>,
+    under_way: AtomicU64,
+}
+
+impl Bounded {
+    fn within<T>(
+        &self,
+        read: impl FnOnce(&dyn Fetch) -> Result<T, sentinel_git::Error>,
+    ) -> Result<T, sentinel_git::Error> {
+        let limit = self.store.settings().storage.source_fetch_bytes;
+        let others = self.under_way.fetch_add(1, Ordering::Relaxed);
+        let _under_way = DropGuard::new(&self.under_way, |count| {
+            count.fetch_sub(1, Ordering::Relaxed);
+        });
+        // Not charged: almost every read stays far below the limit, and a charge would close the store to everyone else.
+        if let Some(space) = &self.space {
+            space
+                .check(limit.saturating_mul(others + 1))
+                .map_err(|_| sentinel_git::Error::Io(std::io::ErrorKind::StorageFull.into()))?;
+        }
+        sentinel_git::fetch_limit_scope(limit, || read(&*self.fetch))
+    }
+}
+
+impl Fetch for Bounded {
+    fn file_at(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.within(|fetch| fetch.file_at(request))
+    }
+
+    fn merge_at(
+        &self,
+        request: MergeRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.within(|fetch| fetch.merge_at(request))
+    }
+
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.within(|fetch| fetch.parent_file(request))
+    }
+
+    fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error> {
+        self.within(|fetch| fetch.is_ancestor(request))
+    }
+
+    fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
+        self.within(|fetch| fetch.changed(request))
+    }
+
+    fn overview(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
+        self.within(|fetch| fetch.overview(request))
+    }
+
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        // Only listed: nothing is stored.
+        self.fetch.branches(request)
+    }
+}
+
+fn disk_full(error: &sentinel_git::Error) -> bool {
+    matches!(error, sentinel_git::Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
+}
+
+/// Why a repository that was read will not be read better the next time.
+fn hopeless(error: &sentinel_git::Error) -> Option<&'static str> {
+    match error {
+        sentinel_git::Error::Remote {
+            cause: sentinel_git::Cause::NotOnRef,
+            ..
+        } => Some("commit_not_on_ref"),
+        sentinel_git::Error::FetchLimit(_) => Some("source_too_large"),
+        _ => None,
+    }
+}
+
+/// How soon a delivery that found the disk too full looks again.
+const SPACE_PAUSE: Duration = Duration::from_secs(60);
 
 /// Longest that asking for a default branch holds a place of the lane.
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
@@ -190,6 +305,7 @@ impl Fetch for GitFetch {
             request.remote,
             request.access,
             request.sha,
+            request.ref_name,
             request.path,
             request.max_bytes,
             request.budget,
@@ -209,6 +325,21 @@ impl Fetch for GitFetch {
                 head: request.head,
                 base: request.base,
             },
+            request.path,
+            request.max_bytes,
+            request.budget,
+        )
+    }
+
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        sentinel_git::file_at_parent(
+            request.work,
+            request.remote,
+            request.access,
+            request.sha,
             request.path,
             request.max_bytes,
             request.budget,
@@ -266,6 +397,29 @@ impl Fetch for GitFetch {
 struct Pinned {
     ready: Vec<(RunSpec, Vec<(String, String)>)>,
     refused: Vec<intake::Refusal>,
+    /// Those of the document that the event did not match.
+    others: Vec<CompiledPipeline>,
+}
+
+/// The pipelines of the base branch that run for pull requests and that a pull request keeps from running for itself.
+/// `others` are the pipelines of its merge that do not want it.
+fn dropped(
+    base: &str,
+    event: &Event<'_>,
+    others: Option<&[CompiledPipeline]>,
+) -> Vec<intake::Refusal> {
+    // One that does not compile there runs for nobody.
+    sentinel_pipeline::compile_document(base)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|was| was.on.admits(event))
+        .filter(|was| others.is_none_or(|now| now.iter().any(|now| now.name == was.name)))
+        .map(|was| intake::Refusal {
+            pipeline: was.name,
+            reason: "pull_request_dropped",
+            detail: "the pull request takes `pull_request` out of `on:`".into(),
+        })
+        .collect()
 }
 
 /// A pinned pipeline with the provenance its run records and the jobs its change does not concern, ready to create.
@@ -275,7 +429,7 @@ pub struct Resolver {
     store: Arc<Store>,
     key: Option<Arc<Key>>,
     apps: Apps,
-    fetch: Arc<dyn Fetch>,
+    fetch: Bounded,
     lister: Arc<dyn Lister>,
     heads: Heads,
     images: Arc<Images>,
@@ -303,7 +457,12 @@ impl Resolver {
         Ok(Resolver {
             key,
             apps,
-            fetch,
+            fetch: Bounded {
+                fetch,
+                store: Arc::clone(&store),
+                space: None,
+                under_way: AtomicU64::new(0),
+            },
             lister,
             heads: Heads::default(),
             images: Arc::new(Images::of_store(Arc::clone(&store))),
@@ -333,6 +492,7 @@ impl Resolver {
         &self,
         binding: &source::Binding,
         sha: &str,
+        ref_name: Option<&str>,
         path: &str,
         max_bytes: usize,
         budget: Duration,
@@ -343,6 +503,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha,
+                ref_name,
                 path,
                 max_bytes,
                 budget,
@@ -400,6 +561,7 @@ impl Resolver {
                 remote,
                 access,
                 sha,
+                ref_name: Some(ref_name),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget,
@@ -435,6 +597,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha: "",
+                ref_name: None,
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget,
@@ -456,6 +619,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha: "",
+                ref_name: None,
                 path: "",
                 max_bytes: 0,
                 budget,
@@ -531,6 +695,13 @@ impl Resolver {
     #[must_use]
     pub fn with_images(mut self, images: Arc<Images>) -> Resolver {
         self.images = images;
+        self
+    }
+
+    /// Reads no repository while the disk behind `space` is too full for it.
+    #[must_use]
+    pub fn with_space(mut self, space: Arc<space::Admission>) -> Resolver {
+        self.fetch.space = Some(space);
         self
     }
 
@@ -619,11 +790,11 @@ impl Resolver {
             None
         } else {
             let stream = plan.policy_ref.clone();
-            let is_pr = plan.kind == EventKind::PullRequest;
-            let (tenant, repo) = (delivery.tenant, delivery.repo);
-            let previous = self
-                .store
-                .read(move |c| intake::last_dispatched(c, tenant, repo, &stream, is_pr))?;
+            let (tenant, repo, number) = (delivery.tenant, delivery.repo, plan.pr_number);
+            let previous = self.store.read(move |c| match number {
+                Some(number) => intake::last_dispatched_pull(c, tenant, repo, number),
+                None => intake::last_dispatched(c, tenant, repo, &stream),
+            })?;
             match order(delivery, previous.as_ref(), plan.kind) {
                 Order::Settle(outcome) => return self.settle(delivery, outcome, now),
                 Order::New => None,
@@ -699,15 +870,7 @@ impl Resolver {
                         now,
                     );
                 }
-                Err(e) => {
-                    return self.retry(
-                        delivery,
-                        "source_unreachable",
-                        Some(e.to_string()),
-                        intake::Resolution::Failed("resolution_attempts"),
-                        now,
-                    );
-                }
+                Err(e) => return self.unreachable(delivery, &e, now),
             }
         }
 
@@ -721,6 +884,7 @@ impl Resolver {
                     remote: &binding.metadata.binding.remote,
                     access: Some(&access),
                     sha: "",
+                    ref_name: None,
                     path: &binding.metadata.binding.pipeline_path,
                     max_bytes: self.config.max_pipeline_bytes,
                     budget: self.config.budget,
@@ -751,6 +915,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(&access),
                 sha,
+                ref_name: Some(&plan.checkout_ref),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget: self.config.budget,
@@ -789,6 +954,9 @@ impl Resolver {
             Ok(fetched) => fetched,
             // Every repository of an account may be here, most of them without a pipeline.
             Err(sentinel_git::Error::Missing) => {
+                if plan.kind == EventKind::Push {
+                    self.note_pushed(delivery, &plan.policy_ref, Vec::new())?;
+                }
                 return self.settle(delivery, Outcome::Ignored("no_pipeline"), now);
             }
             Err(sentinel_git::Error::TooLarge(_)) => {
@@ -811,15 +979,24 @@ impl Resolver {
                     now,
                 );
             }
-            Err(e) => {
-                return self.retry(
-                    delivery,
-                    "source_unreachable",
-                    Some(e.to_string()),
-                    intake::Resolution::Failed("resolution_attempts"),
-                    now,
-                );
+            Err(e) => return self.unreachable(delivery, &e, now),
+        };
+        // The pipeline of the branch a pull request was merged into; empty where it has none that could run.
+        let before = |merge: &str| match self.fetch.parent_file(FileRequest {
+            work: &work,
+            remote: &binding.metadata.binding.remote,
+            access: Some(&access),
+            sha: merge,
+            ref_name: None,
+            path: &binding.metadata.binding.pipeline_path,
+            max_bytes: self.config.max_pipeline_bytes,
+            budget: self.config.budget,
+        }) {
+            Ok(file) => Ok(String::from_utf8(file.bytes).unwrap_or_default()),
+            Err(sentinel_git::Error::Missing | sentinel_git::Error::TooLarge(_)) => {
+                Ok(String::new())
             }
+            Err(e) => Err(e),
         };
 
         let Ok(text) = String::from_utf8(fetched.bytes) else {
@@ -858,6 +1035,25 @@ impl Resolver {
                     now,
                 );
             }
+            Err(Outcome::Ignored("no_trigger")) if plan.kind == EventKind::PullRequest => {
+                let refusals = match before(&fetched.commit) {
+                    Ok(base) => dropped(&base, &plan.event(), None),
+                    Err(e) => return self.unreachable(delivery, &e, now),
+                };
+                if refusals.is_empty() {
+                    return self.settle(delivery, Outcome::Ignored("no_trigger"), now);
+                }
+                let id = delivery.id;
+                return match self
+                    .store
+                    .writer()
+                    .write(move |tx| intake::settle_refused(tx, id, &refusals, now))
+                {
+                    Ok(()) => Ok(Outcome::Ignored("pull_request_dropped")),
+                    Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+                    Err(e) => Err(e),
+                };
+            }
             // Most deletions are of no interest to anybody, which is no fault of the pipeline.
             Err(Outcome::Ignored("no_trigger")) if plan.kind == EventKind::Delete => {
                 return self.settle(delivery, Outcome::Ignored("ref_deleted"), now);
@@ -878,7 +1074,21 @@ impl Resolver {
                 budget: self.config.budget,
             },
         )?;
-        let refusals = pinned.refused;
+        let mut refusals = pinned.refused;
+        // Only one that runs for the push of the same commit can pass there in place of the pull request, so nothing is
+        // read for the others.
+        if let Some(pr) = &pr
+            && let head = format!("refs/heads/{}", pr.head_ref)
+            && pinned
+                .others
+                .iter()
+                .any(|other| other.on.admits(&Event::push(&head)))
+        {
+            match before(&fetched.commit) {
+                Ok(base) => refusals.extend(dropped(&base, &plan.event(), Some(&pinned.others))),
+                Err(e) => return self.unreachable(delivery, &e, now),
+            }
+        }
         let refused = detail_of(&refusals);
         let parts: Vec<Part> = pinned
             .ready
@@ -977,6 +1187,27 @@ impl Resolver {
         Ok(out)
     }
 
+    /// Keeps which pipelines a push to the default branch starts, so that one that failed and is not started again is told
+    /// from one that is gone.
+    fn note_pushed(
+        &self,
+        delivery: &Delivery,
+        ref_name: &str,
+        pipelines: Vec<Option<String>>,
+    ) -> Result<(), StoreError> {
+        let pushed = overview::Pushed {
+            tenant: delivery.tenant,
+            repo: delivery.repo,
+            ref_name: ref_name.to_owned(),
+            received: delivery.received,
+            pipelines,
+        };
+        if self.store.read(|c| pushed.is_new(c))? {
+            self.store.writer().write(move |tx| pushed.keep(tx))?;
+        }
+        Ok(())
+    }
+
     /// Compile the pipeline document fetched at `commit` and pin every pipeline it declares that
     /// matches the event, or say why none of them can run.
     ///
@@ -1007,10 +1238,15 @@ impl Resolver {
                 }));
             }
         };
-        let admitted: Vec<_> = compiled
+        let (admitted, others): (Vec<_>, Vec<_>) = compiled
             .into_iter()
-            .filter(|pipeline| pipeline.on.admits(event))
-            .collect();
+            .partition(|pipeline| pipeline.on.admits(event));
+        if event.kind == EventKind::Push
+            && let Some(delivery) = delivery
+        {
+            let names = admitted.iter().map(|pipeline| pipeline.name.clone());
+            self.note_pushed(delivery, event.ref_name, names.collect())?;
+        }
         if admitted.is_empty() {
             return Ok(Err(Outcome::Ignored("no_trigger")));
         }
@@ -1028,6 +1264,7 @@ impl Resolver {
         let mut pinned = Pinned {
             ready: Vec::with_capacity(admitted.len()),
             refused: Vec::new(),
+            others,
         };
         let mut specs = Vec::with_capacity(admitted.len());
         for pipeline in admitted {
@@ -1306,8 +1543,10 @@ impl Resolver {
         let mut wanted: Vec<Wanted> = Vec::new();
         // For each pipeline, the images asked for: the job, its service if it is one's, and the position in `wanted`.
         let mut asked: Vec<Vec<(usize, Option<usize>, usize)>> = Vec::with_capacity(specs.len());
+        let mut guarded: Vec<Option<String>> = Vec::with_capacity(specs.len());
         for spec in &specs {
             let mut jobs = Vec::new();
+            let mut refusal = None;
             for (index, job) in spec.pipeline.jobs.iter().enumerate() {
                 let services = spec.services[index].iter().enumerate();
                 let open: Vec<_> = std::iter::once((None, &spec.images[index]))
@@ -1318,7 +1557,15 @@ impl Resolver {
                     continue;
                 }
                 let auth = match &job.spec.registry_auth {
-                    Some(name) => self.registry_auth(repo, &job.name, name)?,
+                    Some(name) => match self.registry_auth(repo, &job.name, name)? {
+                        Login::Given(auth) => Some(auth),
+                        Login::Missing => None,
+                        Login::Guarded => {
+                            refusal = Some(guarded_login(&job.name, name));
+                            jobs.clear();
+                            break;
+                        }
+                    },
                     None => None,
                 };
                 for (service, image) in open {
@@ -1342,6 +1589,7 @@ impl Resolver {
                 }
             }
             asked.push(jobs);
+            guarded.push(refusal);
         }
         let answers = self.images.digests(&wanted);
         if patient
@@ -1362,9 +1610,9 @@ impl Resolver {
         let mut pinned = Pinned {
             ready: Vec::with_capacity(specs.len()),
             refused: Vec::new(),
+            others: Vec::new(),
         };
-        for (mut spec, jobs) in specs.drain(..).zip(asked) {
-            let mut refusal = None;
+        for ((mut spec, jobs), mut refusal) in specs.drain(..).zip(asked).zip(guarded) {
             for (job, service, answer) in jobs {
                 match &answers[answer] {
                     Ok(digest) => match service {
@@ -1405,9 +1653,9 @@ impl Resolver {
         repo: sentinel_core::RepoId,
         job: &str,
         name: &str,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Login, StoreError> {
         let Some(key) = &self.key else {
-            return Ok(None);
+            return Ok(Login::Missing);
         };
         let key = Arc::clone(key);
         let (job, name) = (job.to_owned(), name.to_owned());
@@ -1489,6 +1737,7 @@ impl Resolver {
             remote: &binding.metadata.binding.remote,
             access: Some(&access),
             sha: &tip,
+            ref_name: Some(&claim.schedule.ref_name),
             path: &binding.metadata.binding.pipeline_path,
             max_bytes: self.config.max_pipeline_bytes,
             budget: self.config.budget,
@@ -1504,8 +1753,15 @@ impl Resolver {
                 return self.settle_scheduled(claim, "source_unavailable", now);
             }
             Err(e) => {
-                let detail = Some(e.to_string());
-                return self.retry_scheduled(claim, "source_unreachable", detail, now);
+                if let Some(reason) = hopeless(&e) {
+                    return self.settle_scheduled(claim, reason, now);
+                }
+                let reason = if disk_full(&e) {
+                    "storage_full"
+                } else {
+                    "source_unreachable"
+                };
+                return self.retry_scheduled(claim, reason, Some(e.to_string()), now);
             }
         };
         let Ok(text) = String::from_utf8(fetched.bytes) else {
@@ -1915,6 +2171,33 @@ impl Resolver {
             Err(StoreError::Conflict) => Ok(Outcome::Skipped),
             Err(e) => Err(e),
         }
+    }
+
+    fn unreachable(
+        &self,
+        delivery: &Delivery,
+        error: &sentinel_git::Error,
+        now: UnixMillis,
+    ) -> Result<Outcome, StoreError> {
+        let detail = Some(error.to_string());
+        if let Some(reason) = hopeless(error) {
+            return self.settle(delivery, Outcome::Failed { reason, detail }, now);
+        }
+        let full = disk_full(error);
+        if full && now.0 - delivery.received.0 < intake::WAIT_MS {
+            return self.wait(delivery, "storage_full", None, SPACE_PAUSE, now);
+        }
+        self.retry(
+            delivery,
+            if full {
+                "storage_full"
+            } else {
+                "source_unreachable"
+            },
+            detail,
+            intake::Resolution::Failed("resolution_attempts"),
+            now,
+        )
     }
 
     fn retry(

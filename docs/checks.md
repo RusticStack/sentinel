@@ -10,7 +10,9 @@ Runs of a repository added from GitHub report to the commit and the pull request
 | One job | `sentinel / <job>` | From the creation of the run until the job ends |
 | An event that could not run | `sentinel / ci` | When the pipeline wants it, or might have, but nothing ran |
 
-**Protect `sentinel / ci`** in your branch rules. It passes only when the run passed, or when nothing but [allowed failures](pipeline-schema.md#allowed-failures) kept it from passing, and it has the same name on every run.
+What a push started has `(push)` in its name, such as `sentinel (push) / ci` and `sentinel (push) / <job>`, and what a tag started `(tag)`. Pull requests and merge groups have the names of the table.
+
+**Require `sentinel / ci`** in the rules of a branch that takes pull requests. It passes only when the run passed, or when nothing but [allowed failures](pipeline-schema.md#allowed-failures) kept it from passing. Do not require the name with `(push)` there: a push tests the branch alone, a pull request what the merge gives. Require `sentinel (push) / ci` only where the pipeline runs on `push` and not on `pull_request`.
 
 A [named pipeline](pipeline-schema.md#named-pipelines) publishes `sentinel / <pipeline>` and `sentinel / <pipeline> / <job>` instead. Each combination of a [matrix](pipeline-schema.md#matrices) is a job with its own check, such as `sentinel / build (17)`.
 
@@ -19,10 +21,23 @@ These publish nothing: runs started by hand or by a [schedule](schedules.md), so
 An event that did not run gets a completed check, so a required check does not stay pending. GitHub accepts a *neutral* check where one is required, so there are three kinds:
 
 - *Neutral* when the repository's own pipeline does not want the pull request or [merge group](#check-identity-for-merge-groups).
-- *Action required*, which blocks the merge, when nothing tested the change: the pull request comes from a fork, or conflicts with its base branch. The summary says what helps ([pull requests](intake.md#pull-requests)).
+- *Action required*, which blocks the merge, when nothing tested the change: the pull request comes from a fork, or conflicts with its base branch, or takes `pull_request` out of the pipeline that its base branch runs for pull requests. The summary says what helps ([pull requests](intake.md#pull-requests)).
 - *Failure* when something is wrong, and its summary says what: a pipeline that does not compile is shown with the line and the message.
 
-Where a run already has the check of that name on the commit, only a failure is written beside it, or that the pull request cannot be merged into the base branch it was changed to.
+## Several runs of one commit
+
+GitHub shows and requires a check by its name, and several pull requests can have the same head, as can a merge group. So under the name of pull requests a check never says anything better than the worst of those that count:
+
+- What counts is the newest event of the merge group of the commit, and of each open pull request with that head. A pull request that was closed, merged or has a new head does not. Once none has the commit any more, the last verdict stays.
+- If one of them did not pass, all checks of the name say so at once. Otherwise they wait for the last of them.
+- The summary names the one that decides, such as "Decided by pull request #7", and how this run ended. The page of each run in Sentinel shows its own result.
+- A run that was canceled because one of another pull request took its place ([concurrency](pipeline-schema.md#concurrency)) does not count if both have the same head, base branch and base commit. Any other canceled run does.
+- A pull request or merge group that could not run, such as one with an invalid pipeline or a conflict with its base branch, counts for every check of the commit. If only some pipelines of the file were refused, it counts for the checks of those.
+- A pull request that takes one of several pipelines or jobs out of the file, and leaves the others, is judged by what is left. Require the check of each pipeline or job that must not go missing.
+- A pull request from a fork changes nothing where the commit already has a check.
+- With more than 32 open pull requests of one commit the check asks for action. Push a new commit.
+
+Under a name with `(push)` or `(tag)` the newest run of the commit counts.
 
 ## Check identity for merge groups
 
@@ -41,7 +56,9 @@ A run for a merge queue publishes the same names on the commit GitHub made for t
 | skipped, because of its paths or its condition | `skipped` |
 | skipped, because a job it needs did not pass or the run was canceled | `cancelled`, which does not satisfy a required check |
 
-The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. Scratch disk that becomes free on a worker is not noticed. The [queue](api.md#workers-and-queue) says more.
+The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. When only disk becomes free on a worker, the words stay until the job starts, which it does within seconds. The [queue](api.md#workers-and-queue) says more.
+
+The check of a job that waits for an [approval](pipeline-schema.md#approvals-approval) says "Waiting for approval" and what the job asks, and its link leads to the answer. So does the check of the run once nothing else in it goes on. When somebody refuses or nobody answers in time, the title is "Refused" or "Not approved"; who it was and why stands only in Sentinel.
 
 GitHub accepts a neutral check where a check is required, so an allowed failure does not hold up a merge.
 
@@ -57,7 +74,7 @@ The address is `public_url` in `server.toml`. It must be the origin of the web i
 
 ## Rerequests and lifecycle reconciliation
 
-*Re-run* on GitHub starts the run again, or for a suite every run of that commit, at most 64. The run must have ended, still be the newest for its ref, and its repository must still be allowed to build it. The new attempt appears as new checks. It uses the same commit, pipeline and images; a new push is what picks up changes.
+*Re-run* on GitHub starts the run of the check again, or for a suite every run of that commit, at most 64. If another run [decides](#several-runs-of-one-commit) and this one did not fail as badly, it starts the failed jobs of that one, provided that both are of pull requests or of the same branch or tag. Otherwise nothing starts, and the summary names what decides. The run must have ended, still be the newest for its ref, and its repository must still be allowed to build it. The new attempt appears as new checks. It uses the same commit, pipeline and images; a new push is what picks up changes.
 
 Changes to the App's installation and its repositories arrive the same way. Losing access takes effect at once; gaining it is confirmed with GitHub first ([repositories](sources.md#repositories-of-a-github-installation)).
 

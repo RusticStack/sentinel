@@ -266,7 +266,15 @@ fn drain(dir: &Path, quick: bool, shared: bool) -> Result<serde_json::Value, Str
             .write(move |tx| {
                 for (worker, o) in held {
                     // Any other fault before the first step would put the job back in the queue.
-                    dispatch::refuse(tx, worker, o.attempt, o.fence, &summary, NOW)?;
+                    dispatch::refuse(
+                        tx,
+                        worker,
+                        o.attempt,
+                        o.fence,
+                        sentinel_core::FailureClass::Preparation,
+                        &summary,
+                        NOW,
+                    )?;
                 }
                 Ok(())
             })

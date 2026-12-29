@@ -15,6 +15,7 @@ func office() *controller {
 	return &controller{answers: map[string]string{
 		"/api/v1/runs":                 `{"runs":[],"next":null}`,
 		"/api/v1/runs/histogram":       `{"buckets":[]}`,
+		"/api/v1/approvals":            `{"approvals":[]}`,
 		"/api/v1/repositories/summary": `{"repositories":[{"id":"repo_1","repository":{"tenant":"acme","name":"app"},"branch":"main","state":"failed","usual_ms":null,"results":[["passed",1]]}],"total":31}`,
 		"/api/v1/queue":                `{"jobs":[{"reason":{"code":"capacity"}},{"reason":{"code":"label_missing"}},{"reason":{"code":"capacity"}}]}`,
 		"/api/v1/workers":              `{"pools":[{"workers":[` + worker("a", true, 4000, 8000) + "," + worker("b", false, 0, 64000) + `]}]}`,
@@ -73,8 +74,8 @@ func TestACountThatMissesAnOrganizationIsAFailure(t *testing.T) {
 func TestThePagesGetThePartsTheyNameAndNoOthers(t *testing.T) {
 	upstream := office()
 	front := serve(t, upstream, "")
-	_, all, _ := ask(t, front.URL+"/work?of=active,pending,failed,mine,day,repositories,queue,workers&tenant=acme&org=acme", nil)
-	for _, name := range []string{"active", "pending", "mine", "day", "repositories"} {
+	_, all, _ := ask(t, front.URL+"/work?of=active,pending,failed,mine,approvals,day,repositories,queue,workers&tenant=acme&org=acme", nil)
+	for _, name := range []string{"active", "pending", "mine", "approvals", "day", "repositories"} {
 		value(t, all[name])
 	}
 	if len(all["failed"].([]any)) != 3 {

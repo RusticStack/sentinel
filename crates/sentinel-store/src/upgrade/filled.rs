@@ -36,8 +36,12 @@ jobs:
   test: {image: 'alpine:3', needs: [build], steps: [{id: s, run: 'true'}]}
 ";
 
+/// A job that waits for an answer once `build` has passed.
+const ASKS: &str = "  ship: {image: 'alpine:3', needs: [build], approval: {ask: 'Go on?'}, steps: [{id: s, run: 'true'}]}
+";
+
 /// What an installation holds soon after its first push: an account, a repository with a sealed credential, a delivery,
-/// a run with one job on a worker and one that waits for it.
+/// a run with one job on a worker and two that wait for it, of which one will ask somebody.
 fn fill(store: &Store, dir: &std::path::Path) {
     let key = dir.join("key");
     Key::create(&key).unwrap();
@@ -51,7 +55,7 @@ fn fill(store: &Store, dir: &std::path::Path) {
             Some("refs/heads/main"),
         )
         .unwrap(),
-        compile_str(PIPELINE).unwrap(),
+        compile_str(&format!("{PIPELINE}{ASKS}")).unwrap(),
     )
     .unwrap();
     store
@@ -99,6 +103,15 @@ fn fill(store: &Store, dir: &std::path::Path) {
                 new_sha: SHA,
             };
             intake::accept(tx, repo, &delivery, None, NOW)?;
+            crate::forge_repos::set_default_branch(tx, repo, Some("main"))?;
+            let pushed = crate::overview::Pushed {
+                tenant,
+                repo,
+                ref_name: "refs/heads/main".into(),
+                received: NOW,
+                pipelines: vec![None, Some("docs".into())],
+            };
+            pushed.keep(tx)?;
             for job in runs::create_run(tx, tenant, repo, RunId::new(), &spec, NOW)? {
                 let digest = format!("sha256:{}", "a".repeat(64));
                 runs::resolve_image(tx, tenant, job, &digest, "linux/amd64")?;
@@ -230,6 +243,7 @@ fn an_upgrade_keeps_every_row_even_of_a_table_it_rebuilds() {
         "run_specs",
         "jobs",
         "attempts",
+        "approvals",
     ] {
         let filled = before
             .iter()
@@ -301,6 +315,30 @@ fn every_frozen_schema_upgrades_with_rows_in_it() {
         drop(open_with(&path, Durability::Normal, schema::MIGRATIONS).unwrap());
         assert_sound(&Connection::open(&path).unwrap());
     }
+}
+
+/// The bytes of the first schema's database are those of the build before approvals.
+#[test]
+fn a_job_that_asks_has_a_spec_that_older_workers_read() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::register_functions(&conn).unwrap();
+    conn.execute_batch(schema::MIGRATIONS[0]).unwrap();
+    load(&conn, &std::fs::read_to_string(saved(1)).unwrap());
+    let stored: Vec<u8> = conn
+        .query_row("SELECT spec FROM run_specs", [], |r| r.get(0))
+        .unwrap();
+    let kept = RunSpec::decode(&stored).unwrap();
+    assert!(kept.pipeline.jobs.iter().all(|j| j.spec.approval.is_none()));
+    let asks = PIPELINE.replace(
+        "needs: [build],",
+        "needs: [build], approval: {ask: 'Go on?'},",
+    );
+    let mut asking = RunSpec::new(kept.source.clone(), compile_str(&asks).unwrap()).unwrap();
+    assert!(asking.pipeline.jobs[1].spec.approval.is_some());
+    // The digest tells the two pipelines apart, and is the same number of the same width to a worker.
+    assert_ne!(asking.pipeline.digest, kept.pipeline.digest);
+    asking.pipeline.digest = kept.pipeline.digest;
+    assert_eq!(asking.encode().unwrap(), stored);
 }
 
 /// Puts saved rows in the place of those the migrations wrote. They were accepted once: no trigger looks at them again.

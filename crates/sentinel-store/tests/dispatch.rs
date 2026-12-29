@@ -2789,10 +2789,10 @@ fn a_failure_of_the_job_a_cancel_and_a_refusal_are_not_run_again() {
     let (f, w, _, offer) = setup();
     let (attempt, fence) = (offer.attempt, offer.fence);
     let summary = AttemptSummary::default().encode().unwrap();
-    let refused = f
-        .store
-        .writer()
-        .write(move |tx| dispatch::refuse(tx, w, attempt, fence, &summary, at(3_000)));
+    let refused = f.store.writer().write(move |tx| {
+        let class = FailureClass::Preparation;
+        dispatch::refuse(tx, w, attempt, fence, class, &summary, at(3_000))
+    });
     assert_eq!(refused.unwrap(), INFRA);
 }
 

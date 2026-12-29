@@ -49,6 +49,10 @@ pub const MAX_MATRIX_VALUE_BYTES: usize = 64;
 /// The services one job may have beside it, and how long one may take to answer its health check.
 pub const MAX_SERVICES: usize = 8;
 pub const MAX_SERVICE_ARGUMENTS: usize = 64;
+/// What a job may ask before it goes on, and how long it waits for the answer.
+pub const MAX_ASK_BYTES: usize = 200;
+pub const DEFAULT_APPROVAL_SECS: u64 = 7 * 24 * 60 * 60;
+pub const MAX_APPROVAL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const MAX_SERVICE_SECS: u64 = 10 * 60;
 pub const DEFAULT_SERVICE_SECS: u64 = 60;
 pub const MAX_REUSE_INPUTS: usize = 16;
@@ -80,6 +84,8 @@ pub const STEP_TRIGGER_PREFIX: &str = "step:";
 /// The workspace directory the worker owns (`sentinel_cache::attach::PRIVATE_DIR`): cache views live in it,
 /// so no declared outcome may name it.
 pub const PRIVATE_WORKSPACE_DIR: &str = ".sentinel-cache";
+/// Where a job has its workspace.
+const WORKSPACE: &str = "/workspace";
 
 /// One pipeline of a document: what `on:`/`concurrency:`/`jobs:` state at the top level, or one
 /// entry of `pipelines:`.
@@ -199,6 +205,9 @@ pub struct Job {
     /// A failure of the job does not fail the run. Kept as `locks` are: only the store reads it.
     #[serde(skip)]
     pub may_fail: bool,
+    /// Somebody has to let the job go on before it is queued. Kept as `locks` are: only the store reads it.
+    #[serde(skip)]
+    pub approval: Option<Approval>,
     /// The job has a Docker engine of its own. It then runs in a microVM: `runs_on` says so whatever the document did.
     pub docker: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
@@ -224,6 +233,33 @@ pub struct Job {
     pub reuse: Option<Reuse>,
     /// Containers that run beside the job, reached by name. A job with any states container isolation.
     pub services: Vec<Service>,
+}
+
+/// The question a job waits on until a person answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    pub ask: String,
+    pub by: Approvers,
+    /// Whoever caused the run may not answer.
+    pub not_author: bool,
+    /// How long it may stay without an answer before the job ends.
+    pub timeout_secs: u64,
+}
+
+/// Who may answer: everybody who may run the repository's jobs, or of those only the organization's administrators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Approvers {
+    Members,
+    Admins,
+}
+
+impl Approvers {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Admins => "admins",
+        }
+    }
 }
 
 /// A server a job needs while it runs, such as a database, in a container of its own.
@@ -940,11 +976,12 @@ pub fn parse_duration_secs(s: &str) -> Option<u64> {
                 num = num.checked_mul(10)?.checked_add((c - b'0') as u64)?;
                 have_digit = true;
             }
-            b's' | b'm' | b'h' if have_digit => {
+            b's' | b'm' | b'h' | b'd' if have_digit => {
                 let mult = match c {
                     b's' => 1,
                     b'm' => 60,
-                    _ => 3600,
+                    b'h' => 3600,
+                    _ => 86400,
                 };
                 total = total.checked_add(num.checked_mul(mult)?)?;
                 num = 0;
@@ -1369,6 +1406,64 @@ fn valid_host_label(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn approval(path: &str, node: &Node) -> Result<Approval> {
+    let mut map = Map::new(path, node)?;
+    let ask_path = map.child("ask");
+    let ask = map
+        .take("ask")
+        .ok_or_else(|| err(&ask_path, SchemaErrorKind::Missing))
+        .and_then(|n| expect_str(&ask_path, n, MAX_ASK_BYTES))?
+        .trim();
+    let ask = Some(ask)
+        .filter(|ask| !ask.contains(char::is_control))
+        .and_then(|ask| sentinel_core::text::line(ask, MAX_ASK_BYTES))
+        .ok_or_else(|| {
+            err(
+                &ask_path,
+                SchemaErrorKind::Invalid("expected one line that asks whether to go on".into()),
+            )
+        })?;
+    let by = match map.take("by") {
+        None => Approvers::Admins,
+        Some(n) => match expect_str(&map.child("by"), n, 16)? {
+            "members" => Approvers::Members,
+            "admins" => Approvers::Admins,
+            _ => {
+                return Err(err(
+                    &map.child("by"),
+                    SchemaErrorKind::Invalid("expected members or admins".into()),
+                ));
+            }
+        },
+    };
+    let not_author = match map.take("not_author") {
+        None => false,
+        Some(n) => expect_bool(&map.child("not_author"), n)?,
+    };
+    let timeout_secs = match map.take("timeout") {
+        None => DEFAULT_APPROVAL_SECS,
+        Some(n) => expect_str(&map.child("timeout"), n, 32)
+            .ok()
+            .and_then(parse_duration_secs)
+            .filter(|secs| (1..=MAX_APPROVAL_SECS).contains(secs))
+            .ok_or_else(|| {
+                err(
+                    &map.child("timeout"),
+                    SchemaErrorKind::Invalid(
+                        "expected a duration such as 12h or 7d, at most 30d".into(),
+                    ),
+                )
+            })?,
+    };
+    map.finish()?;
+    Ok(Approval {
+        ask,
+        by,
+        not_author,
+        timeout_secs,
+    })
+}
+
 fn services(path: &str, node: &Node) -> Result<Vec<Service>> {
     let mut map = Map::new(path, node)?;
     if map.entries.len() > MAX_SERVICES {
@@ -1696,6 +1791,40 @@ fn cache(path: &str, node: &Node) -> Result<Cache> {
         key,
         paths,
     })
+}
+
+/// Two caches that hold the same files would each be stored with what the other one restored, and which of them a job
+/// then finds would be left to chance.
+fn caches_lie_apart(path: &str, caches: &[Cache]) -> Result<()> {
+    let absolute = |path: &str| match path.starts_with('/') {
+        true => path.to_owned(),
+        false => format!("{WORKSPACE}/{path}"),
+    };
+    let mut seen: Vec<(String, &str, &str)> = Vec::new();
+    for (i, cache) in caches.iter().enumerate() {
+        for (j, declared) in cache.paths.iter().enumerate() {
+            let full = absolute(declared);
+            let within = |inner: &str, outer: &str| {
+                inner
+                    .strip_prefix(outer)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            if let Some((_, name, other)) = seen
+                .iter()
+                .find(|(other, ..)| within(&full, other) || within(other, &full))
+            {
+                return Err(err(
+                    &format!("{path}[{i}].paths[{j}]"),
+                    SchemaErrorKind::Invalid(format!(
+                        "`{declared}` of cache `{}` and `{other}` of cache `{name}` hold the same files; the paths must not contain one another",
+                        cache.name
+                    )),
+                ));
+            }
+            seen.push((full, &cache.name, declared));
+        }
+    }
+    Ok(())
 }
 
 fn artifact(path: &str, node: &Node, steps: &[Step]) -> Result<Artifact> {
@@ -2347,6 +2476,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                 .collect::<Result<Vec<_>>>()?
         }
     };
+    caches_lie_apart(&map.child("cache"), &cache)?;
     let secrets = match map.take("secrets") {
         None => Vec::new(),
         Some(n) => secret_names(&map.child("secrets"), n)?,
@@ -2362,6 +2492,10 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     let may_fail = match map.take("may_fail") {
         None => false,
         Some(n) => expect_bool(&map.child("may_fail"), n)?,
+    };
+    let approval = match map.take("approval") {
+        None => None,
+        Some(n) => Some(approval(&map.child("approval"), n)?),
     };
     let docker = match map.take("docker") {
         None => false,
@@ -2607,6 +2741,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             locks,
             repeatable,
             may_fail,
+            approval,
             docker,
             secrets,
             registry_auth,
@@ -3453,7 +3588,7 @@ mod tests {
         assert_eq!(parse_duration_secs("90s"), Some(90));
         assert_eq!(parse_duration_secs("20"), None);
         assert_eq!(parse_duration_secs("m"), None);
-        assert_eq!(parse_duration_secs("1d"), None);
+        assert_eq!(parse_duration_secs("1d"), Some(86_400));
         assert_eq!(parse_duration_secs(""), None);
         assert_eq!(parse_bytes("8GiB"), Some(8 << 30));
         assert_eq!(parse_bytes("512MiB"), Some(512 << 20));
@@ -3645,6 +3780,40 @@ jobs:
             "schema: 1\non: [push]\njobs:\n  a:\n    image: busybox\n    cache:\n{text}    steps:\n      - id: s\n        run: echo\n"
         );
         crate::compile_str(&doc).map(|p| p.jobs[0].spec.cache[0].clone())
+    }
+
+    #[test]
+    fn a_cache_path_inside_another_is_refused_with_both() {
+        let two = |one: &str, two: &str| {
+            cache_of(&format!(
+                "      - {{ name: one, key: k, paths: [{one}] }}\n      - {{ name: two, key: k, paths: [{two}] }}\n"
+            ))
+        };
+        for (outer, inner) in [
+            ("/cache/a", "/cache/a/b"),
+            ("/cache/a/b", "/cache/a"),
+            ("/cache/a", "/cache/a"),
+            ("vendor", "vendor/deep/er"),
+            ("/workspace/vendor/deep", "vendor"),
+        ] {
+            let error = two(outer, inner).unwrap_err().to_string();
+            for part in [
+                "cache[1].paths[0]",
+                &format!("`{inner}` of cache `two`"),
+                &format!("`{outer}` of cache `one`"),
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+        for (one, other) in [
+            ("/cache/a", "/cache/ab"),
+            ("vendor", "/vendor"),
+            ("web/node_modules", "node_modules"),
+        ] {
+            two(one, other).unwrap();
+        }
+        let error = cache_of("      - { name: c, key: k, paths: [a, a/b] }\n").unwrap_err();
+        assert!(error.to_string().contains("cache[0].paths[1]"), "{error}");
     }
 
     #[test]

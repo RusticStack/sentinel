@@ -593,6 +593,36 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
         })
         .map(|bytes| sentinel_core::DeliveryId::from_bytes(bytes).unwrap())
         .unwrap();
+    let (body_closed, _) = signed_pr("closed", "gh-8");
+    let mut payload: serde_json::Value = serde_json::from_slice(&body_closed).unwrap();
+    payload["pull_request"]["updated_at"] = "2026-01-02T03:04:05Z".into();
+    let closed = sign(payload, Some("gh-8"));
+    let Github::Ingested(closed) = ingest::github(
+        &f.store,
+        (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
+        "pull_request",
+        Some("gh-8"),
+        Some(&closed.1),
+        &closed.0,
+        now,
+    )
+    .unwrap() else {
+        panic!("the end of a pull request is an event");
+    };
+    let happened: Option<i64> = f
+        .store
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT updated_ms FROM pr_deliveries WHERE delivery_id = ?1",
+                [closed.id.as_bytes()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(happened, Some(1767323045000));
+    let row = f.store.read(move |c| intake::get(c, closed.id)).unwrap();
+    assert_eq!(row.state, State::Ignored, "nothing is left to resolve");
+    assert_eq!(row.reason.as_deref(), Some("pr_closed"));
     let row = f.store.read(move |c| intake::get(c, delivery_id)).unwrap();
     assert_eq!(row.event, "pull_request");
     assert_eq!(row.ref_name.as_deref(), Some("refs/heads/main"));
@@ -637,10 +667,10 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
             ..accepted
         })
     );
-    assert_eq!(
-        state(&f, f.github_repo),
-        vec![State::Pending, State::Pending, State::Pending]
-    );
+    // Those of one millisecond come in any order.
+    let all = state(&f, f.github_repo);
+    let pending = all.iter().filter(|state| **state == State::Pending);
+    assert_eq!((pending.count(), all.len()), (3, 4), "{all:?}");
     assert_eq!(
         ingest::github(
             &f.store,

@@ -73,6 +73,9 @@ export interface Invitations {
   invitations: Invitation[];
 }
 
+/** `not_author`: an administrator who did not cause the run. */
+export type SecretApproval = "none" | "admins" | "not_author";
+
 export interface Secret {
   id: string;
   tenant: string;
@@ -83,6 +86,8 @@ export interface Secret {
   active: boolean;
   /** An organization's own: `all` goes to every repository, also one added later. Null for a repository's. */
   repositories: "all" | "chosen" | null;
+  /** Whose approval a job needs before it gets it, whatever its pipeline says. */
+  approval: SecretApproval;
   created_ms: number;
   updated_ms: number;
   /** Who set the version that is there now; null when that is not recorded. */
@@ -257,6 +262,7 @@ export interface PlatformSettings {
     log_retention_secs: number;
     artifact_retention_secs: number;
     run_artifact_bytes: number;
+    source_fetch_bytes: number;
   };
 }
 

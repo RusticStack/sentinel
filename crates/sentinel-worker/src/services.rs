@@ -42,8 +42,12 @@ const NO_SUCH_COMMAND: [&str; 2] = [
     "OCI runtime attempted to invoke a command that was not found",
     "OCI permission denied",
 ];
-/// Runs the health check until it succeeds. Not every image has a `sleep` that takes fractions.
-const UNTIL_READY: &str = r#"until (eval "$check") </dev/null >/dev/null 2>&1; do sleep 0.05 2>/dev/null || sleep 1; done"#;
+/// Runs the health check until it succeeds, and says when it begins and when it is done: Podman can take long before the
+/// one and after the other. Not every image has a `sleep` that takes fractions.
+const UNTIL_READY: &str = r#"echo '?'; until (eval "$check") </dev/null >/dev/null 2>&1; do sleep 0.05 2>/dev/null || sleep 1; done; echo '!'"#;
+const READY: u8 = b'!';
+/// Podman's own exit code when it failed itself, before the command it was to run.
+const PODMAN_FAILED: i32 = 125;
 
 /// One service as the worker runs it.
 #[derive(Clone, Debug)]
@@ -55,6 +59,7 @@ pub struct Wanted {
     /// The image's own when empty.
     pub command: Vec<String>,
     pub ready: Option<String>,
+    /// How long the health check may say no.
     pub timeout: Duration,
 }
 
@@ -273,18 +278,8 @@ impl Services {
     }
 
     /// Waits until every service answered its health check.
-    pub fn ready(&self, cancel: &AtomicBool, limit: Duration) -> Served<()> {
-        let until = Instant::now() + limit;
-        self.shared.wait(cancel, |state| {
-            state.starting == 0 || Instant::now() >= until
-        })?;
-        if self.shared.state().starting == 0 {
-            return Ok(());
-        }
-        Err(Failed {
-            class: FailureClass::ExecutionTimeout,
-            why: "the services were not ready within the job's timeout".into(),
-        })
+    pub fn ready(&self, cancel: &AtomicBool) -> Served<()> {
+        self.shared.wait(cancel, |state| state.starting == 0)
     }
 
     /// Measures `paths` together with what the services write from now on. Past the limit all of them end, the
@@ -581,25 +576,59 @@ impl Shared {
         self.wait(&self.stop, |state| state.cgroup.is_some())?;
         let cgroup = self.state().cgroup.clone().unwrap_or_default();
         confine_monitor(&monitor, &cgroup)?;
-        if service.ready.is_some() {
-            self.await_ready(name, service.timeout)?;
+        match service.ready {
+            Some(_) => self.await_ready(name, service.timeout)?,
+            None => self.update(|state| state.starting -= 1),
         }
-        self.update(|state| state.starting -= 1);
         Ok(())
     }
 
+    /// Counts the service as started once its check succeeded. `timeout` is for the check alone: what Podman needs to
+    /// begin it is not the service's time, and nobody waits for what Podman does after it.
     fn await_ready(&self, container: &str, timeout: Duration) -> Served<()> {
         let mut cmd = podman::podman_in(&self.setting.store);
         cmd.args(["exec", "--", container, "/bin/sh", READY_MOUNT]);
-        let answer = process::run_canceled(
+        let began = Arc::new(OnceLock::new());
+        let ready = Arc::new(AtomicBool::new(false));
+        let hear = {
+            let (began, ready) = (Arc::clone(&began), Arc::clone(&ready));
+            move |said: &[u8]| {
+                began.get_or_init(Instant::now);
+                if said.contains(&READY) {
+                    ready.store(true, Ordering::Release);
+                }
+            }
+        };
+        let mut told = false;
+        let mut tell = || {
+            if !std::mem::replace(&mut told, true) {
+                self.update(|state| state.starting -= 1);
+            }
+        };
+        let asked = Instant::now();
+        let answer = process::run_heard(
             cmd,
-            Instant::now() + timeout,
-            "health check",
+            asked + CONTAINER_START_TIMEOUT + timeout + CONTAINER_START_TIMEOUT,
+            "podman exec",
             Some(&self.stop),
+            hear,
+            |_| {
+                if ready.load(Ordering::Acquire) {
+                    tell();
+                    return true;
+                }
+                match began.get() {
+                    Some(began) => began.elapsed() < timeout,
+                    None => asked.elapsed() < CONTAINER_START_TIMEOUT,
+                }
+            },
         );
+        if ready.load(Ordering::Acquire) {
+            tell();
+            return Ok(());
+        }
         match answer {
-            Ok(output) if output.success() => Ok(()),
-            Err(Error::Timeout(_)) => Err(Failed::declared(format!(
+            Err(Error::Timeout(_)) if began.get().is_some() => Err(Failed::declared(format!(
                 "not ready within {} s",
                 timeout.as_secs()
             ))),
@@ -616,6 +645,11 @@ impl Shared {
                         },
                         why: format!("{state} before it was ready"),
                     },
+                    State::Other(_)
+                        if began.get().is_none() && output.code == Some(PODMAN_FAILED) =>
+                    {
+                        Error::Runtime(format!("podman exec: {}", output.stderr_excerpt())).into()
+                    }
                     State::Other(_) => Failed::declared(format!(
                         "its health check cannot run: {}",
                         output.stderr_excerpt()

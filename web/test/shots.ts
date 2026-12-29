@@ -75,6 +75,10 @@ const SHOTS: Record<string, Shot> = {
   menu: { path: "/", then: (page) => page.getByRole("button", { name: /Menu|dana/ }).click() },
   "run-failed": { path: `/runs/${FAILED}`, whole: true },
   "run-live": { path: `/runs/${LIVE}`, whole: true },
+  "run-asks": { path: `/runs/${LIVE}`, before: () => fake("approval", { rests: true }) },
+  "run-asks-long": { path: `/runs/${LIVE}`, before: () => fake("approval", { ask: "Deploy_".repeat(28), not_author: true, secrets: [{ name: "DEPLOY_KEY", approval: "admins" }], inputs: [{ name: "target", value: "eu" }, { name: "note", value: "long_".repeat(200) }] }) },
+  "run-refuse": { path: `/runs/${LIVE}`, before: () => fake("approval"), then: (page) => page.getByRole("button", { name: /^Refuse/ }).click() },
+  "overview-asks": { path: "/", before: () => fake("approval", { rests: true }) },
   "run-files": {
     path: `/runs/${FAILED}/summary`,
     whole: true,
@@ -108,7 +112,8 @@ const SHOTS: Record<string, Shot> = {
     },
   },
   "log-step": { path: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}#step-unit%20tests`, then: (page) => page.locator(".log-head").nth(1).hover() },
-  "run-more": { path: `/runs/${FAILED}`, then: (page) => page.getByRole("button", { name: "More", exact: true }).click() },
+  // On a phone the log has such a menu too.
+  "run-more": { path: `/runs/${FAILED}`, then: (page) => page.getByRole("button", { name: "More", exact: true }).first().click() },
   "not-found": { path: "/runs/run_00000000-0000-0000-0000-000000000000" },
   ...officeShots(fake),
   ...accountShots(fake),

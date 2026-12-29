@@ -136,6 +136,7 @@ export function office(now = Date.now()): Office {
     name,
     version,
     repositories: repo ? null : "chosen",
+    approval: "none",
     active,
     created_ms: now - 90 * DAY,
     updated_ms: now - n * 9 * DAY,
@@ -635,6 +636,16 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       it.bindings.push({ repo: `repo_${repo}`, job, step, name: c, secret: source.id, override_tenant: Boolean(body?.override_tenant) });
       return ok({ tenant: "ten_1", binding: it.bindings.at(-1) });
     }
+    if (d === "approval") {
+      const secret = list.find(({ name, active }) => name === c && active);
+      if (!secret) return missing();
+      const strict = ["none", "admins", "not_author"];
+      const less = strict.indexOf(body.approval) < strict.indexOf(secret.approval);
+      if (less && !admin) return denied();
+      if (less && !state.me.stepped_up) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
+      secret.approval = body.approval;
+      return ok({ tenant: "ten_1", secret });
+    }
     if (d === "reach") {
       const secret = list.find(({ name, active }) => name === c && active);
       if (!secret) return missing();
@@ -660,8 +671,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!headers["idempotency-key"]) return invalid("Idempotency-Key is required");
     if (expected !== (known?.active ? known.version : 0)) return refuse(409, "conflict", "not allowed from the current state"), true;
     if (method === "DELETE") known!.active = false;
-    else if (known) Object.assign(known, { repositories: repo ? null : known.active ? known.repositories : "chosen", active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
-    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, repositories: repo ? null : "chosen", created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null });
+    else if (known) Object.assign(known, { repositories: repo ? null : known.active ? known.repositories : "chosen", approval: known.active ? known.approval : "none", active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
+    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, repositories: repo ? null : "chosen", approval: "none", created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null });
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 
@@ -794,7 +805,7 @@ const DEFAULTS: PlatformSettings = {
   auto_join: [],
   runners: { classes: [], group_id: 1 },
   backup: { interval_secs: 3000, keep: 24 },
-  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB },
+  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB, source_fetch_bytes: 2 ** 29 },
 };
 
 /** RFC 7396, where null takes a member back to its default. */
@@ -860,7 +871,7 @@ export function arrange(state: World, it: Office, input: Arrangement) {
       const host = it.hosts.at(-1)!;
       host.connected = input.enroll !== "enrolled";
       host.ready = input.enroll === "connected";
-      if (input.tiny) host.host.effective = { ...host.host.effective, cpu_millis: 1000, memory_bytes: 2 * GIB };
+      if (input.tiny) host.host.reported = host.host.effective = { ...host.host.effective, cpu_millis: 1000, memory_bytes: 2 * GIB };
       it.ran[host.id] ??= [];
       if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, labels: it.network === "egress" ? ["egress"] : [] });
     }

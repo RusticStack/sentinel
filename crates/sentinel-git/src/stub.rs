@@ -54,6 +54,10 @@ pub fn cancel_scope<T>(
     f()
 }
 
+pub fn fetch_limit_scope<T>(_: u64, f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 /// The fetch depth of a checkout that asks for nothing but the pinned commit.
 pub const SHALLOW: Option<u32> = Some(1);
 
@@ -95,7 +99,21 @@ pub fn checkout_authorized(
     Err(Error::UnsupportedPlatform)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn file_at(
+    _: &Path,
+    _: &str,
+    _: Option<&Access>,
+    _: &str,
+    _: Option<&str>,
+    _: &str,
+    _: usize,
+    _: Duration,
+) -> Result<FetchedFile> {
+    Err(Error::UnsupportedPlatform)
+}
+
+pub fn file_at_parent(
     _: &Path,
     _: &str,
     _: Option<&Access>,

@@ -3,7 +3,7 @@ import { faultOf } from "@/features/runs/fault";
 import { lookOf } from "@/lib/states";
 
 /** What ended the attempt before, while the job runs again by itself because of it. */
-export function LastFault({ job }: { job: Job }) {
+export default function LastFault({ job }: { job: Job }) {
   const [last] = job.earlier;
   if (job.terminal || job.started_by || !last || lookOf(last.state) !== "infra") return null;
   const { title, detail } = faultOf(last);

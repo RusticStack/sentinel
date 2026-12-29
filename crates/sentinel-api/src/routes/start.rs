@@ -65,10 +65,11 @@ pub(super) fn view(state: &State, request: &Request, slug: &str, name: &str, que
                 None => branches.tips.first(),
             }
             .cloned();
-            let file = tip.as_ref().map(|(_, sha)| {
+            let file = tip.as_ref().map(|(name, sha)| {
                 sources.0.source_file(
                     &binding,
                     sha,
+                    Some(&format!("refs/heads/{name}")),
                     &bound.pipeline_path,
                     sentinel_protocol::limits::MAX_PIPELINE_FILE_BYTES,
                     deadline.saturating_duration_since(Instant::now()),

@@ -74,6 +74,15 @@ impl Sandbox {
         matches!(self, Sandbox::Vm(_)) && *caches != Caches::default()
     }
 
+    /// Hands `each` what the job wrote in its copy of the workspace, as [`microvm::Vm::touched_sources`] does; `None` for a
+    /// container, which has the workspace itself.
+    pub fn touched_sources(&self, each: &mut dyn FnMut(&[u8])) -> Option<Result<()>> {
+        match self {
+            Sandbox::Container(_) => None,
+            Sandbox::Vm(vm) => Some(vm.touched_sources(each)),
+        }
+    }
+
     /// Copies `caches` to the host, which can take minutes. After an error none of them is whole.
     pub fn bring_caches(
         &self,
@@ -193,9 +202,19 @@ pub fn terminate(
 
 /// Removes an attempt's sandbox by name: shutdown and lease loss.
 pub fn remove(root: &Path, attempt: AttemptId, store: &Store) -> Result<()> {
+    remove_within(root, attempt, store, podman::STOP_TIMEOUT)
+}
+
+/// The same with a limit for Podman, whose removals wait for each other.
+pub(crate) fn remove_within(
+    root: &Path,
+    attempt: AttemptId,
+    store: &Store,
+    limit: Duration,
+) -> Result<()> {
     if microvm::exists(root, attempt) {
         microvm::remove_named(root, attempt)
     } else {
-        podman::remove_named(&format!("sentinel-{attempt}"), store)
+        podman::remove_named_within(&format!("sentinel-{attempt}"), store, limit)
     }
 }

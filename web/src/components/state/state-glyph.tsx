@@ -26,6 +26,12 @@ export function StateGlyph({ state, progress, size = 14, label, className }: { s
       className={cn("shrink-0", TONE[look], className)}
     >
       {look === "waiting" ? <circle cx="7" cy="7" r="1.75" fill="currentColor" stroke="none" /> : null}
+      {look === "approval" ? (
+        <>
+          {RING}
+          <path d="M5.6 4.9v4.2M8.4 4.9v4.2" />
+        </>
+      ) : null}
       {look === "queued" ? <circle cx="7" cy="7" r="5.25" strokeDasharray="0.1 3.2" /> : null}
       {look === "preparing" ? <circle cx="7" cy="7" r="5.25" strokeDasharray="4 4.25" strokeLinecap="butt" className="prepare" /> : null}
       {look === "running" ? <Dial share={progress ?? 1} /> : null}
