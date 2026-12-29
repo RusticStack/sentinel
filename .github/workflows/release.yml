@@ -1,0 +1,240 @@
+name: release
+
+# What a tag makes (docs/releasing.md): the packages of both architectures and the Windows CLI, their digests and an
+# attestation of where they were built, as a draft that a person publishes, and the runner images the draft names.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+# No job here restores a cache: what another workflow stored would end up in what people install.
+jobs:
+  check:
+    name: the commit may be released
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read # whether ci has passed
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: the tag names the version, and there are notes for it
+        run: |
+          scripts/release/set-version.sh --check "$GITHUB_REF_NAME"
+          scripts/release/set-version.sh --notes >/dev/null
+      - name: the commit is on main, and its suite has passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_SHA is not on main"; exit 1; }
+          passed=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --status success --json databaseId --jq length)
+          [ "$passed" -gt 0 ] || { echo "::error::ci has not passed on main for $GITHUB_SHA"; exit 1; }
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-deny@0.22.3,cargo-about@0.9.3
+      - name: licences, the third-party inventory and known vulnerabilities
+        run: |
+          scripts/release/check-inventory.sh
+          cargo deny --locked check advisories
+
+  linux:
+    name: ${{ matrix.arch }} packages
+    strategy:
+      matrix:
+        # The programs need the glibc they were built with or a newer one, and the installer promises 2.39.
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: web/go.mod
+          cache: false
+      - run: rustup target add "$(uname -m)-unknown-linux-musl"
+      - name: Node, and for x86_64 Firecracker and the guest kernel
+        env:
+          # What rootless Podman always has, whichever network program the runner's image brings.
+          KERNEL_BUILD_NETWORK: host
+        run: scripts/release/package.sh fetch-assets
+      - name: build and verify the packages
+        run: scripts/release/package.sh build --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Windows CLI
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: scripts\release\package.ps1 -Out dist
+      - name: the packaged program starts
+        shell: pwsh
+        run: |
+          Expand-Archive dist\*.zip unpacked
+          & (Get-Item unpacked\*\bin\sentinel.exe) --version
+          if ($LASTEXITCODE -ne 0) { throw "sentinel.exe does not start" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-windows
+          path: dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    name: one release
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - name: the workers go into the server packages, and everything into the manifest
+        run: |
+          scripts/release/package.sh assemble --out dist
+          scripts/release/package.sh verify --out dist
+          scripts/release/set-version.sh --notes >dist/NOTES.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  images:
+    name: runner images (${{ matrix.arch }})
+    # They are public as soon as they are pushed, so everything else has to be right by then.
+    needs: [check, assemble]
+    strategy:
+      matrix:
+        # Only x86_64 workers have microVMs, which the guest image is for.
+        include:
+          - {arch: x86_64, runner: ubuntu-26.04, flavors: ubuntu-2404 guest}
+          - {arch: aarch64, runner: ubuntu-26.04-arm, flavors: ubuntu-2404}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write # pushes the images
+    env:
+      FLAVORS: ${{ matrix.flavors }}
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Without the token: a build runs what it downloads. The push below finds every layer built.
+      - name: build, and check the toolset
+        run: |
+          for flavor in $FLAVORS; do
+            RUNNER_IMAGE=$flavor PUBLISH=0 scripts/release/publish-runner-image.sh "ghcr.io/${OWNER,,}/sentinel-runner-$flavor"
+          done
+      - name: push
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | podman login ghcr.io --username "$REGISTRY_USER" --password-stdin
+          unset REGISTRY_TOKEN
+          for flavor in $FLAVORS; do
+            RUNNER_IMAGE=$flavor scripts/release/publish-runner-image.sh "ghcr.io/${OWNER,,}/sentinel-runner-$flavor" \
+              | sed "s/$/  # $(uname -m)/" | tee -a "runner-images-$(uname -m).txt"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images-${{ matrix.arch }}
+          path: runner-images-*.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that can write to the repository. It has no checkout and runs nothing that was built.
+  draft:
+    name: draft
+    needs: [check, assemble, images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      attestations: write # keeps the attestation
+      contents: write # makes the draft
+      id-token: write # signs the attestation as this workflow
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: images-*
+          path: images
+          merge-multiple: true
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          cat - ../images/*.txt <<'E' >>NOTES.md
+
+          ## Runner images
+
+          For `image` under `[runner]` in `worker.toml`; `guest` is for `sandbox = "microvm"`:
+
+          ```toml
+          E
+          echo '```' >>NOTES.md
+          kind=
+          case $GITHUB_REF_NAME in *-*) kind=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag $kind --title "Sentinel ${GITHUB_REF_NAME#v}" \
+            --notes-file NOTES.md SHA256SUMS release-manifest.json sentinel-*

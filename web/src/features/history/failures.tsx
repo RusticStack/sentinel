@@ -6,7 +6,7 @@ import { Ago } from "@/components/time/elapsed";
 import { Empty } from "@/components/ui/empty";
 import { Link } from "@/components/ui/link";
 import { branchOf, titleOf } from "@/features/runs/names";
-import { count, percent, shortSha, words } from "@/lib/format";
+import { count, percent, words } from "@/lib/format";
 import { failuresHref, flakyHref } from "@/lib/places";
 import { logHref, runHref } from "@/lib/routes";
 import { runsOf, type Where } from "@/server/history";
@@ -102,8 +102,8 @@ function What({ of: { runs, job } }: { of: Trouble }) {
 }
 
 const RunLink = ({ run }: { run: RunSummary }) => (
-  <Link href={runHref(run.id)} title={titleOf(run)} className="font-mono text-xs text-foreground underline decoration-line-strong hover:decoration-current">
-    {shortSha(run.sha)}
+  <Link href={runHref(run.id)} title={titleOf(run)} className="text-foreground underline decoration-line-strong hover:decoration-current">
+    #{run.number}
   </Link>
 );
 

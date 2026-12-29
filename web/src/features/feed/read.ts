@@ -25,12 +25,12 @@ const WIDE = 100;
  * one cursor, because a cursor is a moment and holds in every list. `narrow` is the organization of the scope.
  */
 export async function readRuns(read: Read, filter: RunsFilter, narrow: string | null): Promise<Loaded<Feed>> {
-  const { repository, state, event, author, mine, q, after } = filter;
+  const { repository, pipeline, state, event, author, mine, q, after } = filter;
   const list = async (limit: number, branch = filter.branch): Promise<Loaded<RunPage>> => {
     const pages = await Promise.all(
       statesOf(state).map((each) => {
         const query = new URLSearchParams({ limit: String(limit), include: "jobs,failure" });
-        for (const [name, value] of Object.entries({ after, repository, state: each, mine: mine && "1", branch, event, author, tenant: repository ? null : narrow })) if (value) query.set(name, value);
+        for (const [name, value] of Object.entries({ after, repository, state: each, mine: mine && "1", branch, pipeline, event, author, tenant: repository ? null : narrow })) if (value) query.set(name, value);
         return read<RunPage>(`/api/v1/runs?${query}`);
       }),
     );
