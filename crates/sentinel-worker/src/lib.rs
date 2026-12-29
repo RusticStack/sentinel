@@ -59,6 +59,8 @@ pub mod step_agent;
 #[cfg(target_os = "linux")]
 pub mod step_files;
 #[cfg(target_os = "linux")]
+mod unwritten;
+#[cfg(target_os = "linux")]
 pub mod vault;
 #[cfg(target_os = "linux")]
 pub mod workspace;

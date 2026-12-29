@@ -64,7 +64,10 @@ pub struct Mirrors {
 
 /// Locked for as long as it is read from the mirror. The kernel lets go of the lock when the reader dies, so a worker
 /// that was killed, or whose machine lost power, leaves no lease that anyone would wait for.
-struct Lease(PathBuf, #[expect(dead_code, reason = "holds the lock")] File);
+struct Lease(
+    PathBuf,
+    #[expect(dead_code, reason = "holds the lock")] File,
+);
 
 impl Drop for Lease {
     fn drop(&mut self) {

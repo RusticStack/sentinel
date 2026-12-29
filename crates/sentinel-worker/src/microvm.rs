@@ -53,6 +53,7 @@ use crate::{
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
     sandbox::Caches,
+    unwritten,
 };
 
 /// Under the worker's data root.
@@ -465,6 +466,7 @@ fn ensure_image(
         // file system of another size): drop the marker so nothing counts or serves it while it is rebuilt.
         let _ = fs::remove_file(&meta_path);
         let started = Instant::now();
+        let _new = unwritten::note(&dir, &key)?;
         let meta = build(image, digest, store, &rootfs, &meta_path, cancel)?;
         // A rebuilt root file system is a new file: snapshots taken from the old one no longer describe its disk.
         snapshot::remove_for_image(root, &key);
@@ -1828,6 +1830,7 @@ impl Plan<'_> {
         saved?;
         stop_unit(OsStr::new(SYSTEMCTL), unit)?;
         let staged = snapshot::staging(self.root, name, &builder.to_string())?;
+        let _new = unwritten::note(&images_dir(self.root), name)?;
         let moved = (|| -> Result<()> {
             for file in ["state", "mem", "scratch.ext4"] {
                 fs::rename(dir.join(file), staged.join(file))?;
@@ -3091,6 +3094,12 @@ pub fn reconcile(root: &Path) -> Result<usize> {
 }
 
 fn reconcile_with(systemctl: &OsStr, root: &Path) -> Result<usize> {
+    for (note, new) in unwritten::damaged(&images_dir(root))? {
+        // An image takes its snapshots with it.
+        remove_guest_image(root, &new);
+        snapshot::remove(root, &new);
+        fs::remove_file(note)?;
+    }
     let mut leftover = owned(root);
     if root.join(DIR).is_dir() {
         for attempt in listed_units(systemctl, root)? {
@@ -3775,6 +3784,41 @@ mod tests {
             "a snapshot is useless without its root file system"
         );
         assert!(snapshot::open(root.path(), &other).is_some());
+    }
+
+    #[test]
+    fn a_start_after_a_power_cut_removes_the_guest_images_and_snapshots_that_were_new() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let systemctl = FakeSystemctl::new(temp.path(), "inactive", "", 0);
+        let (new, old) = (image_ref(DIGEST), image_ref(OTHER));
+        plant_image(&root, &new, DIGEST, 1000);
+        plant_image(&root, &old, OTHER, 1000);
+        let new = image_key(&Store::Shared, &new);
+        let old = image_key(&Store::Shared, &old);
+        let of_new = plant_snapshot(&root, &new, "aaaaaaaaaaaaaaaa", 16);
+        let new_of_old = plant_snapshot(&root, &old, "bbbbbbbbbbbbbbbb", 16);
+        let old_of_old = plant_snapshot(&root, &old, "cccccccccccccccc", 16);
+        let dir = images_dir(&root);
+        for name in [&new, &new_of_old] {
+            drop(unwritten::note(&dir, name).unwrap());
+        }
+        let start = || {
+            reconcile_with(systemctl.program.as_os_str(), &root).unwrap();
+            let there = [&of_new, &new_of_old, &old_of_old]
+                .map(|name| snapshot::open(&root, name).is_some());
+            (guest_images(&root).len(), there)
+        };
+        assert_eq!(start(), (2, [true; 3]), "the same boot");
+
+        for note in fs::read_dir(dir.join("sentinel-unwritten")).unwrap() {
+            let note = note.unwrap().path();
+            let text = fs::read_to_string(&note).unwrap();
+            let (_, name) = text.split_once('\n').unwrap();
+            fs::write(&note, format!("the-boot-before\n{name}")).unwrap();
+        }
+        assert_eq!(start(), (1, [false, false, true]));
+        assert!(unwritten::damaged(&dir).unwrap().is_empty());
     }
 
     #[test]

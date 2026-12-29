@@ -459,6 +459,7 @@ impl Shared {
     fn start_pod(&self) -> Served<()> {
         let setting = &self.setting;
         let parent = cgroup_parent()?;
+        let new = podman::note_first_pod(&setting.store)?;
         let created = self.podman(
             |cmd| {
                 cmd.args(["pod", "create", "--name", &self.pod])
@@ -473,7 +474,12 @@ impl Shared {
                 }
             },
             "podman pod create",
-        )?;
+        );
+        if new.is_some() && created.is_err() {
+            podman::next_pod_is_first(&setting.store);
+        }
+        drop(new);
+        let created = created?;
         let id = String::from_utf8_lossy(created.stdout.trim_ascii()).into_owned();
         self.podman(
             |cmd| {

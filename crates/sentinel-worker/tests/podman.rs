@@ -727,6 +727,80 @@ fn a_container_changes_nothing_podman_keeps_on_the_disk_and_its_layer_goes_after
 
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_shares() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, run, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let image = store.image(IMAGE).into_owned();
+    let in_store = || {
+        let mut cmd = podman::command();
+        cmd.arg("--root").arg(graph).arg("--runroot").arg(run);
+        cmd
+    };
+    let worker = WorkerId::new();
+    let images = || podman::list_images(&store).unwrap().len();
+    // Empties what the image runs, and lets its pull be one of the boot before.
+    let power_cut = || {
+        let mut emptied = 0;
+        for layer in fs::read_dir(graph.join("overlay")).unwrap() {
+            let program = layer.unwrap().path().join("diff/bin/busybox");
+            if program.exists() {
+                fs::write(program, "").unwrap();
+                emptied += 1;
+            }
+        }
+        assert!(emptied > 0);
+        let notes = Vec::from_iter(fs::read_dir(graph.join("sentinel-unwritten")).unwrap());
+        assert!(!notes.is_empty());
+        for note in notes {
+            let note = note.unwrap().path();
+            let text = fs::read_to_string(&note).unwrap();
+            let (_, known) = text.split_once('\n').unwrap();
+            fs::write(&note, format!("the-boot-before\n{known}")).unwrap();
+        }
+    };
+    let pull_and_run = || {
+        podman::pull(
+            IMAGE,
+            &authfile(temp.path()),
+            &store,
+            Duration::from_secs(600),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            said(in_store().args(["run", "--rm", "--network=none", &image, "echo", "whole"])),
+            "whole"
+        );
+    };
+
+    // Another image shares its layer, and no pull noted that one.
+    let holder = said(in_store().args(["create", &image, "true"]));
+    said(in_store().args(["commit", "--quiet", &holder, "localhost/shares"]));
+    said(in_store().args(["rm", &holder]));
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(images(), 2, "a restart of the worker removes nothing");
+
+    power_cut();
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(images(), 0);
+    pull_and_run();
+
+    // The pull was cut before the image was listed, so only its layers are there.
+    power_cut();
+    fs::write(graph.join("overlay-images/images.json"), "[]").unwrap();
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    pull_and_run();
+
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(images(), 1, "what was pulled since stays");
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn what_a_worker_from_before_left_in_the_database_on_the_disk_is_removed_and_the_owners_stays() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();

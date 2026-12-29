@@ -119,6 +119,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
                 Err(error) => stuck = Some(error),
             }
         }
+        podman::remove_damaged_images(&store)?;
         // They take room and nothing else, so jobs do not wait for a start at which it works.
         let _ = podman::remove_lost_layers(&store);
     }
