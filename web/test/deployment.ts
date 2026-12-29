@@ -387,8 +387,8 @@ mirror = "https://downloads.example.invalid"
     await expect(page.locator("main").getByText(/no worker has the label/).first()).toBeVisible();
     await picture("queue");
     await page.goto("/");
-    await expect(heading(page)).toHaveText(/failed, one job has nowhere to run/);
-    await expect(heading(watcher)).toHaveText(/failed, one job has nowhere to run/, { timeout: 30_000 });
+    await expect(heading(page)).toHaveText(/^One job has nowhere to run/);
+    await expect(heading(watcher)).toHaveText(/^One job has nowhere to run/, { timeout: 30_000 });
     await picture("overview");
   });
 
@@ -475,6 +475,23 @@ mirror = "https://downloads.example.invalid"
   });
 
   await step("every response has the shape its type says", contract);
+
+  // The last, because the others read the runs of a default branch that passes.
+  await step("a pass on another branch does not hide that the default branch fails", async () => {
+    // No hook names the default branch: the controller asked the Git server.
+    const stands = async () => {
+      const { repositories } = (await json(context, "/api/v1/repositories/summary?tenant=acme")) as { repositories: { branch: string | null; state: string | null }[] };
+      return repositories.map(({ branch, state }) => [branch, state]);
+    };
+    await expect.poll(stands, { timeout: 30_000 }).toEqual([["main", "passed"]]);
+    push("main", "Break the default branch", { ".sentinel.yml": FAILS });
+    await settled("main", "failed");
+    push("beside-it", "Pass beside it", { ".sentinel.yml": PASSES, "beside.txt": "again\n" });
+    await settled("beside-it", "passed");
+    expect(await stands()).toEqual([["main", "failed"]]);
+    await page.goto("/");
+    await expect(page.getByRole("complementary").getByRole("img", { name: "main: failed" }).or(page.getByRole("navigation").getByRole("img", { name: "main: failed" })).first()).toBeVisible();
+  });
   expect(errors).toEqual([]);
 } catch (error) {
   failed = true;

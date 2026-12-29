@@ -381,12 +381,23 @@ pub fn default_branch(conn: &Connection, repo: RepoId) -> Result<Option<String>>
         .flatten())
 }
 
+/// Longest name a repository keeps, as its column checks.
+pub const MAX_BRANCH: usize = 512;
+
+/// `None`: nobody knows it.
+pub fn set_default_branch(tx: &Transaction<'_>, repo: RepoId, branch: Option<&str>) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE repos SET default_branch = ?2 WHERE id = ?1 AND default_branch IS NOT ?2",
+    )?
+    .execute(params![repo.as_bytes(), branch])?;
+    Ok(())
+}
+
 /// Webhooks keep the default branch up to date; until the first one it is what the list said.
 fn name_branch(tx: &Transaction<'_>, repo: RepoId, seen: &Seen) -> Result<()> {
     let branch = seen.default_branch.as_deref();
-    if let Some(branch) = branch.filter(|branch| (1..=512).contains(&branch.len())) {
-        tx.prepare_cached("UPDATE repos SET default_branch = ?2 WHERE id = ?1")?
-            .execute(params![repo.as_bytes(), branch])?;
+    if let Some(branch) = branch.filter(|branch| (1..=MAX_BRANCH).contains(&branch.len())) {
+        set_default_branch(tx, repo, Some(branch))?;
     }
     Ok(())
 }

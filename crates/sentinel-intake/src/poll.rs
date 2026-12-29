@@ -16,9 +16,10 @@ use sentinel_auth::sealed::Key;
 use sentinel_core::{RepoId, TenantId, UnixMillis};
 use sentinel_github::apps::Apps;
 use sentinel_protocol::source::{Access, ref_matches};
-use sentinel_store::{Changes, Error as StoreError, Store, poll};
+use sentinel_store::{Changes, Error as StoreError, Store, forge_repos, poll};
 
 use crate::{
+    head::{self, Heads},
     pool::{Busy, Next, Pace, Pool, Share, Work},
     source,
 };
@@ -30,11 +31,12 @@ pub trait Lister: Send + Sync {
     ) -> Result<Vec<sentinel_git::RefTip>, sentinel_git::Error>;
 
     /// One ref's tip, asked for by name: a schedule reads one ref and never lists a repository's
-    /// whole head and tag set to find it.
-    fn tip(
-        &self,
-        request: &TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error>;
+    /// whole head and tag set to find it. The default branch comes in the same answer.
+    fn tip(&self, request: &TipRequest<'_>) -> Result<sentinel_git::Asked, sentinel_git::Error>;
+
+    /// The default branch alone; `max_refs` of the request is not read. A listing cannot have it: asked for whole
+    /// kinds of refs, a server leaves out HEAD.
+    fn head(&self, request: &ListRequest<'_>) -> Result<Option<String>, sentinel_git::Error>;
 }
 
 pub struct TipRequest<'a> {
@@ -69,10 +71,7 @@ impl Lister for GitLister {
         )
     }
 
-    fn tip(
-        &self,
-        request: &TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    fn tip(&self, request: &TipRequest<'_>) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         sentinel_git::ls_remote_ref(
             request.dir,
             request.remote,
@@ -80,6 +79,10 @@ impl Lister for GitLister {
             request.ref_name,
             request.budget,
         )
+    }
+
+    fn head(&self, request: &ListRequest<'_>) -> Result<Option<String>, sentinel_git::Error> {
+        sentinel_git::head(request.dir, request.remote, request.access, request.budget)
     }
 }
 
@@ -124,6 +127,7 @@ struct Inner {
     key: Option<Arc<Key>>,
     apps: Apps,
     lister: Arc<dyn Lister>,
+    heads: Heads,
     work_root: PathBuf,
     config: Config,
     notice: Box<dyn Fn(&Notice) + Send + Sync>,
@@ -156,6 +160,7 @@ impl Poll {
             key,
             apps,
             lister,
+            heads: Heads::default(),
             work_root,
             config,
             notice: Box::new(notice),
@@ -247,18 +252,30 @@ impl Inner {
             };
 
         let dir = self.work_root.join(repo.to_string());
-        let tips = self.lister.refs(&ListRequest {
+        let request = ListRequest {
             dir: &dir,
             remote: &access.binding.remote,
             access: Some(&access),
             max_refs: self.config.max_refs,
             budget: self.config.timeout,
-        });
-        let tips = match tips {
+        };
+        let tips = match self.lister.refs(&request) {
             Ok(tips) => tips,
             Err(_) if stop.load(Ordering::Acquire) => return Ok(None),
             Err(error) => return self.fail(config, &error.to_string()).map(Some),
         };
+
+        // A default branch that is no longer there was renamed: another one is it by now.
+        let renamed = binding.forge.is_none()
+            && self
+                .store
+                .read(|c| forge_repos::default_branch(c, repo))?
+                .is_some_and(|branch| {
+                    let of = |tip: &sentinel_git::RefTip| {
+                        tip.name.strip_prefix("refs/heads/") == Some(&*branch)
+                    };
+                    !tips.iter().any(of)
+                });
 
         let mut seen = HashSet::with_capacity(tips.len());
         let tips: Vec<poll::Tip> = tips
@@ -280,6 +297,13 @@ impl Inner {
             poll::schedule(tx, repo, next, 0, None, now)?;
             Ok(admitted)
         })?;
+        // Behind what was found, which does not wait for it.
+        if (self.heads.due(repo) || renamed) && !stop.load(Ordering::Acquire) {
+            match self.lister.head(&request) {
+                Ok(branch) => head::heard(&self.store, &binding, branch.as_deref())?,
+                Err(_) => self.heads.failed(repo),
+            }
+        }
         let outcome = match admitted {
             None => "disabled".to_owned(),
             Some(a) if a.baseline > 0 => format!("baseline:{}", a.baseline),

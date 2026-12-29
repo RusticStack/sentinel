@@ -2,6 +2,7 @@ import type { WorkersCount } from "@/api/aggregate";
 import type { Loaded } from "@/api/loaded";
 import type { Topic } from "@/api/live";
 import type { Place } from "@/api/types";
+import { judgedBranch } from "@/lib/states";
 import { isStuck } from "@/features/queue/stuck";
 
 /** What the sidebar says about the reader's work. Null: it could not be read, or is not known, and is left out. */
@@ -9,7 +10,7 @@ export interface Standing {
   /** Jobs that waiting will not start. */
   stuck: number | null;
   offline: number | null;
-  repositories: { id: string; name: string; full: string; branch: string | null; state: string | null }[];
+  repositories: { id: string; name: string; full: string; /** The one that `state` is of. */ branch: string | null; state: string | null }[];
 }
 
 export interface Chosen {
@@ -23,7 +24,7 @@ export interface ShellParts {
   /** Waiting jobs by the code of their reason. */
   waiting?: Loaded<Record<string, number>>;
   capacity?: Loaded<WorkersCount>;
-  repositories?: Loaded<{ repositories: { id: string; repository: Place; branch: string | null; state: string | null }[] }>;
+  repositories?: Loaded<{ repositories: { id: string; repository: Place; branch: string | null; state: string | null; instead: { branch: string; state: string } | null }[] }>;
 }
 
 export const TOPICS: readonly Topic[] = ["queue", "workers", "repositories"];
@@ -51,12 +52,12 @@ export function standingOf({ waiting, capacity, repositories }: ShellParts): Sta
   return {
     stuck: waiting?.ok ? Object.entries(waiting.value).reduce((sum, [code, jobs]) => sum + (isStuck(code) ? jobs : 0), 0) : null,
     offline: machines && machines.offline,
-    repositories: all.map(({ id, repository: { tenant, name }, branch, state }) => ({
+    repositories: all.map(({ id, repository: { tenant, name }, branch, state, instead }) => ({
       id,
       // The organization only where two of them have a repository of this name.
       name: names.filter((other) => other === name).length > 1 ? `${tenant}/${name}` : name,
       full: `${tenant}/${name}`,
-      branch,
+      branch: judgedBranch({ branch, instead }),
       state,
     })),
   };

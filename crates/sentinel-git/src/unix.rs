@@ -871,25 +871,7 @@ pub fn overview(
     timeout: Duration,
 ) -> Result<Option<crate::Overview>> {
     let deadline = Instant::now() + timeout;
-    if remote.starts_with('-') {
-        return Err(Error::Preparation("repository looks like an option".into()));
-    }
-    if let Some(access) = access
-        && (!access.validate(UnixMillis::now().0) || access.binding.remote != remote)
-    {
-        return Err(Error::Preparation("source access refused".into()));
-    }
-    let private = access.map(|a| Private::install(work, a)).transpose()?;
-    let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
-    let mut ask = git(work);
-    transport(&mut ask, remote, None, private.as_ref());
-    ask.args(["ls-remote", "--symref", "--", given(remote), "HEAD"]);
-    let output = run_capped(ask, deadline, "git ls-remote", Some(64 * 1024))?;
-    drop(private);
-    if !output.success() {
-        return Err(remote_failure(&output, "git ls-remote", &secrets));
-    }
-    let Some((branch, tip)) = parse_head(&String::from_utf8_lossy(&output.stdout)) else {
+    let Some((branch, tip)) = ask_head(work, remote, access, deadline)? else {
         return Ok(None);
     };
     let left = deadline.saturating_duration_since(Instant::now());
@@ -915,6 +897,46 @@ pub fn overview(
         file,
         root,
     }))
+}
+
+/// The remote's default branch by name. `None` when its HEAD is no branch, or a branch without a commit.
+pub fn head(
+    dir: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    fs::create_dir_all(dir)?;
+    let found = ask_head(dir, remote, access, Instant::now() + timeout)?;
+    Ok(found.and_then(|(branch, _)| branch))
+}
+
+/// The branch that HEAD is, when it is one, and the commit.
+fn ask_head(
+    dir: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    deadline: Instant,
+) -> Result<Option<(Option<String>, String)>> {
+    if remote.starts_with('-') {
+        return Err(Error::Preparation("repository looks like an option".into()));
+    }
+    if let Some(access) = access
+        && (!access.validate(UnixMillis::now().0) || access.binding.remote != remote)
+    {
+        return Err(Error::Preparation("source access refused".into()));
+    }
+    let private = access.map(|a| Private::install(dir, a)).transpose()?;
+    let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
+    let mut ask = git(dir);
+    transport(&mut ask, remote, None, private.as_ref());
+    ask.args(["ls-remote", "--symref", "--", given(remote), "HEAD"]);
+    let output = run_capped(ask, deadline, "git ls-remote", Some(64 * 1024))?;
+    drop(private);
+    if !output.success() {
+        return Err(remote_failure(&output, "git ls-remote", &secrets));
+    }
+    Ok(parse_head(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Every branch of the remote and which one is the default, in one round trip. A name that Git allows and no run could carry
@@ -1339,10 +1361,11 @@ pub fn ls_remote(
     max_refs: usize,
     timeout: Duration,
 ) -> Result<Vec<crate::RefTip>> {
-    ls_remote_asking(dir, remote, access, max_refs, None, timeout)
+    Ok(ls_remote_asking(dir, remote, access, max_refs, None, timeout)?.0)
 }
 
-/// One ref's tip. Git lists the peeled commit of an annotated tag only when it is asked for by name,
+/// One ref's tip, and which branch HEAD is: a remote is sent names to look for, so one more costs no
+/// round trip. Git lists the peeled commit of an annotated tag only when it is asked for by name,
 /// and matches each name against the tail of a ref, so both are asked for and only exact ones kept.
 pub fn ls_remote_ref(
     dir: &Path,
@@ -1350,11 +1373,11 @@ pub fn ls_remote_ref(
     access: Option<&Access>,
     ref_name: &str,
     timeout: Duration,
-) -> Result<Option<crate::RefTip>> {
+) -> Result<crate::Asked> {
     if !advertised(ref_name) || ref_name.contains(['*', '?', '[', '\\', ',']) {
         return Err(Error::Preparation("ref name looks like an option".into()));
     }
-    let tips = ls_remote_asking(
+    let (tips, default) = ls_remote_asking(
         dir,
         remote,
         access,
@@ -1362,7 +1385,10 @@ pub fn ls_remote_ref(
         Some(ref_name),
         timeout,
     )?;
-    Ok(tips.into_iter().next())
+    Ok(crate::Asked {
+        tip: tips.into_iter().next(),
+        default,
+    })
 }
 
 /// Refs of one repository that end in another ref's whole name; none do unless someone made them.
@@ -1375,7 +1401,7 @@ fn ls_remote_asking(
     max_refs: usize,
     ref_name: Option<&str>,
     timeout: Duration,
-) -> Result<Vec<crate::RefTip>> {
+) -> Result<(Vec<crate::RefTip>, Option<String>)> {
     if remote.starts_with('-') {
         return Err(Error::Preparation("repository looks like an option".into()));
     }
@@ -1393,8 +1419,10 @@ fn ls_remote_asking(
     match ref_name {
         Some(ref_name) => cmd.args([
             "ls-remote",
+            "--symref",
             "--",
             given(remote),
+            "HEAD",
             ref_name,
             &format!("{ref_name}^{{}}"),
         ]),
@@ -1406,7 +1434,9 @@ fn ls_remote_asking(
     if !output.success() {
         return Err(remote_failure(&output, "git ls-remote", &secrets));
     }
-    parse_tips(&output.stdout, max_refs, ref_name)
+    let head = ref_name.and_then(|_| parse_head(&String::from_utf8_lossy(&output.stdout)));
+    let tips = parse_tips(&output.stdout, max_refs, ref_name)?;
+    Ok((tips, head.and_then(|(branch, _)| branch)))
 }
 
 fn parse_tips(out: &[u8], max_refs: usize, only: Option<&str>) -> Result<Vec<crate::RefTip>> {
@@ -1422,6 +1452,10 @@ fn parse_tips(out: &[u8], max_refs: usize, only: Option<&str>) -> Result<Vec<cra
         let Some((oid, name)) = line.split_once('\t') else {
             return Err(Error::Preparation("unexpected ls-remote output".into()));
         };
+        // Asked for one ref, Git also says what each symbolic one it lists points at.
+        if only.is_some() && oid.starts_with("ref: ") {
+            continue;
+        }
         if !valid_sha(oid) {
             return Err(Error::Preparation("unexpected ls-remote output".into()));
         }

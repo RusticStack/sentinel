@@ -18,8 +18,9 @@ use sentinel_store::{
 };
 
 use crate::{
+    head::{self, Heads},
     images::{self, Images, Wanted},
-    poll::{Lister, TipRequest},
+    poll::{ListRequest, Lister, TipRequest},
     source,
 };
 
@@ -159,6 +160,9 @@ pub trait Fetch: Send + Sync {
     }
 }
 
+/// Longest that asking for a default branch holds a place of the lane.
+const HEAD_BUDGET: Duration = Duration::from_secs(20);
+
 /// A commit's pipeline file.
 pub struct Committed {
     pub commit: String,
@@ -271,6 +275,7 @@ pub struct Resolver {
     apps: Apps,
     fetch: Arc<dyn Fetch>,
     lister: Arc<dyn Lister>,
+    heads: Heads,
     images: Arc<Images>,
     work_root: PathBuf,
     config: Config,
@@ -298,6 +303,7 @@ impl Resolver {
             apps,
             fetch,
             lister,
+            heads: Heads::default(),
             images: Arc::new(Images::of_store(Arc::clone(&store))),
             store,
             work_root,
@@ -357,14 +363,15 @@ impl Resolver {
         self.reading(binding, |work, access| {
             let remote = &*binding.metadata.binding.remote;
             let access = Some(access);
-            let Some(tip) = self.lister.tip(&TipRequest {
+            let asked = self.lister.tip(&TipRequest {
                 dir: work,
                 remote,
                 access,
                 ref_name,
                 budget,
-            })?
-            else {
+            })?;
+            self.heard(binding, asked.default.as_deref());
+            let Some(tip) = asked.tip else {
                 return Ok(Err(Uncommitted::NoRef));
             };
             let tip = tip.peeled.unwrap_or(tip.oid);
@@ -421,7 +428,7 @@ impl Resolver {
         budget: Duration,
     ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
         self.reading(binding, |work, access| {
-            self.fetch.overview(FileRequest {
+            let found = self.fetch.overview(FileRequest {
                 work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
@@ -429,7 +436,9 @@ impl Resolver {
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget,
-            })
+            })?;
+            self.heard(binding, found.as_ref().and_then(|of| of.branch.as_deref()));
+            Ok(found)
         })
     }
 
@@ -440,7 +449,7 @@ impl Resolver {
         budget: Duration,
     ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
         self.reading(binding, |work, access| {
-            self.fetch.branches(FileRequest {
+            let found = self.fetch.branches(FileRequest {
                 work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
@@ -448,8 +457,42 @@ impl Resolver {
                 path: "",
                 max_bytes: 0,
                 budget,
-            })
+            })?;
+            self.heard(binding, found.default.as_deref());
+            Ok(found)
         })
+    }
+
+    /// Keeps the default branch a remote named beside what it was asked for. That a write failed is no reason to refuse
+    /// the answer: whoever hears it next writes it.
+    fn heard(&self, binding: &source::Binding, branch: Option<&str>) {
+        let _ = head::heard(&self.store, binding, branch);
+    }
+
+    /// Asks a Git server that only sends hooks for its default branch, which no hook names.
+    fn ask_head(&self, delivery: &Delivery) -> Result<(), StoreError> {
+        if delivery.provider != "generic" || !self.heads.due(delivery.repo) {
+            return Ok(());
+        }
+        let Some(binding) = self.source(delivery.repo)? else {
+            return Ok(());
+        };
+        let asked = self.reading(&binding, |work, access| {
+            self.lister.head(&ListRequest {
+                dir: work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                max_refs: 0,
+                budget: self.config.budget.min(HEAD_BUDGET),
+            })
+        });
+        match asked {
+            Ok(branch) => head::heard(&self.store, &binding, branch.as_deref()),
+            Err(_) => {
+                self.heads.failed(delivery.repo);
+                Ok(())
+            }
+        }
     }
 
     /// Reads a source with its own credential, in a directory that goes afterwards.
@@ -490,6 +533,15 @@ impl Resolver {
     }
 
     pub fn resolve(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
+        let outcome = self.settled(delivery, now)?;
+        // Behind the run, which does not wait for it, and only once the server answered.
+        if !matches!(outcome, Outcome::Retried { .. } | Outcome::Skipped) {
+            let _ = self.ask_head(delivery);
+        }
+        Ok(outcome)
+    }
+
+    fn settled(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
         if delivery.state != intake::State::Ready {
             return Ok(Outcome::Skipped);
         }
@@ -658,31 +710,37 @@ impl Resolver {
         let _scratch = Scratch(work.clone());
         fs::create_dir(&work)?;
         let fetched = match &plan.source {
-            Revision::Default => match self.fetch.overview(FileRequest {
-                work: &work,
-                remote: &binding.metadata.binding.remote,
-                access: Some(&access),
-                sha: "",
-                path: &binding.metadata.binding.pipeline_path,
-                max_bytes: self.config.max_pipeline_bytes,
-                budget: self.config.budget,
-            }) {
-                Ok(Some(sentinel_git::Overview {
-                    branch: Some(branch),
-                    commit,
-                    file: Some(bytes),
-                    ..
-                })) if binding
-                    .metadata
-                    .binding
-                    .allows(&format!("refs/heads/{branch}")) =>
-                {
-                    plan.checkout_ref = format!("refs/heads/{branch}");
-                    Ok(sentinel_git::FetchedFile { commit, bytes })
+            Revision::Default => {
+                let found = self.fetch.overview(FileRequest {
+                    work: &work,
+                    remote: &binding.metadata.binding.remote,
+                    access: Some(&access),
+                    sha: "",
+                    path: &binding.metadata.binding.pipeline_path,
+                    max_bytes: self.config.max_pipeline_bytes,
+                    budget: self.config.budget,
+                });
+                if let Ok(found) = &found {
+                    self.heard(&binding, found.as_ref().and_then(|of| of.branch.as_deref()));
                 }
-                Ok(_) => return self.settle(delivery, Outcome::Ignored("ref_deleted"), now),
-                Err(error) => Err(error),
-            },
+                match found {
+                    Ok(Some(sentinel_git::Overview {
+                        branch: Some(branch),
+                        commit,
+                        file: Some(bytes),
+                        ..
+                    })) if binding
+                        .metadata
+                        .binding
+                        .allows(&format!("refs/heads/{branch}")) =>
+                    {
+                        plan.checkout_ref = format!("refs/heads/{branch}");
+                        Ok(sentinel_git::FetchedFile { commit, bytes })
+                    }
+                    Ok(_) => return self.settle(delivery, Outcome::Ignored("ref_deleted"), now),
+                    Err(error) => Err(error),
+                }
+            }
             Revision::Commit(sha) => self.fetch.file_at(FileRequest {
                 work: &work,
                 remote: &binding.metadata.binding.remote,
@@ -1392,13 +1450,17 @@ impl Resolver {
             .join(format!("{}-{}", repo, claim.at_ms.div_euclid(60_000)));
         let _scratch = Scratch(work.clone());
         fs::create_dir(&work)?;
-        let tip = match self.lister.tip(&TipRequest {
+        let asked = self.lister.tip(&TipRequest {
             dir: &work,
             remote: &binding.metadata.binding.remote,
             access: Some(&access),
             ref_name: &claim.schedule.ref_name,
             budget: self.config.budget,
-        }) {
+        });
+        if let Ok(asked) = &asked {
+            self.heard(&binding, asked.default.as_deref());
+        }
+        let tip = match asked.map(|asked| asked.tip) {
             Ok(Some(tip)) => tip.peeled.unwrap_or(tip.oid),
             Ok(None) => return self.settle_scheduled(claim, "ref_missing", now),
             Err(sentinel_git::Error::UnsupportedPlatform) => {

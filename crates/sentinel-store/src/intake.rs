@@ -378,10 +378,7 @@ pub fn describe(
         ])?;
     }
     if let Some(branch) = said.default_branch {
-        tx.prepare_cached(
-            "UPDATE repos SET default_branch = ?2 WHERE id = ?1 AND default_branch IS NOT ?2",
-        )?
-        .execute(params![repo.as_bytes(), branch])?;
+        crate::forge_repos::set_default_branch(tx, repo, Some(branch))?;
     }
     Ok(())
 }
