@@ -155,6 +155,27 @@ pub(crate) fn private_dir_all(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Lets jobs read what the worker makes for them: from here on files and directories get the modes that Git and the steps
+/// of a GitHub runner give them. A job's image can have a user of its own, and an image built from the checkout takes its
+/// modes along. No other account of the machine gets to any of it, because the data directory above it is closed first.
+/// What holds a secret is made with a mode of its own, for the other users of a sandbox, and never counts on the umask.
+#[cfg(target_os = "linux")]
+pub fn open_to_jobs(data_dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    private_dir_all(data_dir)?;
+    // Behind a link it is the directory itself that has to be closed.
+    let data_dir = data_dir.canonicalize()?;
+    private_dir_all(&data_dir)?;
+    if std::fs::metadata(&data_dir)?.mode() & 0o077 != 0 {
+        return Err(Error::Preparation(
+            "the data directory is open to other accounts and does not belong to this one".into(),
+        ));
+    }
+    // SAFETY: `umask` has no preconditions and cannot fail.
+    unsafe { libc::umask(0o022) };
+    Ok(())
+}
+
 /// Keeps secrets and private run roots off persistent disk: a tmpfs on systemd hosts, keyed per data directory.
 #[cfg(target_os = "linux")]
 pub fn runtime_dir(data_dir: &std::path::Path) -> std::path::PathBuf {

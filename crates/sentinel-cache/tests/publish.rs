@@ -1197,6 +1197,34 @@ fn an_overlay_the_job_did_not_change_is_not_sealed_again() {
     );
 }
 
+/// The umask of a worker decided the modes of the sealed directories, and an overlay shows them as they are.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_user_of_a_job_gets_into_an_overlay_over_what_a_closed_umask_sealed() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let l = Layered::new(&["a", "d/e/b"]);
+    let lower = l.at.targets[0].overlay.as_ref().unwrap().lower.clone();
+    let dirs = ["", "d", "d/e", "empty"].map(|rel| lower.join(rel));
+    let times = || {
+        dirs.each_ref()
+            .map(|dir| fs::metadata(dir).unwrap().mtime())
+    };
+    let before = times();
+    for dir in &dirs {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (scratch, ws) = (l.tmp.path().join("scratch-2"), l.tmp.path().join("ws-2"));
+    fs::create_dir(&ws).unwrap();
+    let scope = l.at.scope.clone();
+    let at = restored_over(Some(&scratch), scope, &l.root, &ws, &["/deps"], "k");
+    assert!(at.targets[0].overlay.is_some());
+    for dir in &dirs {
+        let mode = fs::metadata(dir).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o755, "{}", dir.display());
+    }
+    assert_eq!(times(), before);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_generation_sealed_from_an_overlay_is_what_the_job_saw() {

@@ -791,27 +791,20 @@ impl Mirrors {
         Ok(())
     }
 
+    /// The copy is for a job, whose image may have a user of its own, and Git leaves objects readable for everyone. In
+    /// a store that was filled under a closed umask they are not, so the mode found there is widened.
     fn copy_file(src: &Path, dst: &Path, reflink: bool) -> Result<()> {
-        if reflink && Self::reflink_file(src, dst).is_ok() {
-            return Ok(());
-        }
-        fs::copy(src, dst)?;
-        Ok(())
-    }
-
-    fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         let from = File::open(src)?;
         let mode = from.metadata()?.mode();
-        let to = OpenOptions::new()
+        let mut to = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(dst)?;
-        if let Err(error) = ficlone(&to, &from) {
-            let _ = fs::remove_file(dst);
-            return Err(error);
+        if !(reflink && ficlone(&to, &from).is_ok()) {
+            std::io::copy(&mut &from, &mut to)?;
         }
-        fs::set_permissions(dst, fs::Permissions::from_mode(mode & 0o7777))?;
+        to.set_permissions(fs::Permissions::from_mode(mode & 0o7777 | 0o444))?;
         Ok(())
     }
 }
@@ -994,7 +987,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         fs::write(&src, b"sentinel").unwrap();
-        let real = Mirrors::reflink_file(&src, &dir.path().join("dst")).is_ok();
+        let dst = File::create(dir.path().join("dst")).unwrap();
+        let real = ficlone(&dst, &File::open(&src).unwrap()).is_ok();
         assert_eq!(reflink_supported(dir.path()).unwrap(), real);
     }
 }
