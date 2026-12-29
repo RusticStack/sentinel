@@ -730,6 +730,37 @@ fn a_signed_in_account_accepts_an_invitation_and_an_addressed_one_waits_for_the_
 }
 
 #[test]
+fn the_list_of_invitations_says_whose_each_is() {
+    let f = Fixture::new(1);
+    let acme = f.acme;
+    f.store
+        .writer()
+        .write(move |tx| {
+            registration::invite(
+                tx,
+                Authority::HostLocal,
+                Terms {
+                    tenant: Some(acme),
+                    role: Some(sentinel_core::auth::Role::Reader),
+                    identity: Some(("github", "6161")),
+                    ..Terms::default()
+                },
+                UnixMillis::now(),
+            )
+        })
+        .unwrap();
+    let (status, body) = as_root(&f, "GET", "/api/v1/tenants/acme/invitations", None);
+    assert_eq!(status, 200, "{body}");
+    let all = body["invitations"].as_array().unwrap();
+    assert!(all.len() > 1, "others are for whoever has the link");
+    let accounts: Vec<&str> = all
+        .iter()
+        .filter_map(|each| each["github_account"].as_str())
+        .collect();
+    assert_eq!(accounts, ["6161"]);
+}
+
+#[test]
 fn an_email_invitation_joins_when_its_mailbox_is_proved() {
     let f = Fixture::new(1);
     let (status, body) = as_root(
