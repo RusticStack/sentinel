@@ -171,6 +171,9 @@ fn check_refs(name: &str, job: &Job, declared: &[Declared]) -> Result<(), Compil
             condition.referenced_needs(&mut refs);
         }
     }
+    for (_, value) in job.declared_env() {
+        value.referenced_needs(&mut refs);
+    }
     for cache in &job.cache {
         cache.key.referenced_needs(&mut refs);
     }
@@ -195,10 +198,18 @@ fn check_refs(name: &str, job: &Job, declared: &[Declared]) -> Result<(), Compil
 fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError> {
     let at = |field: &str| format!("jobs.{name}.{field}");
     job.image = render_text(&at("image"), &job.image, cell)?;
-    for (key, value) in &mut job.env {
-        *value = render_text(&at(&format!("env.{key}")), value, cell)?;
-    }
     let lookup = |axis: &str| cell.iter().find(|(n, _)| n == axis).map(|(_, v)| v.clone());
+    let substituted = |path: String, value: &Template| {
+        value
+            .substitute_matrix(&lookup)
+            .map_err(|axis| undeclared(&path, &axis))
+    };
+    for (i, pattern) in job.paths.iter_mut().enumerate() {
+        *pattern = render_text(&at(&format!("paths[{i}]")), pattern, cell)?;
+    }
+    for (key, value) in &mut job.env {
+        *value = substituted(at(&format!("env.{key}")), value)?;
+    }
     if job.condition.is_some() {
         let path = at("if");
         replace(&mut job.condition, &path, &lookup)?;
@@ -206,7 +217,7 @@ fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError
     for step in &mut job.steps {
         step.run = render_text(&at(&format!("steps.{}.run", step.id)), &step.run, cell)?;
         for (key, value) in &mut step.env {
-            *value = render_text(&at(&format!("steps.{}.env.{key}", step.id)), value, cell)?;
+            *value = substituted(at(&format!("steps.{}.env.{key}", step.id)), value)?;
         }
         if step.condition.is_some() {
             let path = at(&format!("steps.{}.if", step.id));
@@ -214,11 +225,7 @@ fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError
         }
     }
     for cache in &mut job.cache {
-        let path = at(&format!("cache.{}.key", cache.name));
-        cache.key = cache
-            .key
-            .substitute_matrix(&lookup)
-            .map_err(|axis| undeclared(&path, &axis))?;
+        cache.key = substituted(at(&format!("cache.{}.key", cache.name)), &cache.key)?;
     }
     refuse_elsewhere(name, &job)?;
     Ok(job)
@@ -252,21 +259,22 @@ fn replace(
     Ok(())
 }
 
-/// A matrix value renders in `image`, `env`, `run`, `if` and cache keys and nowhere else: a field that
+/// A matrix value renders in `image`, `env`, `paths`, `run`, `if` and cache keys and nowhere else: a field that
 /// would take one silently as text is refused instead.
 fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
     let at = |field: &str| format!("jobs.{name}.{field}");
-    let refuse = |path: String, text: &str| -> Result<(), CompileError> {
-        match matrix_in(text) {
+    let refuse_axis = |path: String, axis: Option<String>| -> Result<(), CompileError> {
+        match axis {
             None => Ok(()),
             Some(axis) => Err(CompileError::Matrix {
                 path,
                 message: format!(
-                    "`matrix.{axis}` reaches a job's image, env, run, if and cache keys; it cannot be used here"
+                    "`matrix.{axis}` reaches a job's image, env, paths, run, if and cache keys; it cannot be used here"
                 ),
             }),
         }
     };
+    let refuse = |path: String, text: &str| refuse_axis(path, matrix_in(text));
     if let Some(workdir) = &job.workdir {
         refuse(at("workdir"), workdir)?;
     }
@@ -314,7 +322,7 @@ fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
     if let Some(finalize) = &job.finalize {
         refuse(at("finalize.run"), &finalize.run)?;
         for (key, value) in &finalize.env {
-            refuse(at(&format!("finalize.env.{key}")), value)?;
+            refuse_axis(at(&format!("finalize.env.{key}")), first_axis(value))?;
         }
         if let Some(workdir) = &finalize.workdir {
             refuse(at("finalize.workdir"), workdir)?;
@@ -353,10 +361,13 @@ fn matrix_in(text: &str) -> Option<String> {
     if !text.contains("${{") {
         return None;
     }
-    let template = Template::parse(text).ok()?;
+    first_axis(&Template::parse(text).ok()?)
+}
+
+fn first_axis(template: &Template) -> Option<String> {
     let mut used = Vec::new();
     template.referenced_matrix(&mut used);
-    used.first().cloned()
+    used.into_iter().next()
 }
 
 /// Text that names a matrix value renders the cell's value; every other `${{ … }}` is the text it was,

@@ -196,6 +196,8 @@ export interface Job {
   state: JobState;
   terminal: boolean;
   failure_class: string | null;
+  /** Of a skipped job: nothing changed that it is about, its `if` was false, a job it needs did not pass, or the run was canceled. */
+  skip_reason: "paths" | "condition" | "dependency" | "canceled" | null;
   cancel_requested: boolean;
   /** The one a worker holds or that ended the job. Null while the job waits, also for another one. */
   attempt: AttemptId | null;

@@ -479,9 +479,7 @@ impl<'a> Parser<'a> {
 fn validate_path(path: &[String]) -> Result<(), &'static str> {
     let seg = |i: usize| path.get(i).map(String::as_str);
     match (seg(0), seg(1), seg(2)) {
-        (Some("event"), Some("name" | "ref" | "base_ref" | "sha" | "key" | "pr_number"), None) => {
-            Ok(())
-        }
+        (Some("event"), Some(field), None) if crate::event::nullable(field).is_some() => Ok(()),
         (Some("repo"), Some("id" | "name"), None) => Ok(()),
         (Some("run"), Some("id"), None) => Ok(()),
         // A named input reads as the type its declaration states; the pipeline checks the name.
@@ -601,8 +599,10 @@ impl Expr {
             Expr::Lit(Value::Str(_)) => Ok(TY_STR),
             Expr::Path(p) => Ok(
                 match p.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-                    ["event", "base_ref"] => TY_STR | TY_NULL,
                     ["event", "pr_number"] => TY_INT | TY_NULL,
+                    ["event", field] if crate::event::nullable(field) == Some(true) => {
+                        TY_STR | TY_NULL
+                    }
                     ["inputs", name] => match inputs.get(name) {
                         Some(spec) => spec.kind.expr_type(),
                         None => {
@@ -671,6 +671,19 @@ impl Expr {
         match self.types(inputs, matrix)? {
             TY_BOOL => Ok(()),
             _ => Err("condition must be a boolean expression".to_owned()),
+        }
+    }
+
+    /// Whether this expression only reads and compares values: no function that speaks of a job's result or of files.
+    fn only_reads(&self) -> bool {
+        match self {
+            Expr::Lit(_) | Expr::Path(_) => true,
+            Expr::Not(e) => e.only_reads(),
+            Expr::Bin(_, a, b) => a.only_reads() && b.only_reads(),
+            Expr::Call(f, args) => {
+                matches!(f, Func::Contains | Func::StartsWith | Func::EndsWith)
+                    && args.iter().all(Expr::only_reads)
+            }
         }
     }
 
@@ -931,7 +944,72 @@ pub enum Part {
     Expr(Expr),
 }
 
+/// Text without an expression in it, whatever it holds.
+impl<S: Into<String>> From<S> for Template {
+    fn from(text: S) -> Self {
+        let text = text.into();
+        Template {
+            parts: if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![Part::Lit(text)]
+            },
+        }
+    }
+}
+
 impl Template {
+    /// The text, when there is no expression in it. `parse` and `substitute_matrix` never leave two literals side by side.
+    pub fn literal(&self) -> Option<&str> {
+        match self.parts.as_slice() {
+            [] => Some(""),
+            [Part::Lit(text)] => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Whether a variable can take this value: every expression is well typed and only reads, and one that may be
+    /// absent stands alone, because an absent value leaves its variable unset and text around it has no such reading.
+    pub(crate) fn check_variable(
+        &self,
+        inputs: &crate::input::Inputs,
+        matrix: &[crate::schema::MatrixAxis],
+    ) -> Result<(), String> {
+        for part in &self.parts {
+            let Part::Expr(e) = part else { continue };
+            if !e.only_reads() {
+                return Err("a variable takes no status function and no hash_files".to_owned());
+            }
+            if e.types(inputs, matrix)? & TY_NULL != 0 && self.parts.len() > 1 {
+                return Err(format!(
+                    "`{e}` may have no value; give it a variable of its own"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The value of a variable: `None` when the one expression it consists of has no value.
+    pub fn render_variable(
+        &self,
+        ctx: &dyn Context,
+        max_bytes: usize,
+    ) -> Result<Option<String>, EvalError> {
+        if let [Part::Expr(e)] = self.parts.as_slice()
+            && e.eval(ctx)? == Value::Null
+        {
+            return Ok(None);
+        }
+        let text = self.render(ctx, max_bytes)?;
+        if text.contains('\0') {
+            return Err(EvalError::TypeMismatch {
+                expected: "text",
+                found: "a NUL byte",
+            });
+        }
+        Ok(Some(text))
+    }
+
     pub fn parse(src: &str) -> Result<Template, ParseError> {
         let mut parts = Vec::new();
         let mut rest = src;

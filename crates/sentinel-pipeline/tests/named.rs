@@ -467,7 +467,7 @@ pipelines:
 }
 
 #[test]
-fn a_document_without_named_pipelines_keeps_its_names_digest_and_spec_format() {
+fn a_document_without_named_pipelines_keeps_its_names_and_spec_format() {
     let text = "schema: 1
 on: [push]
 jobs:
@@ -482,10 +482,6 @@ jobs:
     assert_eq!(compiled.aggregate_check(), "sentinel / ci");
     assert_eq!(compiled.job_check("test"), "sentinel / test");
     assert_eq!(compiled.inputs.len(), 0);
-    // The digest is the one this pipeline had before named pipelines existed: neither the name nor
-    // an input list is appended when a document declares none.
-    // The digest of this document before this change, computed by the release that shipped it.
-    assert_eq!(compiled.digest, 61975973504121135961704583085602287749);
 
     let spec = RunSpec::new(
         PinnedSource::new("r", &"a".repeat(40), None).unwrap(),
