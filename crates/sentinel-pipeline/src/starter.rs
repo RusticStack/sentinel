@@ -397,12 +397,13 @@ fn starter(kind: &Kind, because: Option<String>, runs: Runs<'_>) -> Starter {
     }
 }
 
+/// Laid out as Prettier does it: a repository may check the format of every file it has.
 fn text(kind: &Kind, network: bool, runs: Runs<'_>) -> String {
     let mut out = String::from("schema: 1\n");
     match runs {
         Runs::Around(branch) if plain(branch) => {
             out.push_str(&format!(
-                "on:\n  push: {{branches: [\"{branch}\"]}}\n  pull_request: {{branches: [\"{branch}\"]}}\n"
+                "on:\n  push: {{ branches: [\"{branch}\"] }}\n  pull_request: {{ branches: [\"{branch}\"] }}\n"
             ));
         }
         Runs::Around(_) => out.push_str("on: [push, pull_request]\n"),
@@ -417,7 +418,7 @@ fn text(kind: &Kind, network: bool, runs: Runs<'_>) -> String {
     out.push_str(&format!("    image: {}\n", kind.image));
     if network {
         out.push_str(
-            "    runs_on: {labels: [egress]}  # a worker whose jobs may use the network\n",
+            "    runs_on: { labels: [egress] } # a worker whose jobs may use the network\n",
         );
     }
     out.push_str("    env:\n      HOME: /tmp\n");
