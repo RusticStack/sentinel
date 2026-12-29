@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The final measurements of a commit, one command each, on the verification hosts (scripts/verify/on-host.sh).
 #
-#   bench/measure.sh g1                          the engine's overhead on the three lanes: about 45 minutes
+#   bench/measure.sh g1                          the engine's overhead on the three lanes, in containers and in microVMs: about 90 minutes
 #   bench/measure.sh g2 LANE=OWNER/REPO...       the same lanes on GitHub's own runner on that host; then the gate
 #   bench/measure.sh rest                        memory, wake-ups and CPU at rest and per running job: about 6 minutes
 #   bench/measure.sh check LANE                  what g2 does on the host and in the clone, short of GitHub
@@ -41,19 +41,26 @@ case $mode in
     on_host -x $name "$build"'
 export SENTINEL_BENCH_HOST_LABEL=kvm-host
 out=$TMPDIR/pilots.jsonl
+assets=${SENTINEL_ASSETS:-/var/tmp/sv/assets} kernels=("${SENTINEL_ASSETS:-/var/tmp/sv/assets}"/vmlinux-*[0-9])
+export SENTINEL_FIRECRACKER=$assets/firecracker SENTINEL_GUEST_KERNEL=${kernels[-1]}
+for isolation in container microvm; do
 for lane in cli ripgrep gson; do
   upstream=$(python3 -c "import json, sys; print(json.load(open(\"bench/pilots.json\"))[\"lanes\"][sys.argv[1]][\"upstream\"])" $lane)
-  python3 bench/pilot.py $lane --clone "https://github.com/$upstream.git" --binary target/release/sentinel --quiet 10 --out "$out"
+  python3 bench/pilot.py $lane --isolation $isolation --clone "https://github.com/$upstream.git" --binary target/release/sentinel --quiet 10 --out "$out"
+done
 done
 python3 bench/gates.py g1 "$out"' | tee "$work/out" || code=$?
     keep pilots.jsonl
     exit $code
     ;;
   rest)
-    on_host -H reference $name "$build"
-    on_host -H reference -x $name "$build"'
-export SENTINEL_BENCH_HOST_LABEL=reference-host
-python3 bench/rest.py --binary target/release/sentinel' | tee "$work/out"
+    web='pnpm install --frozen-lockfile 2>&1 | tail -1
+pnpm -C web build 2>&1 | tail -1
+'
+    on_host $name "$build$web"
+    on_host -x $name "$build$web"'
+export SENTINEL_BENCH_HOST_LABEL=kvm-host
+python3 bench/rest.py --binary target/release/sentinel --web web/.next/standalone/server.mjs' | tee "$work/out"
     keep rest.jsonl
     ;;
   g2 | check) ;;
