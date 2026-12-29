@@ -15,6 +15,19 @@ mod container;
 #[cfg(target_os = "linux")]
 mod linux;
 
+/// How a step that could not start ends: with the exit code a shell gives and a line that says why. The line holds paths
+/// of the job's, so its length is bounded.
+#[cfg(target_os = "linux")]
+fn not_started(error: &std::io::Error) -> (i32, String) {
+    const MAX_REASON_CHARS: usize = 500;
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => 127,
+        _ => 126,
+    };
+    let why: String = error.to_string().chars().take(MAX_REASON_CHARS).collect();
+    (code, format!("sentinel: the step could not start: {why}\n"))
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     if std::env::args()

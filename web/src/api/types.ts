@@ -366,6 +366,13 @@ export interface StepRecord {
   duration_ns?: number;
 }
 
+export interface Finalizer {
+  outcome: StepOutcome;
+  duration_ns: number | null;
+  /** One line that says what went wrong; empty when nothing did. */
+  annotation: string;
+}
+
 /** What a settled attempt reported about its steps; absent until it settles. */
 export type AttemptSteps =
   | { attempt: AttemptId; present: false }
@@ -380,6 +387,8 @@ export type AttemptSteps =
       services_ended: string[];
       reuse: unknown;
       steps: StepRecord[];
+      /** What `finalize` did, which never changes the result. */
+      finalizer: Finalizer | null;
       detail: string | null;
     };
 

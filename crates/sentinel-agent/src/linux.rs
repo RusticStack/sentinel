@@ -619,11 +619,23 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                         },
                     )?;
                 }
-                if let Err(e) = start(exec.clone(), &writer, children) {
+                let id = exec.id;
+                if let Err(e) = start(exec, &writer, children) {
+                    let (code, why) = crate::not_started(&e);
                     send(
                         &writer,
-                        &Reply::Failed {
-                            message: format!("exec {}: {e}", exec.id),
+                        &Reply::Output {
+                            id,
+                            stream: Stream::Stderr,
+                            bytes: why.into_bytes(),
+                        },
+                    )?;
+                    send(
+                        &writer,
+                        &Reply::Exited {
+                            id,
+                            code: Some(code),
+                            signal: None,
                         },
                     )?;
                 }
@@ -874,15 +886,29 @@ fn get(writer: &Writer, root: &str, paths: &[String]) -> io::Result<()> {
             if rel.split('/').any(|c| c == "..") {
                 return Err(io::Error::other(format!("{rel}: escapes the root")));
             }
-            let full = root.join(rel);
+            let rel = standing_at(root, Path::new(rel));
+            let full = root.join(&rel);
             if std::fs::symlink_metadata(&full).is_ok() {
-                packer.append_all(Path::new(rel), &full)?;
+                packer.append_all(&rel, &full)?;
             }
         }
         packer.finish()?;
     }
     out.flush()?;
     send(writer, &Reply::End)
+}
+
+/// `rel`, or the part of it that ends at the first link or file on the way: the job may have put one there, and the
+/// worker has to see that instead of what lies behind it.
+fn standing_at(root: &Path, rel: &Path) -> PathBuf {
+    let mut at = PathBuf::new();
+    for part in rel.components() {
+        at.push(part);
+        if std::fs::symlink_metadata(root.join(&at)).is_ok_and(|meta| !meta.is_dir()) {
+            break;
+        }
+    }
+    at
 }
 
 /// Resolves `argv[0]` inside the job root, as the shell there would through `PATH`.
@@ -1074,7 +1100,9 @@ fn start(exec: Exec, writer: &Writer, children: &Arc<Mutex<Children>>) -> io::Re
     let mut table = children
         .lock()
         .map_err(|_| io::Error::other("children poisoned"))?;
-    let mut child = command.spawn()?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("{program} in {}: {e}", exec.workdir)))?;
     let pid = child.id() as i32;
     let (done_tx, done_rx) = mpsc::channel();
     table.by_pid.insert(pid, Running { done: done_tx });

@@ -1415,6 +1415,7 @@ dependencies = [
  "form_urlencoded",
  "postcard",
  "quick-xml",
+ "rustix",
  "sentinel-core",
  "serde",
  "serde_json",

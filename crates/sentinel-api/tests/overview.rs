@@ -22,7 +22,7 @@ use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{
     logs::{Frame, Stream},
     source::{Binding, Credential},
-    summary::{AttemptSummary, StepOutcome, StepRecord},
+    summary::{AttemptSummary, FinalizerRecord, StepOutcome, StepRecord},
 };
 use sentinel_store::{
     auth::{self as authz, Authority},
@@ -668,6 +668,11 @@ fn an_allowed_failure_has_a_state_of_its_own_and_still_says_what_failed() {
             step(0, "lint", StepOutcome::Failed { code: 127 }, true),
             step(1, "unit", StepOutcome::Passed, false),
         ],
+        finalizer: Some(FinalizerRecord {
+            outcome: StepOutcome::Failed { code: 3 },
+            duration_ns: Some(5),
+            annotation: "finalizer exited with 3".into(),
+        }),
         ..AttemptSummary::default()
     }
     .encode()
@@ -697,6 +702,10 @@ fn an_allowed_failure_has_a_state_of_its_own_and_still_says_what_failed() {
     assert_eq!(steps["steps"][0]["allowed"], "failed");
     assert_eq!(steps["steps"][0]["exit_code"], 127);
     assert_eq!(steps["steps"][1]["outcome"], "passed");
+    assert_eq!(
+        steps["finalizer"],
+        json!({"outcome": "failed", "duration_ns": 5, "annotation": "finalizer exited with 3"})
+    );
     let list = w.read("/runs?state=allowed_failure&include=failure");
     assert_eq!(list["runs"][0]["state"], "allowed_failure");
     assert_eq!(list["runs"][0]["failure"]["step"]["id"], "lint");

@@ -769,7 +769,7 @@ fn an_additional_checkout_lands_where_it_declared_and_never_leaves_the_workspace
     std::os::unix::fs::symlink(&outside, ws.path().join("linked")).unwrap();
     let error = sentinel_worker::workspace::checkout_dir(ws.path(), "linked/repo").unwrap_err();
     assert!(
-        matches!(&error, Error::Preparation(what) if what.contains("not a directory")),
+        matches!(&error, Error::Repository(what) if what.contains("not a directory")),
         "{error:?}"
     );
     assert!(!outside.join("repo").exists(), "the link was followed");
