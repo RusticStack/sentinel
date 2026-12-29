@@ -6,9 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Less than this moved in the whole time is silence: the Go runtime's own wakeups are a few bytes each, and an answer
-/// of a registry with its headers is more.
-const LEAST_BYTES: u64 = 1024;
+/// Less than this moved in the whole time is silence. The threads of an idle Podman wake each other with 8 bytes at a time
+/// and come to 2 KiB a minute that way on two processors.
+const LEAST_BYTES: u64 = 16 << 10;
 
 /// Processes of one pull that are looked at.
 const MAX_PROCESSES: usize = 64;
