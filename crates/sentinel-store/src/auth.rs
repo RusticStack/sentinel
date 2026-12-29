@@ -22,7 +22,7 @@ macro_rules! repo_query {
             AND (u.kind = 0 OR u.service_tenant_id = r.tenant_id)
             AND (?3 IS NULL OR r.tenant_id = ?3) AND (?4 IS NULL OR r.id = ?4)
             AND ((m.role = 3 AND u.kind = 0) OR
-                (m.role IN (1, 2) AND (g.permissions & ?2) = ?2 AND (m.role = 2 OR (?2 & 2) = 0))) ", $tail)
+                (m.role IN (1, 2) AND (g.permissions & ?2) = ?2 AND (m.role = 2 OR (?2 & 34) = 0))) ", $tail)
     };
 }
 

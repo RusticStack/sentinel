@@ -163,7 +163,10 @@ fn an_access_token_authenticates_through_the_live_authorization_layer() {
     assert_eq!(who.grant, minted.grant);
     assert_eq!(who.principal.user, i.dev);
     assert_eq!(who.principal.tenant, Some(i.tenant));
-    assert_eq!(who.principal.permissions, P::READ.union(P::RUN));
+    assert_eq!(
+        who.principal.permissions,
+        P::READ.union(P::RUN).union(P::PUBLISH)
+    );
     assert_eq!(who.scopes, Scopes::CLI_DEFAULT);
     store
         .read(|c| auth::require_repo(c, who.principal, i.repo, P::RUN))

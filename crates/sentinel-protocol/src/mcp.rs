@@ -243,19 +243,28 @@ pub fn prepare_tool(
                     "source",
                     "sha",
                     "ref",
+                    "name",
+                    "inputs",
                     "idempotency_key",
                 ],
             )?;
             let tenant = tenant(a, default_tenant)?;
             let repo = required_string(a, "repo", 128)?;
             safe_segment("repository", repo)?;
-            let pipeline = required_string(a, "pipeline", crate::limits::MAX_PIPELINE_FILE_BYTES)?;
-            let source = required_string(a, "source", 512)?;
-            let sha = required_string(a, "sha", 64)?;
-            if !((sha.len() == 40 || sha.len() == 64)
-                && sha
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            let pipeline = optional_string(a, "pipeline", crate::limits::MAX_PIPELINE_FILE_BYTES)?;
+            let source = optional_string(a, "source", 512)?;
+            let sha = optional_string(a, "sha", 64)?;
+            if pipeline.is_some() && (source.is_none() || sha.is_none()) {
+                return Err(local_error(
+                    "invalid_request",
+                    "a pipeline that is sent along needs source and sha",
+                ));
+            }
+            if let Some(sha) = sha
+                && !((sha.len() == 40 || sha.len() == 64)
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
             {
                 return Err(local_error(
                     "invalid_request",
@@ -263,6 +272,11 @@ pub fn prepare_tool(
                 ));
             }
             let reference = optional_string(a, "ref", 256)?;
+            let name = optional_string(a, "name", 64)?;
+            let inputs = a.get("inputs").filter(|inputs| !inputs.is_null());
+            if inputs.is_some_and(|inputs| !inputs.is_object()) {
+                return Err(local_error("invalid_request", "inputs must be an object"));
+            }
             let key = required_string(a, "idempotency_key", 64)?;
             if key.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
                 return Err(local_error(
@@ -273,9 +287,22 @@ pub fn prepare_tool(
             api(
                 "POST",
                 format!("/api/v1/tenants/{tenant}/repos/{repo}/runs"),
-                json!({"pipeline":pipeline,"source":{"repo":source,"sha":sha,"ref":reference}}),
+                {
+                    let mut body = json!({"source":{"repo":source,"sha":sha,"ref":reference}});
+                    let given = [
+                        ("pipeline", pipeline.map(Value::from)),
+                        ("name", name.map(Value::from)),
+                        ("inputs", inputs.cloned()),
+                    ];
+                    for (key, value) in given {
+                        if let Some(value) = value {
+                            body[key] = value;
+                        }
+                    }
+                    body
+                },
                 Some(key.to_owned()),
-                Some(pipeline),
+                pipeline,
             )
         }
         "rerun_job" => {
@@ -693,9 +720,9 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "dispatch",
-            "Dispatch a pinned source revision and pipeline. Requires the live repository run grant and a caller-chosen idempotency key.",
-            json!({"tenant":tenant,"repo":text,"pipeline":{"type":"string","maxLength":crate::limits::MAX_PIPELINE_FILE_BYTES},"source":{"type":"string","minLength":1,"maxLength":512},"sha":{"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"},"ref":{"type":"string","maxLength":256},"idempotency_key":{"type":"string","minLength":1,"maxLength":64}}),
-            &["repo", "pipeline", "source", "sha", "idempotency_key"],
+            "Start a run of a repository's commit: the newest of ref (default: the default branch), or sha, which must be on that ref. Its pipeline must list manual in on. Sending pipeline, with source and sha, runs that text instead, without a GitHub token. Requires the live repository run grant and a caller-chosen idempotency key.",
+            json!({"tenant":tenant,"repo":text,"pipeline":{"type":"string","maxLength":crate::limits::MAX_PIPELINE_FILE_BYTES},"source":{"type":"string","minLength":1,"maxLength":512},"sha":{"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"},"ref":{"type":"string","maxLength":256},"name":{"type":"string","maxLength":64},"inputs":{"type":"object"},"idempotency_key":{"type":"string","minLength":1,"maxLength":64}}),
+            &["repo", "idempotency_key"],
             ADDITIVE,
         ),
         tool(
@@ -1193,6 +1220,30 @@ mod tests {
                 .unwrap();
         assert_eq!(schema, read_resource("sentinel://pipeline/schema").unwrap());
         assert!(read_resource_json("sentinel://unknown").is_none());
+    }
+
+    #[test]
+    fn a_dispatch_needs_a_commit_only_for_a_pipeline_of_its_own() {
+        let call =
+            |args: Value| match prepare_tool("dispatch", args.as_object().unwrap(), Some("acme")) {
+                Ok(ToolAction::Api(call)) => Ok(call.body),
+                Ok(_) => unreachable!(),
+                Err(error) => Err(error["message"].as_str().unwrap().to_owned()),
+            };
+        let body = call(json!({
+            "repo": "app", "ref": "main", "name": "release",
+            "inputs": {"version": "2.1.0"}, "idempotency_key": "k",
+        }))
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "source": {"repo": null, "sha": null, "ref": "main"},
+                "name": "release", "inputs": {"version": "2.1.0"},
+            })
+        );
+        let sent = json!({"repo": "app", "pipeline": "schema: 1", "idempotency_key": "k"});
+        assert!(call(sent).unwrap_err().contains("source and sha"));
     }
 
     #[test]

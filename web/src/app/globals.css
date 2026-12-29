@@ -304,6 +304,11 @@
 @utility arrive {
   animation: arrive 180ms var(--ease-out) both;
 }
+/* Messages lie above everything, but not above what somebody is choosing from. */
+:root:has(:is([role="menu"]:popover-open, :popover-open [role="menu"])) [data-messages] > * {
+  opacity: 0;
+  pointer-events: none;
+}
 /* Stopped before its end. */
 @utility hatch {
   background-image: repeating-linear-gradient(135deg, var(--trace) 0 1px, transparent 1px 3px);

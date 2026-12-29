@@ -677,6 +677,9 @@ fn digest_step(d: &mut Digest, s: &Step) -> Result<(), CompileError> {
             d.str(name);
         }
     }
+    if s.may_fail {
+        d.str("may_fail");
+    }
     Ok(())
 }
 
@@ -818,6 +821,9 @@ fn digest_of(
         }
         if s.repeatable {
             d.str("repeatable");
+        }
+        if s.may_fail {
+            d.str("may_fail");
         }
         // Only when stated, so the digests of pipelines written before these fields stay the same.
         if s.history != crate::schema::History::Shallow || !s.checkouts.is_empty() {

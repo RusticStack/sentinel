@@ -189,7 +189,7 @@ function summaries(state: World): RepositorySummary[] {
     .flatMap(([tenant, repos]) =>
       repos.map(({ id, name }): RepositorySummary => {
         const all = [...state.runs.values()].map(({ run }) => run).filter((run) => run.repo === id).sort((a, b) => a.created_ms - b.created_ms);
-        const main = all.filter((run) => run.pr === null && !LIVE.includes(run.state) && run.state !== "skipped");
+        const main = all.filter((run) => run.pr === null && run.ref === "refs/heads/main" && !LIVE.includes(run.state) && run.state !== "skipped");
         const passed = main.filter((run) => run.state === "passed").map((run) => took(run)!);
         const days = Array.from({ length: 14 }, (_, i) => today - (14 - i) * DAY).flatMap((day_ms) => {
           const on = main.filter((run) => finished(run)! >= day_ms && finished(run)! < day_ms + DAY);

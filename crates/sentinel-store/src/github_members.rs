@@ -77,9 +77,13 @@ pub const fn repo_permissions(role: &str) -> Permissions {
     if is(role, "admin") {
         Permissions::READ
             .union(Permissions::RUN)
+            .union(Permissions::PUBLISH)
             .union(Permissions::WRITE_SECRETS)
     } else if is(role, "maintain") || is(role, "write") {
-        Permissions::READ.union(Permissions::RUN)
+        // Who can write to the repository on GitHub can publish from it without Sentinel.
+        Permissions::READ
+            .union(Permissions::RUN)
+            .union(Permissions::PUBLISH)
     } else if is(role, "triage") || is(role, "read") {
         Permissions::READ
     } else {

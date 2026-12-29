@@ -53,7 +53,7 @@ A known client is not an account and can do nothing until a person agrees. At mo
 | `explain_queue` | Why jobs wait | `runs:read` |
 | `list_flaky_tests` | [Flaky tests](flaky-tests.md) of a repository | `runs:read` |
 | `validate_pipeline` | Checks a pipeline without starting it | none |
-| `dispatch` | Starts a run of an exact commit. Needs an `idempotency_key` | `runs:write` |
+| `dispatch` | Starts a run of a repository's newest commit, or of one you name. Needs an `idempotency_key` | `runs:write` |
 | `rerun_job`, `cancel` | | `runs:write` |
 | `list_artifacts`, `get_artifact` | Artifacts of a run; the files in one | `artifacts:read` |
 | `read_artifact_file` | A text file of at most 1 MiB. A larger one is refused, not cut | `artifacts:read` |

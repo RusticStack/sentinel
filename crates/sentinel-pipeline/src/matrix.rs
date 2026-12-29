@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use crate::{
     compile::CompileError,
     expr::{Expr, Template, Value, value_text},
-    schema::{DeclaredJob, Job, MAX_CELLS_PER_JOB, MAX_JOBS},
+    schema::{DeclaredJob, Job, MAX_CELLS_PER_JOB, MAX_COMBINATIONS, MAX_JOBS, Matrix},
 };
 
 /// One cell's values: the axis names in declaration order, paired with the value this cell takes.
@@ -73,7 +73,7 @@ pub fn expand(jobs: Vec<(String, DeclaredJob)>) -> Result<Vec<(String, Job)>, Co
                 return Err(CompileError::Matrix {
                     path: format!("jobs.{name}.matrix"),
                     message: format!(
-                        "two combinations both render the cell name `{named}`; one value states a `, ` the other splits on"
+                        "two combinations are both called `{named}`: `include` repeats one, or a value states a `, ` that another splits on"
                     ),
                 });
             }
@@ -100,24 +100,34 @@ fn cell_name(name: &str, cell: &Cell) -> String {
     out
 }
 
-/// The combinations of one job's axes, last axis varying fastest. Past the bound nothing is kept: the
-/// declaration is refused, so a repository never gets a silently narrower matrix.
-fn combinations_of(
-    name: &str,
-    matrix: &[crate::schema::MatrixAxis],
-) -> Result<Vec<Vec<(String, Value)>>, CompileError> {
-    let mut out: Vec<Vec<(String, Value)>> = vec![Vec::with_capacity(matrix.len())];
-    for axis in matrix {
+/// The combinations of one job's axes, last axis varying fastest, without the excluded ones, and then the included
+/// ones. Past the bound nothing is kept: the declaration is refused, so a repository never gets a silently narrower
+/// matrix.
+fn combinations_of(name: &str, matrix: &Matrix) -> Result<Vec<Vec<(String, Value)>>, CompileError> {
+    let refused = |field: String, message: String| CompileError::Matrix {
+        path: format!("jobs.{name}.matrix{field}"),
+        message,
+    };
+    let too_many = |total: usize, bound: usize| {
+        refused(
+            String::new(),
+            format!(
+                "{total} combinations exceeds the bound of {bound}; declare fewer axes or values"
+            ),
+        )
+    };
+    let bound = if matrix.exclude.is_empty() {
+        MAX_CELLS_PER_JOB
+    } else {
+        MAX_COMBINATIONS
+    };
+    let mut out: Vec<Vec<(String, Value)>> = vec![Vec::with_capacity(matrix.axes.len())];
+    for axis in &matrix.axes {
         let cells = out.len();
         let width = axis.values.len();
         let total = cells.saturating_mul(width);
-        if total > MAX_CELLS_PER_JOB {
-            return Err(CompileError::Matrix {
-                path: format!("jobs.{name}.matrix"),
-                message: format!(
-                    "{total} combinations exceeds the bound of {MAX_CELLS_PER_JOB}; declare fewer axes or values"
-                ),
-            });
+        if total > bound {
+            return Err(too_many(total, bound));
         }
         let mut next: Vec<Vec<(String, Value)>> = Vec::with_capacity(total);
         for cell in &out {
@@ -128,6 +138,43 @@ fn combinations_of(
             }
         }
         out = next;
+    }
+    // An entry that takes nothing away is a misspelt value, and its combination would run after all.
+    let mut used = vec![false; matrix.exclude.len()];
+    out.retain(|cell| {
+        let mut kept = true;
+        for (entry, used) in matrix.exclude.iter().zip(&mut used) {
+            if entry.iter().all(|stated| cell.contains(stated)) {
+                *used = true;
+                kept = false;
+            }
+        }
+        kept
+    });
+    if let Some(i) = used.iter().position(|used| !used) {
+        return Err(refused(
+            format!(".exclude[{i}]"),
+            "matches no combination of the axes; a value is written as it stands there, quotes included"
+                .to_owned(),
+        ));
+    }
+    for row in &matrix.include {
+        let cell: Vec<(String, Value)> = matrix
+            .axes
+            .iter()
+            .map(|axis| axis.name.clone())
+            .zip(row.iter().cloned())
+            .collect();
+        out.push(cell);
+    }
+    if out.is_empty() {
+        return Err(refused(
+            ".exclude".to_owned(),
+            "leaves no combination".to_owned(),
+        ));
+    }
+    if out.len() > MAX_CELLS_PER_JOB {
+        return Err(too_many(out.len(), MAX_CELLS_PER_JOB));
     }
     Ok(out)
 }

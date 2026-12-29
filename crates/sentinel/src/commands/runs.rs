@@ -13,9 +13,9 @@ use crate::client::{self, Client, Error, Exit, Output};
 pub(super) struct Dispatch {
     pub tenant: Option<String>,
     pub repo: String,
-    pub pipeline: PathBuf,
-    pub source: String,
-    pub sha: String,
+    pub pipeline: Option<PathBuf>,
+    pub source: Option<String>,
+    pub sha: Option<String>,
     pub ref_name: Option<String>,
     pub name: Option<String>,
     pub inputs: Vec<String>,
@@ -25,12 +25,14 @@ pub(super) struct Dispatch {
 pub(super) fn dispatch(client: &Client, output: Output, args: &Dispatch) -> Result<(), Error> {
     let slug = tenant(client, args.tenant.clone())?;
     let repo = segment("repository", &args.repo)?;
-    let pipeline = crate::bounded::text(&args.pipeline, crate::bounded::PIPELINE_BYTES)
-        .map_err(|e| Error::usage(format!("cannot read the pipeline: {e}")))?;
     let mut body = json!({
-        "pipeline": pipeline,
         "source": { "repo": args.source, "sha": args.sha, "ref": args.ref_name },
     });
+    if let Some(file) = &args.pipeline {
+        let pipeline = crate::bounded::text(file, crate::bounded::PIPELINE_BYTES)
+            .map_err(|e| Error::usage(format!("cannot read the pipeline: {e}")))?;
+        body["pipeline"] = json!(pipeline);
+    }
     if let Some(name) = &args.name {
         body["name"] = json!(name);
     }

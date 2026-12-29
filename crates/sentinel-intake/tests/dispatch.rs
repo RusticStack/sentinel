@@ -3,7 +3,7 @@
 mod registry;
 
 use std::{
-    fs,
+    assert_matches, fs,
     io::BufRead,
     process::{Command, Stdio},
     sync::Arc,
@@ -1005,7 +1005,7 @@ fn a_tag_becomes_the_digest_it_had_when_the_run_was_created() {
         .write(move |tx| {
             let job = sentinel_store::runs::run_jobs(tx, tenant, run)?[0].0;
             tx.execute(
-                "UPDATE jobs SET state_code = 18 WHERE id = ?1",
+                "UPDATE jobs SET state_code = 19 WHERE id = ?1",
                 [job.as_bytes()],
             )?;
             sentinel_store::runs::rerun_job(tx, tenant, job, UnixMillis::now())
@@ -1426,6 +1426,24 @@ fn serve_github(mut stream: std::net::TcpStream) {
                 "{{\"token\":\"ghs_stub_token\",\"expires_at\":\"{expires}\",\"permissions\":{{\"contents\":\"read\",\"metadata\":\"read\"}}}}"
             ),
         )
+    } else if request.starts_with("GET ") && request.contains("/repositories/91/activity?") {
+        assert!(
+            request.contains("ref=refs%2Fheads%2Fmain"),
+            "asked for something else: {request}"
+        );
+        let moved = |after: &str, login: &str, kind: &str| {
+            serde_json::json!({
+                "id": 1, "node_id": "x", "before": "0".repeat(40), "after": after.repeat(40),
+                "ref": REF, "timestamp": "2026-01-01T00:00:00Z", "activity_type": "push",
+                "actor": {"id": 7, "login": login, "type": kind},
+            })
+        };
+        let list = serde_json::json!([
+            moved("1", "shared[bot]", "Bot"),
+            moved("2", "ada", "User"),
+            moved("3", "renovate[bot]", "Bot"),
+        ]);
+        (200, list.to_string())
     } else if request.starts_with("GET ") && request.contains("/repositories/91") {
         (
             200,
@@ -2280,7 +2298,7 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
         ],
         "a job that is left out waits for what it needs, and one behind it runs"
     );
-    f.end(docs, 18);
+    f.end(docs, 21);
     assert_eq!(
         f.jobs_of(docs)[3..5],
         [
@@ -2303,6 +2321,15 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
     );
     f.end(after_green, 16);
 
+    let allowed = push("allowed", commit("allowed", &[("docs/a.md", "2")]));
+    f.end(allowed, 18);
+    let after_allowed = push("p5b", commit("p5b", &[("README", "4")]));
+    assert_eq!(
+        left_out(&f.jobs_of(after_allowed)),
+        ["server"],
+        "a failure that is allowed is not hidden by leaving its job out of the next run"
+    );
+
     let changed = text.replace("run: 'true'", "run: 'false'");
     let redefined = push("p6", commit("p6", &[(".sentinel.yml", &changed)]));
     assert_eq!(left_out(&f.jobs_of(redefined)), [""; 0]);
@@ -2319,8 +2346,35 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
             Ok(())
         })
         .unwrap();
-    let unknown = push("p7", commit("p7", &[("README", "4")]));
+    let unknown = push("p7", commit("p7", &[("README", "5")]));
     assert_eq!(left_out(&f.jobs_of(unknown)), [""; 0]);
+}
+
+/// An administrator can choose another file, and no commit changes with that.
+#[test]
+fn a_good_run_of_another_pipeline_file_leaves_nothing_out() {
+    prerequisites();
+    let f = fixture();
+    let git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let text = filtered("[push]");
+    let base = git.commit("p1", &[(".sentinel.yml", &text), ("ci.yml", &text)]);
+    let first = f.push(&f.resolver, "p1", &f.commits[4], &base);
+    f.end(first, 16);
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute_batch(
+                "DROP TRIGGER provenance_immutable;
+                 UPDATE run_provenance SET pipeline_path = 'ci.yml'",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let next = git.commit("p2", &[("README", "1")]);
+    let run = f.push(&f.resolver, "p2", &base, &next);
+    assert_eq!(left_out(&f.jobs_of(run)), [""; 0]);
 }
 
 #[test]
@@ -2335,7 +2389,7 @@ fn a_rerun_keeps_the_decision_and_a_person_can_overrule_it() {
     f.end(first, 16);
     let next = git.commit("p2", &[("docs/a.md", "1")]);
     let run = f.push(&f.resolver, "p2", &base, &next);
-    f.end(run, 18);
+    f.end(run, 21);
     let tenant = f.tenant;
     let rerun = |name: &'static str| {
         f.store
@@ -2461,4 +2515,82 @@ fn a_pull_request_that_concerns_no_job_completes_its_checks_as_skipped() {
     let (jobs, checks) = resolve("unknown", None);
     assert_eq!(left_out(&jobs), [""; 0], "unknown: it runs");
     assert!(checks.iter().all(|c| c.conclusion.is_none()));
+}
+
+/// GitHub's "List repository activities": "Lists a detailed history of changes to a repository, such as pushes, merges,
+/// force pushes, and branch changes, and associates these changes with commits and users." Tags are not among them.
+#[test]
+fn what_a_job_pushes_starts_no_run_when_polling_finds_it() {
+    prerequisites();
+    let f = fixture();
+    let repo = f.github_repo;
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE repos SET default_branch = 'main' WHERE id = ?1",
+                [repo.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let polled = |name: &str, reference: &str, n: usize| {
+        let on = "{push: {}, tag: {}}";
+        let text = declaring("write").replace("[push, pull_request]", on);
+        let (resolver, _stub) = app_resolver(&f, name, MergeFetch::new(text));
+        let (id, reference) = (name.to_owned(), reference.to_owned());
+        let accepted = f
+            .store
+            .writer()
+            .write(move |tx| {
+                let delivery = NewDelivery {
+                    authentication: sentinel_store::intake::Authentication::Observed,
+                    provider: "poll",
+                    external_id: &id,
+                    event: "ref_update",
+                    ref_name: &reference,
+                    old_sha: &"0".repeat(40),
+                    new_sha: &format!("{n:x}").repeat(40),
+                };
+                intake::accept(tx, repo, &delivery, None, UnixMillis::now()).map(|a| a.id())
+            })
+            .unwrap();
+        let _ = f.validate(accepted);
+        f.resolve_with(&resolver, accepted).0
+    };
+    assert_eq!(polled("own", REF, 1), Outcome::Ignored("own_token"));
+    // Whoever else pushed gets as far as what this App may do.
+    for (name, n) in [("person", 2), ("other-app", 3)] {
+        assert_matches!(
+            polled(name, REF, n),
+            Outcome::Failed {
+                reason: "app_permission",
+                ..
+            }
+        );
+    }
+    assert_matches!(
+        polled("not-listed", REF, 4),
+        Outcome::Retried {
+            reason: "github_unavailable",
+            ..
+        }
+    );
+    let Outcome::Failed {
+        reason: "pusher_unknown",
+        detail: Some(detail),
+    } = polled("tag", "refs/tags/v2", 5)
+    else {
+        panic!("a tag that nobody signed for ran");
+    };
+    assert!(detail.contains("start the run by hand"), "{detail}");
+    // Jobs cannot write there, so the chain ends by itself.
+    assert_matches!(
+        polled("topic", "refs/heads/topic", 6),
+        Outcome::Failed {
+            reason: "app_permission",
+            ..
+        }
+    );
+    assert_eq!(f.runs(), 0);
 }

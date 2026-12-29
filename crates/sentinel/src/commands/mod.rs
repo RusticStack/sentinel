@@ -53,23 +53,23 @@ impl Paging {
 
 #[derive(Subcommand, Debug)]
 pub enum RunCommand {
-    /// Dispatch a pipeline file against a pinned source revision
+    /// Start a run of a commit of a repository, or of a pipeline file sent along
     Dispatch {
         /// Tenant slug (default: the profile's context)
         #[arg(long, value_name = "SLUG")]
         tenant: Option<String>,
         #[arg(long)]
         repo: String,
-        /// The `.sentinel.yml` to run; every image must be pinned by digest
-        #[arg(long, value_name = "FILE")]
-        pipeline: std::path::PathBuf,
-        /// Clone URL or path the workers fetch from
+        /// A pipeline file to run instead of the commit's own; its jobs get no GitHub token
+        #[arg(long, value_name = "FILE", requires_all = ["source", "sha"])]
+        pipeline: Option<std::path::PathBuf>,
+        /// Clone URL or path the workers fetch from (default: the repository's source)
         #[arg(long)]
-        source: String,
-        /// Full commit SHA to check out
+        source: Option<String>,
+        /// Full commit SHA to check out (default: the newest commit of the ref)
         #[arg(long)]
-        sha: String,
-        /// Ref name kept as provenance
+        sha: Option<String>,
+        /// Branch, or full name of a ref, that the commit is on (default: the default branch)
         #[arg(long)]
         r#ref: Option<String>,
         /// Named pipeline of the file to run; required when it declares several
@@ -751,7 +751,7 @@ pub fn jobs_text(run: &Value) -> String {
 }
 
 fn passed(run: &Value) -> bool {
-    matches!(text(run, "state"), "passed" | "skipped")
+    matches!(text(run, "state"), "passed" | "skipped" | "allowed_failure")
 }
 
 #[cfg(test)]

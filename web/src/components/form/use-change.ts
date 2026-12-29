@@ -7,6 +7,9 @@ import { withStepUp } from "./step-up";
 import { sentence } from "@/components/page/load";
 import { toast } from "./messages";
 
+/** Changes sent at once. */
+const AT_ONCE = 4;
+
 /** What to report once a change is made, and how to take it back where that is possible. */
 export type Done = string | { text: string; undo: () => void };
 
@@ -49,5 +52,38 @@ export function useChange() {
     },
     [send],
   );
-  return { busy, send, press };
+  /**
+   * The same for many: each of `all` is what is sent for one thing, in that order. The first goes alone, so that a
+   * step-up is asked for once. It ends at the first refusal; what was made by then stays made.
+   */
+  const sendEach = useCallback(
+    async (key: string, all: { path: string; options: Change; /** A conflict is no refusal: what is there stays. */ keeps?: boolean }[][]): Promise<{ made: number; fault: Fault | null }> => {
+      if (running.current) return { made: 0, fault: { status: 0, code: "declined", message: "Another change is still running." } };
+      running.current = true;
+      setBusy(key);
+      let made = 0;
+      let fault: Fault | null = null;
+      const one = async (steps: (typeof all)[number]) => {
+        for (const { path, options, keeps } of steps) {
+          const result = await withStepUp(() => change(path, options));
+          if (!result.ok && !(keeps && result.error.status === 409)) return void (fault ??= result.error);
+        }
+        made++;
+      };
+      const waiting = [...all];
+      const first = waiting.shift();
+      if (first) await one(first);
+      await Promise.all(
+        Array.from({ length: AT_ONCE }, async () => {
+          for (let next = waiting.shift(); next && !fault; next = waiting.shift()) await one(next);
+        }),
+      );
+      running.current = false;
+      setBusy(null);
+      if (made) router.refresh();
+      return { made, fault };
+    },
+    [router],
+  );
+  return { busy, send, press, sendEach };
 }

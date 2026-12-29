@@ -324,6 +324,7 @@ pub enum WireEvent {
     StepsStarted,
     FinalizationStarted,
     Passed,
+    AllowedFailure,
     Failed(u8),
 }
 
@@ -334,6 +335,7 @@ impl WireEvent {
             Event::StepsStarted => WireEvent::StepsStarted,
             Event::FinalizationStarted => WireEvent::FinalizationStarted,
             Event::Passed => WireEvent::Passed,
+            Event::AllowedFailure => WireEvent::AllowedFailure,
             Event::Failed(class) => WireEvent::Failed(class as u8),
             _ => return None,
         })
@@ -345,6 +347,7 @@ impl WireEvent {
             WireEvent::StepsStarted => Event::StepsStarted,
             WireEvent::FinalizationStarted => Event::FinalizationStarted,
             WireEvent::Passed => Event::Passed,
+            WireEvent::AllowedFailure => Event::AllowedFailure,
             WireEvent::Failed(code) => Event::Failed(match code {
                 0 => FailureClass::CommandFailed,
                 1 => FailureClass::CommandSignaled,
@@ -751,10 +754,11 @@ const fn outcome_code(outcome: Outcome) -> u8 {
     match outcome {
         Outcome::Passed => 0,
         Outcome::Skipped => 1,
-        Outcome::Canceled => 2,
-        Outcome::TimedOut => 3,
-        Outcome::Failed => 4,
-        Outcome::InfraFailed => 5,
+        Outcome::AllowedFailure => 2,
+        Outcome::Canceled => 3,
+        Outcome::TimedOut => 4,
+        Outcome::Failed => 5,
+        Outcome::InfraFailed => 6,
     }
 }
 
@@ -762,10 +766,11 @@ const fn outcome_from_code(code: u8) -> Option<Outcome> {
     Some(match code {
         0 => Outcome::Passed,
         1 => Outcome::Skipped,
-        2 => Outcome::Canceled,
-        3 => Outcome::TimedOut,
-        4 => Outcome::Failed,
-        5 => Outcome::InfraFailed,
+        2 => Outcome::AllowedFailure,
+        3 => Outcome::Canceled,
+        4 => Outcome::TimedOut,
+        5 => Outcome::Failed,
+        6 => Outcome::InfraFailed,
         _ => return None,
     })
 }
@@ -2645,7 +2650,10 @@ fn serve_connection(
                     return Err(Error::Protocol("control message on bulk"));
                 }
                 let event = event.to_event()?;
-                if !matches!(event, Event::Passed | Event::Failed(_)) {
+                if !matches!(
+                    event,
+                    Event::Passed | Event::AllowedFailure | Event::Failed(_)
+                ) {
                     return Err(Error::Protocol("a verdict that ends nothing"));
                 }
                 let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;

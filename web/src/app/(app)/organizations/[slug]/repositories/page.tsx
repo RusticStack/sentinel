@@ -16,8 +16,8 @@ import { repositoriesOf, standing, tenantPath } from "@/server/organizations";
 
 export const metadata: Metadata = { title: "Repositories" };
 
-export default async function RepositoriesPage({ params }: PageProps<"/organizations/[slug]/repositories">) {
-  const { slug } = await params;
+export default async function RepositoriesPage({ params, searchParams }: PageProps<"/organizations/[slug]/repositories">) {
+  const [{ slug }, { show }] = await Promise.all([params, searchParams]);
   const { admin } = await standing(slug);
   return (
     <OrganizationPage
@@ -34,7 +34,7 @@ export default async function RepositoriesPage({ params }: PageProps<"/organizat
       }
       skeleton={<TableSkeleton label="Reading the repositories" rows={8} columns={4} />}
     >
-      <RepositoryList slug={slug} admin={admin} />
+      <RepositoryList slug={slug} admin={admin} waiting={show === "waiting"} />
     </OrganizationPage>
   );
 }
@@ -53,7 +53,7 @@ async function RepositoryFacts({ slug, admin }: { slug: string; admin: boolean }
   );
 }
 
-async function RepositoryList({ slug, admin }: { slug: string; admin: boolean }) {
+async function RepositoryList({ slug, admin, waiting }: { slug: string; admin: boolean; waiting: boolean }) {
   const at = Date.now();
   const [{ repositories, fault }, summary, sync] = await Promise.all([repositoriesOf(slug), read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=100&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
   const known = new Map(summary.ok ? summary.value.repositories.filter(({ repository }) => repository.tenant === slug).map((each) => [each.repository.name, each]) : []);
@@ -68,7 +68,7 @@ async function RepositoryList({ slug, admin }: { slug: string; admin: boolean })
       <Refresh on={["repositories"]} at={at} />
       {fault ? <Problem fault={fault} what={rows.length ? "the rest of the repositories" : "the repositories"} /> : null}
       {rows.length ? (
-        <RepositoryTable slug={slug} admin={admin} repositories={rows} />
+        <RepositoryTable slug={slug} admin={admin} repositories={rows} waiting={waiting} />
       ) : fault ? null : (
         <Empty
           className="border-t"

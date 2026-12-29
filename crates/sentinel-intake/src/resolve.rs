@@ -6,7 +6,10 @@ use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 use sentinel_auth::sealed::Key;
 use sentinel_core::{Labelled, RunId, UnixMillis};
 use sentinel_github::apps::Apps;
-use sentinel_pipeline::{CompiledPipeline, Event, EventKind, PinnedSource, RunSpec};
+use sentinel_pipeline::{
+    CompiledPipeline, Event, EventKind, PinnedSource, RunSpec,
+    permissions::{Access, Scope},
+};
 use sentinel_store::{
     Error as StoreError, Store,
     intake::{self, Delivery, MergeDelivery, PrDelivery},
@@ -144,6 +147,20 @@ pub trait Fetch: Send + Sync {
         let _ = request;
         Err(sentinel_git::Error::UnsupportedPlatform)
     }
+}
+
+/// A commit's pipeline file.
+pub struct Committed {
+    pub commit: String,
+    pub file: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum Uncommitted {
+    NoRef,
+    /// It is not among the newest commits of the ref that are looked through.
+    NotOnRef,
+    Git(sentinel_git::Error),
 }
 
 pub struct GitFetch;
@@ -311,6 +328,77 @@ impl Resolver {
             };
             Ok(self.fetch.file_at(request)?.bytes)
         })
+    }
+
+    /// The pipeline file of a commit that is on this ref now, both read from the source itself: over the network, for each
+    /// of its up to three steps in `budget` at most. Without `sha` it is the newest commit.
+    ///
+    /// A server gives a commit to whoever names it, also one that only a fork has, so the ref is what proves it.
+    pub fn committed(
+        &self,
+        binding: &source::Binding,
+        ref_name: &str,
+        sha: Option<&str>,
+        budget: Duration,
+    ) -> Result<Committed, Uncommitted> {
+        self.reading(binding, |work, access| {
+            let remote = &*binding.metadata.binding.remote;
+            let access = Some(access);
+            let Some(tip) = self.lister.tip(&TipRequest {
+                dir: work,
+                remote,
+                access,
+                ref_name,
+                budget,
+            })?
+            else {
+                return Ok(Err(Uncommitted::NoRef));
+            };
+            let tip = tip.peeled.unwrap_or(tip.oid);
+            let sha = sha.unwrap_or(&tip);
+            if sha != tip {
+                let ancestry = work.join("ancestry");
+                fs::create_dir(&ancestry).map_err(sentinel_git::Error::Io)?;
+                if !self.fetch.is_ancestor(AncestryRequest {
+                    work: &ancestry,
+                    remote,
+                    access,
+                    ancestor: sha,
+                    tip: &tip,
+                    depth: self.config.ancestry_depth,
+                    budget,
+                })? {
+                    return Ok(Err(Uncommitted::NotOnRef));
+                }
+            }
+            let files = work.join("file");
+            fs::create_dir(&files).map_err(sentinel_git::Error::Io)?;
+            let fetched = self.fetch.file_at(FileRequest {
+                work: &files,
+                remote,
+                access,
+                sha,
+                path: &binding.metadata.binding.pipeline_path,
+                max_bytes: self.config.max_pipeline_bytes,
+                budget,
+            })?;
+            Ok(Ok(Committed {
+                commit: fetched.commit,
+                file: fetched.bytes,
+            }))
+        })
+        .map_err(Uncommitted::Git)?
+    }
+
+    /// Why the App cannot give a job of this pipeline what it declares, or that GitHub could not be asked.
+    pub fn ungranted(
+        &self,
+        binding: &source::Binding,
+        spec: &RunSpec,
+    ) -> Result<Result<Option<String>, Outcome>, StoreError> {
+        let mut specs = vec![spec.clone()];
+        let refused = self.granted(binding, &mut specs, &Event::manual(), None)?;
+        Ok(refused.map(|refused| detail_of(&refused)))
     }
 
     /// The default branch as it is now, with its pipeline file: over the network, in `budget` at most.
@@ -711,8 +799,9 @@ impl Resolver {
                 EventKind::Push => {
                     let (tenant, repo) = (binding.tenant, binding.repo);
                     let (branch, name) = (plan.policy_ref.clone(), spec.pipeline.name.clone());
+                    let file = &binding.metadata.binding.pipeline_path;
                     let good = self.store.read(move |c| {
-                        runs::last_good_commit(c, tenant, repo, &branch, name.as_deref())
+                        runs::last_good_commit(c, tenant, repo, &branch, name.as_deref(), file)
                     })?;
                     if good.is_none() {
                         continue;
@@ -861,6 +950,100 @@ impl Resolver {
         })
     }
 
+    /// The rule of [`Resolver::own_doing`] for a change that polling found, which no event names a sender for: GitHub is
+    /// asked who made it. Takes out the pipelines that could move refs themselves when it does not know, because one that
+    /// pushes would then start itself for ever.
+    fn unattributed(
+        &self,
+        delivery: &Delivery,
+        binding: &source::Binding,
+        specs: &mut Vec<RunSpec>,
+        event: &Event<'_>,
+        installed: &sentinel_github::app::Installation,
+    ) -> Result<Result<Vec<intake::Refusal>, Outcome>, StoreError> {
+        let pushes = |spec: &RunSpec| {
+            spec.pipeline.jobs.iter().find_map(|job| {
+                job.spec
+                    .permissions
+                    .iter()
+                    .any(|p| p.scope == Scope::Contents && p.access == Access::Write)
+                    .then(|| job.name.clone())
+            })
+        };
+        let (Some(grant), Some(commit)) = (&binding.forge, &delivery.new_sha) else {
+            return Ok(Ok(Vec::new()));
+        };
+        let (id, repo) = (delivery.id, delivery.repo);
+        let (writable, own) = self.store.read(|conn| {
+            let asks = intake::observed(conn, id)?
+                && sentinel_store::job_tokens::write_refs(conn, repo)?.allow(event.ref_name);
+            Ok((asks, sentinel_store::github_app::facts(conn, grant.app)?))
+        })?;
+        if !writable || specs.iter().all(|spec| pushes(spec).is_none()) {
+            return Ok(Ok(Vec::new()));
+        }
+        let Some(app) = self.apps.app(grant.app) else {
+            return Ok(Err(Outcome::Failed {
+                reason: "github_unconfigured",
+                detail: None,
+            }));
+        };
+        let mover = if event.ref_name.starts_with("refs/heads/") {
+            match app.mover(
+                grant.installation,
+                grant.account,
+                grant.repo,
+                &binding.metadata.binding.remote,
+                UnixMillis::now().0,
+                event.ref_name,
+                commit,
+            ) {
+                Ok(Some(mover)) => Some(mover),
+                Ok(None) => {
+                    return Ok(Err(Outcome::Retried {
+                        reason: "github_unavailable",
+                        detail: Some("GitHub does not say yet who pushed this commit".into()),
+                    }));
+                }
+                Err(error) => {
+                    return Ok(Err(Outcome::Retried {
+                        reason: "github_unavailable",
+                        detail: Some(error.to_string()),
+                    }));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(mover) = mover {
+            let own = mover.app.is_some_and(|mover| {
+                installed.app_slug.as_ref() == Some(&mover)
+                    || own.is_some_and(|own| own.slug == mover)
+            });
+            return Ok(if own {
+                Err(Outcome::Ignored("own_token"))
+            } else {
+                Ok(Vec::new())
+            });
+        }
+        let mut refused = Vec::new();
+        specs.retain(|spec| {
+            let Some(job) = pushes(spec) else {
+                return true;
+            };
+            refused.push(intake::Refusal {
+                pipeline: spec.pipeline.name.clone(),
+                reason: "pusher_unknown",
+                detail: format!(
+                    "jobs.{job}.permissions: polling found {}, and GitHub does not tell who made a tag, so a job with `contents: write` could start itself for ever. Let GitHub send its events to this controller, or start the run by hand",
+                    event.ref_name
+                ),
+            });
+            false
+        });
+        Ok(Ok(refused))
+    }
+
     /// Takes out the pipelines whose jobs declare a permission the App does not have, so that they are refused before a run
     /// exists and with the way to grant it. GitHub is asked: a permission counts once the account's owner accepted it.
     fn granted(
@@ -898,18 +1081,22 @@ impl Resolver {
             }
         };
         let mut web = String::new();
+        let mut refused = Vec::new();
         if let Some((at, app)) = &installed {
-            if let Some(delivery) = delivery
-                && self.own_doing(delivery, binding, event, at.app_slug.as_deref())?
-            {
-                return Ok(Err(Outcome::Ignored("own_token")));
+            if let Some(delivery) = delivery {
+                if self.own_doing(delivery, binding, event, at.app_slug.as_deref())? {
+                    return Ok(Err(Outcome::Ignored("own_token")));
+                }
+                match self.unattributed(delivery, binding, specs, event, at)? {
+                    Ok(mut unattributed) => refused.append(&mut unattributed),
+                    Err(outcome) => return Ok(Err(outcome)),
+                }
             }
             let facts = self
                 .store
                 .read(|conn| sentinel_store::github_app::facts(conn, *app))?;
             web = facts.map_or_default(|app| app.web_url);
         }
-        let mut refused = Vec::new();
         specs.retain(|spec| {
             let lacking = spec.pipeline.jobs.iter().find_map(|job| {
                 let permission = job.spec.permissions.iter().find(|permission| {

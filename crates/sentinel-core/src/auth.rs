@@ -20,8 +20,10 @@ impl Permissions {
     pub const WRITE_SECRETS: Self = Self(4);
     pub const TENANT_ADMIN: Self = Self(8);
     pub const PLATFORM_ADMIN: Self = Self(16);
-    pub const REPOSITORY: Self = Self(7);
-    pub const ALL: Self = Self(31);
+    /// Starting a run whose jobs may write to the forge. It counts only together with `RUN`.
+    pub const PUBLISH: Self = Self(32);
+    pub const REPOSITORY: Self = Self(7 | 32);
+    pub const ALL: Self = Self(63);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -182,6 +184,10 @@ impl Scopes {
         if self.0 & Self::RUNS.0 != 0 {
             bits |= Permissions::RUN.0;
         }
+        // Whether the account may publish is its grant's to say, not the credential's.
+        if self.0 & Self::RUNS_WRITE.0 != 0 {
+            bits |= Permissions::PUBLISH.0;
+        }
         if self.0 & Self::SECRETS_WRITE.0 != 0 {
             bits |= Permissions::WRITE_SECRETS.0;
         }
@@ -328,7 +334,10 @@ mod tests {
         ] {
             assert_eq!(scope.ceiling(), Permissions::READ, "{scope:?}");
         }
-        assert_eq!(Scopes::RUNS_WRITE.ceiling(), Permissions::RUN);
+        assert_eq!(
+            Scopes::RUNS_WRITE.ceiling(),
+            Permissions::RUN.union(Permissions::PUBLISH)
+        );
         assert_eq!(Scopes::ARTIFACTS_WRITE.ceiling(), Permissions::RUN);
         assert_eq!(Scopes::SECRETS_WRITE.ceiling(), Permissions::WRITE_SECRETS);
         assert_eq!(Scopes::TENANT_ADMIN.ceiling(), Permissions::TENANT_ADMIN);
@@ -340,7 +349,9 @@ mod tests {
         assert_eq!(Scopes::ALL.ceiling(), Permissions::ALL);
         assert_eq!(
             Scopes::CLI_DEFAULT.ceiling(),
-            Permissions::READ.union(Permissions::RUN)
+            Permissions::READ
+                .union(Permissions::RUN)
+                .union(Permissions::PUBLISH)
         );
     }
 
@@ -349,7 +360,9 @@ mod tests {
         for bits in 0..=Permissions::ALL.bits() {
             let permissions = Permissions::from_bits(bits).unwrap();
             let scopes = Scopes::from_permissions(permissions);
-            assert_eq!(scopes.ceiling(), permissions, "{bits}");
+            // To start runs is the scope that both rights need.
+            let without = |permissions: Permissions| permissions.bits() & !Permissions::PUBLISH.0;
+            assert_eq!(without(scopes.ceiling()), without(permissions), "{bits}");
         }
         let read = Scopes::from_permissions(Permissions::READ);
         assert!(read.contains(Scopes::LOGS_READ.union(Scopes::SECRETS_METADATA)));

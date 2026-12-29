@@ -655,6 +655,7 @@ jobs:
             index: 0,
             id: "version".into(),
             outcome: StepOutcome::Passed,
+            allowed: false,
             duration_ns: Some(1),
         }],
         outputs: vec![("version".to_owned(), "1.4.0".to_owned())],

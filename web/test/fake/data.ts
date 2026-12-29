@@ -150,12 +150,13 @@ const PLAN: Pipeline = {
 };
 
 /** A run of the two usual jobs that went as its state says. Its test job's attempt is `attemptId(n * 10 + 1)`. */
-function usual(n: number, repo: string, state: RunState, created: number, origin: Origin, seconds = 60): HeldRun {
+export function usual(n: number, repo: string, state: RunState, created: number, origin: Origin, seconds = 60): HeldRun {
   const [test, lint] = [n * 10 + 1, n * 10 + 2];
   const linted = job(lint, "lint", "passed", created, [0, 2, 8, 39, 41]);
   const tested = (outcome: JobState, extra?: Partial<HeldJob>) => job(test, "test", outcome, created, [41, 43, 52, 52 + seconds, 54 + seconds], extra);
   const jobs: Partial<Record<RunState, HeldJob[]>> = {
     pending: [job(lint, "lint", "queued", created, [0]), job(test, "test", "blocked", created, [])],
+    active: [linted, job(test, "test", "running", created, [41, 43, 52])],
     passed: [linted, tested("passed")],
     failed: [linted, tested("failed", { failure_class: "step_failed" })],
     infra_failed: [linted, tested("infra_failed", { failure_class: "worker_lost", log_state: "incomplete" })],
@@ -243,6 +244,7 @@ function artifact(n: number, name: string, job_name: string, created: number, fi
 function usualLog({ state }: Pick<HeldJob, "state">): GrowingLog {
   const log = new GrowingLog().add(0, "Fetching the toolchain\nrustc 1.97.0\n");
   for (let i = 1; i <= 8; i++) log.add(1, `test store::case_${String(i).padStart(3, "0")} ... ok\n`);
+  if (state === "running") return log;
   if (state === "infra_failed") {
     log.overdue = true;
     return log.add(1, "test store::case_009 ... ");
@@ -271,6 +273,38 @@ function usualFailure({ id, attempt, state, failure_class }: HeldJob, run: strin
 
 const digest = (n: number) => n.toString(16).padStart(64, "a3f7");
 const file = (n: number, path: string, len: number, preview: "text" | "image" | null) => ({ path, digest: digest(n), len, mode: 0o644, preview });
+
+type Records = Pick<World, "logs" | "steps" | "caches" | "failures">;
+const settled = ({ steps }: Pick<World, "steps">, attempt: string, list: Extract<AttemptSteps, { present: true }>["steps"]) =>
+  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, reuse: null, steps: list, detail: null });
+const cached = ({ caches }: Pick<World, "caches">, attempt: string, outcome: string, bytes: number) =>
+  caches.set(attempt, { attempt, present: true, image_present: true, caches: [{ name: "cargo", outcome, bytes }] });
+const LINTED = new GrowingLog().add(0, "    Checking intake v2.14.0\n    Finished `dev` profile in 31.88s\n").finish();
+
+/** What the jobs of a usual run leave behind: logs, steps, caches, and why one failed. */
+export function keep(to: Records, { id, jobs }: HeldRun): void {
+  for (const each of jobs) {
+    const { attempt, state, name } = each;
+    if (!attempt) continue;
+    if (name === "lint") {
+      to.logs.set(attempt, LINTED);
+      settled(to, attempt, [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 31e9 }]);
+      cached(to, attempt, "hit", 734 << 20);
+      continue;
+    }
+    to.logs.set(attempt, usualLog(each));
+    if (state === "failed" || state === "timed_out" || state === "infra_failed") to.failures.set(attempt, usualFailure(each, id));
+    // Whoever lost its worker has no record of its steps, and one that runs has none yet.
+    if (state === "infra_failed" || state === "running") continue;
+    const outcome = state === "canceled" ? "signaled" : state === "timed_out" || state === "failed" ? state : "passed";
+    settled(to, attempt, [
+      { index: 0, id: "prepare", outcome: "passed", duration_ns: 3.1e9 },
+      { index: 1, id: "unit tests", outcome, ...(state === "failed" ? { exit_code: 101 } : null), duration_ns: each.timestamps.finalizing_ms! * 1e6 - each.timestamps.running_ms! * 1e6 },
+      { index: 2, id: "report", outcome: state === "passed" ? "passed" : "not_run" },
+    ]);
+    cached(to, attempt, "hit", 1.6 * 2 ** 30);
+  }
+}
 
 export function world(now = Date.now()): World {
   const minute = 60_000;
@@ -320,73 +354,46 @@ export function world(now = Date.now()): World {
   ];
 
   const steps = new Map<string, AttemptSteps>();
-  const settled = (attempt: string, list: Extract<AttemptSteps, { present: true }>["steps"]) =>
-    steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, reuse: null, steps: list, detail: null });
-  settled(attemptId(11), [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 32e9 }]);
-  settled(attemptId(21), [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 32e9 }]);
-  settled(attemptId(23), [{ index: 0, id: "compile", outcome: "passed", duration_ns: 127e9 }]);
+  settled({ steps }, attemptId(11), [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 32e9 }]);
+  settled({ steps }, attemptId(21), [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 32e9 }]);
+  settled({ steps }, attemptId(23), [{ index: 0, id: "compile", outcome: "passed", duration_ns: 127e9 }]);
   for (const attempt of [FAILED_ATTEMPT, EARLIER_ATTEMPT]) {
-    settled(attempt, [
+    settled({ steps }, attempt, [
       { index: 0, id: "prepare", outcome: "passed", duration_ns: 3.2e9 },
       { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, duration_ns: 62.4e9 },
       { index: 2, id: "report", outcome: "not_run" },
     ]);
   }
-  settled(BULK_ATTEMPT, [
+  settled({ steps }, BULK_ATTEMPT, [
     { index: 0, id: "prepare", outcome: "passed", duration_ns: 4e9 },
     { index: 1, id: "unit tests", outcome: "passed", duration_ns: 1260e9 },
   ]);
 
   const caches = new Map<string, AttemptCaches>();
-  const cached = (attempt: string, outcome: string, bytes: number) =>
-    caches.set(attempt, { attempt, present: true, image_present: true, caches: [{ name: "cargo", outcome, bytes }] });
-  cached(attemptId(21), "hit", 734 << 20);
-  cached(FAILED_ATTEMPT, "hit", 1.6 * 2 ** 30);
-  cached(attemptId(23), "miss", 0);
-  cached(attemptId(11), "hit", 734 << 20);
+  cached({ caches }, attemptId(21), "hit", 734 << 20);
+  cached({ caches }, FAILED_ATTEMPT, "hit", 1.6 * 2 ** 30);
+  cached({ caches }, attemptId(23), "miss", 0);
+  cached({ caches }, attemptId(11), "hit", 734 << 20);
 
   const failures = new Map([
     [FAILED_ATTEMPT, failure(FAILED_ATTEMPT)],
     [EARLIER_ATTEMPT, failure(EARLIER_ATTEMPT)],
   ]);
 
-  const lint = new GrowingLog().add(0, "    Checking intake v2.14.0\n    Finished `dev` profile in 31.88s\n").finish();
   const growing = new GrowingLog().add(0, "Fetching the toolchain\n");
   for (let i = 1; i <= 30; i++) growing.add(1, `test intake::case_${String(i).padStart(3, "0")} ... ok\n`);
 
   const logs = new Map<string, FakeLog>([
-    [attemptId(11), lint],
-    [attemptId(21), lint],
-    [attemptId(23), lint],
+    [attemptId(11), LINTED],
+    [attemptId(21), LINTED],
+    [attemptId(23), LINTED],
     [LIVE_ATTEMPT, growing],
     [FAILED_ATTEMPT, testLog()],
     [EARLIER_ATTEMPT, testLog()],
     [BULK_ATTEMPT, bulkLog(BULK_BYTES)],
   ]);
 
-  for (const { id, jobs } of others) {
-    for (const each of jobs) {
-      const { attempt, state, name } = each;
-      if (!attempt) continue;
-      if (name === "lint") {
-        logs.set(attempt, lint);
-        settled(attempt, [{ index: 0, id: "clippy", outcome: "passed", duration_ns: 31e9 }]);
-        cached(attempt, "hit", 734 << 20);
-        continue;
-      }
-      logs.set(attempt, usualLog(each));
-      if (state === "failed" || state === "timed_out" || state === "infra_failed") failures.set(attempt, usualFailure(each, id));
-      // Whoever lost its worker has no record of its steps.
-      if (state === "infra_failed") continue;
-      const outcome = state === "canceled" ? "signaled" : state === "timed_out" || state === "failed" ? state : "passed";
-      settled(attempt, [
-        { index: 0, id: "prepare", outcome: "passed", duration_ns: 3.1e9 },
-        { index: 1, id: "unit tests", outcome, ...(state === "failed" ? { exit_code: 101 } : null), duration_ns: each.timestamps.finalizing_ms! * 1e6 - each.timestamps.running_ms! * 1e6 },
-        { index: 2, id: "report", outcome: state === "passed" ? "passed" : "not_run" },
-      ]);
-      cached(attempt, "hit", 1.6 * 2 ** 30);
-    }
-  }
+  for (const each of others) keep({ logs, steps, caches, failures }, each);
   // The oldest runs outlive their logs.
   for (const { jobs } of others.slice(-4)) for (const { attempt } of jobs) logs.set(attempt!, Object.assign(new GrowingLog().finish(), { expired_ms: now - 3 * 86_400_000 }));
 

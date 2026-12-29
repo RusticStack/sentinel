@@ -432,6 +432,7 @@ fn big_summary(n: u64) -> Vec<u8> {
             index: i,
             id: format!("step-{i}"),
             outcome: StepOutcome::Passed,
+            allowed: false,
             duration_ns: Some(1_000_000_000 + n),
         })
         .collect();

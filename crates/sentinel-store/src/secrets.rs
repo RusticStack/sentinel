@@ -1266,20 +1266,20 @@ fn prepare(
         });
     }
     // Bindings match any job and step, so only a verified delivery keeps caller-authored and polled runs from receiving secrets.
-    if !crate::provenance::may_receive_secrets(tx, run)? {
-        if let Some((step, name)) = declared_targets(compiled).next() {
-            *refusal = Some(AuditedRefusal {
-                tenant,
-                repo,
-                step: step.to_owned(),
-                name: name.to_owned(),
-                refused: Refused {
-                    secret: None,
-                    version: 0,
-                    denied: true,
-                },
-            });
-        }
+    if let Some((step, name)) = declared_targets(compiled).next()
+        && !crate::provenance::may_receive_secrets(tx, run)?
+    {
+        *refusal = Some(AuditedRefusal {
+            tenant,
+            repo,
+            step: step.to_owned(),
+            name: name.to_owned(),
+            refused: Refused {
+                secret: None,
+                version: 0,
+                denied: true,
+            },
+        });
         return Err(Error::Forbidden);
     }
     let permissions = &compiled.spec.permissions;

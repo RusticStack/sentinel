@@ -56,36 +56,32 @@ for (const theme of ["light", "dark"] as const) {
 
 const DIALOG = "dialog[open], [role=dialog], [role=alertdialog]";
 
-test("so do their dialogs", async ({ page, fake }) => {
-  // Thirteen pages one after another.
-  test.setTimeout(90_000);
-  await fake("office", { admin: true, platform: true, proven: false });
-  const found: string[] = [];
-  for (const [address, opener, entry] of [
-    [`/workers/${REMOTE_WORKER}`, "Actions for build-1", "Remove"],
-    ["/organizations/acme/members", "Add people"],
-    ["/repositories?open=acme/app&tab=settings", "Set access"],
-    ["/repositories?open=acme/storefront-web&tab=settings", "Change"],
-    ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
-    ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that may use it"],
-    ["/organizations/acme/secrets?repo=app", "Add a secret"],
-    [`/organizations/acme/service-accounts/${BOT}`, "Issue a token"],
-    ["/platform", "Create an organization"],
-    ["/platform", "More about northwind", "Suspend"],
-    ["/platform/pools", "Create a pool"],
-    ["/platform/pools", "Change who may use default"],
-    ["/platform/registration", "Remove example.test"],
-  ] as [string, string, string?][]) {
+for (const [address, opener, entry] of [
+  [`/workers/${REMOTE_WORKER}`, "Actions for build-1", "Remove"],
+  ["/organizations/acme/members", "Add people"],
+  ["/repositories?open=acme/app&tab=settings", "Set access"],
+  ["/repositories?open=acme/storefront-web&tab=settings", "Change"],
+  ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
+  ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that may use it"],
+  ["/organizations/acme/secrets?repo=app", "Add a secret"],
+  [`/organizations/acme/service-accounts/${BOT}`, "Issue a token"],
+  ["/platform", "Create an organization"],
+  ["/platform", "More about northwind", "Suspend"],
+  ["/platform/pools", "Create a pool"],
+  ["/platform/pools", "Change who may use default"],
+  ["/platform/registration", "Remove example.test"],
+] as [string, string, string?][]) {
+  test(`so does the dialog behind “${entry ?? opener}” on ${address}`, async ({ page, fake }) => {
+    await fake("office", { admin: true, platform: true, proven: false });
     await page.setViewportSize({ width: 360, height: 740 });
     await page.goto(address);
     await page.getByRole("button", { name: opener }).click();
     if (entry) await page.getByRole("menuitem", { name: entry }).click();
     await expect(page.locator(DIALOG)).toBeVisible();
     await page.waitForTimeout(300);
-    found.push(...(await judge(page, opener, DIALOG)));
-  }
-  expect(found).toEqual([]);
-});
+    expect(await judge(page, opener, DIALOG)).toEqual([]);
+  });
+}
 
 test("nothing on them moves while they load", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true });

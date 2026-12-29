@@ -41,6 +41,8 @@ pub const MAX_LOCK_NAME_BYTES: usize = 128;
 pub const MAX_AXES: usize = 4;
 pub const MAX_AXIS_VALUES: usize = 16;
 pub const MAX_CELLS_PER_JOB: usize = 32;
+/// What the axes may multiply to before `exclude` takes combinations away.
+pub const MAX_COMBINATIONS: usize = 256;
 /// One declared matrix value, before it renders into a job name, check name or container image.
 pub const MAX_MATRIX_VALUE_BYTES: usize = 64;
 pub const MAX_REUSE_INPUTS: usize = 16;
@@ -61,6 +63,8 @@ pub const MAX_OUTPUT_NAME_BYTES: usize = MAX_ID_BYTES;
 pub const MAX_OUTPUT_BYTES: usize = 1024;
 /// The artifacts one job may take from the jobs it needs.
 pub const MAX_HANDOFF: usize = 8;
+/// What the steps that run after a failure get together, when less of the job's own time is left.
+pub const AFTER_FAILURE_SECS: u64 = 10 * 60;
 /// A finalizer's own bound, independent of the job's timeout.
 pub const MAX_FINALIZE_SECS: u64 = 5 * 60;
 pub const DEFAULT_FINALIZE_SECS: u64 = 60;
@@ -87,9 +91,39 @@ pub struct Pipeline {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclaredJob {
     pub job: Job,
-    /// Empty means the job is one job. Otherwise the pipeline expands it into one job per combination
-    /// of the axes, and `matrix.<axis>` inside the job reads the combination's value.
-    pub matrix: Vec<MatrixAxis>,
+    /// Empty means the job is one job. Otherwise the pipeline expands it into one job per combination,
+    /// and `matrix.<axis>` inside the job reads the combination's value.
+    pub matrix: Matrix,
+}
+
+/// The combinations a job runs over: every one of the axes' values, without those `exclude` matches, and then one
+/// for each entry of `include`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Matrix {
+    /// Every name `matrix.<name>` reads. Without axes of its own a matrix has those its `include` names, and no
+    /// values here.
+    pub axes: Vec<MatrixAxis>,
+    /// Whole combinations, in the order of the axes.
+    pub include: Vec<Vec<Value>>,
+    /// Each takes away the combinations that have all of these values.
+    pub exclude: Vec<Vec<(String, Value)>>,
+}
+
+impl Matrix {
+    pub fn is_empty(&self) -> bool {
+        self.axes.is_empty()
+    }
+
+    /// The axes with every value they take anywhere, which is what an expression is checked against.
+    fn values(&self) -> Vec<MatrixAxis> {
+        let mut axes = self.axes.clone();
+        for combination in &self.include {
+            for (axis, value) in axes.iter_mut().zip(combination) {
+                axis.values.push(value.clone());
+            }
+        }
+        axes
+    }
 }
 
 /// One axis of a job's matrix: the name `matrix.<name>` reads, and the values it takes, in the order
@@ -156,6 +190,9 @@ pub struct Job {
     /// only the store reads it.
     #[serde(skip)]
     pub repeatable: bool,
+    /// A failure of the job does not fail the run. Kept as `locks` are: only the store reads it.
+    #[serde(skip)]
+    pub may_fail: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
@@ -348,6 +385,8 @@ pub struct Step {
     pub secret_files: Vec<SecretFile>,
     pub workdir: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// When the step fails the job goes on, and ends as an allowed failure instead of passed.
+    pub may_fail: bool,
     /// Names this step writes into its output file; each value is bounded and plain text.
     pub outputs: Vec<String>,
 }
@@ -904,6 +943,15 @@ fn condition(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) ->
             SchemaErrorKind::Invalid(format!("invalid expression {e}")),
         )
     })?;
+    if matches!(e, Expr::Call(crate::expr::Func::Cancelled, _)) {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "is never true: nothing starts in a cancelled run. A running step gets a TERM and 30 seconds to clean up"
+                    .into(),
+            ),
+        ));
+    }
     // Type errors are rejected here, so a condition can never fail with a type error at run time.
     e.check_condition_with(inputs, matrix)
         .map_err(|m| err(path, SchemaErrorKind::Invalid(m)))?;
@@ -1164,8 +1212,13 @@ fn step(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Resu
         None => Vec::new(),
         Some(n) => output_names(&map.child("outputs"), n, MAX_STEP_OUTPUTS)?,
     };
+    let may_fail = match map.take("may_fail") {
+        None => false,
+        Some(n) => expect_bool(&map.child("may_fail"), n)?,
+    };
     map.finish()?;
     Ok(Step {
+        may_fail,
         id,
         run,
         condition,
@@ -1840,79 +1893,170 @@ pub fn valid_image(s: &str) -> bool {
         && !s.contains("..")
 }
 
-/// A job's matrix: one entry per axis, each naming the values `matrix.<axis>` takes.
-fn matrix(path: &str, node: &Node) -> Result<Vec<MatrixAxis>> {
+/// A job's matrix: one entry per axis, each naming the values `matrix.<axis>` takes, and the combinations to add
+/// and to leave out.
+fn matrix(path: &str, node: &Node) -> Result<Matrix> {
     let mut map = Map::new(path, node)?;
     if map.entries.is_empty() {
         return Err(err(path, SchemaErrorKind::Empty));
     }
-    if map.entries.len() > MAX_AXES {
-        return Err(err(path, SchemaErrorKind::TooMany { limit: MAX_AXES }));
-    }
-    let mut out = Vec::with_capacity(map.entries.len());
+    let include = map.take("include");
+    let exclude = map.take("exclude");
+    let mut axes = Vec::new();
     for (name, node) in map.entries {
-        let axis = format!("{path}.{name}");
-        if !valid_id(name) {
-            return Err(err(
-                &axis,
-                SchemaErrorKind::Invalid(
-                    "matrix axis names must match [a-z0-9][a-z0-9_-]* and be at most 64 bytes"
-                        .into(),
-                ),
-            ));
+        if name == "include" || name == "exclude" {
+            continue;
         }
+        let axis = format!("{path}.{name}");
+        axis_name(&axis, name)?;
         let items = expect_seq(&axis, node, MAX_AXIS_VALUES)?;
         let mut values = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
-            let at = format!("{axis}[{i}]");
-            let value = match item {
-                // A value renders into a job name and a check name, so it stays on one line.
-                Node::Str(s) if s.is_empty() || s.len() > MAX_MATRIX_VALUE_BYTES => {
-                    return Err(err(
-                        &at,
-                        SchemaErrorKind::Invalid(format!(
-                            "a matrix value is 1 to {MAX_MATRIX_VALUE_BYTES} bytes on one line"
-                        )),
-                    ));
-                }
-                Node::Str(s) if s.contains(['\n', '\r', '\t']) => {
-                    return Err(err(
-                        &at,
-                        SchemaErrorKind::Invalid(format!(
-                            "a matrix value is 1 to {MAX_MATRIX_VALUE_BYTES} bytes on one line"
-                        )),
-                    ));
-                }
-                Node::Str(s) => Value::Str(s.clone()),
-                Node::Int(i) => Value::Int(*i),
-                Node::Bool(b) => Value::Bool(*b),
-                other => {
-                    return Err(err(
-                        &at,
-                        SchemaErrorKind::WrongType {
-                            expected: "string, integer or boolean",
-                            found: other.kind(),
-                        },
-                    ));
-                }
-            };
-            values.push(value);
+            values.push(matrix_value(&format!("{axis}[{i}]"), item)?);
         }
         map.take(name);
-        out.push(MatrixAxis {
+        axes.push(MatrixAxis {
             name: name.clone(),
             values,
         });
     }
-    Ok(out)
+    let combinations = |child: &str, node: &Node| -> Result<Vec<Vec<(String, Value)>>> {
+        expect_seq(child, node, MAX_CELLS_PER_JOB)?
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let at = format!("{child}[{i}]");
+                let entry = Map::new(&at, n)?;
+                if entry.entries.is_empty() {
+                    return Err(err(&at, SchemaErrorKind::Empty));
+                }
+                entry
+                    .entries
+                    .iter()
+                    .map(|(name, value)| {
+                        let at = format!("{at}.{name}");
+                        axis_name(&at, name)?;
+                        Ok((name.clone(), matrix_value(&at, value)?))
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let exclude_path = format!("{path}.exclude");
+    let exclude = match exclude {
+        None => Vec::new(),
+        Some(n) => combinations(&exclude_path, n)?,
+    };
+    for (i, entry) in exclude.iter().enumerate() {
+        if let Some((name, _)) = entry
+            .iter()
+            .find(|(name, _)| !axes.iter().any(|axis| axis.name == *name))
+        {
+            return Err(err(
+                &format!("{exclude_path}[{i}].{name}"),
+                SchemaErrorKind::Invalid("names no axis of this matrix".into()),
+            ));
+        }
+    }
+    let include_path = format!("{path}.include");
+    let entries = match include {
+        None => Vec::new(),
+        Some(n) => combinations(&include_path, n)?,
+    };
+    if axes.is_empty()
+        && let Some(first) = entries.first()
+    {
+        axes = first
+            .iter()
+            .map(|(name, _)| MatrixAxis {
+                name: name.clone(),
+                values: Vec::new(),
+            })
+            .collect();
+    }
+    if axes.len() > MAX_AXES {
+        return Err(err(path, SchemaErrorKind::TooMany { limit: MAX_AXES }));
+    }
+    let mut include = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.into_iter().enumerate() {
+        let whole = entry.len() == axes.len();
+        let row: Option<Vec<Value>> = axes
+            .iter()
+            .map(|axis| {
+                entry
+                    .iter()
+                    .find(|(name, _)| *name == axis.name)
+                    .map(|(_, value)| value.clone())
+            })
+            .collect();
+        match row {
+            Some(row) if whole => include.push(row),
+            _ => {
+                let names: Vec<&str> = axes.iter().map(|axis| axis.name.as_str()).collect();
+                return Err(err(
+                    &format!("{include_path}[{i}]"),
+                    SchemaErrorKind::Invalid(format!(
+                        "is one more combination, so it states a value for each of {} and nothing else",
+                        names.join(", ")
+                    )),
+                ));
+            }
+        }
+    }
+    Ok(Matrix {
+        axes,
+        include,
+        exclude,
+    })
+}
+
+fn axis_name(at: &str, name: &str) -> Result<()> {
+    if valid_id(name) {
+        return Ok(());
+    }
+    Err(err(
+        at,
+        SchemaErrorKind::Invalid(
+            "matrix axis names must match [a-z0-9][a-z0-9_-]* and be at most 64 bytes".into(),
+        ),
+    ))
+}
+
+/// It renders into a job name and a check name, so it stays on one line.
+fn matrix_value(at: &str, node: &Node) -> Result<Value> {
+    match node {
+        Node::Str(s)
+            if s.is_empty()
+                || s.len() > MAX_MATRIX_VALUE_BYTES
+                || s.contains(['\n', '\r', '\t']) =>
+        {
+            Err(err(
+                at,
+                SchemaErrorKind::Invalid(format!(
+                    "a matrix value is 1 to {MAX_MATRIX_VALUE_BYTES} bytes on one line"
+                )),
+            ))
+        }
+        Node::Str(s) => Ok(Value::Str(s.clone())),
+        Node::Int(i) => Ok(Value::Int(*i)),
+        Node::Bool(b) => Ok(Value::Bool(*b)),
+        other => Err(err(
+            at,
+            SchemaErrorKind::WrongType {
+                expected: "string, integer or boolean",
+                found: other.kind(),
+            },
+        )),
+    }
 }
 
 fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Result<DeclaredJob> {
     let mut map = Map::new(path, node)?;
     let matrix = match map.take("matrix") {
-        None => Vec::new(),
+        None => Matrix::default(),
         Some(n) => matrix(&map.child("matrix"), n)?,
     };
+    let axes = matrix.values();
     let image_path = map.child("image");
     let image = map
         .take("image")
@@ -1945,7 +2089,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         }
     };
     let condition = match map.take("if") {
-        Some(n) => Some(condition(&map.child("if"), n, inputs, &matrix)?),
+        Some(n) => Some(condition(&map.child("if"), n, inputs, &axes)?),
         None => None,
     };
     let paths = paths(&mut map)?;
@@ -1959,7 +2103,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         Some(n) => timeout(&map.child("timeout"), n)?,
     };
     let env = match map.take("env") {
-        Some(n) => env(&map.child("env"), n, inputs, &matrix)?,
+        Some(n) => env(&map.child("env"), n, inputs, &axes)?,
         None => Vec::new(),
     };
     let workdir = match map.take("workdir") {
@@ -1982,7 +2126,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         .and_then(|n| expect_seq(&steps_path, n, MAX_STEPS_PER_JOB))?
         .iter()
         .enumerate()
-        .map(|(i, n)| step(&format!("{steps_path}[{i}]"), n, inputs, &matrix))
+        .map(|(i, n)| step(&format!("{steps_path}[{i}]"), n, inputs, &axes))
         .collect::<Result<Vec<_>>>()?;
     let cache = match map.take("cache") {
         None => Vec::new(),
@@ -2006,6 +2150,10 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     let repeatable = match map.take("repeatable") {
         None => false,
         Some(n) => expect_bool(&map.child("repeatable"), n)?,
+    };
+    let may_fail = match map.take("may_fail") {
+        None => false,
+        Some(n) => expect_bool(&map.child("may_fail"), n)?,
     };
     let registry_auth = match map.take("registry_auth") {
         None => None,
@@ -2146,7 +2294,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     };
     let finalize = match map.take("finalize") {
         None => None,
-        Some(n) => Some(finalize(&map.child("finalize"), n, inputs, &matrix)?),
+        Some(n) => Some(finalize(&map.child("finalize"), n, inputs, &axes)?),
     };
     let handoff = match map.take("handoff") {
         None => Vec::new(),
@@ -2192,6 +2340,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             artifacts,
             locks,
             repeatable,
+            may_fail,
             secrets,
             registry_auth,
             permissions,
@@ -2308,6 +2457,16 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
             path,
             SchemaErrorKind::Invalid(format!(
                 "a job that opts into reuse cannot state a step `if`, found one on `{}`",
+                step.id
+            )),
+        ));
+    }
+    // A result is reused as passed, so nothing of the job that made it may have failed.
+    if let Some(step) = shapes.steps.iter().find(|step| step.may_fail) {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(format!(
+                "a job that opts into reuse cannot have a step that may fail, found `{}`",
                 step.id
             )),
         ));

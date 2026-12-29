@@ -205,7 +205,8 @@ function UseShared({ slug, repo, secrets, shared, onClose }: SecretDialogProps &
 
 /** Which repositories may use a secret of the whole organization. Each switch takes effect at once. */
 function Repositories({ slug, name, repositories, onClose }: SecretDialogProps & { name: string }) {
-  const { busy, press } = useChange();
+  const { busy, press, sendEach } = useChange();
+  const [problem, setProblem] = useState<string | null>(null);
   const [allowed, setAllowed] = useState<Loaded<AllowedRepositories> | null>(null);
   const [asked, setAsked] = useState(0);
   const [text, setText] = useState("");
@@ -215,14 +216,25 @@ function Repositories({ slug, name, repositories, onClose }: SecretDialogProps &
     return () => stop.abort();
   }, [slug, name, asked]);
 
-  async function change(repo: string, allow: boolean) {
-    await press(
-      repo,
-      secretPath(slug, name, repo, "/allow"),
-      { method: allow ? "PUT" : "DELETE" },
-      allow ? `${repo} may use ${name}. Say there which of its jobs gets it.` : `${repo} may no longer use ${name}.`,
-      allow ? `${repo} may still not use ${name}.` : `${repo} may still use ${name}.`,
+  /** The permission, and the jobs with it: without one of them a repository has gained nothing. */
+  async function allow(key: string, repos: string[]) {
+    setProblem(null);
+    const { made, fault } = await sendEach(
+      key,
+      repos.map((repo) => [
+        { path: secretPath(slug, name, repo, "/allow"), options: { method: "PUT" } },
+        // One that has a secret of this name of its own keeps using that.
+        { path: bindingPath(slug, repo, { name, job: "", step: "" }), options: { method: "PUT", body: { from_tenant: true } }, keeps: true },
+      ]),
     );
+    if (made) toast("done", `${made === 1 && repos[0] ? `${repos[0]} gets` : `${made} repositories get`} ${name}.`);
+    if (fault) setProblem(`${made ? `${made} of ${repos.length} may use it now, the rest not.` : "Nothing changed."} ${why(fault)}`);
+    setAsked((n) => n + 1);
+  }
+
+  async function change(repo: string, on: boolean) {
+    if (on) return allow(repo, [repo]);
+    await press(repo, secretPath(slug, name, repo, "/allow"), { method: "DELETE" }, `${repo} may no longer use ${name}.`, `${repo} may still use ${name}.`);
     setAsked((n) => n + 1);
   }
 
@@ -230,7 +242,7 @@ function Repositories({ slug, name, repositories, onClose }: SecretDialogProps &
     <>
       <DialogHeader>
         <DialogTitle>Repositories that may use {name}</DialogTitle>
-        <DialogDescription>Whoever can change a pipeline there can use the secret. Taking a repository off also takes the secret from its jobs.</DialogDescription>
+        <DialogDescription>Every job there that names it in the pipeline gets it, so whoever can change a pipeline there can use it. The secrets of a repository narrow it to one job.</DialogDescription>
       </DialogHeader>
       {allowed ? (
         <Load of={allowed} what="which repositories may use it" inside onRetry={() => setAsked((n) => n + 1)}>
@@ -238,6 +250,7 @@ function Repositories({ slug, name, repositories, onClose }: SecretDialogProps &
             const has = new Set(repos.map((repo) => repo.name));
             const all = [...new Set([...repos.map((repo) => repo.name), ...repositories])].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
             const shown = all.filter((repo) => repo.toLowerCase().includes(text.trim().toLowerCase()));
+            const without = shown.filter((repo) => !has.has(repo));
             return (
               <>
                 {all.length >= 12 ? <Input type="search" aria-label="Find a repository" placeholder="Find a repository" value={text} onChange={(event) => setText(event.target.value)} autoComplete="off" spellCheck={false} /> : null}
@@ -252,9 +265,18 @@ function Repositories({ slug, name, repositories, onClose }: SecretDialogProps &
                   ))}
                   {shown.length ? null : <li className="px-3 py-2.5 text-muted-foreground">{all.length ? "No repository matches." : `${slug} has no repository yet.`}</li>}
                 </ul>
-                <p className="text-xs text-muted-foreground">
-                  {has.size ? `${has.size}${next ? " or more" : ""} of ${all.length} may use it.` : "None may use it yet, so no job gets it."}
-                </p>
+                <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                  <p className="text-xs text-muted-foreground">
+                    {has.size ? `${has.size}${next ? " or more" : ""} of ${all.length} may use it.` : "None may use it yet, so no job gets it."}
+                    {has.size && !without.length && !text ? " One that is added later is not among them." : ""}
+                  </p>
+                  {without.length > 1 ? (
+                    <BusyButton size="sm" busy={busy === "all"} onClick={() => allow("all", without)}>
+                      {busy === "all" ? "Allowing…" : `Allow ${without.length === all.length ? "all" : text ? "these" : "the other"} ${without.length}`}
+                    </BusyButton>
+                  ) : null}
+                </div>
+                <FormProblem>{problem}</FormProblem>
               </>
             );
           }}

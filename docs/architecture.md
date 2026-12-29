@@ -59,7 +59,7 @@ Whoever waits is woken by the commit: the dispatcher, event streams, long polls,
 ```text
 blocked ─> queued ─> leased ─> preparing ─> running ─> finalizing ─> passed
              ^          │      └──────────────┬──────────────┘
-             └──────────┘                     └─> failed, timed_out, canceled, infra_failed
+             └──────────┘                     └─> failed, allowed_failure, timed_out, canceled, infra_failed
          offer not taken, or lost to a fault and safe to run again
 ```
 
