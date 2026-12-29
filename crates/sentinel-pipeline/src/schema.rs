@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use sentinel_protocol::cache::Class;
+use sentinel_protocol::{cache::Class, handoff::in_git_dir};
 
 use crate::{
     expr::{Expr, Phase, Template, Value},
@@ -409,8 +409,8 @@ pub struct Handoff {
     /// The job that published it; it must be one of this job's `needs`.
     pub from: String,
     pub artifact: String,
-    /// The workspace directory the artifact's entries are placed under.
-    pub into: String,
+    /// The workspace directory the entries are placed under, each with its whole path; the workspace itself without one.
+    pub into: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1318,10 +1318,21 @@ fn handoffs(path: &str, node: &Node, needs: &[String]) -> Result<Vec<Handoff>> {
             .ok_or_else(|| err(&artifact_path, SchemaErrorKind::Missing))
             .and_then(|n| expect_id(&artifact_path, n))?
             .to_owned();
+        let into_path = map.child("into");
         let into = match map.take("into") {
-            Some(n) => relative_path(&map.child("into"), n)?,
-            None => return Err(err(&map.child("into"), SchemaErrorKind::Missing)),
+            Some(n) if expect_str(&into_path, n, 256)? != "." => {
+                Some(relative_path(&into_path, n)?)
+            }
+            _ => None,
         };
+        if into.as_deref().is_some_and(in_git_dir) {
+            return Err(err(
+                &into_path,
+                SchemaErrorKind::Invalid(
+                    "a handoff may not be placed in a `.git` directory".into(),
+                ),
+            ));
+        }
         map.finish()?;
         if !needs.contains(&from) {
             return Err(err(
