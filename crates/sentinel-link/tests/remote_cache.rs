@@ -572,7 +572,8 @@ fn a_copy_is_written_slowly_and_holds_up_no_log() {
         eventually("the log line stored", || {
             holder.logged.load(std::sync::atomic::Ordering::Acquire)
         });
-        assert!(logged.elapsed() < Duration::from_millis(500));
+        let waited = logged.elapsed();
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
         assert!(!copy.is_finished());
         copy.join().unwrap().unwrap();
     });
