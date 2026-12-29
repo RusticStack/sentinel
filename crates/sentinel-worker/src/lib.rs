@@ -51,6 +51,8 @@ pub mod services;
 mod sources;
 pub mod spool;
 #[cfg(target_os = "linux")]
+pub mod step_agent;
+#[cfg(target_os = "linux")]
 pub mod step_files;
 #[cfg(target_os = "linux")]
 pub mod workspace;

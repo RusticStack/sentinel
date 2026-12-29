@@ -29,7 +29,7 @@ dir="$(dirname "$0")"
 # Global flags (`--log-level=error` and, for a private store, `--root` and `--runroot`) precede the subcommand, so
 # find it before relying on the positions below.
 while [ "$#" -gt 0 ]; do
-  case "$1" in ps|container|rm|stop|create|start|info) break ;; esac
+  case "$1" in ps|container|rm|stop|run|info) break ;; esac
   shift
 done
 case "$1" in
@@ -64,11 +64,9 @@ case "$1" in
     if [ -e "$dir/gone-$name" ]; then echo "Error: no such container" >&2; exit 125; fi
     if [ -e "$dir/fail-stop-$name" ]; then echo "Error: stop timed out" >&2; exit 125; fi
     exit 0 ;;
-  create)
-    echo "$3" >> "$dir/created"
-    exit 0 ;;
-  start)
-    name="$3"
+  run)
+    name="$4"
+    echo "$name" >> "$dir/created"
     if [ -e "$dir/hold-start-$name" ]; then
       echo "$name" >> "$dir/started"
       while [ -e "$dir/hold-start-$name" ]; do sleep 0.05; done
@@ -126,7 +124,7 @@ fn podman_is_given_none_of_the_workers_environment_but_what_it_runs_on() {
 }
 
 #[test]
-fn a_canceled_attempt_never_invokes_container_create() {
+fn a_canceled_attempt_never_starts_a_container() {
     let dir = shim();
     let attempt = AttemptId::new();
     let name = format!("sentinel-{attempt}");
@@ -154,7 +152,7 @@ fn a_canceled_attempt_never_invokes_container_create() {
     let created = fs::read_to_string(dir.join("created")).unwrap_or_default();
     assert!(
         !created.lines().any(|created| created == name),
-        "canceled attempt invoked podman create: {created}"
+        "canceled attempt invoked podman run: {created}"
     );
 }
 
@@ -195,7 +193,7 @@ fn canceling_container_start_removes_the_created_container() {
         if started.lines().any(|started| started == name) {
             break;
         }
-        assert!(Instant::now() < deadline, "podman start was not invoked");
+        assert!(Instant::now() < deadline, "podman run was not invoked");
         std::thread::sleep(Duration::from_millis(10));
     }
     cancel.store(true, Ordering::Release);

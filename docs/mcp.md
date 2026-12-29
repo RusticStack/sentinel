@@ -48,11 +48,12 @@ A known client is not an account and can do nothing until a person agrees. At mo
 | `wait_run` | Waits up to 25 seconds for a change | `runs:read` |
 | `get_failure` | Why an attempt failed. The first thing to ask | `logs:read` |
 | `get_logs` | At most 10 frames of a log | `logs:read` |
+| `get_summaries` | What the steps of a run [wrote about themselves](pipeline-schema.md#summaries), at most 32 KiB unless `budget` says otherwise | `logs:read` |
 | `get_pipeline` | The compiled pipeline of a run | `runs:read` |
 | `explain_queue` | Why jobs wait | `runs:read` |
 | `list_flaky_tests` | [Flaky tests](flaky-tests.md) of a repository | `runs:read` |
 | `validate_pipeline` | Checks a pipeline without starting it | none |
-| `dispatch` | Starts a run of an exact commit. Needs an `idempotency_key` | `runs:write` |
+| `dispatch` | Starts a run of a repository's newest commit, or of one you name. Needs an `idempotency_key` | `runs:write` |
 | `rerun_job`, `cancel` | | `runs:write` |
 | `list_artifacts`, `get_artifact` | Artifacts of a run; the files in one | `artifacts:read` |
 | `read_artifact_file` | A text file of at most 1 MiB. A larger one is refused, not cut | `artifacts:read` |

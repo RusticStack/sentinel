@@ -9,6 +9,8 @@
 #
 #   scripts/release/check-worker-unit.sh <path to a sentinel binary built with --features worker>
 #
+# The static sentinel-agent has to lie beside it, as it does in a package.
+#
 # Run it as the unprivileged worker account (or another unprivileged user) with
 # its user systemd instance (`systemctl --user`, XDG_RUNTIME_DIR set, linger for
 # an unattended host) and, for the executor step, rootless Podman with
@@ -74,6 +76,7 @@ mkdir -p "$userdir" "$state"
 chmod 0700 "$state"
 # TemporaryFileSystem hides /var/tmp, where the binary may have been built.
 install -m 0755 "$bin" "$state/sentinel"
+install -m 0755 "$(dirname "$bin")/sentinel-agent" "$state/sentinel-agent"
 data=%S/$name/data
 cat >"$state/worker.toml" <<EOF
 controller = '127.0.0.1:1'
@@ -99,12 +102,12 @@ EOF
 # an unprivileged user namespace of its own, and the setuid newuidmap/newgidmap
 # helpers refuse to write id maps from there, so rootless Podman cannot start in
 # it ("cannot clone: Operation not permitted"). The executor step therefore drops
-# ProtectSystem, ProtectHome, TemporaryFileSystem and PrivateMounts; a system unit has no
+# ProtectSystem, ProtectHome, TemporaryFileSystem, PrivateMounts and ReadWritePaths; a system unit has no
 # such namespace (docs/deployment.md).
 make_copy() {
   local drop=() rw='\nReadWritePaths=%t'
   if [ "${3:-}" != mounts ]; then
-    drop=(-e '/^ProtectSystem=/d' -e '/^ProtectHome=/d' -e '/^TemporaryFileSystem=/d' -e '/^PrivateMounts=/d')
+    drop=(-e '/^ProtectSystem=/d' -e '/^ProtectHome=/d' -e '/^TemporaryFileSystem=/d' -e '/^PrivateMounts=/d' -e '/^ReadWritePaths=/d')
     rw=
   fi
   sed "${drop[@]}" \
@@ -124,7 +127,13 @@ make_copy() {
   systemctl --user daemon-reload
 }
 
-make_copy --check oneshot mounts
+# Where AppArmor keeps unprivileged accounts from making such a namespace, as on Ubuntu 24.04, no copy can have them.
+mounts=mounts
+if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+  mounts=
+  echo "skip  AppArmor forbids a user instance the mount directives; the copy is started without them"
+fi
+make_copy --check oneshot "$mounts"
 systemctl --user start "$name.service" || { cat "$state/stderr.log" >&2 || true; systemctl --user status --no-pager "$name.service" >&2 || true; die "the unit's worker --check did not succeed"; }
 grep -q 'worker configuration valid' "$state/stdout.log" || { cat "$state/stdout.log" "$state/stderr.log" >&2 || true; die "worker --check did not report a valid configuration"; }
 echo "ok  started in the user instance; worker --check reported a valid configuration"

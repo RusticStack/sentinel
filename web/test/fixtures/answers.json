@@ -887,7 +887,9 @@
           "history": "shallow",
           "image": "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
           "image_pinned": true,
+          "lfs": false,
           "locks": [],
+          "may_fail": false,
           "memory_bytes": 4294967296,
           "name": "alpha",
           "needs": [],
@@ -902,10 +904,12 @@
             {
               "condition": null,
               "id": "deps",
+              "may_fail": false,
               "outputs": [],
               "timeout_secs": 3600
             }
           ],
+          "submodules": null,
           "timeout_secs": 3600
         },
         {
@@ -920,7 +924,9 @@
           "history": "shallow",
           "image": "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
           "image_pinned": true,
+          "lfs": false,
           "locks": [],
+          "may_fail": false,
           "memory_bytes": 4294967296,
           "name": "beta",
           "needs": [
@@ -937,10 +943,12 @@
             {
               "condition": null,
               "id": "prepare",
+              "may_fail": false,
               "outputs": [],
               "timeout_secs": 3600
             }
           ],
+          "submodules": null,
           "timeout_secs": 3600
         }
       ],
@@ -1144,6 +1152,31 @@
     "module": "types",
     "request": "/runs/{run}/artifacts/{artifact}",
     "type": "ArtifactDetail"
+  },
+  {
+    "answer": {
+      "jobs": [
+        {
+          "attempt": "att_705ce19d-d8c2-4306-abd7-870e8d685406",
+          "bytes": 62,
+          "job": "job_fab279e9-5c81-4164-898f-b9966d327446",
+          "name": "beta",
+          "steps": [
+            {
+              "bytes": 62,
+              "html": "<h6>41 of 42 passed</h6><table><thead><tr><th>Suite</th><th data-align=\"right\">Failed</th></tr></thead><tbody><tr><td>api</td><td data-align=\"right\">1</td></tr></tbody></table>",
+              "id": "test",
+              "index": 1
+            }
+          ]
+        }
+      ],
+      "tenant": "acme",
+      "untrusted": true
+    },
+    "module": "types",
+    "request": "/runs/{run}/summaries?format=html",
+    "type": "Summaries"
   },
   {
     "answer": {

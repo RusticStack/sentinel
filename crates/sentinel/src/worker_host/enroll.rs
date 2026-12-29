@@ -386,11 +386,7 @@ impl Enrolled {
         );
         if let Some(dir) = microvm {
             text.push_str("\n[microvm]\n");
-            for (key, file) in [
-                ("firecracker", "firecracker"),
-                ("kernel", "vmlinux"),
-                ("agent", "sentinel-agent"),
-            ] {
+            for (key, file) in [("firecracker", "firecracker"), ("kernel", "vmlinux")] {
                 text.push_str(&format!(
                     "{key} = {}\n",
                     quoted(&dir.join(file).display().to_string())?

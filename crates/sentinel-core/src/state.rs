@@ -9,10 +9,12 @@ use crate::id::Fence;
 pub enum Outcome {
     Passed = 0,
     Skipped = 1,
-    Canceled = 2,
-    TimedOut = 3,
-    Failed = 4,
-    InfraFailed = 5,
+    /// Something failed that the pipeline allows to fail. It stops nothing, and it is never shown as passed.
+    AllowedFailure = 2,
+    Canceled = 3,
+    TimedOut = 4,
+    Failed = 5,
+    InfraFailed = 6,
 }
 
 impl Outcome {
@@ -20,16 +22,17 @@ impl Outcome {
         match self {
             Self::Passed => "passed",
             Self::Skipped => "skipped",
+            Self::AllowedFailure => "allowed_failure",
             Self::Canceled => "canceled",
             Self::TimedOut => "timed_out",
             Self::Failed => "failed",
             Self::InfraFailed => "infra_failed",
         }
     }
-    /// True for every skip. A caller judging a dependency first turns a skip that an upstream failure caused into a
+    /// Whether the jobs behind it may go on; it does not mean that everything passed. True for every skip. A caller judging a dependency first turns a skip that an upstream failure caused into a
     /// failure, or that failure is bypassed.
     pub const fn is_success(self) -> bool {
-        matches!(self, Self::Passed | Self::Skipped)
+        matches!(self, Self::Passed | Self::Skipped | Self::AllowedFailure)
     }
 }
 
@@ -52,6 +55,8 @@ pub enum FailureClass {
     /// The container runtime could not run the step, as opposed to the command failing.
     Runtime = 11,
     ResourceLock = 12,
+    /// The commands passed, but not every required artifact is there: the job did not make it.
+    ArtifactMissing = 13,
 }
 
 impl FailureClass {
@@ -70,12 +75,16 @@ impl FailureClass {
             Self::Publication => "publication",
             Self::Runtime => "runtime",
             Self::ResourceLock => "resource_lock",
+            Self::ArtifactMissing => "artifact_missing",
         }
     }
 
     pub const fn outcome(self) -> Outcome {
         match self {
-            Self::CommandFailed | Self::CommandSignaled | Self::OutOfMemory => Outcome::Failed,
+            Self::CommandFailed
+            | Self::CommandSignaled
+            | Self::OutOfMemory
+            | Self::ArtifactMissing => Outcome::Failed,
             Self::ExecutionTimeout | Self::QueueTimeout | Self::ResourceLock => Outcome::TimedOut,
             Self::Canceled => Outcome::Canceled,
             Self::Preparation
@@ -144,6 +153,8 @@ pub enum Event {
     StepsStarted,
     FinalizationStarted,
     Passed,
+    /// Every step ended, and one failed that may.
+    AllowedFailure,
     Failed(FailureClass),
     CancelBeforeStart,
     QueueTimedOut,
@@ -171,6 +182,8 @@ pub struct JobControl {
     pub state: JobState,
     pub fence: Fence,
     pub cancel_requested: bool,
+    /// The pipeline allows the job to fail: every failure ends it as `AllowedFailure`, but no cancel does.
+    pub may_fail: bool,
 }
 
 impl JobControl {
@@ -179,6 +192,7 @@ impl JobControl {
             state: JobState::Blocked,
             fence: Fence::NONE,
             cancel_requested: false,
+            may_fail: false,
         }
     }
 
@@ -232,6 +246,7 @@ impl JobControl {
                 | Event::StepsStarted
                 | Event::FinalizationStarted
                 | Event::Passed
+                | Event::AllowedFailure
                 | Event::Failed(_)
                 | Event::Requeued(_),
             )
@@ -282,6 +297,9 @@ impl JobControl {
                 JobState::Finalizing
             }
             (JobState::Finalizing, Event::Passed) => JobState::Terminal(Outcome::Passed),
+            (JobState::Finalizing, Event::AllowedFailure) => {
+                JobState::Terminal(Outcome::AllowedFailure)
+            }
             (
                 JobState::Leased | JobState::Preparing | JobState::Running | JobState::Finalizing,
                 Event::Failed(class),
@@ -303,6 +321,14 @@ impl JobControl {
                 Event::Requeued(class),
             ) if matches!(class.outcome(), Outcome::InfraFailed) => JobState::Queued,
             (from, event) => return Err(TransitionError::Invalid { from, event }),
+        };
+        let next = match next {
+            JobState::Terminal(Outcome::Failed | Outcome::TimedOut | Outcome::InfraFailed)
+                if self.may_fail =>
+            {
+                JobState::Terminal(Outcome::AllowedFailure)
+            }
+            next => next,
         };
         self.state = next;
         Ok(next)
@@ -392,7 +418,7 @@ pub const fn dependency_decision(policy: DependencyPolicy, upstream: JobState) -
 mod tests {
     use super::*;
 
-    const ALL_STATES: [JobState; 12] = [
+    const ALL_STATES: [JobState; 13] = [
         JobState::Blocked,
         JobState::Queued,
         JobState::Leased,
@@ -401,12 +427,13 @@ mod tests {
         JobState::Finalizing,
         JobState::Terminal(Outcome::Passed),
         JobState::Terminal(Outcome::Skipped),
+        JobState::Terminal(Outcome::AllowedFailure),
         JobState::Terminal(Outcome::Canceled),
         JobState::Terminal(Outcome::TimedOut),
         JobState::Terminal(Outcome::Failed),
         JobState::Terminal(Outcome::InfraFailed),
     ];
-    const ALL_EVENTS: [Event; 17] = [
+    const ALL_EVENTS: [Event; 18] = [
         Event::DependenciesSatisfied,
         Event::Skip,
         Event::ConditionFailed,
@@ -416,6 +443,7 @@ mod tests {
         Event::StepsStarted,
         Event::FinalizationStarted,
         Event::Passed,
+        Event::AllowedFailure,
         Event::Failed(FailureClass::CommandFailed),
         Event::CancelBeforeStart,
         Event::QueueTimedOut,
@@ -431,6 +459,7 @@ mod tests {
             state,
             fence,
             cancel_requested: false,
+            may_fail: false,
         }
     }
 
@@ -549,6 +578,7 @@ mod tests {
         assert_eq!(FailureClass::QueueTimeout.outcome(), Outcome::TimedOut);
         assert_eq!(FailureClass::Canceled.outcome(), Outcome::Canceled);
         assert_eq!(FailureClass::Publication.outcome(), Outcome::InfraFailed);
+        assert_eq!(FailureClass::ArtifactMissing.outcome(), Outcome::Failed);
         assert_eq!(FailureClass::Runtime.outcome(), Outcome::InfraFailed);
         assert_eq!(FailureClass::ResourceLock.outcome(), Outcome::TimedOut);
     }
@@ -808,5 +838,65 @@ mod tests {
         assert_eq!(std::mem::size_of::<FailureClass>(), 1);
         assert_eq!(std::mem::size_of::<JobState>(), 2);
         assert_eq!(std::mem::size_of::<JobControl>(), 16);
+    }
+
+    #[test]
+    fn a_job_that_may_fail_ends_neither_failed_nor_passed_when_it_does() {
+        let ended = |state, actor, event| {
+            let mut job = JobControl {
+                may_fail: true,
+                ..at(state, Fence(1))
+            };
+            job.apply(actor, event).unwrap()
+        };
+        let (worker, controller) = (Actor::Worker(Fence(1)), Actor::Controller);
+        let allowed = JobState::Terminal(Outcome::AllowedFailure);
+        for (state, actor, event) in [
+            (
+                JobState::Running,
+                worker,
+                Event::Failed(FailureClass::CommandFailed),
+            ),
+            (
+                JobState::Running,
+                worker,
+                Event::Failed(FailureClass::ExecutionTimeout),
+            ),
+            (JobState::Running, controller, Event::WorkerLost),
+            (JobState::Queued, controller, Event::QueueTimedOut),
+            (JobState::Finalizing, worker, Event::AllowedFailure),
+        ] {
+            assert_eq!(ended(state, actor, event), allowed, "{event:?}");
+        }
+        assert_eq!(
+            ended(JobState::Finalizing, worker, Event::Passed),
+            JobState::Terminal(Outcome::Passed)
+        );
+        assert_eq!(
+            ended(
+                JobState::Running,
+                worker,
+                Event::Failed(FailureClass::Canceled)
+            ),
+            JobState::Terminal(Outcome::Canceled),
+            "a cancel is not a failure"
+        );
+        let passed = JobState::Terminal(Outcome::Passed);
+        assert_eq!(
+            aggregate([passed, allowed]),
+            RunState::Terminal(Outcome::AllowedFailure)
+        );
+        assert_eq!(
+            aggregate([allowed, JobState::Terminal(Outcome::Canceled)]),
+            RunState::Terminal(Outcome::Canceled)
+        );
+        assert_eq!(
+            dependency_decision(DependencyPolicy::OnSuccess, allowed),
+            Some(true)
+        );
+        assert_eq!(
+            dependency_decision(DependencyPolicy::OnFailure, allowed),
+            Some(false)
+        );
     }
 }

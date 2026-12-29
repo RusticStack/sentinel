@@ -44,16 +44,8 @@ for arg in "$@"; do
     *) sub="$arg" ;;
   esac
 done
-if [ "$sub" = create ]; then echo "$line" >> "$dir/creates"; fi
+if [ "$sub" = run ]; then echo "$line" >> "$dir/creates"; fi
 case "$sub $after" in
-  "exec --workdir")
-    # A step's exec, not the runtime's own: held while asked, so a cancel
-    # can land while the step is still starting.
-    if [ -e "$dir/hold-exec" ]; then
-      : > "$dir/exec-held"
-      i=0
-      while [ -e "$dir/hold-exec" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done
-    fi ;;
   "rm "*|rm)
     if [ -e "$dir/slow-rm" ]; then sleep 3; fi ;;
 esac
@@ -309,53 +301,6 @@ fn a_lease_that_is_never_renewed_ends_the_work_and_reports_nothing() {
         row.failure_class,
         Some(sentinel_core::FailureClass::Canceled)
     );
-    live.stop();
-}
-
-#[test]
-#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
-fn a_cancel_that_finds_the_step_still_starting_is_tried_again() {
-    require_podman();
-    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = shim();
-    let hold = dir.join("hold-exec");
-    let held = dir.join("exec-held");
-    let _ = fs::remove_file(&held);
-    fs::write(&hold, "").unwrap();
-    let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
-    let (_, jobs) = live.enqueue(&one_job(
-        "      - id: wait\n        run: 'echo started; sleep 300'\n      - id: never\n        run: 'true'\n",
-    ));
-    eventually("the step's exec held", Duration::from_secs(120), || {
-        held.exists()
-    });
-    let (tenant, job) = (live.tenant, jobs[0]);
-    live.store
-        .writer()
-        .write(move |tx| dispatch::cancel(tx, tenant, job, UnixMillis::now()))
-        .unwrap();
-    eventually("the cancel repeated", Duration::from_secs(30), || {
-        probe.cancels.load(Ordering::SeqCst) >= 3
-    });
-    assert!(!probe.noticed("Canceled {"), "nothing to signal yet");
-    let released = Instant::now();
-    fs::remove_file(&hold).unwrap();
-    eventually("the job canceled", Duration::from_secs(30), || {
-        live.job(job).state == JobState::Terminal(Outcome::Canceled)
-    });
-    assert!(released.elapsed() < Duration::from_secs(30));
-    assert_eq!(
-        live.job(job).failure_class,
-        Some(sentinel_core::FailureClass::Canceled)
-    );
-    assert!(
-        probe.noticed("Canceled {"),
-        "{:?}",
-        probe.notices.lock().unwrap()
-    );
-    eventually("containers gone", Duration::from_secs(30), || {
-        podman::owned(live.worker).unwrap().is_empty()
-    });
     live.stop();
 }
 

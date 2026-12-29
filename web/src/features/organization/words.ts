@@ -13,4 +13,4 @@ export const invitationsPath = (slug: string) => `/api/v1/tenants/${encodeURICom
 export const memberPath = (slug: string, user: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/members/${user}`;
 
 /** What somebody was given in a repository. */
-export const accessWords = (access: string[]) => [access.includes("run") ? "Read and run" : "Read", access.includes("secrets") ? "set its secrets" : ""].filter(Boolean).join(", ");
+export const accessWords = (access: string[]) => [access.includes("run") ? "Read and run" : "Read", access.includes("run") && access.includes("publish") ? "publish" : "", access.includes("secrets") ? "set its secrets" : ""].filter(Boolean).join(", ");

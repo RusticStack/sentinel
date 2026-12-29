@@ -86,6 +86,7 @@ const REASONS: Record<string, string> = {
   fork_pr: "Pull requests from forks do not build",
   own_token: "A job did this with its token",
   app_permission: "The GitHub App lacks a permission its jobs ask for",
+  pusher_unknown: "Nobody says who made this tag, and its jobs could push",
   pr_action: "Nothing to build in this change of the pull request",
   merge_unavailable: "The pull request has conflicts",
   duplicate: "This commit has a run already",

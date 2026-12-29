@@ -27,6 +27,10 @@ use crate::{
 const POLL: Duration = Duration::from_millis(50);
 /// The lines of a service's log that a failed job shows.
 const LOG_LINES: &str = "50";
+/// How much longer than its job a service may last whose worker does not come back to remove it.
+const SLACK_SECS: u64 = 5 * 60;
+/// Where a service finds the script that waits for it to be ready.
+const READY_MOUNT: &str = "/.sentinel-ready";
 /// What one service keeps of its log on the worker's disk.
 const LOG_BYTES: &str = "max-size=1mb";
 /// Runs the health check until it succeeds. Not every image has a `sleep` that takes fractions.
@@ -122,6 +126,21 @@ fn env_file(path: &Path, env: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
+/// The health check in a loop, in a file: Podman's arguments are for every account of the machine to read.
+fn ready_script(path: &Path, check: &str) -> Result<Mount> {
+    use std::os::unix::fs::PermissionsExt;
+    let check = check.replace('\'', r"'\''");
+    std::fs::write(path, format!("check='{check}'\n{UNTIL_READY}\n"))?;
+    // Whatever user an image has must read it.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+    Ok(Mount {
+        host: path.to_owned(),
+        container: READY_MOUNT.into(),
+        read_only: true,
+        overlay: None,
+    })
+}
+
 impl Services {
     /// Starts the services and returns at once.
     pub fn start(setting: Setting, wanted: Vec<Wanted>) -> Result<Services> {
@@ -192,27 +211,18 @@ impl Services {
             write(format!("--- service {}: {state}\n", service.name).as_bytes());
             let mut cmd = podman::podman_in(&self.shared.setting.store);
             cmd.args(["logs", "--tail", LOG_LINES, "--", &container]);
-            let lines = Arc::new(Mutex::new(Vec::new()));
-            let sink: process::Sink = {
-                let lines = Arc::clone(&lines);
-                Arc::new(move |_, bytes: &[u8]| {
-                    let mut lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
-                    let room = process::OUTPUT_TAIL_BYTES.saturating_sub(lines.len());
-                    lines.extend_from_slice(&bytes[..bytes.len().min(room)]);
-                })
-            };
-            let read = process::run_with(
-                cmd,
-                Instant::now() + CONTAINER_START_TIMEOUT,
-                "podman logs",
-                Some(sink),
-            );
-            let mut lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
-            if read.is_ok_and(|read| read.success()) && !lines.is_empty() {
-                if !lines.ends_with(b"\n") {
-                    lines.push(b'\n');
+            let deadline = Instant::now() + CONTAINER_START_TIMEOUT;
+            if let Ok(read) = process::run(cmd, deadline, "podman logs")
+                && read.success()
+            {
+                for lines in [&read.stdout, &read.stderr] {
+                    if let Some(last) = lines.last() {
+                        write(lines);
+                        if *last != b'\n' {
+                            write(b"\n");
+                        }
+                    }
                 }
-                write(&lines);
             }
         }
     }
@@ -308,7 +318,6 @@ impl Shared {
             cmd,
             Instant::now() + CONTAINER_START_TIMEOUT,
             what,
-            None,
             Some(&self.stop),
         )?;
         if output.success() {
@@ -377,6 +386,10 @@ impl Shared {
             .host
             .with_file_name(format!("service{index}.env"));
         env_file(&env, &service.env)?;
+        let script = match &service.ready {
+            Some(check) => Some(ready_script(&env.with_extension("ready"), check)?),
+            None => None,
+        };
         self.podman(
             |cmd| {
                 cmd.args(["create", "--name", &name, "--pod", &self.pod])
@@ -395,10 +408,13 @@ impl Shared {
                     .args(["--ulimit", "core=0:0"])
                     .args(["--log-driver", "k8s-file", "--log-opt", LOG_BYTES])
                     .arg("--timeout")
-                    .arg(setting.limits.keepalive_secs().to_string())
+                    .arg((setting.limits.lifetime_secs + SLACK_SECS).to_string())
                     .args(["--pull", "never"])
                     .arg("--volume")
                     .arg(setting.hosts.volume());
+                if let Some(script) = &script {
+                    cmd.arg("--volume").arg(script.volume());
+                }
                 cmd.arg("--").arg(&*setting.store.image(&service.image));
             },
             "podman create",
@@ -410,22 +426,20 @@ impl Shared {
             },
             "podman start",
         )?;
-        if let Some(check) = &service.ready {
-            self.await_ready(&name, check, service.timeout)?;
+        if service.ready.is_some() {
+            self.await_ready(&name, service.timeout)?;
         }
         self.update(|state| state.starting -= 1);
         Ok(())
     }
 
-    fn await_ready(&self, container: &str, check: &str, timeout: Duration) -> Result<()> {
+    fn await_ready(&self, container: &str, timeout: Duration) -> Result<()> {
         let mut cmd = podman::podman_in(&self.setting.store);
-        cmd.args(["exec", "--interactive", "--", container, "/bin/sh"]);
-        let script = format!("check='{}'\n{UNTIL_READY}", check.replace('\'', r"'\''"));
-        let answer = process::run_canceled_input(
+        cmd.args(["exec", "--", container, "/bin/sh", READY_MOUNT]);
+        let answer = process::run_canceled(
             cmd,
             Instant::now() + timeout,
             "health check",
-            script.as_bytes(),
             Some(&self.stop),
         );
         match answer {

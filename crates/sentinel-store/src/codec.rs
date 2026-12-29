@@ -44,10 +44,11 @@ pub const fn decode_state(code: i64) -> Option<JobState> {
         5 => JobState::Finalizing,
         16 => JobState::Terminal(Outcome::Passed),
         17 => JobState::Terminal(Outcome::Skipped),
-        18 => JobState::Terminal(Outcome::Canceled),
-        19 => JobState::Terminal(Outcome::TimedOut),
-        20 => JobState::Terminal(Outcome::Failed),
-        21 => JobState::Terminal(Outcome::InfraFailed),
+        18 => JobState::Terminal(Outcome::AllowedFailure),
+        19 => JobState::Terminal(Outcome::Canceled),
+        20 => JobState::Terminal(Outcome::TimedOut),
+        21 => JobState::Terminal(Outcome::Failed),
+        22 => JobState::Terminal(Outcome::InfraFailed),
         _ => return None,
     })
 }
@@ -89,6 +90,7 @@ pub const fn decode_failure(code: i64) -> Option<FailureClass> {
         10 => FailureClass::Publication,
         11 => FailureClass::Runtime,
         12 => FailureClass::ResourceLock,
+        13 => FailureClass::ArtifactMissing,
         _ => return None,
     })
 }
@@ -108,6 +110,7 @@ mod tests {
             JobState::Finalizing,
             JobState::Terminal(Outcome::Passed),
             JobState::Terminal(Outcome::Skipped),
+            JobState::Terminal(Outcome::AllowedFailure),
             JobState::Terminal(Outcome::Canceled),
             JobState::Terminal(Outcome::TimedOut),
             JobState::Terminal(Outcome::Failed),
@@ -119,7 +122,7 @@ mod tests {
         }
         assert_eq!(encode_state(JobState::Queued), READY);
         assert_eq!(decode_state(6), None);
-        assert_eq!(decode_state(22), None);
+        assert_eq!(decode_state(23), None);
     }
 
     #[test]

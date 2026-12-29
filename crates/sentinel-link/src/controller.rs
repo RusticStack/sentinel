@@ -2002,8 +2002,10 @@ impl Inner {
                 let event = *event;
                 let summary = summary.clone();
                 // The marker on disk decides, not the worker. Read here, so the writer touches no file.
-                let ended = matches!(event, Event::Passed | Event::Failed(_))
-                    && self.log_has_end(worker, attempt);
+                let ended = matches!(
+                    event,
+                    Event::Passed | Event::AllowedFailure | Event::Failed(_)
+                ) && self.log_has_end(worker, attempt);
                 let state = self.write_store(move |tx| {
                     let state = dispatch::report(
                         tx,
@@ -2285,6 +2287,16 @@ impl Inner {
             }
             Ok(())
         });
+    }
+}
+
+/// The answer to a worker that asks again about an artifact that is recorded: the session that should have told it ended
+/// first. A row never changes.
+fn already(state: artifacts::State) -> ArtifactCode {
+    match state {
+        artifacts::State::Captured => ArtifactCode::Stored,
+        artifacts::State::Absent => ArtifactCode::Absent,
+        artifacts::State::Failed => ArtifactCode::CaptureFailed,
     }
 }
 
@@ -2942,7 +2954,7 @@ impl SessionHandler for Inner {
             let tx = c.unchecked_transaction()?;
             let (tenant, run, job, index) = dispatch::attempt_scope(&tx, worker, attempt)?;
             let spec = dispatch::spec_bytes(&tx, worker, attempt)?;
-            let duplicate = artifacts::exists(&tx, attempt, name)?;
+            let recorded = artifacts::state(&tx, attempt, name)?;
             let committed = artifacts::run_bytes(&tx, tenant, run)?;
             let repo_full = matches!(
                 retention::check_run_repo(&tx, &deployment, tenant, run, 1),
@@ -2958,29 +2970,25 @@ impl SessionHandler for Inner {
                 job,
                 index,
                 spec,
-                duplicate,
+                recorded,
                 committed,
                 repo_full,
                 tenant_full,
             ))
         });
-        let Ok((tenant, run, job, index, spec, duplicate, committed, repo_full, tenant_full)) =
+        let Ok((tenant, run, job, index, spec, recorded, committed, repo_full, tenant_full)) =
             scope
         else {
             return Verdict(ArtifactCode::Stale);
         };
+        if let Some(state) = recorded {
+            return Verdict(already(state));
+        }
         if tenant_full {
             self.evict_remote_cache(tenant);
             return Verdict(ArtifactCode::QuotaExceeded);
         }
-        if duplicate {
-            return Verdict(ArtifactCode::Duplicate);
-        }
-        let declared = sentinel_pipeline::RunSpec::decode(&spec)
-            .ok()
-            .and_then(|s| s.pipeline.jobs.get(index as usize).cloned())
-            .and_then(|j| j.spec.artifacts.into_iter().find(|a| a.name == name));
-        let Some(decl) = declared else {
+        let Some(decl) = declaration(&spec, index, name) else {
             return Verdict(ArtifactCode::NotDeclared);
         };
         // One at a time per attempt: a worker that begins the next has given up on the one before it, which it may
@@ -3408,20 +3416,16 @@ impl SessionHandler for Inner {
             let tx = c.unchecked_transaction()?;
             let (tenant, run, job, index) = dispatch::attempt_scope(&tx, worker, attempt)?;
             let spec = dispatch::spec_bytes(&tx, worker, attempt)?;
-            let duplicate = artifacts::exists(&tx, attempt, name)?;
-            Ok((tenant, run, job, index, spec, duplicate))
+            let recorded = artifacts::state(&tx, attempt, name)?;
+            Ok((tenant, run, job, index, spec, recorded))
         });
-        let Ok((tenant, run, job, index, spec, duplicate)) = scope else {
+        let Ok((tenant, run, job, index, spec, recorded)) = scope else {
             return ArtifactCode::Stale;
         };
-        if duplicate {
-            return ArtifactCode::Duplicate;
+        if let Some(state) = recorded {
+            return already(state);
         }
-        let declared = sentinel_pipeline::RunSpec::decode(&spec)
-            .ok()
-            .and_then(|s| s.pipeline.jobs.get(index as usize).cloned())
-            .and_then(|j| j.spec.artifacts.into_iter().find(|a| a.name == name));
-        let Some(decl) = declared else {
+        let Some(decl) = declaration(&spec, index, name) else {
             return ArtifactCode::NotDeclared;
         };
         let retain_until = UnixMillis(
@@ -3459,6 +3463,18 @@ impl SessionHandler for Inner {
     }
 }
 
+/// What a job may publish under `name`: an artifact it declares, or the summaries its steps wrote.
+fn declaration(spec: &[u8], index: u32, name: &str) -> Option<sentinel_pipeline::schema::Artifact> {
+    if name == sentinel_protocol::step_summary::ARTIFACT {
+        return Some(sentinel_pipeline::schema::Artifact::step_summaries());
+    }
+    let mut spec = sentinel_pipeline::RunSpec::decode(spec).ok()?;
+    let job = spec.pipeline.jobs.get_mut(index as usize)?;
+    std::mem::take(&mut job.spec.artifacts)
+        .into_iter()
+        .find(|artifact| artifact.name == name)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SpecFault {
     Refused,
@@ -3484,7 +3500,8 @@ struct PendingCheckout {
     repo: RepoId,
     name: String,
     path: String,
-    ref_name: String,
+    /// Absent for a private submodule: only its access is delivered.
+    ref_name: Option<String>,
     history: String,
     /// The revision the run's manifest already records for it, which a rerun must resolve.
     recorded: Option<sentinel_store::sources::ResolvedSource>,
@@ -3495,6 +3512,7 @@ struct PendingCheckout {
 /// holds the access's helper files and is removed on every path.
 fn resolve_checkout(
     checkout: &PendingCheckout,
+    ref_name: &str,
     access: &sentinel_protocol::source::Access,
     attempt: AttemptId,
 ) -> std::result::Result<String, SpecFault> {
@@ -3516,7 +3534,7 @@ fn resolve_checkout(
         &dir,
         &checkout.binding.metadata.binding.remote,
         Some(access),
-        &checkout.ref_name,
+        ref_name,
         CHECKOUT_RESOLVE_TIMEOUT,
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -3684,9 +3702,27 @@ fn resolve_spec(
                 repo,
                 name: declared.repo.clone(),
                 path: declared.path.clone(),
-                ref_name: declared.ref_name.clone(),
+                ref_name: Some(declared.ref_name.clone()),
                 history: declared.history.label(),
                 recorded: recorded.cloned(),
+                binding,
+            });
+        }
+        for name in job_spec.spec.submodules.iter().flat_map(|s| &s.private) {
+            let repo = sentinel_store::lookup::repo_by_name(&tx, tenant, name)?;
+            let binding =
+                sentinel_intake::source::lookup_conn(&tx, repo)?.ok_or(StoreError::Forbidden)?;
+            if !approved(destinations, &binding) {
+                return Err(StoreError::Forbidden);
+            }
+            pending.push(PendingCheckout {
+                index: pending.len() as u32 + 1,
+                repo,
+                name: name.clone(),
+                path: String::new(),
+                ref_name: None,
+                history: String::new(),
+                recorded: None,
                 binding,
             });
         }
@@ -3743,18 +3779,21 @@ fn resolve_spec(
             })?;
             // One access serves both: the one Git round trip that resolves the ref, and the fetch the
             // worker makes with it.
-            let revision = match &checkout.recorded {
-                Some(row) => row.revision.clone(),
-                None => resolve_checkout(checkout, &access, attempt)?,
+            let revision = match (&checkout.recorded, &checkout.ref_name) {
+                (Some(row), _) => Some(row.revision.clone()),
+                (None, Some(name)) => Some(resolve_checkout(checkout, name, &access, attempt)?),
+                (None, None) => None,
             };
-            if checkout.recorded.is_none() {
+            if checkout.recorded.is_none()
+                && let Some(revision) = &revision
+            {
                 fresh.push(sources::ResolvedSource {
                     job_index: job.primary.job_index,
                     checkout_index: checkout.index,
                     repo: checkout.repo,
                     name: checkout.name.clone(),
                     path: checkout.path.clone(),
-                    ref_name: Some(checkout.ref_name.clone()),
+                    ref_name: checkout.ref_name.clone(),
                     revision: revision.clone(),
                     history: checkout.history.clone(),
                     resolved: UnixMillis::now(),

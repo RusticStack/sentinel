@@ -95,11 +95,7 @@ impl Drop for Tail {
     }
 }
 
-fn drain(
-    mut stream: impl Read + Send + 'static,
-    which: Stream,
-    sink: Option<Sink>,
-) -> std::io::Result<thread::JoinHandle<Vec<u8>>> {
+fn drain(mut stream: impl Read + Send + 'static) -> std::io::Result<thread::JoinHandle<Vec<u8>>> {
     thread::Builder::new()
         .name("sentinel-helper-out".into())
         .spawn(move || {
@@ -109,9 +105,6 @@ fn drain(
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if let Some(sink) = &sink {
-                            sink(which, &chunk[..n]);
-                        }
                         tail.push(&chunk[..n]);
                         chunk[..n].fill(0);
                     }
@@ -122,16 +115,7 @@ fn drain(
 }
 
 pub fn run(command: Command, deadline: Instant, what: &'static str) -> Result<Output> {
-    run_with(command, deadline, what, None)
-}
-
-pub fn run_with(
-    command: Command,
-    deadline: Instant,
-    what: &'static str,
-    sink: Option<Sink>,
-) -> Result<Output> {
-    run_canceled(command, deadline, what, sink, None)
+    run_canceled(command, deadline, what, None)
 }
 
 fn kill_group(child: &mut std::process::Child) {
@@ -145,56 +129,21 @@ fn kill_group(child: &mut std::process::Child) {
 }
 
 pub fn run_canceled(
-    command: Command,
-    deadline: Instant,
-    what: &'static str,
-    sink: Option<Sink>,
-    cancel: Option<&AtomicBool>,
-) -> Result<Output> {
-    run_inner(command, deadline, what, sink, cancel, None)
-}
-
-/// Like [`run_canceled`], with `input` written to the child's standard input and the pipe closed
-/// after it. A credential that must not appear on a command line or in an environment listing is
-/// handed over this way; the child's standard input is drained on its own thread, so an input the
-/// child never reads cannot block the wait.
-pub fn run_canceled_input(
-    command: Command,
-    deadline: Instant,
-    what: &'static str,
-    input: &[u8],
-    cancel: Option<&AtomicBool>,
-) -> Result<Output> {
-    run_inner(command, deadline, what, None, cancel, Some(input))
-}
-
-fn run_inner(
     mut command: Command,
     deadline: Instant,
     what: &'static str,
-    sink: Option<Sink>,
     cancel: Option<&AtomicBool>,
-    input: Option<&[u8]>,
 ) -> Result<Output> {
     command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
     // A worker that dies takes its helpers with it instead of leaving them to run to their deadlines.
     sentinel_git::die_with_parent(&mut command);
     let mut child = command.spawn()?;
-    let readers = drain(
-        child.stdout.take().expect("piped"),
-        Stream::Stdout,
-        sink.clone(),
-    )
-    .and_then(|stdout| {
-        drain(child.stderr.take().expect("piped"), Stream::Stderr, sink).map(|e| (stdout, e))
+    let readers = drain(child.stdout.take().expect("piped")).and_then(|stdout| {
+        drain(child.stderr.take().expect("piped")).map(|stderr| (stdout, stderr))
     });
     let (stdout, stderr) = match readers {
         Ok(readers) => readers,
@@ -203,21 +152,6 @@ fn run_inner(
             return Err(e.into());
         }
     };
-    if let Some(input) = input {
-        use std::io::Write as _;
-        let mut stdin = child.stdin.take().expect("piped");
-        let mut buffer = Vec::with_capacity(input.len() + 1);
-        buffer.extend_from_slice(input);
-        buffer.push(b'\n');
-        // The pipe is bounded: writing on its own thread cannot wait on the child reading.
-        let writer = thread::spawn(move || {
-            let written = stdin.write_all(&buffer).is_ok();
-            buffer.fill(0);
-            drop(stdin);
-            written
-        });
-        drop(writer);
-    }
     let watch = sentinel_git::ExitWatch::of(&child);
     let status = loop {
         match sentinel_git::wait_step(&mut child, &watch, deadline, cancel.is_some()) {
@@ -273,22 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn input_reaches_the_child_on_its_standard_input_and_nowhere_else() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "head -c 10; echo >&2 done"]);
-        let out = run_canceled_input(
-            cmd,
-            Instant::now() + Duration::from_secs(10),
-            "stdin",
-            b"credential",
-            None,
-        )
-        .unwrap();
-        assert_eq!(out.stdout, b"credential");
-        assert!(!out.stderr.is_empty());
-    }
-
-    #[test]
     fn a_cancel_kills_a_running_helper() {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
@@ -303,7 +221,6 @@ mod tests {
             cmd,
             Instant::now() + Duration::from_secs(30),
             "sleep",
-            None,
             Some(&cancel),
         );
         setter.join().unwrap();

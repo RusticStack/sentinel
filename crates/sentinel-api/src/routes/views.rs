@@ -14,7 +14,10 @@ use sentinel_store::{
 use serde_json::{Value, json};
 
 use super::{Route, err, id, identify, ok, overview::Include, query_param, store_error};
-use crate::{State, auth};
+use crate::{
+    State, auth,
+    evidence::{step_outcome_name, step_state},
+};
 
 pub(super) fn decoded(
     query: &str,
@@ -279,19 +282,6 @@ pub(super) fn runs(
     ok(page)
 }
 
-pub(super) fn step_outcome_name(outcome: StepOutcome) -> &'static str {
-    match outcome {
-        StepOutcome::Passed => "passed",
-        StepOutcome::Skipped => "skipped",
-        StepOutcome::Failed { .. } => "failed",
-        StepOutcome::Signaled { .. } => "signaled",
-        StepOutcome::OutOfMemory => "out_of_memory",
-        StepOutcome::TimedOut => "timed_out",
-        StepOutcome::Runtime => "runtime",
-        StepOutcome::NotRun => "not_run",
-    }
-}
-
 pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attempt: &str) -> Route {
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::RUNS_READ)?;
@@ -346,8 +336,11 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
             let mut step = json!({
                 "index": s.index,
                 "id": s.id,
-                "outcome": step_outcome_name(s.outcome),
+                "outcome": step_state(s),
             });
+            if s.allowed {
+                step["allowed"] = json!(step_outcome_name(s.outcome));
+            }
             match s.outcome {
                 StepOutcome::Failed { code } => step["exit_code"] = json!(code),
                 StepOutcome::Signaled { signal } => step["signal"] = json!(signal),

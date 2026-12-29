@@ -324,6 +324,7 @@ pub enum WireEvent {
     StepsStarted,
     FinalizationStarted,
     Passed,
+    AllowedFailure,
     Failed(u8),
 }
 
@@ -334,6 +335,7 @@ impl WireEvent {
             Event::StepsStarted => WireEvent::StepsStarted,
             Event::FinalizationStarted => WireEvent::FinalizationStarted,
             Event::Passed => WireEvent::Passed,
+            Event::AllowedFailure => WireEvent::AllowedFailure,
             Event::Failed(class) => WireEvent::Failed(class as u8),
             _ => return None,
         })
@@ -345,6 +347,7 @@ impl WireEvent {
             WireEvent::StepsStarted => Event::StepsStarted,
             WireEvent::FinalizationStarted => Event::FinalizationStarted,
             WireEvent::Passed => Event::Passed,
+            WireEvent::AllowedFailure => Event::AllowedFailure,
             WireEvent::Failed(code) => Event::Failed(match code {
                 0 => FailureClass::CommandFailed,
                 1 => FailureClass::CommandSignaled,
@@ -354,6 +357,7 @@ impl WireEvent {
                 6 => FailureClass::Preparation,
                 10 => FailureClass::Publication,
                 11 => FailureClass::Runtime,
+                13 => FailureClass::ArtifactMissing,
                 _ => return Err(Error::Protocol("failure class")),
             }),
         })
@@ -415,12 +419,13 @@ pub enum ServerMessage {
     },
     /// One additional checkout of the attempt's job: the checkout's index in the job's spec, the repository the
     /// worker's mirror is keyed by, the revision the controller resolved for it and the access that fetch runs under.
-    /// One frame per checkout, in index order, after the context and ahead of the spec.
+    /// One frame per checkout, in index order, after the context and ahead of the spec. The repositories of the job's
+    /// private submodules follow, without a revision: the commit that names a submodule decides that.
     CheckoutSource {
         attempt: [u8; 16],
         index: u32,
         repo: [u8; 16],
-        revision: String,
+        revision: Option<String>,
         /// True when `revision` is the manifest's recorded one, so a fetch that cannot find it is reported
         /// as a vanished recorded revision rather than an unknown one.
         recorded: bool,
@@ -551,7 +556,8 @@ pub const ARTIFACT_MODE_BITS: u32 = 0o777;
 pub enum ArtifactCode {
     Stored,
     NotDeclared,
-    Duplicate,
+    /// The worker's own word, never sent: the session ended before the controller had answered.
+    Interrupted,
     Invalid,
     TooLarge,
     Absent,
@@ -568,7 +574,7 @@ impl ArtifactCode {
         match self {
             Self::Stored => 0,
             Self::NotDeclared => 1,
-            Self::Duplicate => 2,
+            Self::Interrupted => 2,
             Self::Invalid => 3,
             Self::TooLarge => 4,
             Self::Absent => 5,
@@ -582,7 +588,6 @@ impl ArtifactCode {
         match code {
             0 => Self::Stored,
             1 => Self::NotDeclared,
-            2 => Self::Duplicate,
             3 => Self::Invalid,
             4 => Self::TooLarge,
             5 => Self::Absent,
@@ -712,7 +717,8 @@ fn hex_revision(revision: &str) -> bool {
 pub struct CheckoutSource {
     pub index: u32,
     pub repo: sentinel_core::RepoId,
-    pub revision: String,
+    /// Absent for the access of a private submodule.
+    pub revision: Option<String>,
     pub recorded: bool,
     pub access: sentinel_protocol::source::Access,
     /// This process's monotonic bound, restated when the access arrived. Never sent on the wire.
@@ -725,7 +731,7 @@ impl CheckoutSource {
     pub fn at_arrival(
         index: u32,
         repo: sentinel_core::RepoId,
-        revision: String,
+        revision: Option<String>,
         recorded: bool,
         access: sentinel_protocol::source::Access,
     ) -> Self {
@@ -749,10 +755,11 @@ const fn outcome_code(outcome: Outcome) -> u8 {
     match outcome {
         Outcome::Passed => 0,
         Outcome::Skipped => 1,
-        Outcome::Canceled => 2,
-        Outcome::TimedOut => 3,
-        Outcome::Failed => 4,
-        Outcome::InfraFailed => 5,
+        Outcome::AllowedFailure => 2,
+        Outcome::Canceled => 3,
+        Outcome::TimedOut => 4,
+        Outcome::Failed => 5,
+        Outcome::InfraFailed => 6,
     }
 }
 
@@ -760,10 +767,11 @@ const fn outcome_from_code(code: u8) -> Option<Outcome> {
     Some(match code {
         0 => Outcome::Passed,
         1 => Outcome::Skipped,
-        2 => Outcome::Canceled,
-        3 => Outcome::TimedOut,
-        4 => Outcome::Failed,
-        5 => Outcome::InfraFailed,
+        2 => Outcome::AllowedFailure,
+        3 => Outcome::Canceled,
+        4 => Outcome::TimedOut,
+        5 => Outcome::Failed,
+        6 => Outcome::InfraFailed,
         _ => return None,
     })
 }
@@ -2643,7 +2651,10 @@ fn serve_connection(
                     return Err(Error::Protocol("control message on bulk"));
                 }
                 let event = event.to_event()?;
-                if !matches!(event, Event::Passed | Event::Failed(_)) {
+                if !matches!(
+                    event,
+                    Event::Passed | Event::AllowedFailure | Event::Failed(_)
+                ) {
                     return Err(Error::Protocol("a verdict that ends nothing"));
                 }
                 let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
@@ -4338,7 +4349,7 @@ fn handle_bulk_message(
             access,
         } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
-            if !access.well_formed() || !hex_revision(&revision) {
+            if !access.well_formed() || revision.as_deref().is_some_and(|r| !hex_revision(r)) {
                 return Err(Error::Protocol("checkout source"));
             }
             let repo = sentinel_core::RepoId::from_bytes(repo)

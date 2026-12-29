@@ -459,7 +459,8 @@ impl Word {
     fn ends_the_job(&self) -> bool {
         matches!(
             self,
-            Word::Report(Event::Passed | Event::Failed(_), _) | Word::Verdict(..)
+            Word::Report(Event::Passed | Event::AllowedFailure | Event::Failed(_), _)
+                | Word::Verdict(..)
         )
     }
 
@@ -654,11 +655,15 @@ pub struct Inner {
     /// The runner image is not ready to start from yet: every offer is declined.
     runner_waits: AtomicBool,
     state: Mutex<State>,
+    /// Told of every new session.
+    linked: std::sync::Condvar,
     gc_lock: Mutex<sentinel_cache::gc::Cursor>,
     cache_bytes: std::sync::atomic::AtomicU64,
     cache_version: std::sync::atomic::AtomicU64,
     budgets: Mutex<StorageBudgets>,
     image_swept: Mutex<Option<std::time::Instant>>,
+    /// The last sweep left more images than the budget, because they were too fresh, or did not look.
+    images_over: std::sync::atomic::AtomicBool,
     leftover_swept: Mutex<Option<Instant>>,
     /// A leftover pass is running on its own thread, so the watchdog starts no second one and never waits for it.
     leftover_reaping: std::sync::atomic::AtomicBool,
@@ -672,6 +677,9 @@ pub struct Inner {
     /// Set before the worker is ready.
     overlays: std::sync::atomic::AtomicBool,
 }
+
+/// How often a publication that waits for a new session looks whether its attempt still counts.
+const RESUME_CHECK: Duration = Duration::from_secs(1);
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
 
@@ -879,11 +887,13 @@ impl Executor {
             runner_policy: std::sync::OnceLock::new(),
             runner_waits: AtomicBool::new(false),
             notify,
+            linked: std::sync::Condvar::new(),
             gc_lock: Mutex::new(sentinel_cache::gc::Cursor::default()),
             cache_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_version: std::sync::atomic::AtomicU64::new(0),
             budgets: Mutex::new(StorageBudgets::default()),
             image_swept: Mutex::new(None),
+            images_over: std::sync::atomic::AtomicBool::new(false),
             leftover_swept: Mutex::new(None),
             leftover_reaping: std::sync::atomic::AtomicBool::new(false),
             leftover_reported: Mutex::new(HashSet::new()),
@@ -1346,12 +1356,18 @@ impl Inner {
         None
     }
 
-    /// The first cache and image sweep, on a thread of its own. It waits for the settings that come after the start:
-    /// with the budgets not stated and the runner image not named, it would remove what the operator keeps.
+    /// The first cache and image sweep. It waits for the settings that come after the start: with the budgets not
+    /// stated and the runner image not named, it would remove what the operator keeps.
     fn first_sweep(inner: &Arc<Inner>) -> bool {
-        if inner.runner_policy.get().is_none() {
-            return false;
+        let known = inner.runner_policy.get().is_some();
+        if known {
+            Inner::sweep_beside(inner);
         }
+        known
+    }
+
+    /// A sweep on a thread of its own.
+    fn sweep_beside(inner: &Arc<Inner>) {
         let watched = Arc::downgrade(inner);
         let _ = thread::Builder::new()
             .name("sentinel-cache-gc".into())
@@ -1360,7 +1376,6 @@ impl Inner {
                     inner.sweep_caches();
                 }
             });
-        true
     }
 
     /// Runs one runner sandbox to its end and removes it, whatever the outcome. The configuration
@@ -1525,6 +1540,7 @@ impl Inner {
         {
             let mut swept = self.image_swept.lock().unwrap_or_else(|p| p.into_inner());
             if swept.is_some_and(|at| at.elapsed() < IMAGE_SWEEP_EVERY) {
+                self.images_over.store(true, Ordering::Release);
                 return;
             }
             *swept = Some(std::time::Instant::now());
@@ -1571,13 +1587,33 @@ impl Inner {
             .filter(|(sandbox, _)| *sandbox == crate::runner::Sandbox::Microvm)
             .and_then(|(_, image)| image.split_once('@'))
             .map(|(_, digest)| digest);
+        let mut guests_left = guest_total;
         for key in self.images.reclaimable_guests(&guests, over, pinned) {
-            removed += usize::from(crate::microvm::remove_guest_image(&self.root, &key));
+            if crate::microvm::remove_guest_image(&self.root, &key) {
+                removed += 1;
+                guests_left -= guests.iter().find(|g| g.key == key).map_or(0, |g| g.bytes);
+            }
         }
+        self.images_over.store(
+            guests_left.saturating_add(podman_left) > budget,
+            Ordering::Release,
+        );
         crate::microvm::sweep_guest_orphans(&self.root);
         if removed > 0 {
             (self.notify)(Notice::ImagesReclaimed(removed));
         }
+    }
+
+    /// Whether images have to be looked at again although no attempt ends. A worker whose disk they fill is offered no
+    /// job, so the sweep after a job would never come.
+    fn images_due(&self) -> bool {
+        self.images_over.load(Ordering::Acquire)
+            && self
+                .image_swept
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|at| at.elapsed() >= crate::images::IMAGE_KEEP)
+            && self.images_over.swap(false, Ordering::AcqRel)
     }
 
     fn sweep_caches(&self) {
@@ -1894,11 +1930,11 @@ impl Inner {
             return false;
         }
         let Some(reporter) = self.state().reporter.clone() else {
-            watch.resolve(Reply::Done(ArtifactCode::Store));
+            watch.resolve(Reply::Done(ArtifactCode::Interrupted));
             return false;
         };
         if send(&reporter).is_err() {
-            watch.resolve(Reply::Done(ArtifactCode::Store));
+            watch.resolve(Reply::Done(ArtifactCode::Interrupted));
             return false;
         }
         true
@@ -2056,14 +2092,14 @@ impl artifacts::Sink for Inner {
         let reporter = {
             let mut state = self.state();
             let Some(reporter) = state.reporter.clone() else {
-                return Some(ArtifactCode::Stale);
+                return Some(ArtifactCode::Interrupted);
             };
             state.artifact_waits.insert(attempt, Arc::clone(&watch));
             reporter
         };
         if reporter.artifact_begin(attempt, name).is_err() {
             self.state().artifact_waits.remove(&attempt);
-            return Some(ArtifactCode::Store);
+            return Some(ArtifactCode::Interrupted);
         }
         match watch.wait_reply(REPLY_TIMEOUT) {
             Some(Reply::Granted) => None,
@@ -2086,7 +2122,7 @@ impl artifacts::Sink for Inner {
 
     fn held(&self, attempt: AttemptId, name: &str) -> std::result::Result<Vec<u32>, ArtifactCode> {
         let Some(watch) = self.state().artifact_waits.get(&attempt).cloned() else {
-            return Err(ArtifactCode::Stale);
+            return Err(ArtifactCode::Interrupted);
         };
         match watch.wait_reply(REPLY_TIMEOUT) {
             Some(Reply::Held(held)) => Ok(held),
@@ -2115,7 +2151,7 @@ impl artifacts::Sink for Inner {
 
     fn end(&self, attempt: AttemptId, name: &str) -> ArtifactCode {
         let Some(watch) = self.state().artifact_waits.get(&attempt).cloned() else {
-            return ArtifactCode::Stale;
+            return ArtifactCode::Interrupted;
         };
         {
             let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -2126,10 +2162,10 @@ impl artifacts::Sink for Inner {
             match self.state().reporter.clone() {
                 Some(reporter) => {
                     if reporter.artifact_end(attempt, name).is_err() {
-                        watch.resolve(Reply::Done(ArtifactCode::Store));
+                        watch.resolve(Reply::Done(ArtifactCode::Interrupted));
                     }
                 }
-                None => watch.resolve(Reply::Done(ArtifactCode::Store)),
+                None => watch.resolve(Reply::Done(ArtifactCode::Interrupted)),
             }
         }
         let code = watch
@@ -2146,7 +2182,7 @@ impl artifacts::Sink for Inner {
                 Some(watch) => Arc::clone(watch),
                 None => {
                     if state.reporter.is_none() {
-                        return ArtifactCode::Stale;
+                        return ArtifactCode::Interrupted;
                     }
                     let watch = Watch::new(name);
                     state.artifact_waits.insert(attempt, Arc::clone(&watch));
@@ -2163,10 +2199,10 @@ impl artifacts::Sink for Inner {
             match self.state().reporter.clone() {
                 Some(reporter) => {
                     if reporter.artifact_absent(attempt, name, reason).is_err() {
-                        watch.resolve(Reply::Done(ArtifactCode::Store));
+                        watch.resolve(Reply::Done(ArtifactCode::Interrupted));
                     }
                 }
-                None => watch.resolve(Reply::Done(ArtifactCode::Store)),
+                None => watch.resolve(Reply::Done(ArtifactCode::Interrupted)),
             }
         }
         let code = watch
@@ -2178,13 +2214,34 @@ impl artifacts::Sink for Inner {
 
     fn settle(&self, attempt: AttemptId, _name: &str) -> ArtifactCode {
         let Some(watch) = self.state().artifact_waits.get(&attempt).cloned() else {
-            return ArtifactCode::Store;
+            return ArtifactCode::Interrupted;
         };
         let code = watch
             .wait_done(REPLY_TIMEOUT)
             .unwrap_or(ArtifactCode::Store);
         self.state().artifact_waits.remove(&attempt);
         code
+    }
+
+    fn resume(&self, attempt: AttemptId) -> bool {
+        let mut state = self.state();
+        loop {
+            // A lost lease cancels the attempt too, so this ends with it.
+            if !state
+                .live
+                .get(&attempt)
+                .is_some_and(|live| !live.cancel.load(Ordering::Acquire))
+            {
+                return false;
+            }
+            if state.reporter.is_some() {
+                return true;
+            }
+            (state, _) = self
+                .linked
+                .wait_timeout(state, RESUME_CHECK)
+                .unwrap_or_else(|p| p.into_inner());
+        }
     }
 }
 
@@ -2211,6 +2268,9 @@ impl LinkExecutor for Executor {
     }
 
     fn disk_room(&self) -> Option<u64> {
+        if self.images_due() {
+            Inner::sweep_beside(&self.0);
+        }
         if !self
             .measured_disk
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2543,6 +2603,7 @@ impl LinkExecutor for Executor {
                     .collect::<Vec<_>>(),
             )
         };
+        self.linked.notify_all();
         for pipe in pipes {
             pipe.attached(reporter.clone());
         }
@@ -2605,7 +2666,7 @@ impl LinkExecutor for Executor {
             pipe.detached();
         }
         for watch in watches {
-            watch.resolve(Reply::Done(ArtifactCode::Store));
+            watch.resolve(Reply::Done(ArtifactCode::Interrupted));
         }
     }
 
@@ -2951,6 +3012,50 @@ mod bookkeeping_tests {
         secrets::{DeliveryBundle, DeliveryTarget, DeliveryValue, TargetKind},
     };
 
+    #[test]
+    fn a_worker_full_of_fresh_images_looks_again_though_it_gets_no_job() {
+        let root = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(root.path());
+        let images = root.path().join(crate::microvm::DIR).join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let marker = images.join(format!("{}.json", "a".repeat(32)));
+        std::fs::write(
+            &marker,
+            r#"{"format":1,"digest":"sha256:a","image_id":"a","rootfs_bytes":100,"env":[],"user":""}"#,
+        )
+        .unwrap();
+        let later = |by: Duration| {
+            *executor.image_swept.lock().unwrap() = Instant::now().checked_sub(by);
+        };
+        executor.sweep_images(1);
+        assert!(marker.exists(), "an attempt may be about to boot from it");
+        assert!(!executor.images_due(), "it is as fresh as before");
+        later(crate::images::IMAGE_KEEP);
+        assert!(executor.images_due());
+        assert!(!executor.images_due(), "one look, not one per ping");
+
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - crate::images::IMAGE_KEEP)
+            .unwrap();
+        later(crate::images::IMAGE_KEEP);
+        executor.sweep_images(1);
+        assert!(!marker.exists());
+        later(crate::images::IMAGE_KEEP);
+        assert!(
+            !executor.images_due(),
+            "an idle worker within its budget rests"
+        );
+
+        // A sweep that came too soon to look does not know.
+        later(Duration::ZERO);
+        executor.sweep_images(1);
+        later(crate::images::IMAGE_KEEP);
+        assert!(executor.images_due());
+    }
+
     pub(super) fn executor(root: &Path) -> (Executor, Arc<Mutex<Vec<String>>>) {
         for dir in [
             crate::workspace::WORKSPACES_DIR,
@@ -3007,7 +3112,7 @@ mod bookkeeping_tests {
         parent.join(attempt.to_string()).exists() || parent.join(format!("{attempt}.tmp")).exists()
     }
 
-    fn live(executor: &Executor, attempt: AttemptId) -> Cancel {
+    pub(super) fn live(executor: &Executor, attempt: AttemptId) -> Cancel {
         let spool = SpoolSpace::new(&executor.root, 0, u64::MAX);
         let logs = LogPipe::open_in(&spool, attempt, Redactor::new(), None).unwrap();
         let cancel = Cancel::default();

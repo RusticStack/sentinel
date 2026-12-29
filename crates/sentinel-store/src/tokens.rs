@@ -210,6 +210,7 @@ pub fn authenticate(
         Permissions::READ,
         Permissions::RUN,
         Permissions::WRITE_SECRETS,
+        Permissions::PUBLISH,
         Permissions::TENANT_ADMIN,
         Permissions::PLATFORM_ADMIN,
     ] {

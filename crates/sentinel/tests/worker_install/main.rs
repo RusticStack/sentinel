@@ -483,6 +483,7 @@ fn the_install_script_passes_shellcheck() {
     let checked = podman(&[
         "run",
         "--rm",
+        "--network=none",
         "--volume",
         &mount,
         SHELLCHECK,

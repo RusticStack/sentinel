@@ -74,7 +74,8 @@ export interface Repositories {
   next: string | null;
 }
 
-export type Outcome = "passed" | "failed" | "infra_failed" | "timed_out" | "canceled" | "skipped";
+/** `allowed_failure`: something failed that the pipeline allows to fail. It holds nothing up and is never shown as passed. */
+export type Outcome = "passed" | "allowed_failure" | "failed" | "infra_failed" | "timed_out" | "canceled" | "skipped";
 export type RunState = "pending" | "active" | Outcome;
 export type JobState =
   | "blocked"
@@ -276,6 +277,22 @@ export interface Artifacts {
   artifacts: Artifact[];
 }
 
+/** What the steps of a run wrote about themselves, as the controller made HTML of it. Its markup is the controller's own. */
+export interface Summaries {
+  tenant: string;
+  untrusted: boolean;
+  jobs: JobSummary[];
+}
+
+export interface JobSummary {
+  job: JobId;
+  name: string;
+  attempt: AttemptId;
+  bytes: number;
+  /** Null when the answer had no room for it. */
+  steps: { index: number; id: string; bytes: number; html: string }[] | null;
+}
+
 export interface ArtifactFile {
   path: string;
   digest: string;
@@ -298,12 +315,15 @@ export type StepOutcome =
   | "out_of_memory"
   | "timed_out"
   | "runtime"
-  | "not_run";
+  | "not_run"
+  | "allowed_failure";
 
 export interface StepRecord {
   index: number;
   id: string;
   outcome: StepOutcome;
+  /** Only with `allowed_failure`: how the step ended. */
+  allowed?: StepOutcome;
   exit_code?: number;
   signal?: number;
   duration_ns?: number;

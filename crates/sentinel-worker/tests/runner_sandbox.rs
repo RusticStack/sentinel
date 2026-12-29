@@ -444,7 +444,7 @@ fn a_guest_runs_its_runner_once_and_leaves_nothing_behind() {
     let setup = microvm::Setup {
         firecracker: path("SENTINEL_FIRECRACKER"),
         kernel: path("SENTINEL_GUEST_KERNEL"),
-        agent: path("SENTINEL_GUEST_AGENT"),
+        agent: path("SENTINEL_AGENT"),
         snapshots: true,
         guard: net::Guard::default(),
     };

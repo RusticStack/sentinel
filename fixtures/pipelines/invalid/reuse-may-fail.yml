@@ -1,0 +1,10 @@
+# expect: jobs.build.reuse: a job that opts into reuse cannot have a step that may fail, found `s`
+schema: 1
+on: [push]
+jobs:
+  build:
+    image: busybox
+    steps: [{id: s, run: echo hi, may_fail: true}]
+    reuse:
+      inputs: [src/**]
+      paths: [out]

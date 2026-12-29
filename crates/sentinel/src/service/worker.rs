@@ -126,7 +126,7 @@ fn setup(config: &WorkerConfig, guard: Guard) -> Option<Setup> {
     config.microvm.as_ref().map(|files| Setup {
         firecracker: files.firecracker.clone(),
         kernel: files.kernel.clone(),
-        agent: files.agent.clone(),
+        agent: sentinel_worker::step_agent::program().to_owned(),
         snapshots: true,
         guard,
     })
@@ -345,6 +345,7 @@ fn executor(
                 // The class alone: the text can name an image, an address or what a step printed. The run shows it.
                 let verdict = match &verdict {
                     Verdict::Passed => "passed",
+                    Verdict::AllowedFailure => "allowed_failure",
                     Verdict::Failed(class, _) => class.as_str(),
                 };
                 tracing::info!(event = "attempt_finished", attempt = %attempt, verdict);

@@ -54,18 +54,14 @@ struct Step<'a> {
     signal: Option<i32>,
 }
 
-/// The failure of an attempt as JSON, or `None` when neither a step nor the worker says that anything failed.
+/// The failure of an attempt as JSON, where `failed` says that its job has a reason to have failed, or `None` when neither a step nor the worker says that anything failed.
 pub(crate) fn of(
     logs: &LogStore,
     queued: &Queued,
     summary: &AttemptSummary,
+    failed: bool,
 ) -> Result<Option<String>> {
-    let failed = summary.steps.iter().find(|record| {
-        !matches!(
-            record.outcome,
-            StepOutcome::Passed | StepOutcome::Skipped | StepOutcome::NotRun
-        )
-    });
+    let failed = summary.failed_step(failed);
     let mut out = Failure {
         attempt: queued.attempt.to_string(),
         kind: "output",
@@ -117,7 +113,7 @@ pub(crate) fn of(
                 Err(error) => return Err(error),
             };
             if let Some(page) = &page {
-                out.no_network = no_network::of(summary, &page.frames);
+                out.no_network = no_network::of(summary, failed, &page.frames);
                 // A step that was killed or ran out of time did not end because of what it printed.
                 let stated = matches!(record.outcome, StepOutcome::Failed { .. })
                     .then(|| {

@@ -28,11 +28,20 @@ pub enum StepOutcome {
     NotRun,
 }
 
+impl StepOutcome {
+    pub const fn is_failure(self) -> bool {
+        !matches!(self, Self::Passed | Self::Skipped | Self::NotRun)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRecord {
     pub index: u32,
     pub id: String,
+    /// How the step ended, also when that was allowed.
     pub outcome: StepOutcome,
+    /// The step failed, the pipeline allows it to, and the job went on.
+    pub allowed: bool,
     pub duration_ns: Option<u64>,
 }
 
@@ -185,6 +194,14 @@ impl Settlement {
 }
 
 impl AttemptSummary {
+    /// The step to blame for how the attempt ended. An allowed failure is to blame only for an attempt that did not
+    /// fail otherwise (`failed`).
+    pub fn failed_step(&self, failed: bool) -> Option<&StepRecord> {
+        let mut steps = self.steps.iter().filter(|step| step.outcome.is_failure());
+        let blamed = steps.clone().find(|step| !step.allowed);
+        blamed.or_else(|| steps.next().filter(|_| !failed))
+    }
+
     pub fn settle(&mut self, settlement: Settlement) {
         self.caches = settlement.caches;
         self.settle_ns = settlement.settle_ns;
@@ -285,18 +302,21 @@ mod tests {
                     index: 0,
                     id: "build".into(),
                     outcome: StepOutcome::Passed,
+                    allowed: false,
                     duration_ns: Some(7),
                 },
                 StepRecord {
                     index: 1,
                     id: "test".into(),
                     outcome: StepOutcome::Failed { code: 3 },
+                    allowed: false,
                     duration_ns: Some(8),
                 },
                 StepRecord {
                     index: 2,
                     id: "deploy".into(),
                     outcome: StepOutcome::NotRun,
+                    allowed: false,
                     duration_ns: None,
                 },
             ],
@@ -359,6 +379,7 @@ mod tests {
                     index: 0,
                     id: String::new(),
                     outcome: StepOutcome::NotRun,
+                    allowed: false,
                     duration_ns: None,
                 };
                 MAX_STEP_RECORDS + 1
@@ -377,6 +398,7 @@ mod tests {
                     index: 0,
                     id: "s".repeat(64),
                     outcome: StepOutcome::NotRun,
+                    allowed: false,
                     duration_ns: None,
                 };
                 MAX_STEP_RECORDS
@@ -396,6 +418,7 @@ mod tests {
                     index: index as u32,
                     id: String::new(),
                     outcome: StepOutcome::NotRun,
+                    allowed: false,
                     duration_ns: None,
                 })
                 .collect()

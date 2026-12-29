@@ -1,12 +1,11 @@
 # Sources and licences of the microVM files
 
-This directory of the Sentinel x86_64 worker package carries three programs that are not Sentinel's own code, and Sentinel's own guest agent.
+This directory of the Sentinel x86_64 worker package carries programs that are not Sentinel's own code.
 
 | File | What it is | Licence | Source |
 |---|---|---|---|
 | `firecracker` | Firecracker v1.19.0, the virtual machine monitor, unmodified from the upstream release | Apache-2.0 (`licenses/firecracker-LICENSE`, `licenses/firecracker-NOTICE`, `licenses/firecracker-THIRD-PARTY`) | https://github.com/firecracker-microvm/firecracker/tree/v1.19.0 (release archive `firecracker-v1.19.0-x86_64.tgz`, SHA-256 `400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a`, the checksum Firecracker publishes beside it) |
 | `vmlinux` | the Linux 6.18.71 guest kernel, built with Firecracker's own CI guest configuration | GPL-2.0-only, with the Linux-syscall-note | see "Kernel source" below |
-| `sentinel-agent` | the static guest agent that runs as the VM's `/init` | Sentinel's licence (`../LICENSE`); its Rust dependencies are in `../THIRD-PARTY-LICENSES.md` | this repository, `crates/sentinel-agent` |
 
 ## Kernel source
 
