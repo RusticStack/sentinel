@@ -54,4 +54,4 @@ A canceled job gets 30 seconds to end by itself.
 
 **Outputs.** A step can export up to 8 values and a job 8, each text of at most 1 KiB. One that repeats a [secret](secrets.md) fails the step.
 
-**`finalize`** runs a last command after the steps, for example to delete something in the cloud. It has 60 seconds, at most 5 minutes, gets no secrets, and never changes the result. Its output is not in the log. It does not run after a cancellation, nor after a step's timeout in a container.
+**`finalize`** runs a last command after the steps, for example to delete something in the cloud. It has 60 seconds, at most 5 minutes, gets no secrets, and never changes the result. Its output is not in the log. It does not run after a cancellation.

@@ -311,8 +311,21 @@ pub(crate) fn push_export(out: &mut Vec<u8>, name: &str, value: &[u8]) {
     out.extend_from_slice(b"export ");
     out.extend_from_slice(name.as_bytes());
     out.push(b'=');
-    crate::step_files::push_quoted(out, value);
+    push_quoted(out, value);
     out.push(b'\n');
+}
+
+/// One shell word, whatever the bytes are.
+fn push_quoted(out: &mut Vec<u8>, value: &[u8]) {
+    out.push(b'\'');
+    for &byte in value {
+        if byte == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
 }
 
 fn write_export(file: &mut std::fs::File, name: &str, value: &[u8]) -> Result<()> {
@@ -1102,9 +1115,7 @@ fn prepare(
             memory_bytes: resources.memory_bytes,
             pids: DEFAULT_PIDS_LIMIT,
             disk_bytes: resources.disk_bytes,
-            lifetime_secs: timeout_secs
-                .max(1)
-                .saturating_add(podman::KEEPALIVE_SLACK_SECS),
+            lifetime_secs: timeout_secs.max(1),
         };
         let sandbox = match isolation {
             Isolation::Container => Sandbox::Container(Container::start_canceled(
@@ -1340,17 +1351,6 @@ fn date_sources(caches: &[sentinel_cache::attach::Attached], workspace: &Path) -
         .collect();
     checkout.date(workspace, &built.unwrap_or_default());
     Some(checkout)
-}
-
-/// Exit codes 125-127 also come from the shell, so the runtime's `Error:` line decides.
-fn runtime_failure(exit: &podman::Exit) -> bool {
-    let text = String::from_utf8_lossy(&exit.stderr);
-    let last = text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
-    matches!(exit.code, Some(125..=127)) && last.starts_with("Error:")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1591,10 +1591,15 @@ fn execute(
             Ok(exit) => exit,
             Err(e) => {
                 record.duration_ns = ns(started);
+                // A cancel takes the sandbox away under a step that does not stop when asked to.
+                if cancel.load(Ordering::Acquire) {
+                    record.outcome = StepOutcome::Signaled { signal: 0 };
+                    summary.steps.push(record);
+                    failure = Some((FailureClass::Canceled, format!("step {index} canceled")));
+                    continue;
+                }
                 // The guard removed the container under the running step: that is the disk limit, not a fault.
-                if !cancel.load(Ordering::Acquire)
-                    && let Some(over) = over_disk(index)
-                {
+                if let Some(over) = over_disk(index) {
                     record.outcome = StepOutcome::Failed { code: -1 };
                     summary.steps.push(record);
                     failure = Some(over);
@@ -1634,14 +1639,6 @@ fn execute(
                 Some((
                     FailureClass::ExecutionTimeout,
                     format!("step {index} exceeded {} s", command.timeout_secs),
-                )),
-            )
-        } else if runtime_failure(&exit) {
-            (
-                StepOutcome::Runtime,
-                Some((
-                    FailureClass::Runtime,
-                    format!("step {index}: {}", output.excerpt(&exit.stderr)),
                 )),
             )
         } else if exit.signal.is_some() || exit.code != Some(0) {

@@ -1,26 +1,26 @@
 //! Rootless Podman, the container side of [`crate::sandbox`]. No pipeline key loosens the baseline every container gets.
-//! The main process is a keepalive and steps are `podman exec`s beside it, so an image has to provide `/bin/sh`.
+//! Its first process is the agent, which starts the steps ([`crate::step_agent`]).
 
 use std::{
-    os::unix::process::CommandExt,
     path::Path,
     process::Command,
-    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
-use sentinel_protocol::agent::{HOST_NAME, HOSTS};
+use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
-use crate::{Error, Result, process, step_files::StepFiles};
+use crate::{
+    Error, Result, process,
+    step_agent::{self, End, Step, StepAgent},
+    step_files::StepFiles,
+};
 
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
-pub const KEEPALIVE_SLACK_SECS: u64 = 5 * 60;
-pub const KEEPALIVE_MAX_SECS: u64 = 24 * 60 * 60 + KEEPALIVE_SLACK_SECS;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
@@ -246,6 +246,15 @@ fn deadline(timeout: Duration) -> Instant {
 }
 
 pub fn probe() -> Result<Runtime> {
+    let agent = step_agent::program();
+    if !std::fs::metadata(agent).is_ok_and(|m| {
+        m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+    }) {
+        return Err(Error::Runtime(format!(
+            "{} is not an executable file; it belongs beside the worker's own",
+            agent.display()
+        )));
+    }
     let mut cmd = podman();
     cmd.args([
         "info",
@@ -472,7 +481,7 @@ pub fn pull_checked(
         return Ok(true);
     }
     let cmd = podman_pull_command(image, authfile, store)?;
-    let output = process::run_canceled(cmd, deadline(timeout), "podman pull", None, Some(cancel))?;
+    let output = process::run_canceled(cmd, deadline(timeout), "podman pull", Some(cancel))?;
     if output.success() {
         Ok(present)
     } else {
@@ -510,60 +519,8 @@ pub struct Limits {
     pub memory_bytes: u64,
     pub pids: u32,
     pub disk_bytes: u64,
+    /// How long a runner may take. A job's steps have deadlines of their own.
     pub lifetime_secs: u64,
-}
-
-impl Limits {
-    fn keepalive_secs(&self) -> u64 {
-        match self.lifetime_secs {
-            0 => KEEPALIVE_MAX_SECS,
-            secs => secs,
-        }
-    }
-}
-
-/// A container's main process: ends on `TERM`, or `$1` seconds after it started. It waits in one `sleep` for all of
-/// that time, because a shell that has to fork while the job holds every process slot exits, and takes the container
-/// with it. `Container::clear_strays` kills that `sleep` with the rest, so it is started again for what is left.
-/// The time bound ends a container whose worker died and did not come back to remove it.
-pub(crate) const KEEPALIVE: &str = "trap 'exit 0' TERM INT; \
-    read -r now _ </proc/uptime; end=$((${now%%.*}+$1)); \
-    while read -r now _ </proc/uptime; left=$((end-${now%%.*})); [ \"$left\" -gt 0 ]; do \
-    sleep \"$left\" & wait; done";
-
-/// How much of the memory limit, in thousandths, counts against a step beside what it uses when the kernel picks a
-/// process to kill (`oom_score_adj`). One kill does not always free enough for the kernel, and the keepalive is as
-/// small as a step's shell: the next one could be the container.
-const STEP_OOM_SCORE: i32 = 200;
-
-/// Makes what `exec` starts in a container go before the keepalive when memory runs out. The runtime hands the
-/// score of the `podman exec` process down. Best effort: without it a step still runs.
-pub(crate) fn kill_before_keepalive(exec: &mut Command) {
-    static SCORE: OnceLock<String> = OnceLock::new();
-    // On top of the worker's own, which its service manager may have set and the keepalive has inherited.
-    let score = SCORE
-        .get_or_init(|| {
-            let own = std::fs::read_to_string("/proc/self/oom_score_adj")
-                .ok()
-                .and_then(|text| text.trim().parse::<i32>().ok())
-                .unwrap_or(0);
-            (own + STEP_OOM_SCORE).min(1000).to_string()
-        })
-        .as_bytes();
-    // SAFETY: only async-signal-safe calls between fork and exec, on a static path and a static buffer.
-    unsafe {
-        exec.pre_exec(move || {
-            let fd = libc::open(
-                c"/proc/self/oom_score_adj".as_ptr(),
-                libc::O_WRONLY | libc::O_CLOEXEC,
-            );
-            if fd >= 0 {
-                libc::write(fd, score.as_ptr().cast(), score.len());
-                libc::close(fd);
-            }
-            Ok(())
-        });
-    }
 }
 
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
@@ -627,20 +584,18 @@ shown=$2; shift 2
 sh -c "$0" "$0" "$@"; code=$?
 umount -l "$shown"; exit $code"#;
 
-/// `podman start`, with the overlays among `mounts` in place. The worker mounts them itself because Podman has no way
+/// `run`, a `podman run`, with the overlays among `mounts` in place. The worker mounts them itself because Podman has no way
 /// to ask for `volatile`, without which the kernel syncs every file to the disk before the job's first change to it.
 /// Nothing here needs that: after a power loss the attempt is over, and a sealed generation is read again before use.
 /// The container keeps its own reference, so the mounts need not outlast the start. One that a killed worker leaves
 /// goes with its directory, which can be removed from outside the namespace the mount is in.
-fn start_command(name: &str, mounts: &[Mount], store: &Store) -> Command {
-    let mut start = podman_in(store);
-    start.args(["start", "--", name]);
+fn with_overlays(run: Command, mounts: &[Mount]) -> Command {
     let mut overlays = mounts
         .iter()
         .filter_map(|mount| Some((&mount.host, mount.overlay.as_ref()?)))
         .peekable();
     if overlays.peek().is_none() {
-        return start;
+        return run;
     }
     let mut cmd = unshare_command();
     cmd.args(["sh", "-c", WITH_OVERLAYS, WITH_OVERLAYS]);
@@ -653,9 +608,7 @@ fn start_command(name: &str, mounts: &[Mount], store: &Store) -> Command {
         ))
         .arg(shown(overlay));
     }
-    cmd.arg("--")
-        .arg(start.get_program())
-        .args(start.get_args());
+    cmd.arg("--").arg(run.get_program()).args(run.get_args());
     cmd
 }
 
@@ -666,10 +619,8 @@ pub struct Container {
     cgroup: Option<std::path::PathBuf>,
     init_pid: Option<i32>,
     store: Store,
-    /// The OOM kills counted when a timeout stopped the container, whose cgroup goes with it.
-    oom_at_stop: OnceLock<u64>,
-    /// Where its steps' files are put. Absent in a handle that only removes.
-    steps: Option<StepFiles>,
+    /// Who starts its steps, and where their files are put. Absent in a handle that only removes.
+    steps: Option<Box<(StepAgent, StepFiles)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,22 +660,27 @@ fn inspect_named(name: &str, store: &Store) -> Result<(Option<i32>, Option<std::
     Ok((pid, cgroup))
 }
 
-/// The container's processes without the keepalive and the `sleep` it waits in. A step cannot pass for that: the
-/// runtime starts it in a session of its own, and a process cannot join another's.
-fn step_pids(cgroup: &std::path::Path, init: Option<i32>) -> Vec<i32> {
-    let mut pids = cgroup_pids(cgroup, init).0;
-    if !pids.is_empty()
-        && let Some(own) = init.and_then(session)
-    {
-        pids.retain(|pid| session(*pid) != Some(own));
+/// The first process and the cgroup of a container that has just been started, without asking Podman again. The cgroup
+/// has to name the container: its first process may have ended already, and the pid be another's.
+fn started(pid_file: &Path, id: &[u8]) -> Option<(i32, std::path::PathBuf)> {
+    let pid: i32 = std::fs::read_to_string(pid_file)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let id = str::from_utf8(id.trim_ascii()).ok()?;
+    let groups = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    if id.is_empty() || !path.contains(id) {
+        return None;
     }
-    pids
-}
-
-fn session(pid: i32) -> Option<i32> {
-    // SAFETY: `getsid` takes a plain pid and has no memory effects.
-    let sid = unsafe { libc::getsid(pid) };
-    (sid > 0).then_some(sid)
+    // crun puts the processes one level below the cgroup that has the limits.
+    let path = path.strip_suffix("/container").unwrap_or(path);
+    let cgroup = Path::new("/sys/fs/cgroup").join(path);
+    cgroup
+        .join("memory.events")
+        .exists()
+        .then_some((pid, cgroup))
 }
 
 fn cgroup_pids(cgroup: &std::path::Path, init: Option<i32>) -> (Vec<i32>, bool) {
@@ -792,7 +748,7 @@ impl Container {
     }
 }
 
-/// `TERM` to the steps, then the whole container after `grace`. The keepalive is spared: when it ends the runtime kills
+/// `TERM` to the steps, then the whole container after `grace`. The agent is spared: when it ends the kernel kills
 /// everything at once, and no step would have its grace period.
 pub fn terminate_named(name: &str, store: &Store, grace: Duration) -> Result<Terminated> {
     let (init, cgroup) = match inspect_named(name, store) {
@@ -804,7 +760,7 @@ pub fn terminate_named(name: &str, store: &Store, grace: Duration) -> Result<Ter
         return Ok(Terminated::Forced);
     };
     let frozen = freeze(&cgroup, true, Instant::now() + CLEAR_TIMEOUT);
-    let pids = step_pids(&cgroup, init);
+    let pids = cgroup_pids(&cgroup, init).0;
     for pid in &pids {
         // SAFETY: a plain signal to a pid read from the container's own
         // cgroup while it is frozen, so it cannot have exited and been
@@ -821,7 +777,7 @@ pub fn terminate_named(name: &str, store: &Store, grace: Duration) -> Result<Ter
     }
     let deadline_at = Instant::now() + grace;
     while Instant::now() < deadline_at {
-        if step_pids(&cgroup, init).is_empty() {
+        if cgroup_pids(&cgroup, init).0.is_empty() {
             return Ok(Terminated::Graceful);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -904,7 +860,10 @@ impl Container {
         let steps = StepFiles::create(root, attempt)?;
         let name = format!("{NAME_PREFIX}{attempt}");
         let mut cmd = podman_in(store);
-        cmd.args(["create", "--name", &name])
+        cmd.args(["run", "--detach", "--name", &name])
+            .arg("--pidfile")
+            .arg(steps.pid_file())
+            .args(step_agent::arguments())
             .arg("--label")
             .arg(format!("{LABEL_WORKER}={worker}"))
             .arg("--label")
@@ -931,9 +890,6 @@ impl Container {
                 "no-new-privileges",
                 "--ulimit",
                 "core=0:0",
-                // An image's own entry point would take the keepalive for its arguments.
-                "--entrypoint",
-                "/bin/sh",
                 "--workdir",
                 WORKSPACE_MOUNT,
                 "--pull",
@@ -969,68 +925,44 @@ impl Container {
             }
             cmd.arg("--volume").arg(mount.volume());
         }
-        cmd.arg("--")
-            .arg(image)
-            .args(["-c", KEEPALIVE, "sentinel-keepalive"])
-            .arg(limits.keepalive_secs().to_string());
-        let created = match process::run_canceled(
+        cmd.arg("--").arg(image).args(container_args());
+        let mut cmd = with_overlays(cmd, mounts);
+        let mut agent = step_agent::attach(&mut cmd)?;
+        // In a canceled or timed-out call, and in one that failed, Podman may have come as far as making the container.
+        let run = match process::run_canceled(
             cmd,
             deadline(CONTAINER_START_TIMEOUT),
-            "podman create",
-            None,
+            "podman run",
             Some(cancel),
         ) {
-            Ok(created) => created,
+            Ok(run) => run,
             Err(error) => {
-                // The service may have created the container before a canceled or timed-out client exited.
                 let _ = remove_named(&name, store);
                 return Err(error);
             }
         };
-        if !created.success() {
+        if !run.success() {
+            let _ = remove_named(&name, store);
             return Err(Error::Preparation(format!(
-                "container create: {}",
-                created.stderr_excerpt()
+                "container start: {}",
+                run.stderr_excerpt()
             )));
         }
-        let mut container = Container {
+        let (init_pid, cgroup) = started(&steps.pid_file(), &run.stdout).unzip();
+        if let Some(pid) = init_pid {
+            agent.watch(pid);
+        }
+        let container = Container {
             name,
             attempt,
-            cgroup: None,
-            init_pid: None,
+            cgroup,
+            init_pid,
             store: store.clone(),
-            oom_at_stop: OnceLock::new(),
-            steps: Some(steps),
+            steps: Some(Box::new((agent, steps))),
         };
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = container.remove();
-            return Err(Error::Preparation("container create canceled".into()));
-        }
-        let started = match process::run_canceled(
-            start_command(&container.name, mounts, store),
-            deadline(CONTAINER_START_TIMEOUT),
-            "podman start",
-            None,
-            Some(cancel),
-        ) {
-            Ok(started) => started,
-            Err(error) => {
-                let _ = container.remove();
-                return Err(error);
-            }
-        };
-        if !started.success() {
-            let why = started.stderr_excerpt();
-            let _ = container.remove();
-            return Err(Error::Preparation(format!("container start: {why}")));
-        }
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             let _ = container.remove();
             return Err(Error::Preparation("container start canceled".into()));
-        }
-        if let Ok((init, cgroup)) = inspect_named(&container.name, store) {
-            container.init_pid = init;
-            container.cgroup = cgroup.filter(|c| c.join("memory.events").exists());
         }
         Ok(container)
     }
@@ -1045,79 +977,63 @@ impl Container {
         extra: &[(String, String)],
         sink: Option<process::Sink>,
     ) -> Result<Exit> {
-        let mut cmd = podman_in(&self.store);
-        let steps = self
+        let (agent, files) = self
             .steps
-            .as_ref()
-            .ok_or_else(|| Error::Runtime("no place for the step's files".into()))?;
-        let (launcher, _staged) = steps.stage(step, extra)?;
-        // Constants only: Podman writes what an exec is given to disk, and the host's process list shows it.
-        cmd.args(["exec", "--workdir", WORKSPACE_MOUNT, "--"])
-            .arg(&self.name)
-            .args(["/bin/sh", &launcher]);
-        kill_before_keepalive(&mut cmd);
-        let timeout = Duration::from_secs(step.timeout_secs.max(1));
-        match process::run_with(cmd, deadline(timeout), "step", sink) {
-            Ok(mut output) => Ok(Exit {
-                // Podman reports a signal as 128 + n, so a step that exits with such a code itself reads as signaled.
-                signal: output.code.filter(|c| *c > 128).map(|c| c - 128),
-                code: output.code.filter(|c| *c <= 128),
-                timed_out: false,
-                stdout: std::mem::take(&mut output.stdout),
-                stderr: std::mem::take(&mut output.stderr),
-            }),
-            Err(Error::Timeout(_)) => {
-                // Ending the `podman exec` client does not end the step, so the container is stopped. Nothing runs in
-                // it after that, a finalizer included.
-                if let Ok(kills) = self.oom_kills() {
-                    let _ = self.oom_at_stop.set(kills);
-                }
+            .as_deref()
+            .ok_or_else(|| Error::Runtime("the container has no agent".into()))?;
+        let (argv, _staged) = files.stage(&step.argv)?;
+        let workdir = match &step.workdir {
+            Some(dir) => format!("{WORKSPACE_MOUNT}/{dir}"),
+            None => WORKSPACE_MOUNT.to_owned(),
+        };
+        let kill = || {
+            if self.clear_strays().is_err() {
                 let _ = self.stop(Duration::ZERO);
-                Ok(Exit {
-                    code: None,
-                    signal: None,
-                    timed_out: true,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                })
             }
-            Err(e) => Err(e),
-        }
+        };
+        let mut ended = agent.run(
+            Step {
+                argv,
+                // The worker's variables come last and win, so a pipeline cannot spoof them.
+                env: step.env.iter().chain(extra).cloned().collect(),
+                workdir,
+                input: None,
+                deadline: deadline(Duration::from_secs(step.timeout_secs.max(1))),
+                cancel: None,
+            },
+            sink.as_ref(),
+            &kill,
+        )?;
+        let (code, signal) = match ended.end {
+            End::Exited { code, signal } => (code, signal),
+            End::TimedOut => (None, None),
+            End::Lost if self.ended_by_oom() => (None, Some(libc::SIGKILL)),
+            End::Lost | End::Canceled => {
+                return Err(Error::Runtime("the container ended under the step".into()));
+            }
+        };
+        Ok(Exit {
+            code,
+            signal,
+            timed_out: ended.end == End::TimedOut,
+            stdout: std::mem::take(&mut ended.stdout),
+            stderr: std::mem::take(&mut ended.stderr),
+        })
     }
 
     /// How many processes the kernel killed for memory so far. A container that ended with one of them has no count
     /// left: it answers more than any earlier count.
-    /// Read on the host where its cgroup is visible: the memory that caused a kill can still be charged, and a process
-    /// started inside to read the count could be the next victim.
+    /// Read on the host: a process started inside to read it could be the next victim.
     pub fn oom_kills(&self) -> Result<u64> {
-        if let Some(kills) = self.oom_at_stop.get() {
-            return Ok(*kills);
-        }
-        let text = match &self.cgroup {
-            Some(dir) => match std::fs::read_to_string(dir.join("memory.events")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() => {
-                    return Ok(u64::MAX);
-                }
-                read => read?,
-            },
-            None => {
-                let mut cmd = podman_in(&self.store);
-                cmd.args([
-                    "exec",
-                    "--",
-                    &self.name,
-                    "cat",
-                    "/sys/fs/cgroup/memory.events",
-                ]);
-                let output = process::run(cmd, deadline(Duration::from_secs(30)), "memory.events")?;
-                if !output.success() {
-                    return Err(Error::Runtime(format!(
-                        "memory.events: {}",
-                        output.stderr_excerpt()
-                    )));
-                }
-                String::from_utf8_lossy(&output.stdout).into_owned()
+        let cgroup = self
+            .cgroup
+            .as_ref()
+            .ok_or_else(|| Error::Runtime("the container's cgroup is not visible".into()))?;
+        let text = match std::fs::read_to_string(cgroup.join("memory.events")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() => {
+                return Ok(u64::MAX);
             }
+            read => read?,
         };
         Ok(text
             .lines()
@@ -1126,17 +1042,28 @@ impl Container {
             .unwrap_or(0))
     }
 
+    /// Whether memory ended the container. Podman knows it once its monitor has seen the end.
     fn ended_by_oom(&self) -> bool {
-        let mut inspect = podman_in(&self.store);
-        inspect.args([
-            "inspect",
-            "--format",
-            "{{.State.OOMKilled}}",
-            "--",
-            &self.name,
-        ]);
-        process::run(inspect, deadline(Duration::from_secs(30)), "podman inspect")
-            .is_ok_and(|output| output.success() && output.stdout.trim_ascii() == b"true")
+        let until = deadline(STOP_TIMEOUT);
+        loop {
+            let mut inspect = podman_in(&self.store);
+            inspect.args([
+                "inspect",
+                "--format",
+                "{{.State.Running}} {{.State.OOMKilled}}",
+                "--",
+                &self.name,
+            ]);
+            match process::run(inspect, deadline(Duration::from_secs(30)), "podman inspect") {
+                Ok(output) if output.success() => match output.stdout.trim_ascii() {
+                    b"true false" if Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    state => return state.ends_with(b" true"),
+                },
+                _ => return false,
+            }
+        }
     }
 
     pub fn stop(&self, grace: Duration) -> Result<()> {
@@ -1332,7 +1259,6 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
         cgroup: None,
         init_pid: None,
         store: store.clone(),
-        oom_at_stop: OnceLock::new(),
         steps: None,
     };
     match container.remove() {

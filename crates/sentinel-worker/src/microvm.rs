@@ -602,13 +602,7 @@ fn build_image(
     let tmp = rootfs.with_extension(format!("ext4.{tag}"));
     let mut inspect = crate::podman::podman_in(store);
     inspect.args(["image", "inspect", "--format", INSPECT_FORMAT, "--", image]);
-    let inspected = process::run_canceled(
-        inspect,
-        deadline,
-        "podman image inspect",
-        None,
-        Some(cancel),
-    )?;
+    let inspected = process::run_canceled(inspect, deadline, "podman image inspect", Some(cancel))?;
     if !inspected.success() {
         return Err(Error::Preparation(format!(
             "image inspect: {}",
@@ -636,7 +630,7 @@ fn build_image(
     build
         .args(["unshare", "sh", "-c", &script, "sh", image])
         .arg(&tmp);
-    let built = process::run_canceled(build, deadline, "guest image build", None, Some(cancel));
+    let built = process::run_canceled(build, deadline, "guest image build", Some(cancel));
     match built {
         Ok(built) if built.success() => {}
         Ok(built) => {

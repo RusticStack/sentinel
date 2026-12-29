@@ -35,7 +35,7 @@ They are separate processes so that a job that breaks out of its sandbox lands i
 | `sentinel-link` | the connection between controller and worker; its `controller` feature adds the dispatcher |
 | `sentinel-cache` | the worker's caches |
 | `sentinel-worker` | attempts: preparation, sandboxes, log spool, recovery |
-| `sentinel-agent` | the first process of a microVM guest |
+| `sentinel-agent` | the first process of every sandbox: starts the steps |
 | `sentinel-auth` | passwords, tokens, sealing of stored secrets |
 | `sentinel-api` | HTTP: routes, sessions, OAuth, event streams |
 | `sentinel` | the binary: command line, configuration, start and stop |

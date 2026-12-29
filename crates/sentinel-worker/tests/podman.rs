@@ -180,13 +180,12 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     );
     let mut missing_workdir = sh("true", 30);
     missing_workdir.workdir = Some("does-not-exist".into());
-    let exit = container.exec(&missing_workdir, &[]).unwrap();
-    assert!(matches!(exit.code, Some(125..=127)), "{exit:?}");
-    assert!(
-        exit.stderr_excerpt().starts_with("Error:"),
-        "{}",
-        exit.stderr_excerpt()
-    );
+    let error = container.exec(&missing_workdir, &[]).unwrap_err();
+    assert!(error.to_string().contains("working directory"), "{error}");
+    let mut missing_program = sh("true", 30);
+    missing_program.argv = vec!["no-such-program".into()];
+    let error = container.exec(&missing_program, &[]).unwrap_err();
+    assert!(error.to_string().contains("no-such-program"), "{error}");
     assert_eq!(container.oom_kills().unwrap(), 0);
     // The pipeline's environment cannot override the worker's context.
     let mut cmd = sh("echo $SENTINEL_ATTEMPT", 30);
@@ -198,8 +197,9 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
 
     let exit = container.exec(&sh("sleep 30", 1), &[]).unwrap();
     assert!(exit.timed_out);
-    let after = container.exec(&sh("true", 5), &[]).unwrap();
-    assert_ne!(after.code, Some(0));
+    // Only the step's processes went: what runs after a timeout still can.
+    let after = container.exec(&sh("ps | grep -c '[s]leep 30'", 30), &[]);
+    assert_eq!(after.unwrap().stdout, b"0\n");
 
     container.destroy().unwrap();
     assert!(podman::owned(worker).unwrap().is_empty());
@@ -300,7 +300,7 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
         .collect()
 }
 
-/// The kernel compares what processes use, and a step's shell uses as little as the keepalive.
+/// The kernel compares what processes use, and a step's shell uses little more than the agent.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
@@ -350,7 +350,7 @@ fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
     let exit = container
         .exec(
             &sh(
-                "echo 1000 > /proc/1/oom_score_adj; echo 0 > /proc/self/oom_score_adj; head -c 1000000000 /dev/zero | tail > /dev/null",
+                "sleep 1; echo 1000 > /proc/1/oom_score_adj; echo 0 > /proc/self/oom_score_adj; head -c 1000000000 /dev/zero | tail > /dev/null",
                 30,
             ),
             &[],
@@ -407,19 +407,8 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
     .unwrap();
     let _outer = RemoveOnFailure(container.name().to_owned());
     let cgroup = host_cgroup(container.name());
-    // The keepalive's shell and the `sleep` it waits in, once the shell has started it.
-    let started = std::time::Instant::now();
-    let init = loop {
-        let init = procs(&cgroup);
-        if init.len() == 2 {
-            break init;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "only the keepalive before the step: {init:?}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    };
+    let init = procs(&cgroup);
+    assert_eq!(init.len(), 1, "only the agent before the step: {init:?}");
 
     let exit = std::thread::scope(|scope| {
         let _inner = RemoveOnFailure(container.name().to_owned());
@@ -453,7 +442,7 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
         assert_eq!(
             procs(&cgroup),
             init,
-            "the container's cgroup holds only the keepalive"
+            "the container's cgroup holds only the agent"
         );
         assert_eq!(procs(&nested), vec![pid]);
 
@@ -485,10 +474,9 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
     ws.destroy().unwrap();
 }
 
-/// Dash, unlike busybox's shell, forks for a `sleep` and exits when it cannot fork.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
-fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
+fn the_agent_is_no_step_and_outlives_a_full_process_table() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();
     podman::pull(
@@ -520,8 +508,6 @@ fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
     )
     .unwrap();
     let _outer = RemoveOnFailure(container.name().to_owned());
-    // The keepalive has started its first `sleep`.
-    std::thread::sleep(Duration::from_secs(1));
     let terminate = || {
         podman::terminate_named(
             container.name(),
@@ -532,7 +518,7 @@ fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
     };
     assert_eq!(terminate(), podman::Terminated::Gone, "no step runs");
 
-    // Takes every process slot the moment it is free, for longer than the keepalive goes without waking.
+    // Takes every process slot the moment it is free.
     let exit = container
         .exec(
             &sh(
@@ -553,9 +539,7 @@ fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
         String::from_utf8_lossy(&after.stderr)
     );
 
-    // Clearing what steps left ends the keepalive's `sleep` too, not the container.
     container.clear_strays().unwrap();
-    std::thread::sleep(Duration::from_secs(1));
     assert_eq!(terminate(), podman::Terminated::Gone, "no step runs");
     container.destroy().unwrap();
     ws.destroy().unwrap();
@@ -1177,12 +1161,12 @@ fn what_a_step_runs_is_in_no_process_argument_and_nothing_podman_keeps() {
             process_arguments_with(&mark),
             found_below(&mark, &[graph, run]),
         );
-        // The search finds what is there: the step's own files, for as long as it runs.
+        // The search finds what is there: the step's script, for as long as it runs.
         let staged = found_below(&mark, &[&runtime]);
         fs::write(ws.path().join("go"), "").unwrap();
         let exit = running.join().unwrap().unwrap();
         assert_eq!(seen, (Vec::new(), String::new()));
-        assert_eq!(staged.lines().count(), 2, "{staged}");
+        assert_eq!(staged.lines().count(), 1, "{staged}");
         exit
     });
     assert_eq!(exit.code, Some(0), "{}", exit.stderr_excerpt());
@@ -1204,4 +1188,208 @@ fn what_a_step_runs_is_in_no_process_argument_and_nothing_podman_keeps() {
         .args(["unshare", "rm", "-rf", "--"])
         .args([graph, run])
         .status();
+}
+
+fn started(temp: &std::path::Path, image: &str) -> (Container, Workspace) {
+    let attempt = AttemptId::new();
+    let ws = Workspace::create(temp, attempt).unwrap();
+    let container = Container::start(
+        temp,
+        WorkerId::new(),
+        attempt,
+        image,
+        Limits {
+            cpu_millis: 1000,
+            memory_bytes: 64 << 20,
+            pids: 64,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        podman::Network::None,
+    )
+    .unwrap();
+    (container, ws)
+}
+
+fn pulled(temp: &std::path::Path) {
+    podman::pull(
+        IMAGE,
+        &authfile(temp),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+}
+
+/// Everything of a job runs as the agent's own user, the processes a step leaves included.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_cannot_reach_the_agent_or_answer_for_a_later_step() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    pulled(temp.path());
+    let (container, ws) = started(temp.path(), IMAGE);
+    let _on_failure = RemoveOnFailure(container.name().to_owned());
+    let exit = container
+        .exec(
+            &sh(
+                "ls /proc/self/fd | tr '\\n' ' '; echo; \
+                 for f in fd/3 mem environ; do head -c 1 /proc/1/$f >/dev/null 2>&1 && echo READ $f; done; \
+                 readlink /proc/1/fd/3; \
+                 kill -9 1; kill -STOP 1; kill -SEGV 1; \
+                 (while :; do for p in /proc/[0-9]*/fd/*; do echo forged > $p; done; sleep 0.01; done) >/dev/null 2>&1 & \
+                 echo done",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    // `ls` has the directory open as the next free one.
+    assert_eq!(
+        String::from_utf8_lossy(&exit.stdout),
+        "0 1 2 3 \ndone\n",
+        "{}",
+        exit.stderr_excerpt()
+    );
+    for code in [0, 7, 0, 9] {
+        let exit = container
+            .exec(&sh(&format!("sleep 0.1; exit {code}"), 30), &[])
+            .unwrap();
+        assert_eq!((exit.code, exit.signal), (Some(code), None));
+    }
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_step_is_over_when_its_program_is_and_what_it_left_goes_on() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    pulled(temp.path());
+    let (container, ws) = started(temp.path(), IMAGE);
+    let _on_failure = RemoveOnFailure(container.name().to_owned());
+    let begun = std::time::Instant::now();
+    let exit = container
+        .exec(
+            &sh(
+                "(i=0; while :; do echo late; i=$((i+1)); echo $i > /tmp/alive; sleep 0.1; done) & echo first",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(exit.code, Some(0));
+    assert!(begun.elapsed() < Duration::from_secs(30), "waited for it");
+    let exit = container
+        .exec(
+            &sh("a=$(cat /tmp/alive); sleep 1; b=$(cat /tmp/alive); [ \"$b\" -gt \"$a\" ] && echo own", 60),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        exit.stdout, b"own\n",
+        "alive, and not in a later step's log"
+    );
+
+    // All of what a step wrote is delivered, however slowly it is taken.
+    let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&taken);
+    container
+        .exec_streaming(
+            &sh("head -c 1000000 /dev/zero", 60),
+            &[],
+            Some(std::sync::Arc::new(move |_, bytes: &[u8]| {
+                std::thread::sleep(Duration::from_millis(100));
+                count.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+            })),
+        )
+        .unwrap();
+    assert_eq!(taken.load(std::sync::atomic::Ordering::Relaxed), 1_000_000);
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_that_ends_under_a_step_is_a_failure_of_the_sandbox() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    pulled(temp.path());
+    let (container, ws) = started(temp.path(), IMAGE);
+    let name = container.name().to_owned();
+    std::thread::scope(|scope| {
+        let step = scope.spawn(|| container.exec(&sh("touch up; sleep 300", 300), &[]));
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !ws.path().join("up").exists() {
+            assert!(std::time::Instant::now() < until, "the step never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        podman::remove_named(&name, &podman::Store::Shared).unwrap();
+        let error = step.join().unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("ended under the step"),
+            "{error}"
+        );
+    });
+    assert!(container.exec(&sh("true", 5), &[]).is_err());
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
+}
+
+/// The agent and the steps are the image's user, who is not the owner of the pipes.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_step_of_an_image_with_a_user_runs_as_that_user_and_can_open_its_output_by_name() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    pulled(temp.path());
+    let tag = format!("localhost/sentinel-user-{}", std::process::id());
+    let podman = |args: &[&str]| {
+        let out = std::process::Command::new("podman")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let base = podman(&["create", IMAGE, "true"]);
+    podman(&[
+        "commit",
+        "-q",
+        "--change",
+        "USER 65534:65534",
+        "--change",
+        "ENV FROM_IMAGE=yes",
+        &base,
+        &tag,
+    ]);
+    podman(&["rm", &base]);
+    let _image = std::mem::DropGuard::new(tag.clone(), |tag| {
+        let _ = std::process::Command::new("podman")
+            .args(["rmi", "-f", &tag])
+            .output();
+    });
+    let (container, ws) = started(temp.path(), &tag);
+    let _on_failure = RemoveOnFailure(container.name().to_owned());
+    let exit = container
+        .exec(
+            &sh("id -u; echo $FROM_IMAGE; echo out > /dev/stdout; echo err > /dev/stderr; ls /proc/1/fd", 30),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        exit.stdout,
+        b"65534\nyes\nout\n",
+        "{}",
+        exit.stderr_excerpt()
+    );
+    let errors = String::from_utf8_lossy(&exit.stderr);
+    assert!(errors.starts_with("err\n"), "{errors}");
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
 }

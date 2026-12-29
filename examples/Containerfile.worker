@@ -27,7 +27,7 @@ RUN apt-get update \
  && echo 'sentinel-worker:20000:30000' >/etc/subgid \
  && install -d -o sentinel-worker -g sentinel-worker -m 0700 \
       /var/lib/sentinel-worker /var/lib/sentinel-worker/tmp
-COPY --chmod=0755 bin/sentinel /usr/local/bin/sentinel
+COPY --chmod=0755 bin/sentinel bin/sentinel-agent /usr/local/bin/
 COPY --chmod=0644 LICENSE THIRD-PARTY-LICENSES.md BUILD-INFO /usr/share/doc/sentinel/
 USER sentinel-worker
 WORKDIR /var/lib/sentinel-worker

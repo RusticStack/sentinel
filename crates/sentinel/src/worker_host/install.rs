@@ -31,6 +31,7 @@ const UID: &str = "@UID@";
 /// What a release is made of, and where it goes.
 const PACKAGE: &[(&str, &str)] = &[
     ("bin/sentinel", "sentinel"),
+    ("bin/sentinel-agent", "sentinel-agent"),
     ("LICENSE", "LICENSE"),
     ("THIRD-PARTY-LICENSES.md", "THIRD-PARTY-LICENSES.md"),
     ("microvm", "microvm"),
