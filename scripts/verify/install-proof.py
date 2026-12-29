@@ -226,7 +226,7 @@ class Machine:
         command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
-            "-drive", f"file={disk},if=virtio,discard=unmap,throttling.bps-write={80 << 20}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            "-drive", f"file={disk},if=virtio,discard=unmap,cache=none,throttling.bps-write={80 << 20}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
             "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
