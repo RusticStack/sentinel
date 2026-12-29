@@ -226,7 +226,8 @@ class Machine:
         command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
-            "-drive", f"file={disk},if=virtio,discard=unmap", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            # Both machines together stay under 100 MB/s: the host has other work.
+            "-drive", f"file={disk},if=virtio,discard=unmap,throttling.bps-write=48000000", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
             "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
@@ -1040,8 +1041,7 @@ services:
             if states != {"running"} or self.asleep() != 2 * self.TEN:
                 raise Failed(f"{states}, {self.asleep()} asleep")
 
-        # A machine that lost jobs is given none for a while, in the end for ten minutes.
-        if ended := self.retry(all_run, 900):
+        if ended := self.retry(all_run, 90):
             raise Failed(ended)
         return run
 
@@ -1119,9 +1119,11 @@ services:
             self.show(f"round {n}: power lost under ten jobs leaves nothing on the disk, and the images", good and same, f"{facts}; with the jobs {busy}; after the start {state}")
         # Nothing can be pulled now.
         w.ok("sudo cp /etc/hosts /etc/hosts.kept && echo '0.0.0.0 registry-1.docker.io auth.docker.io' | sudo tee -a /etc/hosts")
+        began = time.monotonic()
         ran = self.wait(self.push(pinned("echo it ran"), "without the registry"))
+        took = time.monotonic() - began
         w.ok("sudo mv /etc/hosts.kept /etc/hosts")
-        self.show("the image is still there without its registry", ran["state"] == "passed", self.ended(ran))
+        self.show("the image is still there without its registry, and the job waits for nothing", ran["state"] == "passed" and took < 60 * self.slow, f"{took:.0f} s; {self.ended(ran)}")
 
         runtime = "/run/user/$(id -u sentinel-worker)"
         w.run(f"sudo dd if=/dev/zero of={runtime}/fill bs=64k; df -k {runtime} | tail -n 1")

@@ -189,7 +189,7 @@ fn concurrent_checkouts_serialize_writes_and_each_lands_its_sha() {
 }
 
 #[test]
-fn a_reader_lease_holds_gc_off_and_an_expired_one_is_swept() {
+fn a_reader_lease_holds_gc_off_and_one_whose_reader_is_gone_is_swept() {
     let temp = tempfile::tempdir().unwrap();
     let repo = repository(temp.path());
     let mirrors = Mirrors::open_tuned(&temp.path().join("mirrors"), 0, 0).unwrap();
@@ -230,11 +230,8 @@ fn a_reader_lease_holds_gc_off_and_an_expired_one_is_swept() {
     let leases = mirrors.path(&repo_id).with_extension("leases");
     fs::create_dir_all(&leases).unwrap();
     let lease = leases.join("att_holder");
-    fs::write(
-        &lease,
-        format!("{}\n", sentinel_core::UnixMillis::now().0 + 3_600_000),
-    )
-    .unwrap();
+    let reader = fs::File::create(&lease).unwrap();
+    reader.lock().unwrap();
     mirrors
         .checkout(
             &work(temp.path(), "held"),
@@ -251,7 +248,7 @@ fn a_reader_lease_holds_gc_off_and_an_expired_one_is_swept() {
     );
     assert!(lease.is_file(), "a live lease is left alone");
 
-    fs::write(&lease, "1\n").unwrap();
+    drop(reader);
     mirrors
         .checkout(
             &work(temp.path(), "swept"),
@@ -262,7 +259,7 @@ fn a_reader_lease_holds_gc_off_and_an_expired_one_is_swept() {
             Duration::from_secs(60),
         )
         .unwrap();
-    assert!(!lease.exists(), "an expired lease is swept");
+    assert!(!lease.exists(), "a lease nobody holds is swept");
     assert!(
         !git_ok(&mirror, &["cat-file", "-e", &garbage]),
         "GC ran once no reader lease remained"
@@ -589,6 +586,37 @@ fn damage_under_a_ref_tip_is_rebuilt_not_a_permanent_failure() {
         )
         .unwrap();
     assert_eq!(out.sha, repo.first);
+}
+
+/// What a killed worker, or a machine that lost power, leaves: the lease of a job in progress and a store with a hole.
+#[test]
+fn nobody_waits_for_a_reader_that_died() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = repository(temp.path());
+    let mirrors = Mirrors::open(&temp.path().join("mirrors")).unwrap();
+    let repo_id = RepoId::new();
+    let checkout = |name: &str| {
+        mirrors.checkout(
+            &work(temp.path(), name),
+            &repo_id,
+            &source(&repo, &repo.first, None),
+            None,
+            name,
+            Duration::from_secs(60),
+        )
+    };
+    checkout("att_first").unwrap();
+    let mirror = mirrors.path(&repo_id);
+    let leases = mirror.with_extension("leases");
+    fs::write(leases.join("att_torn"), "").unwrap();
+    let in_an_hour = sentinel_core::UnixMillis::now().0 + 3_600_000;
+    fs::write(leases.join("att_dead"), format!("{in_an_hour}\n")).unwrap();
+    fs::write(mirror.join("HEAD"), "").unwrap();
+    fs::remove_dir_all(mirror.join("refs")).unwrap();
+    let began = Instant::now();
+    checkout("att_next").unwrap();
+    assert!(began.elapsed() < Duration::from_secs(30));
+    assert_eq!(fs::read_dir(&leases).unwrap().count(), 0);
 }
 
 #[test]
