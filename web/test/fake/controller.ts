@@ -5,7 +5,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { JobState, RunState } from "../../src/api/types.ts";
 import { accountRoute, type Answer, publicRoute } from "./account.ts";
-import { FAILED, type HeldRun, type World, world } from "./data.ts";
+import { FAILED, runId, type HeldRun, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
 import { read, row, summariesOf, whole } from "./reads.ts";
@@ -415,6 +415,15 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       if (input.repositories) state.repositories = Object.fromEntries(Object.entries(state.repositories).map(([slug, names]) => [slug, names.filter(({ name }) => input.repositories.includes(name))]));
       if (input.workers !== undefined) books.workers = books.workers.slice(0, input.workers);
       books.queue = Object.fromEntries(Object.keys(books.queue).map((slug) => [slug, { jobs: [], total: 0, paused: null }]));
+      touch();
+    } else if (what === "arrive") {
+      // As many new runs like one that passed.
+      const like = [...state.runs.values()].find(({ run }) => run.state === "passed")!;
+      for (let i = 0; i < input.runs; i++) {
+        const id = runId(700 + state.runs.size);
+        const now = Date.now();
+        state.runs.set(id, { ...like, run: { ...like.run, id, number: 1000 + state.runs.size, created_ms: now, queued_ms: now } });
+      }
       touch();
     } else if (what === "log") {
       const log = (state.logs.get(input.attempt) as GrowingLog | undefined) ?? new GrowingLog();

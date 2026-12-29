@@ -354,7 +354,7 @@ fn images_dir(root: &Path) -> PathBuf {
 /// The name both of an image's files share, one per (store, image): a tenant's private store never shares a
 /// root file system with the shared one.
 fn image_key(store: &Store, image: &str) -> String {
-    blake3::hash(format!("{store:?}\0{image}").as_bytes()).to_hex()[..32].to_owned()
+    blake3::hash(format!("{store:?}\0{}", store.image(image)).as_bytes()).to_hex()[..32].to_owned()
 }
 
 fn is_image_key(text: &str) -> bool {
@@ -601,7 +601,8 @@ fn build_image(
     let tag = format!("{}.{}", std::process::id(), thread_tag());
     let tmp = rootfs.with_extension(format!("ext4.{tag}"));
     let mut inspect = crate::podman::podman_in(store);
-    inspect.args(["image", "inspect", "--format", INSPECT_FORMAT, "--", image]);
+    let image = store.image(image);
+    inspect.args(["image", "inspect", "--format", INSPECT_FORMAT, "--", &image]);
     let inspected = process::run_canceled(
         inspect,
         deadline,
@@ -634,7 +635,7 @@ fn build_image(
     );
     let mut build = crate::podman::podman_in(store);
     build
-        .args(["unshare", "sh", "-c", &script, "sh", image])
+        .args(["unshare", "sh", "-c", &script, "sh", &inspected.id])
         .arg(&tmp);
     let built = process::run_canceled(build, deadline, "guest image build", None, Some(cancel));
     match built {
@@ -701,11 +702,14 @@ fn publish_image(
 }
 
 fn store_args(store: &Store) -> String {
+    let global = crate::podman::GLOBAL.join(" ");
     match store {
-        Store::Shared => String::new(),
-        Store::Private { graph, run } => {
-            format!("--root '{}' --runroot '{}'", graph.display(), run.display())
-        }
+        Store::Shared => global,
+        Store::Private { graph, run, .. } => format!(
+            "{global} --root '{}' --runroot '{}'",
+            graph.display(),
+            run.display()
+        ),
     }
 }
 

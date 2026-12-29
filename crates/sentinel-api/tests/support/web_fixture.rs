@@ -131,6 +131,14 @@ jobs:
       - { id: flood, run: 'true' }
 ";
 
+const HISTORY: &str = "schema: 1
+on: [push]
+jobs:
+  lint: { image: IMAGE, steps: [{ id: check, run: 'true' }] }
+  test: { image: IMAGE, steps: [{ id: unit, run: 'true' }] }
+  build: { image: IMAGE, steps: [{ id: compile, run: 'true' }] }
+";
+
 pub const STUCK: &str = "schema: 1
 on: [push]
 jobs:
@@ -927,6 +935,163 @@ impl Fixture {
             push_run,
             stuck_run,
         }
+    }
+
+    /// `count` finished runs of three jobs over the last thirty days, in `repos` further repositories of acme, a third
+    /// of them in the first one. Every tenth failed. Returns that repository and its newest failed run, which has a log.
+    pub fn seed_history(&self, repos: usize, count: usize) -> (RepoId, RunId) {
+        const SHA: &str = "5555555555555555555555555555555555555555";
+        let (root, acme, worker) = (self.root, self.acme, self.worker);
+        let ids: Arc<[RepoId]> = (0..repos).map(|_| RepoId::new()).collect();
+        let made = Arc::clone(&ids);
+        self.store
+            .writer()
+            .write(move |tx| {
+                let admin = Principal::new(root, P::ALL, None, None);
+                for (i, id) in made.iter().enumerate() {
+                    authz::create_repo(
+                        tx,
+                        admin,
+                        acme,
+                        *id,
+                        &format!("service-{i}"),
+                        UnixMillis::now(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let spec = Arc::new(spec(HISTORY, SHA, "refs/heads/main"));
+        let images = Arc::new(runs::pinned_images(&spec).unwrap());
+        let passed = Arc::new(AttemptSummary::default().encode().unwrap());
+        let failed = Arc::new(
+            AttemptSummary {
+                steps: vec![step(0, "unit", StepOutcome::Failed { code: 1 }, 4_000)],
+                detail: "step unit exited 1".into(),
+                ..AttemptSummary::default()
+            }
+            .encode()
+            .unwrap(),
+        );
+        let start = UnixMillis::now().0 - 30 * 86_400_000;
+        let every = 30 * 86_400_000 / count as i64;
+        let mut broken = None;
+        for from in (0..count).step_by(200) {
+            let (ids, spec, images) = (Arc::clone(&ids), Arc::clone(&spec), Arc::clone(&images));
+            let (passed, failed) = (Arc::clone(&passed), Arc::clone(&failed));
+            let newest = self
+                .store
+                .writer()
+                .write(move |tx| {
+                    let mut newest = None;
+                    for i in from..(from + 200).min(count) {
+                        let repo = ids[if i % 3 == 0 { 0 } else { i % ids.len() }];
+                        let at = |ms: i64| UnixMillis(start + i as i64 * every + ms);
+                        let run = RunId::new();
+                        let jobs = authz::create_run(
+                            tx,
+                            Principal::new(root, P::ALL, None, None),
+                            repo,
+                            run,
+                            &spec,
+                            at(0),
+                        )?;
+                        provenance::insert_with_actor(
+                            tx,
+                            &provenance::Provenance {
+                                tenant: acme,
+                                repo,
+                                trigger: "push".into(),
+                                delivery: None,
+                                provider: None,
+                                ref_name: Some(if i % 2 == 0 {
+                                    "refs/heads/main".into()
+                                } else {
+                                    format!("refs/heads/change-{}", i % 500)
+                                }),
+                                old_sha: None,
+                                new_sha: Some(SHA.into()),
+                                head_sha: None,
+                                base_sha: None,
+                                merge_sha: None,
+                                pipeline_sha: SHA.into(),
+                                pipeline_path: None,
+                                pipeline_digest: spec.pipeline.digest.to_le_bytes(),
+                                pr_number: None,
+                                group_ref: None,
+                            },
+                            run,
+                            at(0),
+                            None,
+                        )?;
+                        checks::record_run(tx, acme, run, at(0))?;
+                        for (n, (job, (digest, platform))) in
+                            jobs.iter().zip(images.iter()).enumerate()
+                        {
+                            runs::resolve_image(tx, acme, *job, digest, platform)?;
+                            let (attempt, fence) = jobs::lease(
+                                tx,
+                                acme,
+                                *job,
+                                worker,
+                                UnixMillis(i64::MAX / 2),
+                                at(900),
+                            )?;
+                            dispatch::acknowledge(tx, worker, attempt, fence, at(1_000))?;
+                            let fails = n == 1 && i % 10 == 0;
+                            let end = if fails {
+                                Event::Failed(FailureClass::CommandFailed)
+                            } else {
+                                Event::Passed
+                            };
+                            for (event, summary, ms) in [
+                                (Event::PreparationStarted, None, 1_100),
+                                (Event::StepsStarted, None, 2_000),
+                                (Event::FinalizationStarted, None, 60_000),
+                                (
+                                    end,
+                                    Some(if fails { &failed[..] } else { &passed[..] }),
+                                    61_000,
+                                ),
+                            ] {
+                                dispatch::report(
+                                    tx,
+                                    worker,
+                                    attempt,
+                                    fence,
+                                    event,
+                                    summary,
+                                    at(ms),
+                                    None,
+                                )?;
+                            }
+                            dispatch::log_ended(tx, attempt)?;
+                            if fails && repo == ids[0] {
+                                newest = Some((run, *job, attempt));
+                            }
+                        }
+                    }
+                    Ok(newest)
+                })
+                .unwrap();
+            broken = newest.or(broken);
+        }
+        let (run, job, attempt) = broken.expect("one of the first repository's runs failed");
+        let mut text: String = (0..2_000)
+            .map(|i| format!("test case_{i} ... ok\n"))
+            .collect();
+        text.push_str("error: assertion failed: left == right\n");
+        let mut seq = 0;
+        write_log(
+            &self.logs,
+            (run, job, attempt),
+            &mut seq,
+            0,
+            Stream::Stdout,
+            text.as_bytes(),
+        );
+        self.logs.finish(run, job, attempt, seq, &[]).unwrap();
+        (ids[0], run)
     }
 
     pub fn live_line(&self, step: u32, text: &str) {

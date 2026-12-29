@@ -14,7 +14,7 @@ import { readRuns } from "./read";
 import { RunList } from "./run-list";
 
 /** The runs that a filter means, on the page `page`. */
-export async function Runs({ filter, page }: { filter: RunsFilter; page: Route }) {
+export async function runs({ filter, page }: { filter: RunsFilter; page: Route }) {
   const { narrow } = await scope();
   const at = Date.now();
   const feed = await required(await readRuns(read, filter, narrow));

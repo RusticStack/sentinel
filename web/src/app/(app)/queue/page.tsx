@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Suspense } from "react";
 import { type Work, workPath } from "@/api/aggregate";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
@@ -8,6 +7,7 @@ import { QueueList } from "@/features/queue/queue-list";
 import { QueueSkeleton } from "@/features/queue/skeleton";
 import { readAggregate, required } from "@/server/controller";
 import { scope } from "@/server/scope";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Queue" };
 
@@ -15,14 +15,12 @@ export default function QueuePage() {
   return (
     <>
       <TopBar page="Queue" />
-      <Suspense fallback={<QueueSkeleton />}>
-        <Queue />
-      </Suspense>
+      <Soon fallback={<QueueSkeleton />}>{queue()}</Soon>
     </>
   );
 }
 
-async function Queue() {
+async function queue() {
   const { chosen, narrow } = await scope();
   if (!chosen.length) return <PageHead title="Nothing waits" facts="You are not in an organization yet. Its waiting jobs will be here once somebody adds you to one." />;
   const about = { one: narrow, slugs: chosen };

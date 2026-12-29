@@ -3,7 +3,7 @@
 //!
 //! A new sealed column belongs in `key_ids`, `stale` and `reseal_all`: retiring the old keys loses every value that
 //! `stale` does not count. It belongs in `sealed_rows_exist` and `verify_key` too, which keep a controller
-//! from starting with the wrong key file, unless its values may be lost, as queued mail may.
+//! from starting with the wrong key file, unless its values may be lost, as queued mail and the tokens of jobs may.
 
 use std::sync::Arc;
 
@@ -34,6 +34,7 @@ pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
         "SELECT sealed_client_secret FROM github_apps",
         "SELECT sealed_webhook_secret FROM github_apps",
         "SELECT body FROM mail_outbox WHERE state = 0",
+        "SELECT sealed FROM job_tokens",
     ] {
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
@@ -216,7 +217,7 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
     )? + count(
         "SELECT count(*) FROM mail_outbox
          WHERE state = 0 AND (substr(body,2,4)!=?1)",
-    )?)
+    )? + count("SELECT count(*) FROM job_tokens WHERE substr(sealed,2,4)!=?1")?)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,6 +241,7 @@ pub fn reseal_all(store: &Store, key: Arc<Key>) -> Result<Progress> {
     in_batches(store, &key, [0u8; 16], reseal_seeds, &mut progress)?;
     in_batches(store, &key, [0u8; 16], reseal_sources, &mut progress)?;
     in_batches(store, &key, [0u8; 16], reseal_mail, &mut progress)?;
+    in_batches(store, &key, 0i64, reseal_job_tokens, &mut progress)?;
     let step = store
         .writer()
         .write(move |tx| reseal_github_apps(tx, &key))?;
@@ -434,6 +436,32 @@ fn reseal_mail(
         if let Some(fresh) = fresh {
             tx.prepare_cached("UPDATE mail_outbox SET body=?2 WHERE id=?1 AND body=?3")?
                 .execute(params![id, fresh, sealed])?;
+            step.resealed += 1;
+        }
+    }
+    let next = (rows.len() == BATCH as usize).then(|| rows.last().expect("a full batch").0);
+    Ok((step, next))
+}
+
+/// One that does not open is passed over: GitHub ends it within the hour, and its row goes with it.
+fn reseal_job_tokens(tx: &rusqlite::Transaction<'_>, key: &Key, after: i64) -> Result<Step<i64>> {
+    let rows = tx
+        .prepare_cached(
+            "SELECT seq,attempt_id,app_id,sealed FROM job_tokens WHERE seq>?1 ORDER BY seq LIMIT ?2",
+        )?
+        .query_map(params![after, BATCH], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(i64, [u8; 16], [u8; 16], Vec<u8>)>>>()?;
+    let mut step = Progress::default();
+    for (seq, attempt, app, sealed) in &rows {
+        step.examined += 1;
+        if current(key, sealed) {
+            continue;
+        }
+        if let Ok(Some(fresh)) = key.reseal(&crate::job_tokens::context(attempt, app), sealed) {
+            tx.prepare_cached("UPDATE job_tokens SET sealed=?2 WHERE seq=?1")?
+                .execute(params![seq, fresh])?;
             step.resealed += 1;
         }
     }
