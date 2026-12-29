@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
     GrantId, RepoId, SessionId, TenantId, UnixMillis, UserId,
@@ -165,10 +167,7 @@ fn issue(store: &Store, r: Issue) -> Result<(GrantId, Secret, UnixMillis), Error
 fn only_an_administrator_of_the_tenant_issues() {
     let (_dir, store, i) = fixture();
     for refused in [person(i.dev, false), person(i.outsider, false)] {
-        assert!(matches!(
-            issue(&store, Issue::by(i, refused)),
-            Err(Error::Forbidden)
-        ));
+        assert_matches!(issue(&store, Issue::by(i, refused)), Err(Error::Forbidden));
     }
     let narrowed = Principal::new(
         i.admin,
@@ -176,15 +175,9 @@ fn only_an_administrator_of_the_tenant_issues() {
         Some(i.other),
         None,
     );
-    assert!(matches!(
-        issue(&store, Issue::by(i, narrowed)),
-        Err(Error::Forbidden)
-    ));
+    assert_matches!(issue(&store, Issue::by(i, narrowed)), Err(Error::Forbidden));
     let own = Principal::new(i.bot, P::REPOSITORY, Some(i.tenant), None);
-    assert!(matches!(
-        issue(&store, Issue::by(i, own)),
-        Err(Error::Forbidden)
-    ));
+    assert_matches!(issue(&store, Issue::by(i, own)), Err(Error::Forbidden));
 
     let (grant, _, expires) = issue(&store, Issue::by(i, person(i.admin, false))).unwrap();
     assert_eq!(expires, at(SERVICE_DEFAULT_MS));
@@ -207,38 +200,35 @@ fn issuing_needs_fresh_step_up_and_platform_reach_needs_a_reason() {
     let (_dir, store, i) = fixture();
     let admin = person(i.admin, false);
     // Bearer and OAuth credentials and unstamped sessions never step up; host-local has no principal to attribute.
-    assert!(matches!(
+    assert_matches!(
         issue(&store, Issue::with(i, Authority::credential(admin))),
         Err(Error::StepUpRequired)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         issue(&store, Issue::with(i, Authority::HostLocal)),
         Err(Error::Forbidden)
-    ));
+    );
     // Forbidden rather than a step-up prompt, so a non-administrator learns nothing about proof.
-    assert!(matches!(
+    assert_matches!(
         issue(
             &store,
             Issue::with(i, Authority::credential(person(i.dev, false)))
         ),
         Err(Error::Forbidden)
-    ));
+    );
     let root = person(i.root, true);
-    assert!(matches!(
+    assert_matches!(
         issue(&store, Issue::with(i, Authority::credential(root))),
         Err(Error::StepUpRequired)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         issue(&store, Issue::by(i, root)),
         Err(Error::InvalidInput("reason"))
-    ));
+    );
     for bad in [String::new(), "x".repeat(101)] {
         let mut r = Issue::by(i, root);
         r.reason = Some(bad);
-        assert!(matches!(
-            issue(&store, r),
-            Err(Error::InvalidInput("reason"))
-        ));
+        assert_matches!(issue(&store, r), Err(Error::InvalidInput("reason")));
     }
     let audit = store.read(|c| local_auth::recent_audit(c, 1)).unwrap();
     assert_eq!(audit[0].event, Event::GrantChanged);
@@ -282,10 +272,10 @@ fn a_sessions_step_up_is_read_again_where_the_change_is_made() {
     let policy = local_auth::Policy::default();
     for stamp in [None, Some(policy.step_up_ms + 1_000)] {
         let (authority, _) = session(&store, i.admin, stamp);
-        assert!(matches!(
+        assert_matches!(
             issue(&store, Issue::with(i, authority)),
             Err(Error::StepUpRequired)
-        ));
+        );
     }
     let (authority, _) = session(&store, i.admin, Some(1_000));
     let mut fresh = Issue::with(i, authority);
@@ -303,10 +293,10 @@ fn a_sessions_step_up_is_read_again_where_the_change_is_made() {
             Ok(())
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         issue(&store, Issue::with(i, authority)),
         Err(Error::StepUpRequired)
-    ));
+    );
 }
 
 #[test]
@@ -409,7 +399,7 @@ fn revoking_one_session_by_name_revokes_the_grants_minted_since_it_began() {
     let again = store.writer().write(move |tx| {
         local_auth::revoke_session(tx, Authority::HostLocal, i.admin, hijacked, now)
     });
-    assert!(matches!(again, Err(Error::NotFound)));
+    assert_matches!(again, Err(Error::NotFound));
     assert!(!grant_revoked(&store, i, later));
     let _ = other;
 }
@@ -479,7 +469,7 @@ fn session_provenance_isolates_concurrent_sessions_and_is_immutable() {
         )?;
         Ok(())
     });
-    assert!(matches!(immutable, Err(Error::Sqlite(_))));
+    assert_matches!(immutable, Err(Error::Sqlite(_)));
     let audit = store
         .read(|c| local_auth::recent_audit(c, 1))
         .unwrap()
@@ -518,30 +508,24 @@ fn terms_are_bounded_confined_and_never_administrative() {
         issue(&store, r)
     };
     for lifetime in [SERVICE_MIN_MS - 1, SERVICE_MAX_MS + 1, 0, -1] {
-        assert!(matches!(
+        assert_matches!(
             with(&|r| r.lifetime_ms = lifetime),
             Err(Error::InvalidInput("grant lifetime"))
-        ));
+        );
     }
     for scopes in [
         Scopes::NONE,
         Scopes::TENANT_ADMIN,
         Scopes::RUNS_READ.union(Scopes::PLATFORM_ADMIN),
     ] {
-        assert!(matches!(
+        assert_matches!(
             with(&|r| r.scopes = scopes),
             Err(Error::InvalidInput("scope"))
-        ));
+        );
     }
-    assert!(matches!(
-        with(&|r| r.repo = Some(i.other_repo)),
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(
-        with(&|r| r.account = i.foreign_bot),
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(with(&|r| r.account = i.dev), Err(Error::NotFound)));
+    assert_matches!(with(&|r| r.repo = Some(i.other_repo)), Err(Error::NotFound));
+    assert_matches!(with(&|r| r.account = i.foreign_bot), Err(Error::NotFound));
+    assert_matches!(with(&|r| r.account = i.dev), Err(Error::NotFound));
     with(&|r| r.lifetime_ms = SERVICE_MIN_MS).unwrap();
     with(&|r| r.lifetime_ms = SERVICE_MAX_MS).unwrap();
     let (grant, refresh, _) = with(&|r| r.repo = Some(i.repo)).unwrap();
@@ -562,10 +546,10 @@ fn the_refresh_token_is_returned_once_and_stored_only_as_a_digest() {
     let (grant, refresh, expires) = issue(&store, Issue::by(i, person(i.admin, false))).unwrap();
     let minted = oauth::refresh(&store, CLI_CLIENT_ID, &refresh, None, None, at(10)).unwrap();
     assert_eq!(minted.refresh_expires, expires);
-    assert!(matches!(
+    assert_matches!(
         oauth::refresh(&store, "other", &minted.refresh, None, None, at(11)),
         Err(RefreshError::Invalid)
-    ));
+    );
     let listed = store
         .read(|c| service::service_grants(c, person(i.admin, false), i.tenant, i.bot))
         .unwrap();
@@ -630,16 +614,16 @@ fn listing_is_metadata_for_administrators_only() {
         2
     );
     for refused in [person(i.dev, false), person(i.outsider, false)] {
-        assert!(matches!(
+        assert_matches!(
             store.read(|c| service::service_grants(c, refused, i.tenant, i.bot)),
             Err(Error::Forbidden)
-        ));
+        );
     }
     for account in [i.dev, i.foreign_bot] {
-        assert!(matches!(
+        assert_matches!(
             store.read(|c| service::service_grants(c, admin, i.tenant, account)),
             Err(Error::NotFound)
-        ));
+        );
     }
 }
 
@@ -654,16 +638,16 @@ fn owner_tenant_admin_and_platform_admin_revoke_anyone_else_sees_nothing() {
     };
     let (grant, refresh, _) = issue(&store, Issue::by(i, admin)).unwrap();
     for outsider in [person(i.dev, false), person(i.outsider, false)] {
-        assert!(matches!(
+        assert_matches!(
             revoke(Authority::credential(outsider), grant),
             Err(Error::NotFound)
-        ));
+        );
     }
     revoke(Authority::credential(admin), grant).unwrap();
-    assert!(matches!(
+    assert_matches!(
         oauth::refresh(&store, CLI_CLIENT_ID, &refresh, None, None, at(6)),
         Err(RefreshError::Invalid)
-    ));
+    );
     let (owned, _, _) = issue(&store, Issue::by(i, admin)).unwrap();
     let own = Principal::new(i.bot, P::REPOSITORY, Some(i.tenant), None);
     revoke(Authority::credential(own), owned).unwrap();
@@ -685,22 +669,19 @@ fn repository_access_is_allowed_only_within_the_tenant() {
             service::allow_repo(tx, stepped(principal), i.tenant, account, repo, p, None)
         })
     };
-    assert!(matches!(
+    assert_matches!(
         allow(person(i.dev, false), i.bot, i.repo, P::READ),
         Err(Error::Forbidden)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         allow(admin, i.bot, i.other_repo, P::READ),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
-        allow(admin, i.dev, i.repo, P::READ),
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(allow(admin, i.dev, i.repo, P::READ), Err(Error::NotFound));
+    assert_matches!(
         allow(admin, i.foreign_bot, i.repo, P::READ),
         Err(Error::NotFound)
-    ));
+    );
     allow(admin, i.bot, i.repo, P::READ).unwrap();
     let bot = Principal::new(i.bot, P::REPOSITORY, None, None);
     assert!(
@@ -763,10 +744,7 @@ fn withdrawing_repository_access_needs_the_same_step_up_and_reason_as_allowing_i
         (Authority::credential(root), None),
         (Authority::credential(root), Some("incident 9")),
     ] {
-        assert!(matches!(
-            withdraw(authority, reason),
-            Err(Error::StepUpRequired)
-        ));
+        assert_matches!(withdraw(authority, reason), Err(Error::StepUpRequired));
     }
     for authority in [
         Authority::credential(person(i.dev, false)),
@@ -774,15 +752,15 @@ fn withdrawing_repository_access_needs_the_same_step_up_and_reason_as_allowing_i
         stepped(person(i.outsider, false)),
         Authority::HostLocal,
     ] {
-        assert!(matches!(withdraw(authority, None), Err(Error::Forbidden)));
+        assert_matches!(withdraw(authority, None), Err(Error::Forbidden));
     }
     // A platform administrator who administers nothing in the tenant also needs a reason of 1-100 bytes.
     let long = "x".repeat(101);
     for reason in [None, Some(""), Some(long.as_str())] {
-        assert!(matches!(
+        assert_matches!(
             withdraw(stepped(root), reason),
             Err(Error::InvalidInput("reason"))
-        ));
+        );
     }
     assert!(holds());
     assert_eq!(last_audit(), before, "a refusal leaves no audit row");
@@ -839,7 +817,7 @@ fn creating_a_service_account_is_audited_and_needs_an_administrator() {
             NOW,
         )
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     let unstepped = store.writer().write(move |tx| {
         auth::create_service_account(
             tx,
@@ -852,7 +830,7 @@ fn creating_a_service_account_is_audited_and_needs_an_administrator() {
             NOW,
         )
     });
-    assert!(matches!(unstepped, Err(Error::StepUpRequired)));
+    assert_matches!(unstepped, Err(Error::StepUpRequired));
     let after = store.read(|c| local_auth::recent_audit(c, 1)).unwrap();
     assert_eq!(
         after[0].event,

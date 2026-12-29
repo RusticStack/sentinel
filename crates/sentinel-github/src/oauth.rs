@@ -282,6 +282,7 @@ fn bounded(value: &str) -> String {
 mod tests {
     use super::*;
     use std::{
+        assert_matches,
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         sync::mpsc,
@@ -426,11 +427,9 @@ mod tests {
             let endpoints = Endpoints::loopback(port);
             let http = Client::new();
             let token = app().exchange(&http, &endpoints, "the-code").unwrap();
-            assert!(
-                matches!(
-                    verified_identity(&http, &endpoints, &token),
-                    Err(Error::Response(_))
-                ),
+            assert_matches!(
+                verified_identity(&http, &endpoints, &token),
+                Err(Error::Response(_)),
                 "{body} was accepted"
             );
         }

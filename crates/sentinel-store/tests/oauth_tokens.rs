@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::{
     oauth::{self as forms, Kind},
     secret::Secret,
@@ -171,24 +173,24 @@ fn an_access_token_authenticates_through_the_live_authorization_layer() {
     store
         .read(|c| auth::require_repo(c, who.principal, i.repo, P::RUN))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| auth::require_repo(c, who.principal, i.other_repo, P::READ)),
         Err(Error::NotFound)
-    ));
+    );
     assert!(
         store
             .read(|c| auth::require_tenant_admin(c, who.principal, i.tenant))
             .is_err()
     );
     // Refresh tokens, codes and garbage never authenticate as access tokens.
-    assert!(matches!(
+    assert_matches!(
         authenticate(&store, &minted.refresh, at(1)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         authenticate(&store, &Secret::generate(), at(1)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -196,20 +198,20 @@ fn expiry_and_revocation_are_predicates_of_validation() {
     let (_dir, store, i) = fixture();
     let minted = issue(&store, login_grant(i.dev, Scopes::RUNS_READ));
     assert!(authenticate(&store, &minted.access, at(oauth::ACCESS_LIFETIME_MS - 1)).is_ok());
-    assert!(matches!(
+    assert_matches!(
         authenticate(&store, &minted.access, at(oauth::ACCESS_LIFETIME_MS)),
         Err(Error::NotFound)
-    ));
+    );
 
     let grant = minted.grant;
     store
         .writer()
         .write(move |tx| oauth::revoke_grant(tx, privileged(i), grant, at(2)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         authenticate(&store, &minted.access, at(3)),
         Err(Error::NotFound)
-    ));
+    );
     assert!(revoked(&store, grant, i.dev));
 }
 
@@ -263,7 +265,7 @@ fn service_principals_are_confined_to_their_home_tenant() {
             },
             NOW,
         );
-        assert!(matches!(refused, Err(Error::Forbidden)), "{escaping:?}");
+        assert_matches!(refused, Err(Error::Forbidden), "{escaping:?}");
     }
 }
 
@@ -328,8 +330,9 @@ fn the_database_refuses_ineligible_grants() {
     ];
     for (what, grant) in cases {
         let refused = oauth::issue_grant_trusted(&store, grant, NOW);
-        assert!(
-            matches!(refused, Err(Error::Forbidden | Error::InvalidInput(_))),
+        assert_matches!(
+            refused,
+            Err(Error::Forbidden | Error::InvalidInput(_)),
             "{what}: {refused:?}"
         );
     }
@@ -344,10 +347,10 @@ fn the_database_refuses_ineligible_grants() {
         .writer()
         .write(move |tx| local_auth::set_active(tx, privileged(i), i.dev, false, at(1)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         oauth::issue_grant_trusted(&store, login_grant(i.dev, Scopes::RUNS_READ), at(2)),
         Err(Error::Forbidden)
-    ));
+    );
     let cli = store.read(|c| oauth::client(c, CLI_CLIENT_ID)).unwrap();
     assert!(cli.first_party && cli.loopback && cli.device);
     assert_eq!(
@@ -374,10 +377,10 @@ fn the_database_refuses_ineligible_grants() {
             client.id
         );
     }
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| oauth::client(c, "nobody")),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -401,7 +404,7 @@ fn rotation_issues_exactly_one_successor() {
         })
         .unwrap();
     assert_eq!(generations, 3);
-    assert!(matches!(
+    assert_matches!(
         oauth::refresh(
             &store,
             "other-client",
@@ -411,11 +414,11 @@ fn rotation_issues_exactly_one_successor() {
             at(3_000)
         ),
         Err(RefreshError::Invalid)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         refresh(&store, &Secret::generate(), None, at(3_000)),
         Err(RefreshError::Invalid)
-    ));
+    );
     assert!(!revoked(&store, first.grant, i.dev));
 }
 
@@ -433,16 +436,16 @@ fn a_lost_response_recovers_once_and_the_abandoned_successor_is_a_replay() {
     assert_eq!(next.refresh_expires, at(t + 1_000 + oauth::REFRESH_IDLE_MS));
     assert!(authenticate(&store, &next.access, at(t + 1_001)).is_ok());
     assert!(!revoked(&store, first.grant, i.dev));
-    assert!(matches!(
+    assert_matches!(
         refresh(&store, &lost.refresh, None, at(t + 2_000)),
         Err(RefreshError::Replay)
-    ));
+    );
     assert!(revoked(&store, first.grant, i.dev));
     assert!(authenticate(&store, &next.access, at(t + 2_001)).is_err());
-    assert!(matches!(
+    assert_matches!(
         refresh(&store, &next.refresh, None, at(t + 2_002)),
         Err(RefreshError::Invalid)
-    ));
+    );
 }
 
 /// A third presentation inside the window is a replay, never a second recovery.
@@ -452,10 +455,10 @@ fn a_lost_response_is_not_recovered_a_second_time() {
     let first = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));
     let _lost = refresh(&store, &first.refresh, None, at(1_000)).unwrap();
     let recovered = refresh(&store, &first.refresh, None, at(2_000)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         refresh(&store, &first.refresh, None, at(3_000)),
         Err(RefreshError::Replay)
-    ));
+    );
     assert!(revoked(&store, first.grant, i.dev));
     assert!(authenticate(&store, &recovered.access, at(3_001)).is_err());
 }
@@ -465,10 +468,10 @@ fn a_replay_after_grace_or_after_the_successor_was_used_revokes_and_audits() {
     let (_dir, store, i) = fixture();
     let first = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));
     let second = refresh(&store, &first.refresh, None, at(1_000)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         refresh(&store, &first.refresh, None, at(1_001 + ROTATION_GRACE_MS)),
         Err(RefreshError::Replay)
-    ));
+    );
     assert!(revoked(&store, first.grant, i.dev));
     assert!(authenticate(&store, &second.access, at(2_000)).is_err());
     let audit = store.read(|c| local_auth::recent_audit(c, 1)).unwrap();
@@ -478,10 +481,10 @@ fn a_replay_after_grace_or_after_the_successor_was_used_revokes_and_audits() {
     let first = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));
     let second = refresh(&store, &first.refresh, None, at(1_000)).unwrap();
     let third = refresh(&store, &second.refresh, None, at(2_000)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         refresh(&store, &first.refresh, None, at(3_000)),
         Err(RefreshError::Replay)
-    ));
+    );
     assert!(authenticate(&store, &third.access, at(3_001)).is_err());
 }
 
@@ -504,7 +507,7 @@ fn a_token_rotated_long_ago_is_still_a_replay_while_its_successor_lives() {
         })
         .unwrap();
     assert_eq!(kept, 2, "the first token's row is gone");
-    assert!(matches!(
+    assert_matches!(
         oauth::refresh(
             &store,
             "other-client",
@@ -514,12 +517,12 @@ fn a_token_rotated_long_ago_is_still_a_replay_while_its_successor_lives() {
             at(2 * DAY + 1)
         ),
         Err(RefreshError::Invalid)
-    ));
+    );
     assert!(!revoked(&store, first.grant, i.dev));
-    assert!(matches!(
+    assert_matches!(
         refresh(&store, &first.refresh, None, at(2 * DAY + 2)),
         Err(RefreshError::Replay)
-    ));
+    );
     assert!(revoked(&store, first.grant, i.dev));
     assert!(authenticate(&store, &third.access, at(2 * DAY + 3)).is_err());
     let audit = store.read(|c| local_auth::recent_audit(c, 1)).unwrap();
@@ -533,10 +536,10 @@ fn a_token_that_idled_out_is_merely_invalid() {
     let only = issue(&store, login_grant(i.dev, Scopes::CLI_DEFAULT));
     let late = at(oauth::REFRESH_IDLE_MS + 1);
     oauth::purge_expired(&store, late, 1_000).unwrap();
-    assert!(matches!(
+    assert_matches!(
         refresh(&store, &only.refresh, None, late),
         Err(RefreshError::Invalid)
-    ));
+    );
     assert!(!revoked(&store, only.grant, i.dev));
 }
 
@@ -564,10 +567,10 @@ fn refresh_narrows_scopes_and_never_widens_them() {
     assert_eq!(who.scopes, Scopes::RUNS_READ);
     assert_eq!(who.principal.permissions, P::READ);
     for widening in [Scopes::ARTIFACTS_WRITE, Scopes::NONE, Scopes::ALL] {
-        assert!(matches!(
+        assert_matches!(
             refresh(&store, &narrowed.refresh, Some(widening), at(2_000)),
             Err(RefreshError::InvalidScope)
-        ));
+        );
     }
     let full = refresh(&store, &narrowed.refresh, None, at(3_000)).unwrap();
     assert_eq!(full.scopes, Scopes::CLI_DEFAULT);
@@ -585,10 +588,10 @@ fn a_holder_revokes_the_whole_grant_with_either_token() {
     )
     .unwrap();
     assert!(authenticate(&store, &by_refresh.access, at(2)).is_err());
-    assert!(matches!(
+    assert_matches!(
         refresh(&store, &by_refresh.refresh, None, at(3)),
         Err(RefreshError::Invalid)
-    ));
+    );
 
     let by_access = issue(&store, login_grant(i.dev, Scopes::RUNS_READ));
     for ignored in [
@@ -647,17 +650,17 @@ fn grants_are_listed_and_revoked_only_by_their_owner_or_administrators() {
     assert_eq!(listed[0].client_id, CLI_CLIENT_ID);
     assert!(!listed[0].revoked);
     let second = Authority::credential(Principal::new(i.second, P::READ, None, None));
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| oauth::grants(c, second, i.dev, 10)),
         Err(Error::NotFound)
-    ));
+    );
     let own_grant = own.grant;
-    assert!(matches!(
+    assert_matches!(
         store
             .writer()
             .write(move |tx| oauth::revoke_grant(tx, second, own_grant, at(1))),
         Err(Error::NotFound)
-    ));
+    );
     let tenant_admin = Authority::credential(Principal::new(
         i.dev,
         P::REPOSITORY.union(P::TENANT_ADMIN),
@@ -797,10 +800,7 @@ fn raw_sql_cannot_widen_or_resurrect_a_grant() {
             let changed = tx.execute(sql, [grant.as_bytes()])?;
             Ok(changed)
         });
-        assert!(
-            matches!(outcome, Err(Error::Sqlite(_)) | Ok(0)),
-            "{sql}: {outcome:?}"
-        );
+        assert_matches!(outcome, Err(Error::Sqlite(_)) | Ok(0), "{sql}: {outcome:?}");
     }
     let widened = store.writer().write(move |tx| {
         tx.execute(
@@ -810,7 +810,7 @@ fn raw_sql_cannot_widen_or_resurrect_a_grant() {
         )?;
         Ok(())
     });
-    assert!(matches!(widened, Err(Error::Sqlite(_))));
+    assert_matches!(widened, Err(Error::Sqlite(_)));
     assert!(revoked(&store, grant, i.dev));
 }
 

@@ -1,6 +1,8 @@
 //! Durable UTC schedules: dedup by occurrence instant, overlap policy, the missed bound, pinned
 //! revisions and suspension.
 
+use std::assert_matches;
+
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -252,18 +254,16 @@ fn schedules_are_owned_by_the_tenant_and_validated_before_they_are_stored() {
             overlap: Overlap::Skip,
         };
         let tx = f.conn.transaction().unwrap();
-        assert!(
-            matches!(
-                schedule::configure(
-                    &tx,
-                    Authority::HostLocal,
-                    None,
-                    f.repo,
-                    &spec,
-                    UnixMillis(now)
-                ),
-                Err(Error::InvalidInput(_))
+        assert_matches!(
+            schedule::configure(
+                &tx,
+                Authority::HostLocal,
+                None,
+                f.repo,
+                &spec,
+                UnixMillis(now)
             ),
+            Err(Error::InvalidInput(_)),
             "{cron:?} {ref_name:?} is refused"
         );
         tx.rollback().unwrap();
@@ -271,10 +271,10 @@ fn schedules_are_owned_by_the_tenant_and_validated_before_they_are_stored() {
     // A ref the binding does not allow is refused even when the cron is fine.
     let outsider = RepoId::new();
     let tx = f.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         schedule::disable(&tx, Authority::HostLocal, None, outsider, UnixMillis(now)),
         Err(Error::NotFound)
-    ));
+    );
     tx.rollback().unwrap();
 }
 

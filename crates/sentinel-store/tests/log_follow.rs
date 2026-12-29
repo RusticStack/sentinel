@@ -1,5 +1,7 @@
 //! Following a log from a kept position, against the pages a poller reads.
 
+use std::assert_matches;
+
 use std::time::{Duration, Instant};
 
 use sentinel_core::{AttemptId, JobId, RunId};
@@ -86,10 +88,10 @@ const FRAMES: u64 = 800;
 fn a_follower_reads_each_frame_once_across_segments_while_the_log_grows() {
     let log = Log::new();
     let (run, job, attempt) = log.id;
-    assert!(matches!(
+    assert_matches!(
         log.store.position(run, job, attempt, 0),
         Err(Error::NotFound)
-    ));
+    );
     log.append(1, text(1));
     let mut at = log.at(0);
     let (mut read, mut lines) = (Vec::new(), 0u64);

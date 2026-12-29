@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    assert_matches, fs,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -247,18 +247,12 @@ fn admission_hysteresis_closes_below_low_and_reopens_above_high() {
 
     free.store(2_500, Ordering::Relaxed);
     refresh();
-    assert!(matches!(
-        admission.admit(tenant, 1),
-        Err(Error::StorageFull)
-    ));
+    assert_matches!(admission.admit(tenant, 1), Err(Error::StorageFull));
     assert!(!admission.is_open());
 
     free.store(4_500, Ordering::Relaxed);
     refresh();
-    assert!(matches!(
-        admission.admit(tenant, 1),
-        Err(Error::StorageFull)
-    ));
+    assert_matches!(admission.admit(tenant, 1), Err(Error::StorageFull));
     free.store(5_500, Ordering::Relaxed);
     refresh();
     assert!(admission.admit(tenant, 1).is_ok());
@@ -281,10 +275,7 @@ fn admission_holds_the_reserve_and_the_log_floor() {
         },
     );
     let tenant = TenantId::new();
-    assert!(matches!(
-        admission.admit(tenant, 1),
-        Err(Error::StorageFull)
-    ));
+    assert_matches!(admission.admit(tenant, 1), Err(Error::StorageFull));
     assert!(admission.headroom());
     free.store(400, Ordering::Relaxed);
     refresh();
@@ -311,10 +302,7 @@ fn the_reserve_follows_the_metadata_database_in_both_directions() {
     // Twice a 5,000-byte database needs 10,000: nothing discretionary is left.
     admission.set_metadata_bytes(5_000);
     assert_eq!(admission.reserve(), 10_000);
-    assert!(matches!(
-        admission.admit(tenant, 1),
-        Err(Error::StorageFull)
-    ));
+    assert_matches!(admission.admit(tenant, 1), Err(Error::StorageFull));
     assert!(!admission.is_open());
 
     // A database under half the configured reserve changes nothing...
@@ -371,9 +359,9 @@ fn inflight_charges_serialize_writers_and_release_exactly() {
     admission.admit(a, 6_000).unwrap();
     assert_eq!(admission.inflight(a), 6_000);
     assert_eq!(admission.total_inflight(), 6_000);
-    assert!(matches!(admission.admit(b, 5_000), Err(Error::StorageFull)));
+    assert_matches!(admission.admit(b, 5_000), Err(Error::StorageFull));
     admission.admit(b, 2_500).unwrap();
-    assert!(matches!(admission.admit(a, 1), Err(Error::StorageFull)));
+    assert_matches!(admission.admit(a, 1), Err(Error::StorageFull));
     admission.release(a, 6_000);
     assert_eq!(admission.total_inflight(), 2_500);
     admission.admit(a, 100).unwrap();
@@ -472,10 +460,10 @@ fn tenant_usage_tracks_objects_uploads_and_reclaims() {
     assert_eq!(fx.objects.unlink(&tx, &reclaimed.doomed).unwrap(), 2);
     tx.commit().unwrap();
     assert_eq!(fx.usage(), 0);
-    assert!(matches!(
+    assert_matches!(
         fx.objects.meta(&fx.conn, fx.tenant, digest),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 // The 24 hours an unreferenced object is kept run from the moment something last wanted its bytes, not from their first creation.
@@ -540,11 +528,11 @@ fn quota_refuses_uploads_and_commits_beyond_the_budget() {
 
     let now = UnixMillis::now();
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .begin_upload(&tx, fx.tenant, 200, None, 60_000, now),
         Err(Error::QuotaExceeded)
-    ));
+    );
     tx.rollback().unwrap();
 
     let tx = fx.conn.transaction().unwrap();
@@ -552,11 +540,11 @@ fn quota_refuses_uploads_and_commits_beyond_the_budget() {
         .objects
         .begin_upload(&tx, fx.tenant, 100, None, 60_000, now)
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .begin_upload(&tx, fx.tenant, 100, None, 60_000, now),
         Err(Error::QuotaExceeded)
-    ));
+    );
     tx.commit().unwrap();
     assert_eq!(fx.usage(), 100);
     let tx = fx.conn.transaction().unwrap();
@@ -588,10 +576,7 @@ fn quota_refuses_uploads_and_commits_beyond_the_budget() {
         .unwrap();
     assert_eq!(admission.inflight(fx.tenant), 120);
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
-        fx.objects.commit(&tx, &staged),
-        Err(Error::QuotaExceeded)
-    ));
+    assert_matches!(fx.objects.commit(&tx, &staged), Err(Error::QuotaExceeded));
     tx.rollback().unwrap();
     assert_eq!(fx.usage(), 120);
     drop(staged);
@@ -1151,7 +1136,7 @@ fn a_large_seal_does_not_hold_the_writer() {
 fn an_upload_past_the_object_bound_is_refused_at_begin() {
     let mut fx = fixture();
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.begin_upload(
             &tx,
             fx.tenant,
@@ -1161,7 +1146,7 @@ fn an_upload_past_the_object_bound_is_refused_at_begin() {
             UnixMillis::now()
         ),
         Err(Error::InvalidInput("upload length"))
-    ));
+    );
 }
 
 #[test]
@@ -1351,10 +1336,10 @@ fn a_reclaimed_row_whose_file_was_left_behind_is_swept_as_an_orphan_after_the_gr
     // the grace, so a stage that adopted it in the meantime cannot lose its bytes.
     assert!(path.is_file());
     let mut out = Vec::new();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.read(&fx.conn, fx.tenant, digest, &mut out),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(fx.objects.sweep_orphans(&mut fx.conn, 256).unwrap(), 0);
     age(
         &path,

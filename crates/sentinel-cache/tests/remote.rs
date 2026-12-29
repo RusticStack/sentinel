@@ -1,6 +1,7 @@
 mod support;
 
 use std::{
+    assert_matches,
     collections::HashMap,
     fs,
     io::Read,
@@ -421,14 +422,10 @@ fn cold_hydration_serves_the_job_and_installs_a_local_copy() {
             paths: attach::paths_digest(["vendor"]),
         },
     );
-    assert!(matches!(stored, Outcome::Hit(_)), "{stored:?}");
+    assert_matches!(stored, Outcome::Hit(_));
 
     let warm = hydrate(&root_b, &ws2, &scope, &NeverCalled);
-    assert!(
-        matches!(warm.outcome, Outcome::Hit(_)),
-        "{:?}",
-        warm.outcome
-    );
+    assert_matches!(warm.outcome, Outcome::Hit(_));
     assert_eq!(fs::read(ws2.join("vendor/lib")).unwrap(), b"payload-one");
     assert_eq!(fake.fetches.load(Ordering::SeqCst), 1);
     assert_eq!(fake.offers.load(Ordering::SeqCst), 1);
@@ -520,11 +517,7 @@ fn an_interrupted_transfer_resumes_from_its_partial() {
     assert!(partial > 0 && partial < total, "{partial} of {total}");
 
     let resumed = hydrate(&root_b, &ws, &scope, &fake);
-    assert!(
-        matches!(resumed.outcome, Outcome::Hit(_)),
-        "{:?}",
-        resumed.outcome
-    );
+    assert_matches!(resumed.outcome, Outcome::Hit(_));
     assert_eq!(resumed.stats.remote_from, Some(partial));
     let transfers = fake
         .transfers

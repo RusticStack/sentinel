@@ -20,7 +20,7 @@ fn found(inputs: &[&[u8]]) -> Vec<String> {
             assert_eq!(d.validate(), Ok(()), "{d:?}");
             let range = item.input_range.clone().unwrap();
             assert!(range.start <= range.end && range.end <= inputs[report.input].len() as u64);
-            let mut line = d.test.as_ref().map_or(String::new(), |t| t.name.clone());
+            let mut line = d.test.as_ref().map_or_default(|t| t.name.clone());
             line.push_str(" | ");
             line.push_str(&d.message.replace('\n', "/"));
             line.push_str(" | ");

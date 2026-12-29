@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -114,7 +114,7 @@ fn a_tip_the_remote_no_longer_has_proves_nothing_and_an_unreachable_remote_is_an
         64,
         Duration::from_secs(30),
     );
-    assert!(matches!(outcome, Err(Error::Remote { .. })), "{outcome:?}");
+    assert_matches!(outcome, Err(Error::Remote { .. }));
     let outcome = is_ancestor(
         &work(&repo, "malformed"),
         repo.path.to_str().unwrap(),
@@ -124,7 +124,7 @@ fn a_tip_the_remote_no_longer_has_proves_nothing_and_an_unreachable_remote_is_an
         64,
         Duration::from_secs(30),
     );
-    assert!(matches!(outcome, Err(Error::Preparation(_))), "{outcome:?}");
+    assert_matches!(outcome, Err(Error::Preparation(_)));
 }
 
 /// Unauthenticated fetches never use ssh (the worker's own identity), git://, plain http, remote helpers or redirects.

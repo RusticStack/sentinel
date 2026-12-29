@@ -985,14 +985,11 @@ fn reflink_supported(root: &Path) -> Result<bool> {
     let dst = root.join(".reflink-probe-dst");
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&dst);
-    struct Clean<'a>(&'a Path, &'a Path);
-    impl Drop for Clean<'_> {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(self.0);
-            let _ = fs::remove_file(self.1);
+    let _clean = std::mem::DropGuard::new([&src, &dst], |probes| {
+        for probe in probes {
+            let _ = fs::remove_file(probe);
         }
-    }
-    let _clean = Clean(&src, &dst);
+    });
     let mut from = OpenOptions::new()
         .read(true)
         .write(true)

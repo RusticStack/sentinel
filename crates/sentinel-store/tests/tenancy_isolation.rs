@@ -1,6 +1,6 @@
 //! `NotFound` over `Forbidden` is asserted by value, not timing: the store does one keyed probe either way.
 
-use std::thread;
+use std::{assert_matches, thread};
 
 use rusqlite::{Connection, params};
 use sentinel_auth::{sealed::Key, secret::Secret};
@@ -300,19 +300,19 @@ fn every_resolution_of_a_foreign_namespace_is_the_same_answer_as_a_guess() {
         }
         for slug in theirs.into_iter().chain(["no-such-namespace", "root"]) {
             assert!(!w.can_resolve(who, slug), "{slug} must not resolve");
-            assert!(matches!(
+            assert_matches!(
                 w.store.read(|c| auth::get_namespace(
                     c,
                     principal(who),
                     Namespace::parse(slug).unwrap()
                 )),
                 Err(Error::NotFound)
-            ));
-            assert!(matches!(
+            );
+            assert_matches!(
                 w.store
                     .read(|c| auth::narrowing_by_name(c, principal(who), slug, Some("app"))),
                 Err(Error::NotFound)
-            ));
+            );
         }
         for slug in ["Acme", "beta ", "beta%00", "ana/../owner"] {
             assert!(!w.can_resolve(who, slug) || mine.contains(&slug), "{slug}");
@@ -356,26 +356,24 @@ fn repositories_runs_and_listings_never_cross_the_camps() {
     ] {
         for repo in foreign.into_iter().chain([RepoId::new()]) {
             for check in [P::READ, P::RUN, P::WRITE_SECRETS] {
-                assert!(
-                    matches!(
-                        w.store.read(|c| auth::require_repo(c, who, repo, check)),
-                        Err(Error::NotFound)
-                    ),
+                assert_matches!(
+                    w.store.read(|c| auth::require_repo(c, who, repo, check)),
+                    Err(Error::NotFound),
                     "{check:?} on {repo:?}"
                 );
             }
-            assert!(matches!(
+            assert_matches!(
                 w.store.read(|c| auth::get_repo(c, who, repo)),
                 Err(Error::NotFound)
-            ));
+            );
         }
     }
     for who in [colleague, bruno] {
         for guessed in [run, RunId::new()] {
-            assert!(matches!(
+            assert_matches!(
                 w.store.read(|c| auth::get_run_spec(c, who, guessed)),
                 Err(Error::NotFound)
-            ));
+            );
         }
     }
     for (who, tenant) in [
@@ -404,11 +402,11 @@ fn repositories_runs_and_listings_never_cross_the_camps() {
     w.store
         .read(|c| auth::require_repo(c, narrowed, w.beta_site, P::READ))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::require_repo(c, narrowed, w.colleague_dots, P::READ)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -470,10 +468,7 @@ fn administration_is_never_reachable_from_the_other_camp_or_by_joining_a_domain(
             .store
             .writer()
             .write(move |tx| auth::set_membership(tx, who, tenant, target, Role::TenantAdmin));
-        assert!(
-            matches!(refused, Err(Error::Forbidden) | Err(Error::NotFound)),
-            "{refused:?}"
-        );
+        assert_matches!(refused, Err(Error::Forbidden) | Err(Error::NotFound));
         assert_eq!(
             w.role_in(tenant, target),
             if target == w.bruno { 1 } else { 0 }
@@ -483,10 +478,7 @@ fn administration_is_never_reachable_from_the_other_camp_or_by_joining_a_domain(
         .store
         .writer()
         .write(move |tx| auth::set_repo_grant(tx, colleague, w.alpha_app, w.colleague, P::READ));
-    assert!(matches!(
-        refused,
-        Err(Error::NotFound) | Err(Error::Forbidden)
-    ));
+    assert_matches!(refused, Err(Error::NotFound) | Err(Error::Forbidden));
     let refused = w.store.writer().write(move |tx| {
         auth::create_repo(tx, colleague, w.alpha, RepoId::new(), "planted", at(50))
     });
@@ -502,7 +494,7 @@ fn administration_is_never_reachable_from_the_other_camp_or_by_joining_a_domain(
         .store
         .writer()
         .write(move |tx| auth::set_membership(tx, bruno, w.beta, w.bruno, Role::TenantAdmin));
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     assert_eq!(w.role_in(w.beta, w.bruno), 1);
 }
 
@@ -561,19 +553,13 @@ fn secrets_are_sealed_per_tenant_and_a_guess_is_not_a_probe() {
                 .store
                 .read(|c| secrets::describe(c, colleague, missing, name))
                 .unwrap_err();
-            assert!(matches!(
-                (&real, &guess),
-                (Error::NotFound, Error::NotFound)
-            ));
+            assert_matches!((&real, &guess), (Error::NotFound, Error::NotFound));
         }
-        assert!(matches!(
+        assert_matches!(
             w.store.read(|c| secrets::list(c, colleague, scope, "", 10)),
             Err(Error::NotFound)
-        ));
-        assert!(matches!(
-            put(colleague, scope, "PLANTED"),
-            Err(Error::NotFound)
-        ));
+        );
+        assert_matches!(put(colleague, scope, "PLANTED"), Err(Error::NotFound));
     }
     let kept = w
         .store
@@ -582,15 +568,15 @@ fn secrets_are_sealed_per_tenant_and_a_guess_is_not_a_probe() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].name, "TOKEN");
     assert_eq!(kept[0].version, 1);
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| secrets::list(c, bruno, Scope::Repo(w.beta_site), "", 10)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         put(bruno, Scope::Tenant(w.beta), "FROM_READER"),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -645,7 +631,7 @@ fn pools_and_workers_belong_to_the_tenant_that_owns_or_is_granted_them() {
         (colleague, w.owner_home),
         (owner, TenantId::new()),
     ] {
-        assert!(matches!(names(who, tenant), Err(Error::NotFound)));
+        assert_matches!(names(who, tenant), Err(Error::NotFound));
     }
     for (who, pool, ok) in [
         (owner, mine, true),
@@ -661,14 +647,14 @@ fn pools_and_workers_belong_to_the_tenant_that_owns_or_is_granted_them() {
             .read(|c| sentinel_store::workers::in_pool(c, Authority::credential(who), pool));
         assert_eq!(listed.is_ok(), ok, "{pool:?}");
         if !ok {
-            assert!(matches!(listed, Err(Error::NotFound)));
+            assert_matches!(listed, Err(Error::NotFound));
         }
     }
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| tenancy::require_pool_access(c, w.alpha, shared)),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]
@@ -770,7 +756,7 @@ fn an_invitation_to_one_organization_joins_nothing_else_even_beside_a_domain_mat
         "nothing of the personal namespaces or others"
     );
     let other = w.verified("dora@beta.test");
-    assert!(matches!(
+    assert_matches!(
         registration::accept_invitation(
             &w.store,
             other,
@@ -781,7 +767,7 @@ fn an_invitation_to_one_organization_joins_nothing_else_even_beside_a_domain_mat
         )
         .unwrap(),
         Accepted::Unusable
-    ));
+    );
     assert_eq!(w.role_in(w.alpha, other), 0);
     let colleague = Authority::credential(principal(w.colleague));
     assert!(
@@ -820,16 +806,16 @@ fn an_invitation_cannot_be_redeemed_into_another_tenant_by_tampering_with_who_as
     }
     assert_eq!(w.role_in(w.beta, w.owner), 1);
     assert_eq!(w.role_in(w.alpha, w.owner), 3);
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| views::members(c, principal(w.owner), w.beta, None, 10)),
         Err(Error::Forbidden)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         w.store
             .read(|c| auth::require_repo(c, principal(w.owner), w.beta_site, P::READ)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -1023,11 +1009,11 @@ fn a_github_backed_organization_admits_only_people_github_confirmed() {
     for outsider in [hinted, unlinked, w.owner, w.colleague, w.bruno] {
         assert_eq!(w.role_in(hub.tenant, outsider), 0);
         assert!(!w.can_resolve(outsider, "ghorg"));
-        assert!(matches!(
+        assert_matches!(
             w.store
                 .read(|c| auth::require_repo(c, principal(outsider), hub.app, P::READ)),
             Err(Error::NotFound)
-        ));
+        );
     }
     let admin = w.admin;
     let tenant = hub.tenant;
@@ -1058,11 +1044,11 @@ fn a_github_backed_organization_admits_only_people_github_confirmed() {
     for slug in ["alpha", "beta", "owner", "ana"] {
         assert!(!w.can_resolve(confirmed, slug), "{slug}");
     }
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| views::members(c, principal(confirmed), hub.tenant, None, 10)),
         Err(Error::Forbidden)
-    ));
+    );
     let owner_gh = person_with_github(&w, "gh-owner", "3003");
     confirm_member(&w, &hub, owner_gh, 3003, OrgRole::Owner, 200);
     assert_eq!(w.role_in(hub.tenant, owner_gh), 3);
@@ -1116,11 +1102,11 @@ fn leaving_github_removes_that_organizations_access_and_only_that() {
         .unwrap();
     assert_eq!(w.role_in(hub.tenant, user), 0);
     assert!(!w.can_resolve(user, "ghorg"));
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::require_repo(c, principal(user), hub.app, P::READ)),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(w.role_in(beta, user), 1);
     assert!(w.can_resolve(user, "beta"));
     assert!(matches!(
@@ -1152,7 +1138,7 @@ fn the_last_administrator_of_an_organization_cannot_be_removed_and_recovery_is_b
             .writer()
             .write(move |tx| auth::remove_membership(tx, colleague, beta, ana, at(500))),
     ] {
-        assert!(matches!(attempt, Err(Error::Conflict)), "{attempt:?}");
+        assert_matches!(attempt, Err(Error::Conflict));
     }
     assert_eq!(w.role_in(w.beta, w.colleague), 3);
 
@@ -1171,7 +1157,7 @@ fn the_last_administrator_of_an_organization_cannot_be_removed_and_recovery_is_b
         .store
         .writer()
         .write(move |tx| auth::remove_membership(tx, bruno_p, beta, bruno, at(502)));
-    assert!(matches!(refused, Err(Error::Conflict)));
+    assert_matches!(refused, Err(Error::Conflict));
 
     let root = w.admin.user;
     let refused = w.store.writer().write(move |tx| {
@@ -1224,14 +1210,14 @@ fn everything_holds_across_a_reopen() {
             .is_ok()
     );
     for (who, slug) in [(owner, "beta"), (colleague, "alpha")] {
-        assert!(matches!(
+        assert_matches!(
             store.read(|c| auth::member_tenant_by_slug(c, principal(who), slug)),
             Err(Error::NotFound)
-        ));
+        );
     }
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| auth::require_repo(c, principal(owner), beta_site, P::READ)),
         Err(Error::NotFound)
-    ));
+    );
     let _ = (alpha, beta);
 }

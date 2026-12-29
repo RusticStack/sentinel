@@ -1,5 +1,7 @@
 //! A stored value this store never wrote is refused as corrupt, never decoded into something live.
 
+use std::assert_matches;
+
 use rusqlite::Connection;
 use sentinel_core::{TenantId, UnixMillis};
 use sentinel_store::Error;
@@ -32,10 +34,10 @@ fn a_job_row_with_a_fence_or_flag_this_store_never_wrote_is_corrupt() {
     // corrupt, not a job at the end of its fence range.
     conn.execute("UPDATE jobs SET fence = -1 WHERE id = ?1", [job.as_bytes()])
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         sentinel_store::jobs::get_job(&conn, tenant, job),
         Err(Error::Corrupt("fence"))
-    ));
+    );
     assert_eq!(
         sentinel_store::jobs::for_run(&conn, tenant, run)
             .unwrap_err()
