@@ -120,8 +120,6 @@ pub struct Setup {
     pub agent: PathBuf,
     /// Whether VMs start from snapshots of a booted guest. Off, every VM boots cold.
     pub snapshots: bool,
-    /// Endpoints of the worker itself that a guest granted egress must not reach.
-    pub guard: net::Guard,
 }
 
 impl Setup {
@@ -1533,6 +1531,7 @@ struct Plan<'a> {
     engine: Option<&'a GuestImage>,
     initrd: &'a Path,
     limits: Limits,
+    network: Network,
     shape: snapshot::Shape,
     /// The attempt's VM directory and the scope its VMM runs in.
     dir: &'a Path,
@@ -1543,12 +1542,12 @@ struct Plan<'a> {
 impl Plan<'_> {
     /// The nftables rules of a VM granted egress (none for a VM without a network).
     fn rules(&self) -> Result<Option<String>> {
-        if !self.shape.net {
+        let Network::Egress(guard) = &self.network else {
             return Ok(None);
-        }
+        };
         let host = net::host_addresses()
             .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
-        Ok(Some(net::Policy::new(&host, &self.setup.guard).rules()))
+        Ok(Some(net::Policy::new(&host, guard).guest_rules()))
     }
 
     /// Starts the VMM in its scope, in a chroot that is `dir` with the kernel, the initramfs, the guest image and
@@ -1779,7 +1778,7 @@ impl Plan<'_> {
         let rules = self
             .shape
             .net
-            .then(|| net::Policy::new(&[], &net::Guard::default()).rules());
+            .then(|| net::Policy::new(&[], &net::Guard::default()).guest_rules());
         let limits = Limits {
             cpu_millis: u32::try_from(self.shape.vcpus * 1000).unwrap_or(u32::MAX),
             memory_bytes: self.shape.mib << 20,
@@ -2027,9 +2026,10 @@ impl Vm {
                 vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
                 mib: ((limits.memory_bytes >> 20) + GUEST_OVERHEAD_MIB).max(128),
                 scratch_bytes: limits.disk_bytes.max(1 << 30),
-                net: network == Network::Egress,
+                net: network.is_egress(),
                 engine: engine.is_some(),
             },
+            network,
             dir,
             unit: &unit,
             cancel,
@@ -3146,7 +3146,6 @@ mod tests {
             kernel: dir.path().join("vmlinux"),
             agent: dir.path().join("sentinel-agent"),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         let error = setup.check().unwrap_err();
         assert!(error.contains("firecracker "), "{error}");
@@ -3193,7 +3192,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent,
             snapshots: true,
-            guard: net::Guard::default(),
         };
         for _ in 0..20 {
             let data = tempfile::tempdir().unwrap();
@@ -3220,7 +3218,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         assert!(setup.check().unwrap_err().contains("firecracker"));
     }
@@ -4724,7 +4721,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         let limits = Limits {
             cpu_millis: 1000,

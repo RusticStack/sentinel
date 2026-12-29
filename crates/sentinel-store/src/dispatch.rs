@@ -28,8 +28,8 @@ pub use capacity::{
 };
 pub(crate) use capacity::{room_in_share, share_of};
 pub use context::{
-    HandoffSource, JobContext, attempt_log_scope, attempt_scope, cache_scope, handoff_source,
-    is_held, job_context, spec_bytes,
+    HandoffSource, JobContext, attempt_log_scope, attempt_scope, cache_has_other_takers,
+    cache_scope, handoff_source, is_held, job_context, spec_bytes,
 };
 pub(crate) use endings::run_of;
 pub use endings::{

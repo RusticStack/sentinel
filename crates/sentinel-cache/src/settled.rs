@@ -5,17 +5,28 @@
 //! The payload carries the times its listing records, on files and directories, so that a job can be shown the sealed
 //! tree itself. Generations share a payload file by hard link only while its time is the same in both.
 
-use std::{fs, io, path::Path, sync::OnceLock};
+use std::{
+    fs, io,
+    num::NonZero,
+    path::Path,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
+    thread,
+};
 
 use crate::{
     clone,
-    manifest::{DirEntry, FilesBlob},
+    manifest::{DirEntry, FileEntry, FilesBlob},
     outcome::Miss,
     publish::{COPY_BYTES, hash_reader},
     times,
 };
 
 pub(crate) const BOOT_NAME: &str = "boot";
+/// More than one disk and one job's share of a machine can use.
+const READERS: usize = 8;
 
 fn boot() -> Option<&'static [u8]> {
     static BOOT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
@@ -39,17 +50,60 @@ pub(crate) fn ensure(generation: &Path, blob: &FilesBlob) -> Result<(), Miss> {
     if written.is_some() && written.as_deref() == boot() {
         return Ok(());
     }
-    let mut buf = vec![0u8; COPY_BYTES];
-    for entry in &blob.entries {
-        let digest = fs::File::open(generation.join(&entry.path))
-            .and_then(|mut file| hash_reader(&mut file, entry.size, &mut buf))
-            .map_err(|_| Miss::Corrupt)?;
-        if digest != entry.digest {
-            return Err(Miss::Corrupt);
-        }
+    if !intact(generation, &blob.entries) {
+        return Err(Miss::Corrupt);
     }
     date(generation, blob).map_err(|_| Miss::Unavailable)?;
     mark(generation);
+    Ok(())
+}
+
+fn intact(generation: &Path, entries: &[FileEntry]) -> bool {
+    let threads = thread::available_parallelism().map_or(1, NonZero::get);
+    let (next, sound) = (AtomicUsize::new(0), AtomicBool::new(true));
+    let read = || {
+        let mut buf = vec![0u8; COPY_BYTES];
+        while sound.load(Relaxed)
+            && let Some(entry) = entries.get(next.fetch_add(1, Relaxed))
+        {
+            let digest = fs::File::open(generation.join(&entry.path))
+                .and_then(|mut file| hash_reader(&mut file, entry.size, &mut buf));
+            if !digest.is_ok_and(|digest| digest == entry.digest) {
+                sound.store(false, Relaxed);
+            }
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..threads.min(READERS).min(entries.len()) {
+            scope.spawn(read);
+        }
+        read();
+    });
+    sound.into_inner()
+}
+
+/// Has every generation under `cache_root` read against its digests before it is served again.
+pub fn distrust(cache_root: &Path) -> io::Result<()> {
+    let mut dirs = vec![cache_root.to_owned()];
+    // Scope, entry, generation.
+    for _ in 0..3 {
+        let mut below = Vec::new();
+        for dir in dirs {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    below.push(entry.path());
+                }
+            }
+        }
+        dirs = below;
+    }
+    for generation in dirs {
+        match fs::remove_file(generation.join(BOOT_NAME)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
     Ok(())
 }
 

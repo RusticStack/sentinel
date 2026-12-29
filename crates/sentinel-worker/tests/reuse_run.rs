@@ -153,7 +153,7 @@ fn make_job(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId, yaml: &
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        open: None,
+        home: None,
         prepare_hold: None,
         network: Network::None,
         runtime: isolation::runtime().unwrap_or_default(),

@@ -22,9 +22,9 @@
 //!   retried, with the lease still held, until it succeeds.
 //! - **No route to the host.** A granted egress is the operator's (`job_network = "egress"`), and
 //!   even then the container's namespace gets nftables refusals installed before the runner starts
-//!   (`rules_for`): the host's own addresses, loopback off `lo`, link-local and cloud metadata
-//!   addresses, and the controller's link endpoint by address and port. Failing to install them
-//!   fails the start rather than running without them. The namespace has no IPv6 address or route,
+//!   ([`crate::microvm::net::Policy`]): the host's own addresses, loopback off `lo`, link-local and cloud metadata
+//!   addresses, private networks nobody named, and the controller's link endpoint by address and
+//!   port. Failing to install them fails the start rather than running without them. The namespace has no IPv6 address or route,
 //!   and its IPv6 output is dropped.
 //! - **Bounded disk.** The job's work directory and the container's writable layer are measured
 //!   together while the runner runs; past the lease's limit the sandbox is stopped.
@@ -37,7 +37,6 @@ pub mod guest;
 use std::{
     fmt::Write as _,
     fs,
-    net::Ipv4Addr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -49,7 +48,6 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result,
-    microvm::net,
     podman::{self, LABEL_WORKER, Limits, Network},
     process,
     step_agent::{self, End, Step},
@@ -139,7 +137,6 @@ impl Image {
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
     pub image: Option<Image>,
-    pub guard: net::Guard,
     /// What a runner runs in: a rootless container by default, or a Firecracker guest.
     pub sandbox: Sandbox,
 }
@@ -267,14 +264,14 @@ pub struct Plan {
     name: String,
     dir: PathBuf,
     args: Vec<String>,
-    rules: Option<String>,
+    network: Network,
     lifetime_secs: u64,
     disk_bytes: u64,
 }
 
 impl Plan {
     /// The sandbox one lease gets, for at most `limits.lifetime_secs` and `limits.disk_bytes`. `network` is the worker's operator
-    /// decision; `guard` is what its own endpoints are.
+    /// decision.
     pub fn new(
         root: &Path,
         worker: WorkerId,
@@ -282,7 +279,6 @@ impl Plan {
         image: &Image,
         limits: Limits,
         network: Network,
-        guard: &net::Guard,
     ) -> Result<Plan> {
         let name = container_name(lease);
         let dir = dir_of(root, lease);
@@ -314,15 +310,11 @@ impl Plan {
             ("--memory", format!("{}b", limits.memory_bytes)),
             ("--memory-swap", format!("{}b", limits.memory_bytes)),
             ("--pids-limit", limits.pids.to_string()),
-            ("--network", network_argument(network)),
         ] {
             text(&mut args, flag.to_owned());
             text(&mut args, value);
         }
-        if network == Network::Egress {
-            text(&mut args, "--dns".to_owned());
-            text(&mut args, net::DNS.to_string());
-        }
+        args.extend(network.arguments());
         for pair in [
             "--hostname",
             HOST_NAME,
@@ -367,19 +359,11 @@ impl Plan {
         text(&mut args, "--".to_owned());
         text(&mut args, image.as_str().to_owned());
         args.extend(container_args());
-        let rules = match network {
-            Network::Egress => {
-                let host = net::host_addresses()
-                    .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
-                Some(rules_for(&host, guard))
-            }
-            Network::None => None,
-        };
         Ok(Plan {
             name,
             dir,
             args,
-            rules,
+            network,
             lifetime_secs: limits.lifetime_secs,
             disk_bytes: limits.disk_bytes,
         })
@@ -400,10 +384,10 @@ impl Plan {
     /// Whether this sandbox installs refusals before its runner starts, which is the same question
     /// as whether the worker granted it egress.
     pub fn guarded(&self) -> bool {
-        self.rules.is_some()
+        self.network.is_egress()
     }
 
-    /// Makes the scratch directory and, for a sandbox with egress, its rules. Idempotent: a stage
+    /// Makes the scratch directory. Idempotent: a stage
     /// interrupted by a worker crash is finished by the next one.
     pub fn stage(&self) -> Result<()> {
         let work = work_dir(&self.dir);
@@ -417,13 +401,6 @@ impl Plan {
         fs::write(&hosts, HOSTS)
             .and_then(|()| fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)))
             .map_err(|e| Error::Preparation(format!("runner hosts: {e}")))?;
-        if let Some(rules) = &self.rules {
-            let path = self.dir.join("egress.nft");
-            fs::write(&path, rules)
-                .map_err(|e| Error::Preparation(format!("runner rules: {e}")))?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| Error::Preparation(format!("runner rules: {e}")))?;
-        }
         Ok(())
     }
 
@@ -458,7 +435,7 @@ impl Plan {
                 )));
             }
             let (pid, layer) = self.inspect(&store)?;
-            self.confine(pid, cancel)?;
+            self.network.confine(Some(pid), Some(cancel))?;
             Ok((pid, layer))
         });
         let (pid, layer) = match started {
@@ -532,28 +509,6 @@ impl Plan {
             &podman::Store::Shared,
             podman::PATIENT_REMOVE_TIMEOUT,
         )
-    }
-
-    /// Puts the refusals into the container's namespace before anything in it can reach out.
-    fn confine(&self, pid: i32, cancel: &AtomicBool) -> Result<()> {
-        if self.rules.is_none() {
-            return Ok(());
-        }
-        let mut cmd = podman::unshare_command();
-        cmd.arg("nsenter")
-            .arg(format!("--net=/proc/{pid}/ns/net"))
-            .args(["nft", "-f"])
-            .arg(self.dir.join("egress.nft"));
-        let out =
-            process::run_canceled(cmd, deadline(CREATE_TIMEOUT), "runner rules", Some(cancel))?;
-        if out.success() {
-            Ok(())
-        } else {
-            Err(Error::Preparation(format!(
-                "runner rules were not installed: {}",
-                out.stderr_excerpt()
-            )))
-        }
     }
 
     /// The container's first process and, where the storage driver has one, the directory its writable
@@ -642,89 +597,10 @@ pub(crate) fn hex16(lease: RunnerLeaseId) -> String {
     text
 }
 
-/// `--network` for a runner container. Egress is a pipeline job's, with two additions the refusals make
-/// necessary: a DNS forwarder at an address of its own, because the host's resolver is usually one of the
-/// refused addresses, and no IPv6 at all, so a client falls back to IPv4 at once instead of waiting on a drop.
-fn network_argument(network: Network) -> String {
-    match network {
-        Network::None => "none".to_owned(),
-        Network::Egress => format!("pasta:--no-map-gw,--ipv4-only,--dns-forward,{}", net::DNS),
-    }
-}
-
-/// The refusals of a container granted egress, as the nftables script its namespace loads.
-fn rules_for(host: &[Ipv4Addr], guard: &net::Guard) -> String {
-    let nets = net::denied_nets(host, []);
-    let endpoints = net::denied_endpoints(guard);
-    let mut list = String::new();
-    for (addr, prefix) in &nets {
-        if !list.is_empty() {
-            list.push_str(", ");
-        }
-        let _ = write!(list, "{}/{}", Ipv4Addr::from(*addr), prefix);
-    }
-    let mut ports = String::new();
-    for (addr, port) in &endpoints {
-        if !ports.is_empty() {
-            ports.push_str(", ");
-        }
-        let _ = write!(ports, "{} . {}", Ipv4Addr::from(*addr), port);
-    }
-    let mut out = String::with_capacity(960);
-    let _ = writeln!(out, "table ip sentinel_runner {{");
-    let _ = writeln!(out, "\tset denied_nets {{");
-    let _ = writeln!(out, "\t\ttype ipv4_addr");
-    let _ = writeln!(out, "\t\tflags interval");
-    let _ = writeln!(out, "\t\telements = {{ {list} }}");
-    let _ = writeln!(out, "\t}}");
-    let _ = writeln!(out, "\tset denied_endpoints {{");
-    let _ = writeln!(out, "\t\ttype ipv4_addr . inet_service");
-    if !ports.is_empty() {
-        let _ = writeln!(out, "\t\telements = {{ {ports} }}");
-    }
-    let _ = writeln!(out, "\t}}");
-    // The container's own sockets are where its traffic is made, so the refusals are on output.
-    // Loopback inside the namespace stays usable: a job's tools talk to their own local sockets.
-    let _ = writeln!(out, "\tchain output {{");
-    let _ = writeln!(
-        out,
-        "\t\ttype filter hook output priority filter; policy accept;"
-    );
-    let _ = writeln!(out, "\t\toifname != \"lo\" ip daddr @denied_nets drop");
-    let _ = writeln!(
-        out,
-        "\t\toifname != \"lo\" ip daddr . th dport @denied_endpoints drop"
-    );
-    let _ = writeln!(out, "\t}}");
-    let _ = writeln!(out, "}}");
-    // A runner has no IPv6 route of its own: nothing leaves except through loopback.
-    let _ = writeln!(out, "table ip6 sentinel_runner6 {{");
-    let _ = writeln!(out, "\tchain output {{");
-    let _ = writeln!(
-        out,
-        "\t\ttype filter hook output priority filter; policy accept;"
-    );
-    let _ = writeln!(out, "\t\toifname != \"lo\" drop");
-    let _ = writeln!(out, "\t}}");
-    let _ = writeln!(out, "}}");
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
     use super::*;
-
-    fn guard() -> net::Guard {
-        net::Guard {
-            link: vec![
-                "198.51.100.9:7443".parse::<SocketAddr>().unwrap(),
-                "[2001:db8::1]:7443".parse().unwrap(),
-            ]
-            .into(),
-        }
-    }
+    use crate::microvm::net;
 
     fn image() -> Image {
         Image::parse("ghcr.io/rusticstack/sentinel-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000").unwrap()
@@ -740,7 +616,7 @@ mod tests {
         }
     }
 
-    fn plan(network: Network, guard: &net::Guard) -> Plan {
+    fn plan(network: Network) -> Plan {
         Plan::new(
             Path::new("/var/lib/sentinel-worker"),
             WorkerId::new(),
@@ -748,7 +624,6 @@ mod tests {
             &image(),
             limits(),
             network,
-            guard,
         )
         .unwrap()
     }
@@ -768,7 +643,6 @@ mod tests {
                 &image(),
                 limits(),
                 Network::None,
-                &net::Guard::default(),
             )
             .unwrap()
         };
@@ -785,7 +659,6 @@ mod tests {
         assert!(!Policy::default().admits(4_000, 8 << 30));
         let named = Policy {
             image: Some(image()),
-            guard: net::Guard::default(),
             sandbox: Sandbox::Container,
         };
         assert!(named.admits(4_000, 8 << 30));
@@ -821,7 +694,7 @@ mod tests {
 
     #[test]
     fn the_runner_takes_one_job_and_its_configuration_is_not_on_the_command_line() {
-        let plan = plan(Network::None, &guard());
+        let plan = plan(Network::None);
         let args = joined(plan.args());
         // The container is removed with the runner, and every writable path a job gets is a tmpfs or
         // this lease's own scratch directory.
@@ -840,7 +713,7 @@ mod tests {
     /// and both tmpfs mounts are bounded, with no ownership options the runtime refuses.
     #[test]
     fn the_sandbox_maps_the_runner_user_onto_the_worker_and_bounds_its_tmpfs() {
-        let plan = plan(Network::None, &guard());
+        let plan = plan(Network::None);
         let args = plan.args();
         assert!(
             args.windows(2).any(|pair| pair
@@ -873,7 +746,7 @@ mod tests {
 
     #[test]
     fn nothing_of_the_host_is_mounted_but_the_leases_own_directory() {
-        let plan = plan(Network::None, &guard());
+        let plan = plan(Network::None);
         let volumes: Vec<&String> = plan
             .args()
             .iter()
@@ -899,8 +772,8 @@ mod tests {
 
     #[test]
     fn a_granted_sandbox_has_rules_a_resolver_of_its_own_and_no_ipv6() {
-        assert!(!plan(Network::None, &guard()).guarded());
-        let plan = plan(Network::Egress, &guard());
+        assert!(!plan(Network::None).guarded());
+        let plan = plan(Network::Egress(net::Guard::default()));
         assert!(plan.guarded());
         let args = joined(plan.args());
         assert!(
@@ -912,46 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn the_refusals_cover_the_host_loopback_off_lo_and_the_metadata_addresses() {
-        let rules = rules_for(
-            &[Ipv4Addr::new(192, 168, 7, 20), Ipv4Addr::new(127, 0, 0, 1)],
-            &guard(),
-        );
-        for net in [
-            "0.0.0.0/8",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "100.100.100.200/32",
-            "192.0.0.0/24",
-            "224.0.0.0/4",
-            "240.0.0.0/4",
-            "192.168.7.20/32",
-        ] {
-            assert!(rules.contains(net), "{net} is not refused:\n{rules}");
-        }
-        // The VM's own tap network is not a container's business: a job may legitimately use it.
-        assert!(!rules.contains("10.211.0.0/30"), "{rules}");
-        // Loopback is refused off `lo` only, so a job's own local sockets still work.
-        assert!(
-            rules.contains("oifname != \"lo\" ip daddr @denied_nets drop"),
-            "{rules}"
-        );
-        assert!(rules.contains("198.51.100.9 . 7443"), "{rules}");
-        assert!(
-            rules.contains("oifname != \"lo\" ip daddr . th dport @denied_endpoints drop"),
-            "{rules}"
-        );
-        assert!(!rules.contains("2001:db8"), "{rules}");
-        assert!(
-            !rules.contains(" accept\n"),
-            "a refusal is overridden:\n{rules}"
-        );
-        assert!(rules.contains("table ip6 sentinel_runner6"), "{rules}");
-        assert!(rules.contains("oifname != \"lo\" drop"), "{rules}");
-    }
-
-    #[test]
-    fn staging_makes_only_the_leases_scratch_its_hosts_and_the_rules_it_will_load() {
+    fn staging_makes_only_the_leases_scratch_and_its_hosts() {
         let dir = tempfile::tempdir().unwrap();
         let lease = RunnerLeaseId::new();
         let created = Plan::new(
@@ -960,8 +794,7 @@ mod tests {
             lease,
             &image(),
             limits(),
-            Network::Egress,
-            &guard(),
+            Network::Egress(net::Guard::default()),
         )
         .unwrap();
         created.stage().unwrap();
@@ -972,7 +805,6 @@ mod tests {
             fs::metadata(work).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert!(created.dir().join("egress.nft").is_file());
         assert_eq!(
             fs::read_to_string(created.dir().join("hosts")).unwrap(),
             HOSTS
@@ -983,7 +815,7 @@ mod tests {
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries.len(), 2, "{entries:?}");
         assert!(created.name().starts_with("sentinel-runner-"));
         assert!(created.name().ends_with(&hex16(lease)));
     }
@@ -993,7 +825,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plan_dir = dir.path().join("runners").join("x");
         fs::create_dir_all(plan_dir.join("work")).unwrap();
-        fs::write(plan_dir.join("egress.nft"), b"table ip x {}\n").unwrap();
+        fs::write(plan_dir.join("hosts"), HOSTS).unwrap();
         fs::write(plan_dir.join("work").join("checkout"), b"job output").unwrap();
         workspace::remove_tree(&plan_dir).unwrap();
         assert!(!plan_dir.exists());
