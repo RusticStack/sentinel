@@ -417,6 +417,8 @@ export interface Backups {
   };
   backups: {
     id: string;
+    /** The newest 3 of these stay, beside those of the schedule. */
+    by_hand: boolean;
     started_ms: number;
     took_ms: number;
     schema: number;

@@ -290,7 +290,13 @@ test("a disk that will soon be full is said in time, on the first page of the pl
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);
+  const made = page.getByRole("table", { name: "Backups, newest first" });
+  await expect(made.getByText("by hand")).toHaveCount(1);
+  await fake("office", { proven: false });
   await page.getByRole("button", { name: "Back up now" }).click();
+  const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+  await proof.getByLabel("Password").fill("correct horse");
+  await proof.getByRole("button", { name: "Confirm" }).click();
   await expect(page.getByText("The backup has started.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Backing up…" })).toBeVisible();
   await page.goto("/platform/audit");

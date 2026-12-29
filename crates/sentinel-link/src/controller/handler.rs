@@ -10,7 +10,7 @@ use sentinel_core::{AttemptId, Event, Fence, JobId, RunId, RunnerLeaseId, UnixMi
 use sentinel_protocol::{
     limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES},
     logs::Frame,
-    negotiate::{CACHE_CREDIT, Profile},
+    negotiate::{CACHE_CREDIT, FETCH_CREDIT, Profile},
 };
 use sentinel_store::{artifacts, classes, dispatch, objects, retention, workers};
 
@@ -425,7 +425,7 @@ impl SessionHandler for Inner {
         })
     }
 
-    fn cache_need(&self, worker: WorkerId, need: &Need) -> Option<std::path::PathBuf> {
+    fn cache_need(&self, worker: WorkerId, need: &Need) -> Option<session::CacheSource> {
         let root = self.cache_authorize(
             worker,
             need.attempt,
@@ -435,7 +435,10 @@ impl SessionHandler for Inner {
         let served = need.stored(&root).is_some();
         self.demand
             .asked(worker, need, served, UnixMillis::steady());
-        Some(root)
+        let credited = self
+            .peer(worker)
+            .is_some_and(|peer| peer.protocol >= FETCH_CREDIT);
+        Some(session::CacheSource { root, credited })
     }
 
     fn cache_offer(&self, worker: WorkerId, upload: &Upload) -> Option<std::path::PathBuf> {

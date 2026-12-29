@@ -143,6 +143,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
             checkouts: Vec::new(),
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: Images::for_worker_data_dir(worker_dir).unwrap(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

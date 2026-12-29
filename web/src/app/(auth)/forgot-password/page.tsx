@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Command, Disclosure } from "@/components/page/disclosure";
-import { HelpLink, SignedOut } from "@/components/page/signed-out";
+import { HelpLink } from "@/components/page/help-link";
+import { SignedOut } from "@/components/page/signed-out";
 
 export const metadata: Metadata = { title: "Forgot your password?" };
 

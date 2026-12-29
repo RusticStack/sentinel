@@ -310,6 +310,7 @@ mod tests {
                 checkouts: Vec::new(),
                 reuse_fresh: false,
                 storage: Default::default(),
+                usual: None,
             },
             images: Images::with_download(|_, _, _, _, _| Ok(false)),
             caches: Vec::new(),

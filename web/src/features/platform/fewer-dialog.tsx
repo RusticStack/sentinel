@@ -24,7 +24,8 @@ export default function FewerDialog({ was, next, onConfirm, onClose }: { was: Sc
     get<Backups>("/api/v1/admin/backups", stop.signal).then(setFound, () => {});
     return () => stop.abort();
   }, [again]);
-  const all = found?.ok ? found.value.backups : [];
+  // Those made by hand are counted apart, and no schedule deletes them.
+  const all = found?.ok ? found.value.backups.filter(({ by_hand }) => !by_hand) : [];
   const fewer = next.keep < was.keep;
   const sooner = next.interval_secs < was.interval_secs;
   const reach = long(reachOf(next));

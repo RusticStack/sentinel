@@ -8,12 +8,20 @@ pub struct ProtocolVersion(pub u16);
 ///
 /// 1. The first.
 /// 2. The controller says how fast it takes the copy of a cache ([`CACHE_CREDIT`]).
+/// 3. The worker says how fast it takes one ([`FETCH_CREDIT`]).
 pub const SUPPORTED_MIN: ProtocolVersion = ProtocolVersion(1);
-pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(2);
+pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(3);
 
 /// From this version on a worker sends the copy of a cache only as fast as the controller takes it. No other worker may
 /// send one: what waits to be written would hold up the logs behind it on the same connection, or fill the memory.
 pub const CACHE_CREDIT: ProtocolVersion = ProtocolVersion(2);
+
+/// From this version on the controller sends the copy of a cache only as fast as the worker writes it. An older worker
+/// gives up a copy that comes faster than its disk takes it, and builds without.
+pub const FETCH_CREDIT: ProtocolVersion = ProtocolVersion(3);
+
+/// From this version on a worker is told how long the job usually takes.
+pub const USUAL_TIME: ProtocolVersion = ProtocolVersion(3);
 
 /// The most additional checkouts one job may declare, `sentinel_pipeline::schema::MAX_CHECKOUTS`.
 pub const MAX_CHECKOUT_SOURCES: usize = 8;

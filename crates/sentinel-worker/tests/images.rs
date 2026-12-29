@@ -142,6 +142,7 @@ fn the_pull_overlaps_the_checkout() {
             trust: sentinel_protocol::cache::Trust::Protected,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: images.clone(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

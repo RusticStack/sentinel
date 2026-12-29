@@ -71,6 +71,10 @@ fn backup_id(dir: &Path, id: Option<&str>) -> Result<String, Error> {
     }
 }
 
+fn same_directory(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 pub fn backup_create(host: &Host, to: &Path) -> Result<(), Error> {
     if !to.is_absolute() || to.starts_with(&host.data_dir) {
         return Err(fail(
@@ -83,8 +87,26 @@ pub fn backup_create(host: &Host, to: &Path) -> Result<(), Error> {
         &host.data_dir,
         to,
         env!("CARGO_PKG_VERSION"),
+        backup::Made::ByHand,
     )
     .map_err(|error| fail(format!("backup failed: {error}")))?;
+    // Only where the controller keeps its own. Another directory is whoever named it's to clean.
+    let removed = if host
+        .objects
+        .backups()
+        .is_some_and(|own| same_directory(own.target(), to))
+    {
+        backup::prune(to, backup::Made::ByHand, backup::KEEP_BY_HAND)
+            .map_err(|error| {
+                fail(format!(
+                    "{} is made, but an older one was not deleted: {error}",
+                    report.id
+                ))
+            })?
+            .backups
+    } else {
+        Vec::new()
+    };
     out!(
         host,
         "{}",
@@ -104,6 +126,7 @@ pub fn backup_create(host: &Host, to: &Path) -> Result<(), Error> {
             "config_files": report.config_files,
             "key_ids": report.key_ids,
             "target_open_to_others": report.target_open_to_others,
+            "removed": removed,
         })
     );
     if report.target_open_to_others {
@@ -130,6 +153,7 @@ pub fn backup_list(dir: &Path) -> Result<(), Error> {
                     "id": id,
                     "schema": m["schema"],
                     "version": m["version"],
+                    "by_hand": backup::made(&m) == backup::Made::ByHand,
                     "started_ms": m["started_ms"],
                     "took_ms": m["took_ms"],
                     "metadata_bytes": m["metadata"]["bytes"],
