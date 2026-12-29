@@ -100,6 +100,16 @@ fn a_service_the_job_could_not_reach_or_wait_for_is_refused() {
             r#"{db: {image: redis:7, env: {A: "a\nb"}}}"#.into(),
             "one line",
         ),
+        (
+            "{db: {image: redis:7, command: redis-server --requirepass 'a b'}}".into(),
+            "list of its arguments",
+        ),
+        (
+            "{db: {image: redis:7, command: ['${{ event.sha }}']}}".into(),
+            "services.db.command[0]",
+        ),
+        ("{db: {image: redis:7, command: []}}".into(), "command"),
+        ("{db: {image: redis:7, command: ' '}}".into(), "command"),
     ] {
         let why = refused(&format!("    services: {body}\n"));
         assert!(why.contains(said), "{body}: {why}");
@@ -110,6 +120,29 @@ fn a_service_the_job_could_not_reach_or_wait_for_is_refused() {
         "    services: {db: {image: redis:7}}\n    reuse: {inputs: [src/**], paths: [out]}\n",
     );
     assert!(why.contains("cannot reuse"), "{why}");
+}
+
+#[test]
+fn a_services_command_is_a_line_of_words_or_a_list_with_matrix_values() {
+    let command = |rest: &str| compiled(rest).services[0].command.clone();
+    assert_eq!(command("    services: {db: {image: redis:7}}\n"), [""; 0]);
+    assert_eq!(
+        command("    services: {db: {image: redis:7, command: redis-server  --port 6380}}\n"),
+        ["redis-server", "--port", "6380"]
+    );
+    assert_eq!(
+        command(
+            "    matrix: {port: [6380]}\n    services: {db: {image: redis:7, command: [redis-server, --requirepass, 'a b', --port, '${{ matrix.port }}', 7]}}\n"
+        ),
+        [
+            "redis-server",
+            "--requirepass",
+            "a b",
+            "--port",
+            "6380",
+            "7"
+        ]
+    );
 }
 
 #[test]
@@ -124,6 +157,8 @@ fn every_part_of_a_service_is_part_of_what_the_pipeline_is() {
         "cache: {image: redis:7}",
         "db: {image: redis:8}",
         "db: {image: redis:7, env: {A: b}}",
+        "db: {image: redis:7, command: redis-server --port 1}",
+        "db: {image: redis:7, command: redis-server --port 2}",
         "db: {image: redis:7, ready: redis-cli ping}",
         "db: {image: redis:7, timeout: 2m}",
     ];
