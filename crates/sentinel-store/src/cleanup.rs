@@ -94,6 +94,7 @@ pub fn statements() -> [(&'static str, String); 4] {
     ]
 }
 
+/// A log's own row says whose it is, which spares those of other repositories the way to their run. NULL is asked there.
 fn preview_sql(kind: Kind) -> String {
     match kind {
         Kind::Logs => format!(
@@ -103,7 +104,7 @@ fn preview_sql(kind: Kind) -> String {
              JOIN jobs j ON j.id = a.job_id JOIN runs r ON r.id = j.run_id JOIN repos o ON o.id = r.repo_id
              WHERE a.tenant_id = ?1 AND a.log_expires_ms IS NOT NULL AND a.log_expired_ms IS NULL
                AND a.log_bytes > 0 AND a.released_ms < ?2 AND {}
-               AND (?3 IS NULL OR r.repo_id = ?3)
+               AND (?3 IS NULL OR r.repo_id = ?3) AND (?3 IS NULL OR a.repo_id IS NULL OR a.repo_id = ?3)
              GROUP BY 1, 3",
             ended_before!("?2")
         ),
@@ -422,6 +423,7 @@ const LOGS: &str = concat!(
            AND a.log_bytes > 0 AND a.released_ms < ?3 AND ",
     ended_before!("?3"),
     " AND (?4 IS NULL OR r.repo_id = ?4)
+           AND (?4 IS NULL OR a.repo_id IS NULL OR a.repo_id = ?4)
            AND NOT EXISTS(SELECT 1 FROM artifacts p WHERE p.tenant_id = r.tenant_id AND p.run_id = r.id
              AND p.pinned_ms IS NOT NULL)
          ORDER BY a.id LIMIT ?5"
