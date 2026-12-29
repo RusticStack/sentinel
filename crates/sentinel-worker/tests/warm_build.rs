@@ -389,6 +389,32 @@ fn a_cache_holds_what_the_last_job_left_whatever_it_wrote_or_removed() {
     let third = third.replacen("held ", "unchanged\nheld ", 1);
     assert_eq!(run(), third);
     assert_eq!(run(), third);
+
+    // The files of a job may be stored as they are, and none of the later ones wrote to what was stored.
+    let mut generations = 0;
+    let mut pending = vec![worker];
+    while let Some(dir) = pending.pop() {
+        if let Ok(blob) = sentinel_cache::manifest::read_files(&dir) {
+            generations += 1;
+            for entry in blob.entries {
+                let bytes = std::fs::read(dir.join(&entry.path)).unwrap();
+                assert_eq!(
+                    *blake3::hash(&bytes).as_bytes(),
+                    entry.digest,
+                    "{}",
+                    entry.path
+                );
+            }
+        } else if let Ok(entries) = std::fs::read_dir(&dir) {
+            let entries = entries.map(Result::unwrap);
+            pending.extend(
+                entries
+                    .filter(|e| e.file_type().unwrap().is_dir())
+                    .map(|e| e.path()),
+            );
+        }
+    }
+    assert!(generations >= 2, "{generations}");
 }
 
 const GO_DIGEST: &str = "sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80";

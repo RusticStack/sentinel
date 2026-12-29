@@ -48,7 +48,13 @@ mod imp {
         fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, ResolveFlags, Stat},
         io::Errno,
     };
-    use std::os::{fd::OwnedFd, unix::ffi::OsStrExt};
+    use std::{
+        ffi::CStr,
+        os::{
+            fd::{AsRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+    };
 
     pub(crate) struct Base {
         fd: OwnedFd,
@@ -242,6 +248,47 @@ mod imp {
         }
     }
 
+    /// Gives the file a job left another name at `to`, if from then on nobody but its owner can tell it from a copy: it
+    /// is this user's, it has no attributes that would come along, and `names` are all it has. One with a name elsewhere
+    /// could still be written through that.
+    pub(crate) fn take(file: &File, names: u64, to: &Path) -> bool {
+        let Ok(stat) = rustix::fs::fstat(file) else {
+            return false;
+        };
+        // SAFETY: neither call can fail or touches memory.
+        let user = unsafe { (libc::geteuid(), libc::getegid()) };
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "the field types differ per architecture"
+        )]
+        let links = stat.st_nlink as u64;
+        (stat.st_uid, stat.st_gid) == user
+            && links == names
+            && without_attributes(file)
+            && rustix::fs::linkat(
+                CWD,
+                format!("/proc/self/fd/{}", file.as_raw_fd()),
+                CWD,
+                to,
+                AtFlags::SYMLINK_FOLLOW,
+            )
+            .is_ok()
+    }
+
+    /// Whether the file has no extended attributes, after those are gone that an overlay notes on what it copies up. On a
+    /// host with SELinux every file has a label, and that of a job must not stay on a stored file.
+    fn without_attributes(file: &File) -> bool {
+        let mut names = [0u8; 512];
+        let Ok(len) = rustix::fs::flistxattr(file, &mut names[..]) else {
+            return false;
+        };
+        names[..len].split_inclusive(|byte| *byte == 0).all(|name| {
+            name.starts_with(b"user.overlay.")
+                && CStr::from_bytes_with_nul(name)
+                    .is_ok_and(|name| rustix::fs::fremovexattr(file, name).is_ok())
+        })
+    }
+
     fn regular(fd: OwnedFd) -> io::Result<Option<(File, Meta)>> {
         let stat = rustix::fs::fstat(&fd)?;
         if kind(&stat) != Kind::File {
@@ -258,6 +305,10 @@ mod imp {
 
     pub(crate) struct Base {
         path: PathBuf,
+    }
+
+    pub(crate) fn take(_file: &File, _names: u64, _to: &Path) -> bool {
+        false
     }
 
     fn meta(m: &fs::Metadata) -> Meta {
@@ -387,4 +438,4 @@ mod imp {
     }
 }
 
-pub(crate) use imp::Base;
+pub(crate) use imp::{Base, take};

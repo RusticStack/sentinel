@@ -14,7 +14,7 @@ use sentinel_protocol::cache::{Class, Trust};
 
 use crate::{
     attach::{Attached, Target, entry_key},
-    confined::{Base, Kind, Meta, Node},
+    confined::{Base, Kind, Meta, Node, take},
     lease::{Lease, LeaseError, WriteLock, rand_u32},
     manifest::{
         Basis, DirEntry, FileEntry, FilesBlob, MAX_FILE_ENTRIES, MAX_FILES_BLOB_BYTES, Manifest,
@@ -437,6 +437,7 @@ fn stage(
         &mut plan,
         staging,
         source.as_ref().map(|(dir, _)| dir.as_path()),
+        attached.finished,
         deadline,
         cancel,
         phases,
@@ -775,12 +776,17 @@ fn materialize(
     plan: &mut Plan<'_>,
     staging: &Path,
     source_dir: Option<&Path>,
+    finished: bool,
     deadline: Instant,
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
 ) -> Result<(Vec<FileEntry>, u64, u64), Stop> {
     let started = Instant::now();
     let planned = std::mem::take(&mut plan.planned);
+    let mut names: HashMap<(u64, u64), u64> = HashMap::new();
+    for file in planned.iter().filter_map(|planned| planned.shared) {
+        *names.entry(file).or_default() += 1;
+    }
     let mut entries = Vec::with_capacity(planned.len());
     let mut bytes = 0u64;
     let mut reused = 0u64;
@@ -853,8 +859,20 @@ fn materialize(
                     continue;
                 };
                 let sparse = planned.sparse || opened.sparse();
-                let (digest, written, out) =
-                    copy_hashed(file, &dst, planned.size, sparse, plan.buf())?;
+                let names = planned.shared.map_or(1, |file| names[&file]);
+                let (digest, written, out) = if finished
+                    && matches!(planned.content, Content::Job { .. })
+                    && opened.size == planned.size
+                    && take(&file, names, &dst)
+                {
+                    let digest = match planned.digest {
+                        Some(digest) => digest,
+                        None => hash_reader(&mut &file, planned.size, plan.buf())?,
+                    };
+                    (digest, planned.size, file)
+                } else {
+                    copy_hashed(file, &dst, planned.size, sparse, plan.buf())?
+                };
                 if matches!(planned.content, Content::Sealed) && planned.digest != Some(digest) {
                     return Err(std::io::Error::from(ErrorKind::InvalidData).into());
                 }
