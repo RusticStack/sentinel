@@ -1463,9 +1463,6 @@ fn join_checkout(co: &mut Option<CheckoutThread>, summary: &mut AttemptSummary) 
     Ok(())
 }
 
-/// How long a job waits for the caches of a job it needs, which a microVM may still have to hand over.
-const NEEDED_CACHE_PATIENCE: Duration = Duration::from_secs(10 * 60);
-
 #[allow(clippy::too_many_arguments)]
 fn restore_caches(
     root: &Path,
@@ -1546,10 +1543,9 @@ fn restore_caches(
         };
         if let (Some(seals), Some(entry)) = (seals, &entry) {
             let needs = job.context.needs.iter().map(|(name, _)| name.as_str());
-            let until = Instant::now() + NEEDED_CACHE_PATIENCE;
-            seals.wait(job.context.run, needs, entry, until, cancel);
+            seals.wait(job.context.run, needs, entry, began, cancel);
             if !entry.join(sentinel_cache::scope::CURRENT_NAME).exists() {
-                seals.wait_for_first(entry, began, until, cancel);
+                seals.wait_for_first(entry, began, cancel);
             }
         }
         let mut attached =
@@ -3110,6 +3106,57 @@ mod tests {
         assert!(record.clone_ns.is_none() && record.first_touch_ns.is_none());
         assert!(record.commit_ns.is_none() && record.publish.is_none());
         assert!(!record.costly_hit);
+    }
+
+    #[test]
+    fn a_job_waits_once_for_all_caches_of_the_jobs_it_needs_and_then_starts_without() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("worker"), temp.path().join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        let caches: String = (0..sentinel_pipeline::schema::MAX_CACHES)
+            .map(|n| format!("      - {{ name: c{n}, key: k, paths: [v{n}] }}\n"))
+            .collect();
+        let yaml = format!(
+            "schema: 1\non: [push]\njobs:\n  main:\n    image: example.test/i:1@sha256:{}\n    resources: {{ cpu: 1, memory: 128MiB }}\n    cache:\n{caches}    steps: [{{ id: s, run: 'true' }}]\n",
+            "0".repeat(64)
+        );
+        let source = PinnedSource::new("file:///nowhere", &"a".repeat(40), Some("main")).unwrap();
+        let mut job = job(RunSpec::new(source, compile_str(&yaml).unwrap()).unwrap());
+        job.context.needs = vec![("install".into(), sentinel_core::Outcome::Passed)];
+        let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+        let patience = Duration::from_millis(500);
+        let seals = Seals::with_patience(patience);
+        let restore = |job: &mut Job, seals: Option<&Seals>| {
+            let began = Instant::now();
+            let cancel = Cancel::default();
+            let now = SystemTime::now();
+            restore_caches(
+                &root, job, &declared, &ws, now, "i", None, seals, false, &cancel,
+            );
+            began.elapsed()
+        };
+        restore(&mut job, None);
+        let cache_root = job.cache_root(&root);
+        let entries = job.caches.iter().map(|c| c.entry_dir(&cache_root));
+        let _sealing = seals.announce(
+            AttemptId::new(),
+            job.context.run,
+            "install",
+            entries.collect(),
+            Duration::ZERO,
+        );
+        let waited = restore(&mut job, Some(&seals));
+        assert!(
+            waited >= patience && waited < patience * 3,
+            "one patience for all of them: {waited:?}"
+        );
+        assert_eq!(job.caches.len(), declared.len());
+        for attached in &job.caches {
+            assert_eq!(
+                attached.outcome,
+                sentinel_cache::Outcome::Miss(sentinel_cache::Miss::Absent)
+            );
+        }
     }
 
     #[test]

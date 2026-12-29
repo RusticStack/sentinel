@@ -22,10 +22,23 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// no cache can save more than that time, and how much this one saves is not known yet.
 const WORTH_WAITING: u32 = 4;
 
-#[derive(Default)]
+/// How long a job waits in all for caches that others are sealing: a microVM may still have to hand them over.
+const PATIENCE: Duration = Duration::from_secs(10 * 60);
+
 pub struct Seals {
     held: Mutex<Vec<Held>>,
     changed: Condvar,
+    patience: Duration,
+}
+
+impl Default for Seals {
+    fn default() -> Self {
+        Self {
+            held: Mutex::default(),
+            changed: Condvar::new(),
+            patience: PATIENCE,
+        }
+    }
 }
 
 struct Held {
@@ -38,6 +51,14 @@ struct Held {
 }
 
 impl Seals {
+    #[cfg(test)]
+    pub fn with_patience(patience: Duration) -> Self {
+        Self {
+            patience,
+            ..Self::default()
+        }
+    }
+
     fn held(&self) -> MutexGuard<'_, Vec<Held>> {
         self.held.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -71,39 +92,34 @@ impl Seals {
         self.changed.notify_all();
     }
 
-    /// Returns when none of `needs`, jobs of `run`, is sealing `entry` any more, or at `until`, or when `cancel` is set.
+    /// Returns when none of `needs`, jobs of `run`, is sealing `entry` any more, or when `cancel` is set, or once the job has
+    /// waited since `began` for as long as a job may.
     pub fn wait<'n>(
         &self,
         run: RunId,
         needs: impl Iterator<Item = &'n str> + Clone,
         entry: &Path,
-        until: Instant,
+        began: Instant,
         cancel: &AtomicBool,
     ) {
         self.wait_while(cancel, |held| {
-            Instant::now() < until
+            began.elapsed() < self.patience
                 && held.iter().any(|h| {
                     h.entry == entry && h.run == run && needs.clone().any(|need| need == h.job)
                 })
         });
     }
 
-    /// Returns when nobody is sealing `entry` any more, or when waiting since `began` cannot pay, or at `until`, or when
-    /// `cancel` is set.
-    pub fn wait_for_first(
-        &self,
-        entry: &Path,
-        began: Instant,
-        until: Instant,
-        cancel: &AtomicBool,
-    ) {
+    /// Returns when nobody is sealing `entry` any more, or when `cancel` is set, or when waiting since `began` cannot pay
+    /// or took as long as it may.
+    pub fn wait_for_first(&self, entry: &Path, began: Instant, cancel: &AtomicBool) {
         self.wait_while(cancel, |held| {
             let sealing = held.iter().filter(|h| h.entry == entry);
-            let now = Instant::now();
-            now < until
+            let waited = began.elapsed();
+            waited < self.patience
                 && sealing
                     .map(|h| h.steps / WORTH_WAITING)
-                    .any(|worth| now < began + worth)
+                    .any(|worth| waited < worth)
         });
     }
 
@@ -138,22 +154,22 @@ mod tests {
             LONG * 8,
         );
         let never = AtomicBool::new(false);
-        let until = Instant::now() + LONG;
-        seals.wait(RunId::new(), ["install"].into_iter(), &entry, until, &never);
-        seals.wait(run, ["lint"].into_iter(), &entry, until, &never);
+        let began = Instant::now();
+        seals.wait(RunId::new(), ["install"].into_iter(), &entry, began, &never);
+        seals.wait(run, ["lint"].into_iter(), &entry, began, &never);
         seals.wait(
             run,
             ["install"].into_iter(),
             Path::new("/cache/other"),
-            until,
+            began,
             &never,
         );
-        assert!(Instant::now() < until, "none of these is about the entry");
+        assert!(began.elapsed() < LONG, "none of these is about the entry");
 
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                seals.wait(run, ["lint", "install"].into_iter(), &entry, until, &never);
+                seals.wait(run, ["lint", "install"].into_iter(), &entry, began, &never);
                 assert!(
                     done.load(Ordering::Acquire),
                     "returned before the seal ended"
@@ -163,7 +179,7 @@ mod tests {
             done.store(true, Ordering::Release);
             drop(sealing);
         });
-        assert!(Instant::now() < until);
+        assert!(began.elapsed() < LONG);
     }
 
     #[test]
@@ -180,8 +196,7 @@ mod tests {
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let (until, never) = (Instant::now() + LONG, AtomicBool::new(false));
-                seals.wait_for_first(&entry, Instant::now(), until, &never);
+                seals.wait_for_first(&entry, Instant::now(), &AtomicBool::new(false));
                 assert!(
                     done.load(Ordering::Acquire),
                     "returned before the seal ended"
@@ -195,7 +210,8 @@ mod tests {
 
     #[test]
     fn a_released_entry_is_free_and_the_others_of_its_job_are_not() {
-        let seals = Seals::default();
+        let patience = Duration::from_millis(200);
+        let seals = Seals::with_patience(patience);
         let (first, second) = (PathBuf::from("/cache/deps"), PathBuf::from("/cache/target"));
         let attempt = AttemptId::new();
         let entries = vec![first.clone(), second.clone()];
@@ -203,12 +219,9 @@ mod tests {
         seals.release(AttemptId::new(), &second);
         seals.release(attempt, &first);
         let free = |entry: &Path| {
-            let (until, never) = (
-                Instant::now() + Duration::from_millis(200),
-                AtomicBool::new(false),
-            );
-            seals.wait_for_first(entry, Instant::now(), until, &never);
-            Instant::now() < until
+            let began = Instant::now();
+            seals.wait_for_first(entry, began, &AtomicBool::new(false));
+            began.elapsed() < patience
         };
         assert!(free(&first));
         assert!(!free(&second));
@@ -228,7 +241,7 @@ mod tests {
         );
         let began = Instant::now();
         let never = AtomicBool::new(false);
-        seals.wait_for_first(&entry, began, began + LONG, &never);
+        seals.wait_for_first(&entry, began, &never);
         let waited = began.elapsed();
         assert!(
             waited >= steps / WORTH_WAITING && waited < LONG,
@@ -236,13 +249,13 @@ mod tests {
         );
         // The wait for one cache of a job uses up that for the next.
         let again = Instant::now();
-        seals.wait_for_first(&entry, began, began + LONG, &never);
+        seals.wait_for_first(&entry, began, &never);
         assert!(again.elapsed() < steps / WORTH_WAITING);
     }
 
     #[test]
-    fn a_wait_ends_with_its_deadline_and_with_a_cancel() {
-        let seals = Seals::default();
+    fn a_wait_ends_with_its_patience_and_with_a_cancel() {
+        let seals = Seals::with_patience(Duration::from_millis(20));
         let run = RunId::new();
         let entry = PathBuf::from("/cache/deps");
         let _sealing = seals.announce(
@@ -253,16 +266,9 @@ mod tests {
             LONG * 8,
         );
         let began = Instant::now();
-        let soon = began + Duration::from_millis(20);
-        seals.wait(
-            run,
-            ["install"].into_iter(),
-            &entry,
-            soon,
-            &AtomicBool::new(false),
-        );
-        let canceled = AtomicBool::new(true);
-        seals.wait_for_first(&entry, began, began + LONG, &canceled);
+        let never = AtomicBool::new(false);
+        seals.wait(run, ["install"].into_iter(), &entry, began, &never);
+        seals.wait_for_first(&entry, Instant::now(), &AtomicBool::new(true));
         assert!(began.elapsed() < LONG);
     }
 }
