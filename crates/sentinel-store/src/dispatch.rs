@@ -2617,10 +2617,14 @@ fn judged(
         event,
         Event::Passed | Event::AllowedFailure | Event::Failed(_)
     );
+    let summary = summary.filter(|_| ends);
+    // Before the transition, whose checks say what it holds.
+    if let Some(summary) = summary {
+        tx.prepare_cached("UPDATE attempts SET summary = ?2 WHERE id = ?1 AND summary IS NULL")?
+            .execute(params![attempt.as_bytes(), summary])?;
+    }
     let next = advance(tx, attempt, Actor::Worker(fence), event, now, logs, machine)?;
-    if let Some(summary) = summary
-        && ends
-    {
+    if let Some(summary) = summary {
         // The job's declared outputs commit with the transition that ended it, under the same fence, so the jobs
         // that need it read exactly what this attempt wrote.
         if next.is_terminal()
@@ -2628,8 +2632,6 @@ fn judged(
         {
             crate::outputs::record(tx, attempt, fence, &decoded.outputs)?;
         }
-        tx.prepare_cached("UPDATE attempts SET summary = ?2 WHERE id = ?1 AND summary IS NULL")?
-            .execute(params![attempt.as_bytes(), summary])?;
         // The attempt is over and its reports are what the flaky list is built from: queue it for the pass
         // that reads them, in this same transaction, so a restart between the report and the pass loses nothing.
         crate::outcomes::enqueue(tx, attempt)?;

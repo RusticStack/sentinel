@@ -2,8 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The leading byte of an encoded [`AttemptSummary`]; a reader refuses every other value.
+/// The leading byte of an encoded [`AttemptSummary`]; a reader refuses every value but this and the next.
 pub const SUMMARY_FORMAT: u8 = 1;
+/// Followed by [`AttemptSummary::oom_kills`]. Written only where there were any, so that a controller that does not know
+/// it loses the details of those attempts alone.
+const SUMMARY_FORMAT_KILLS: u8 = 2;
 /// The outputs one attempt may report: the job's own declared outputs, bounded by the schema.
 pub const MAX_OUTPUT_RECORDS: usize = 8;
 /// The bytes one output name and value may take in the record.
@@ -166,6 +169,9 @@ pub struct AttemptSummary {
     pub finalizer: Option<FinalizerRecord>,
     /// Present when this attempt served a task result instead of running the job.
     pub reuse: Option<ReuseRecord>,
+    /// How many processes of the job the kernel killed for lack of memory, whatever became of their steps.
+    #[serde(skip)]
+    pub oom_kills: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,8 +243,14 @@ impl AttemptSummary {
         {
             return Err(SummaryError::TooLarge);
         }
-        let out =
-            postcard::to_extend(self, vec![SUMMARY_FORMAT]).map_err(|_| SummaryError::Encode)?;
+        let (format, kills) = match self.oom_kills {
+            0 => (SUMMARY_FORMAT, None),
+            kills => (SUMMARY_FORMAT_KILLS, Some(kills)),
+        };
+        let mut out = postcard::to_extend(self, vec![format]).map_err(|_| SummaryError::Encode)?;
+        if let Some(kills) = kills {
+            out = postcard::to_extend(&kills, out).map_err(|_| SummaryError::Encode)?;
+        }
         if out.len() > MAX_SUMMARY_BYTES {
             return Err(SummaryError::TooLarge);
         }
@@ -249,11 +261,16 @@ impl AttemptSummary {
         if bytes.len() > MAX_SUMMARY_BYTES {
             return Err(SummaryError::TooLarge);
         }
-        let Some((&SUMMARY_FORMAT, body)) = bytes.split_first() else {
+        let Some((&format @ (SUMMARY_FORMAT | SUMMARY_FORMAT_KILLS), body)) = bytes.split_first()
+        else {
             return Err(SummaryError::Decode);
         };
-        let (summary, rest) =
+        let (mut summary, mut rest) =
             postcard::take_from_bytes::<AttemptSummary>(body).map_err(|_| SummaryError::Decode)?;
+        if format == SUMMARY_FORMAT_KILLS {
+            (summary.oom_kills, rest) =
+                postcard::take_from_bytes(rest).map_err(|_| SummaryError::Decode)?;
+        }
         if !rest.is_empty() {
             return Err(SummaryError::Decode);
         }
@@ -372,12 +389,13 @@ mod tests {
                 bytes: 4_096,
                 restore_ns: Some(1_500_000),
             }),
+            oom_kills: 0,
         };
         let bytes = summary.encode().unwrap();
         assert_eq!(bytes[0], SUMMARY_FORMAT);
         assert_eq!(AttemptSummary::decode(&bytes).unwrap(), summary);
         assert_eq!(
-            AttemptSummary::decode(&[&[SUMMARY_FORMAT + 1], &bytes[1..]].concat()),
+            AttemptSummary::decode(&[&[SUMMARY_FORMAT_KILLS + 1], &bytes[1..]].concat()),
             Err(SummaryError::Decode)
         );
         assert_eq!(
@@ -424,6 +442,29 @@ mod tests {
             ..AttemptSummary::default()
         };
         assert!(full.encode().unwrap().len() <= MAX_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn kills_for_memory_are_a_second_format_and_none_are_the_first() {
+        let mut summary = AttemptSummary {
+            detail: "x".into(),
+            ..AttemptSummary::default()
+        };
+        let first = summary.encode().unwrap();
+        assert_eq!(first[0], 1);
+        summary.oom_kills = 300;
+        let second = summary.encode().unwrap();
+        assert_eq!(second[0], 2);
+        assert_eq!(second[1..first.len()], first[1..]);
+        assert_eq!(AttemptSummary::decode(&second), Ok(summary));
+        assert_eq!(
+            AttemptSummary::decode(&second[..second.len() - 1]),
+            Err(SummaryError::Decode)
+        );
+        assert_eq!(
+            AttemptSummary::decode(&[&second[..], &[0]].concat()),
+            Err(SummaryError::Decode)
+        );
     }
 
     #[test]

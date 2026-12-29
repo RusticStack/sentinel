@@ -2,6 +2,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{CheckId, DeliveryId, JobId, RepoId, RunId, TenantId, UnixMillis};
+use sentinel_protocol::summary::AttemptSummary;
 
 use crate::{Error, Result, approvals::Standing, runs::SkipReason};
 
@@ -832,6 +833,19 @@ fn job_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<JobRow> {
     ))
 }
 
+/// How many processes the kernel killed for memory in the job's last attempt, by what its worker reported.
+fn oom_kills(conn: &Connection, job: JobId) -> Result<u32> {
+    let summary: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT summary FROM attempts WHERE job_id = ?1 ORDER BY fence DESC LIMIT 1",
+        )?
+        .query_row([job.as_bytes()], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let summary = summary.and_then(|summary| AttemptSummary::decode(&summary).ok());
+    Ok(summary.map_or(0, |summary| summary.oom_kills))
+}
+
 fn upsert_job(
     tx: &Transaction<'_>,
     run: RunId,
@@ -848,7 +862,18 @@ fn upsert_job(
         standing: Standing::decode(approval)?,
         ask,
     };
-    let content = job_content(state, class, SkipReason::decode(skip)?, lost, &asks, &name);
+    let mut content = job_content(state, class, SkipReason::decode(skip)?, lost, &asks, &name);
+    // A green check would hide it, and what the job tested may not be all it was to test.
+    if let sentinel_core::JobState::Terminal(
+        sentinel_core::Outcome::Passed | sentinel_core::Outcome::AllowedFailure,
+    ) = state
+        && let killed @ 1.. = oom_kills(tx, job)?
+    {
+        content.summary.push_str(&match killed {
+            1 => ", but the kernel killed a process of it for lack of memory".to_owned(),
+            n => format!(", but the kernel killed {n} processes of it for lack of memory"),
+        });
+    }
     let scope = job.to_string();
     publish(
         tx,

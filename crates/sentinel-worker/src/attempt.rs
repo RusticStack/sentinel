@@ -1971,9 +1971,12 @@ fn execute(
             if oom_seen == u64::MAX {
                 u64::from(before != oom_seen)
             } else {
-                oom_seen - before
+                oom_seen.saturating_sub(before)
             }
         };
+        summary.oom_kills = summary
+            .oom_kills
+            .saturating_add(u32::try_from(killed).unwrap_or(u32::MAX));
         let oom = killed > 0;
         let (mut outcome, mut why) = if cancel.load(Ordering::Acquire) {
             (
