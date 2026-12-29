@@ -9,6 +9,7 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinit
 
 "keyboards: $((Get-CimInstance Win32_Keyboard | ForEach-Object Name) -join '; '), type $([Desktop]::GetKeyboardType(0))"
 "adapters: $((Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) $($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)" }) -join '; ')"
+"modes: $([Desktop]::Modes())"
 Check 'session' ([Diagnostics.Process]::GetCurrentProcess().SessionId) ([Desktop]::WTSGetActiveConsoleSessionId())
 $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
 Check 'screen' "$($screen.Width)x$($screen.Height)" '1920x1080'
@@ -25,6 +26,7 @@ Check 'clicks' ([Desktop]::Clicks) 1
 $box = (Find $window 'Descendants' 'box').Current.BoundingRectangle
 [Desktop]::Click($box.X + 10, $box.Y + 8)
 Check 'focus after a click into the box' ([Desktop]::Focused()) 'box focused True'
+Check 'window in front' ([Desktop]::GetForegroundWindow()) $window.Current.NativeWindowHandle
 foreach ($how in 'key', 'scan', 'unicode') {
   Check "text typed by $how" ([Desktop]::Typed('hello', $how)) 'hello'
 }

@@ -11,6 +11,18 @@ public static class Desktop
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint kind);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern int GetKeyboardType(int kind);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int mode, byte[] into);
+
+    /// The sizes the display can have.
+    public static string Modes()
+    {
+        var modes = new System.Collections.Generic.SortedSet<string>();
+        var mode = new byte[220];
+        mode[68] = 220;
+        for (int n = 0; EnumDisplaySettingsW(null, n, mode); n++)
+            modes.Add(BitConverter.ToInt32(mode, 172) + "x" + BitConverter.ToInt32(mode, 176));
+        return string.Join(" ", modes);
+    }
     [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
     [DllImport("d3d11.dll")]
     static extern int D3D11CreateDeviceAndSwapChain(IntPtr adapter, int type, IntPtr software, uint flags, IntPtr levels,
