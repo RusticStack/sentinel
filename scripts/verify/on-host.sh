@@ -435,7 +435,8 @@ while running() and not ended:
         os.fdatasync(file)
         waits.append((time.monotonic() - start) * 1000)
         time.sleep(0.02)
-    if not waits:
+    # The numbers of the run go with it.
+    if not waits or not running():
         break
     waits.sort()
     p99, ours = waits[int(len(waits) * 0.99)], written() - before
