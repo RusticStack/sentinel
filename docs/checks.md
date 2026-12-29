@@ -41,7 +41,7 @@ GitHub accepts `skipped` for a required check. A run in which no job had anythin
 
 ## Details link contract
 
-A check links to its run in the web interface: `<public_url>/runs/<run>`, and for a job `<public_url>/runs/<run>?job=<job>`. GitHub keeps these links for good, so the interface has to keep serving both. A check for an event that did not run has no link.
+A check links to its run in the web interface: `<public_url>/runs/<run>`, which opens at the job that failed, and for a job `<public_url>/runs/<run>/jobs/<job>`. GitHub keeps these links for good, so the interface has to keep serving both. A check for an event that did not run has no link.
 
 The address is `public_url` in `server.toml`. It must be the origin of the web interface, without a path; with a path, or with no address at all, checks have no link.
 

@@ -25,6 +25,12 @@ export const joined = (first: RepositoryMatches, more: RepositoryMatches): Repos
   complete: more.complete,
 });
 
+/** Where was it printed? */
+export function foundSentence({ matches, complete }: RepositoryMatches): string {
+  if (!matches.length) return complete ? "No line found" : "No line found yet";
+  return `${count(matches.length, "line")} found in ${count(new Set(matches.map(({ run }) => run)).size, "run")}`;
+}
+
 /** What was searched and what could not be: a line that is not found may be in a log that is gone. */
 export function covered(found: RepositoryMatches): string {
   const { attempts_scanned, scanned_bytes, runs_in_window, expired_attempts, missing_logs, complete } = found;

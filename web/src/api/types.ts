@@ -27,6 +27,8 @@ export interface ApiErrorBody {
 export interface Me {
   user: string;
   username: string | null;
+  /** What others in the organizations see. */
+  display_name: string;
   email: string | null;
   email_verified: boolean;
   super_admin: boolean;

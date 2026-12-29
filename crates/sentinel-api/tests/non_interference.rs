@@ -60,20 +60,10 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const PUBLIC_URL: &str = "https://ci.example.test";
 
 /// What may differ, and why it cannot be otherwise. An entry that nothing needs any more fails the test.
-const PERMITTED: &[(&str, &str)] = &[
-    (
-        "bea PUT /api/v1/tenants/{}/members/{} by A's identifier",
-        "whoever holds an account's random identifier was given it",
-    ),
-    (
-        "nobody GET /api/v1/sign-in for A",
-        "its members have to find the way to GitHub before they are signed in, by the name alone",
-    ),
-    (
-        "nobody GET /auth/github/start for A",
-        "the same way, one step on",
-    ),
-];
+const PERMITTED: &[(&str, &str)] = &[(
+    "bea PUT /api/v1/tenants/{}/members/{} by A's identifier",
+    "whoever holds an account's random identifier was given it",
+)];
 
 /// Streams do not end, so they are read by a test of their own.
 const STREAMS: &[&str] = &[
@@ -982,6 +972,8 @@ impl World {
                 Value::Array(items)
             }
             Value::Number(_) if MEASURED.contains(&key) => json!("<measured>"),
+            // Where a session was used from: every question here comes from another address.
+            Value::String(_) if key == "address" => json!("<caller>"),
             Value::Number(n) if n.as_i64().is_some_and(|n| n > 1_600_000_000_000) => {
                 json!("<time>")
             }
@@ -1463,6 +1455,13 @@ fn guesses(pair: &mut Pair) {
             world.plain(&world.ask(&world.callers[3], "GET", &path, &Body::None))
         });
     }
+    pair.compare("bea POST a link through A's App", |world| {
+        let (path, body) = (
+            "/api/v1/identities/github/link",
+            Body::Json(json!({ "organization": A.slug })),
+        );
+        world.plain(&world.ask(&world.callers[0], "POST", path, &body))
+    });
     pair.compare("nobody POST to the webhook of A's App", |world| {
         let path = format!("/api/v1/hooks/github/{}", world.foreign_app);
         world.plain(&world.ask(&world.callers[3], "POST", &path, &Body::Json(json!({}))))

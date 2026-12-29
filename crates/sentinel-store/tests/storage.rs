@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use rusqlite::Connection;
@@ -1182,13 +1182,14 @@ fn admission_flapping_under_sustained_writes_leaks_nothing() {
     objects.set_admission(Arc::clone(&admission));
     let stop = Arc::new(AtomicBool::new(false));
     let (send, receive) = std::sync::mpsc::channel();
-    let refused = Arc::new(AtomicU64::new(0));
+    let (staged, refused) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let writers: Vec<_> = (0..8u64)
         .map(|w| {
-            let (objects, stop, send, refused, tenant) = (
+            let (objects, stop, send, passed, refused, tenant) = (
                 Arc::clone(&objects),
                 Arc::clone(&stop),
                 send.clone(),
+                Arc::clone(&staged),
                 Arc::clone(&refused),
                 fx.tenant,
             );
@@ -1199,6 +1200,7 @@ fn admission_flapping_under_sustained_writes_leaks_nothing() {
                     let body = format!("writer {w} object {n} ").repeat(1 + (n % 64) as usize);
                     match objects.stage(tenant, body.as_bytes(), u64::MAX, Expect::default()) {
                         Ok(staged) => {
+                            passed.fetch_add(1, Ordering::Relaxed);
                             if n.is_multiple_of(2) {
                                 send.send((staged, body)).unwrap();
                             }
@@ -1215,15 +1217,35 @@ fn admission_flapping_under_sustained_writes_leaks_nothing() {
         .collect();
     drop(send);
     let swings = std::thread::spawn({
-        let (free, stop) = (Arc::clone(&free), Arc::clone(&stop));
+        let (free, stop, staged, refused) = (
+            Arc::clone(&free),
+            Arc::clone(&stop),
+            Arc::clone(&staged),
+            Arc::clone(&refused),
+        );
         move || {
-            for step in 0..8 {
-                let at = [1 << 30, 32 << 20, 96 << 20, 1 << 30][step % 4];
-                free.store(at, Ordering::Relaxed);
+            // Each swing lasts until the writers have met it, however slow the disk is.
+            let more = |count: &AtomicU64, by: u64| {
+                let (target, begun) = (count.load(Ordering::Relaxed) + by, Instant::now());
+                while count.load(Ordering::Relaxed) < target {
+                    if begun.elapsed() > Duration::from_secs(120) {
+                        stop.store(true, Ordering::Relaxed);
+                        panic!("the writers never met a swing");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            for _ in 0..2 {
+                more(&staged, 30);
+                free.store(32 << 20, Ordering::Relaxed);
+                more(&refused, 30);
+                // Above the low mark and below the high one: still closed.
+                free.store(96 << 20, Ordering::Relaxed);
                 std::thread::sleep(TTL);
+                more(&refused, 30);
+                free.store(1 << 30, Ordering::Relaxed);
             }
-            free.store(1 << 30, Ordering::Relaxed);
-            std::thread::sleep(TTL);
+            more(&staged, 30);
             stop.store(true, Ordering::Relaxed);
         }
     });
@@ -1239,15 +1261,6 @@ fn admission_flapping_under_sustained_writes_leaks_nothing() {
     for writer in writers {
         writer.join().unwrap();
     }
-    assert!(
-        refused.load(Ordering::Relaxed) > 0,
-        "admission closed at least once"
-    );
-    assert!(
-        committed.len() > 100,
-        "and writes went through: {}",
-        committed.len()
-    );
     assert_eq!(admission.total_inflight(), 0, "every charge came back");
     refresh();
     assert!(admission.is_open());
@@ -1402,13 +1415,18 @@ fn a_slow_seal_holds_up_no_other_upload() {
         scope.spawn(move || {
             for _ in 0..200 {
                 write(begin());
+                if done.send(()).is_err() {
+                    return;
+                }
             }
-            done.send(()).unwrap();
         });
-        let others = finished.recv_timeout(Duration::from_secs(20));
+        // An upload that is held up never ends, because the pipe stays silent until all have. The time only bounds
+        // how long that takes to be noticed.
+        let held_up = (0..200).find(|_| finished.recv_timeout(Duration::from_secs(60)).is_err());
+        drop(finished);
         assert!(!sealing.is_finished());
         std::fs::write(&file, b"x").unwrap();
         sealing.join().unwrap();
-        others.expect("uploads that share nothing with the slow one finish");
+        assert_eq!(held_up, None, "an upload waited for the slow seal");
     });
 }

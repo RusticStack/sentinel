@@ -5,7 +5,7 @@ import type { SetupStatus, SignInWays } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { Note } from "@/components/page/note";
 import { HelpLink, SignedOut } from "@/components/page/signed-out";
-import { signInStart } from "@/lib/github-app";
+import { signInStart, signInWays } from "@/lib/github-app";
 import { sameOriginPath } from "@/lib/path";
 import { read } from "@/server/controller";
 import { SignIn } from "./sign-in";
@@ -21,11 +21,9 @@ const REASONS: Record<string, string> = {
 
 export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const { next, reason, organization } = await searchParams;
-  // Nothing on the page may tell whether there is an organization of that name.
-  const of = typeof organization === "string" && /^[a-z0-9-]{1,63}$/.test(organization) ? `?organization=${organization}` : "";
   const [me, ways, setup, incoming] = await Promise.all([
     read("/api/v1/me"),
-    read<SignInWays>(`/api/v1/sign-in${of}`),
+    read<SignInWays>(signInWays(organization)),
     read<SetupStatus>("/api/v1/setup"),
     headers(),
   ]);

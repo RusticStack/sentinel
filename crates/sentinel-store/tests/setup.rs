@@ -40,6 +40,7 @@ fn request<'a>(token: &'a Secret, email: &'a str) -> Setup<'a> {
         base_url: Some("https://ci.example.com"),
         personal_namespace: None,
         organization: None,
+        client: local_auth::Client::default(),
     }
 }
 
@@ -74,6 +75,10 @@ fn setup_creates_the_administrator_policy_and_session_in_one_commit() {
     .unwrap();
 
     assert!(!store.read(setup::is_open).unwrap());
+    let session = store
+        .read(|c| local_auth::authenticate(c, &done.issued.session, at(2_001)))
+        .unwrap();
+    assert_eq!(session.stepped_up, Some(at(2_000)));
     assert_eq!(count(&store, "SELECT COUNT(*) FROM bootstrap"), 1);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM setup_token"), 0);
     assert!(matches!(

@@ -151,17 +151,23 @@ pub fn invite_by_email(
 ) -> Result<Invited> {
     let email = crate::email::normalize(email)?;
     let invitation = invite_to(tx, authority, terms, Some(&email), now)?;
+    let sign_in_code = match terms.tenant {
+        Some(_) => crate::github_app::owned(tx, terms.tenant)?.and_then(|app| app.sign_in_code),
+        None => None,
+    };
     let (Some(key), Some(url), Some(tenant)) = (key, crate::email::delivery_url(tx)?, terms.tenant)
     else {
         return Ok(Invited {
             invitation,
+            sign_in_code,
             queued: false,
         });
     };
     let slug: String = tx
         .prepare_cached("SELECT slug FROM tenants WHERE id = ?1")?
         .query_row([tenant.as_bytes()], |r| r.get(0))?;
-    let (subject, body) = crate::email::invitation_message(&url, &invitation.secret, &slug);
+    let (subject, body) =
+        crate::email::invitation_message(&url, &invitation.secret, &slug, sign_in_code.as_deref());
     // The organization's own messages to the mailbox are the only ones it is told about.
     let (own, last): (i64, Option<i64>) = tx
         .prepare_cached(
@@ -182,6 +188,7 @@ pub fn invite_by_email(
     {
         return Ok(Invited {
             invitation,
+            sign_in_code,
             queued: false,
         });
     }
@@ -197,11 +204,17 @@ pub fn invite_by_email(
         },
         now,
     )?;
-    Ok(Invited { invitation, queued })
+    Ok(Invited {
+        invitation,
+        sign_in_code,
+        queued,
+    })
 }
 
 pub struct Invited {
     pub invitation: Invitation,
+    /// Of the organization's own App, for the link to lead there.
+    pub sign_in_code: Option<String>,
     pub queued: bool,
 }
 

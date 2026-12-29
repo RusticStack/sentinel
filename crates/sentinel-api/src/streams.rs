@@ -1352,15 +1352,20 @@ mod tests {
 
         /// The client's end of a stream of the log.
         fn open(&self) -> TcpStream {
+            self.open_after(0)
+        }
+
+        /// The same for a client that has the log up to `seq`.
+        fn open_after(&self, seq: u64) -> TcpStream {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (run, job, attempt) = self.log;
-            let at = self.logs.position(run, job, attempt, 0).ok();
+            let at = self.logs.position(run, job, attempt, seq).ok();
             let open = Opening {
                 _seat: self.streams.admit(self.user, None).unwrap(),
                 who: Presented::of(Some(&self.secret), None).unwrap(),
                 scope: Scopes::LOGS_READ,
-                subject: Subject::Log(LogTail::new((self.tenant, self.repo), self.log, 0, at)),
+                subject: Subject::Log(LogTail::new((self.tenant, self.repo), self.log, seq, at)),
             };
             let connection = Detached {
                 socket: listener.accept().unwrap().0,
@@ -1415,10 +1420,11 @@ mod tests {
         for seq in 1..=600 {
             hub.append(seq, vec![b'x'; 32 << 10]);
         }
-        let mut stuck = hub.open();
-        let mut quick = hub.open();
         let begun = Instant::now();
-        read_until(&mut quick, &["\"seq\":100,"]);
+        let mut stuck = hub.open();
+        // What it is sent fits into the socket's buffers, so it is not cut off itself where this test gets no CPU.
+        let mut quick = hub.open_after(598);
+        read_until(&mut quick, &["\"seq\":600,"]);
         drop(quick);
         eventually("the stuck reader is still served", || {
             hub.streams.held() == 0

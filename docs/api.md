@@ -276,8 +276,10 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 
 | Route | |
 |---|---|
-| `GET /me` | Who this credential is: account, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
+| `GET /me` | Who this credential is: account with its `display_name`, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
 | `GET /tenants` | Your organizations and your role in each. Any credential with `runs:read` |
+| `GET /me/sessions` | The browsers you are signed in with, this one first → `{sessions: [{id, created_ms, last_seen_ms, address, agent, current}]}`, at most 50. `last_seen_ms` can be 5 minutes behind; `address` and `agent` ("Firefox on Linux") are `null` when unknown |
+| `DELETE /me/sessions/{ses}` | Sign that browser out → `{ok, signed_out}`. `signed_out` when it was this one. Another one takes the [service tokens](accounts.md#service-accounts-and-tokens) made in it with it |
 | `GET /me/security` | Password, second factor and linked accounts, as yes or no; `github_links`, through whose [App](github-app.md#whose-app) GitHub can be linked (`organization` null for the shared one); and `organization`, if this session [opens only one](accounts.md#sign-in). In such a session the changes below are refused with the reason `organization_session` |
 | `POST /login` | `{username, password}`, or a proven address as `username` → the cookie and `{user, csrf}` |
 | `POST /logout` | |
@@ -300,7 +302,7 @@ Without a sign-in, JSON only, and from a browser only from this deployment's own
 | `POST /register` | `{email, password, display_name?, invitation?}` → `202`, the same for a known address. Reasons: `registration_closed`, `invitation_required`, `invitation_unusable` |
 | `POST /email/verify` | `{token, password?}`; needs the account's password or session (`not_owner`) |
 | `POST /email/resend` | `{email, password}`; always `202` |
-| `GET /sign-in?organization` | `{github}`: where signing in with GitHub starts at this address, or null. An organization that does not exist is answered like one without an App |
+| `GET /sign-in?organization` | `{github}`: where signing in with GitHub starts at the [address](accounts.md#sign-in) with this code, or null. Any other text, a name included, is answered like the address without one |
 | `GET /setup` | `{open, mail_configured}` |
 | `POST /setup` | [First administrator](accounts.md#the-first-administrator): `{token, email, password, registration, instance_name, display_name?, base_url?, personal_namespace?, organization?}` |
 | `POST /setup/mail-test` | `{token, to}` → `{sent, failure?, reason?}` |
@@ -317,7 +319,7 @@ Org admin, unless marked.
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
 | `GET /tenants/{slug}/invitations` | |
-| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent. Step-up for `admin` |
+| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
 | `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run` and `secrets` → `{user, repo, access}`. Step-up |
@@ -330,6 +332,7 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/github/app` | Member: the [GitHub App](github-app.md#http-contract) the organization speaks through |
 | `POST /tenants/{slug}/github/app/manifest` | `{owner, public?}` → what to send to GitHub for an App of its own. Step-up |
 | `DELETE /tenants/{slug}/github/app` | Forget its own App. Step-up |
+| `POST /tenants/{slug}/github/app/sign-in-address` | Renew the address at which its people sign in with GitHub. Step-up |
 | `POST /tenants/{slug}/github/installation-url` | → `{install_url, expires_ms}`, for a browser session |
 
 ### Workers and queue

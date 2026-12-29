@@ -33,7 +33,7 @@ test("a press selects a run, its title opens it, and the choice is in the addres
   await expect(panel).toContainText("crates/intake/src/delivery.rs:214");
   await expect(panel.getByRole("region", { name: "Jobs" })).toContainText("deploy-to-staging");
   await panel.getByRole("link", { name: "Open the error" }).click();
-  await expect(page).toHaveURL(/\/logs\/att_.*\?seq=/);
+  await expect(page).toHaveURL(/\?attempt=att_.*&seq=/);
   await page.goBack();
   await expect(panel.getByRole("heading")).toHaveText("Retry deliveries without starting a second run");
 });
@@ -251,4 +251,31 @@ test("a tab that nobody sees asks for nothing and catches up when it is seen", a
   expect(asked).toEqual([]);
   await show("visible");
   await expect(page.locator(`[data-run="${runId(1)}"]`).getByRole("img", { name: "Failed" })).toBeVisible();
+});
+
+test("the tabs of a browser hear of changes over one connection, and a hidden one hands it on", async ({ page, context, fake }) => {
+  const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/api/v1/events")).length;
+  const first = page.locator(`[data-run="${runId(1)}"]`);
+  await page.goto("/runs");
+  await ready(page);
+  await expect.poll(opened).toBe(1);
+  const other = await context.newPage();
+  await other.goto("/queue");
+  await other.waitForTimeout(3_000);
+  expect(await opened()).toBe(1);
+  await expect(other.getByRole("heading", { level: 1 })).toHaveText("Six jobs wait, one needs somebody");
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(opened, { timeout: 10_000 }).toBe(2);
+  await fake("calm");
+  await expect(other.getByRole("heading", { level: 1 })).not.toHaveText("Six jobs wait, one needs somebody");
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(first).toHaveCount(0);
+  expect(await opened()).toBe(2);
 });

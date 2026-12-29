@@ -119,7 +119,7 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 
 ## Steps and shells
 
-`sh` runs as `/bin/sh -e -c`, so the first failing command fails the step. `bash` runs as `bash -e -o pipefail -c` and has to be in the image. Exit status 0 passes. After a failed step no further step runs, whatever its `if`; use [`finalize`](#bounded-finalizers) or another job to clean up.
+`sh` runs the text with `/bin/sh -e`, so the first failing command fails the step. `bash` runs it with `bash -e -o pipefail` and has to be in the image. What `$0` holds is not defined. Exit status 0 passes. After a failed step no further step runs, whatever its `if`; use [`finalize`](#bounded-finalizers) or another job to clean up.
 
 A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
 

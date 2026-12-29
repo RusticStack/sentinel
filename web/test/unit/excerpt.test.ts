@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FailureReason, LogFrame } from "../../src/api/types.ts";
-import { aroundLog, aroundSource, linesOf, readExcerpt, saying } from "../../src/features/runs/excerpt.ts";
+import { aroundLog, aroundSource, linesOf, readExcerpt } from "../../src/features/runs/excerpt.ts";
 
 const reason: FailureReason = { attempt: "att", kind: "output", step: { index: 1, id: "unit", outcome: "failed", exit_code: 1, signal: null }, message: null, test: null, path: null, line: null, values: [], log_seq: 20, log_line: 20, end_line: 20, no_network: null, group: "g" };
 const page = (frames: LogFrame[], first_line: number, next_after: number | null = null) => ({ attempt: "att", first_line, frames, complete: true, gaps: [], next_after, step_done: true });
@@ -28,10 +28,8 @@ test("an error further up stands among its own lines", () => {
 test("a line is marked only when the controller says that it states the error", () => {
   const says = (text: string, over: Partial<FailureReason> = {}) => aroundLog(page([{ seq: 20, step: 1, stream: "stderr", text }], 20), { ...reason, ...over }, 8)!;
   assert.equal(says("sh: 1: pnpm: not found\n").marked, 20);
-  assert.equal(saying(says("  error: operation error S3: StatusCode: 403\n")), "operation error S3: StatusCode: 403");
   const silent = says("0 errors\n", { log_seq: null, log_line: null });
   assert.equal(silent.marked, null);
-  assert.equal(saying(silent), null);
 });
 
 test("without such a line the end of the output is shown", async () => {

@@ -323,18 +323,26 @@ fn strays_are_cleared_and_oom_kills_counted() {
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
-    let bg = vm
-        .exec(&sh("(sleep 300 &) ; echo started", 60), &[])
-        .unwrap();
-    assert_eq!(text(&bg.stdout), "started");
+    // Enough of them that some are still ending when the kill has only been sent. BusyBox runs `sleep` as `sh`.
+    let strays = "i=0; while [ $i -lt 200 ]; do sleep 300 & i=$((i+1)); done; echo started";
     let count = |vm: &Vm| {
-        text(&vm.exec(&sh("ps -o pid= | wc -l", 60), &[]).unwrap().stdout)
-            .parse::<u32>()
-            .unwrap()
+        let listed = vm
+            .exec(&sh("cat /proc/[0-9]*/comm 2>/dev/null; true", 60), &[])
+            .unwrap();
+        text(&listed.stdout).lines().filter(|l| *l == "sh").count()
     };
-    let with_stray = count(&vm);
-    vm.clear_strays().unwrap();
-    assert!(count(&vm) < with_stray, "the background sleep is gone");
+    let without = count(&vm);
+    for _ in 0..5 {
+        let bg = vm.exec(&sh(strays, 60), &[]).unwrap();
+        assert_eq!(text(&bg.stdout), "started");
+        assert_eq!(count(&vm), without + 200);
+        vm.clear_strays().unwrap();
+        assert_eq!(
+            count(&vm),
+            without,
+            "a process of an earlier step is still there"
+        );
+    }
     let before = vm.oom_kills().unwrap();
     let oom = vm
         .exec(
@@ -2000,6 +2008,7 @@ fn the_container_and_the_microvm_job_networks_agree() {
         let attempt = AttemptId::new();
         let ws = sentinel_worker::workspace::Workspace::create(temp.path(), attempt).unwrap();
         let container = podman::Container::start(
+            temp.path(),
             WorkerId::new(),
             attempt,
             IMAGE,

@@ -2,19 +2,19 @@
 //!
 //! The route contract is owned here and documented in `docs/checks.md`: the
 //! web interface (whatever it is built with) serves `GET <base>/runs/<run id>`
-//! for the whole life of the check, signed-out visitors included (it asks them
-//! to sign in and returns them). Nothing else is promised, so no check ever
-//! links to a page that only one implementation of the interface happens to
-//! serve.
+//! and `GET <base>/runs/<run id>/jobs/<job id>` for the whole life of the
+//! check, signed-out visitors included (it asks them to sign in and returns
+//! them). Nothing else is promised, so no check ever links to a page that only
+//! one implementation of the interface happens to serve. The page of a failed
+//! run opens at its failed job, so its link stays right when the run goes on.
 
 use sentinel_core::RunId;
 use sentinel_store::checks::{AGGREGATE_SCOPE, Publication};
 
 /// Path of the run page, relative to the configured base.
 pub const RUN_ROUTE: &str = "/runs";
-/// Advisory query name on a per-job check. A page that ignores it still shows
-/// the whole run, jobs included.
-pub const JOB_PARAM: &str = "job";
+/// Path of a job, relative to its run.
+pub const JOB_ROUTE: &str = "/jobs";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Details {
@@ -43,14 +43,14 @@ impl Details {
     /// The link for one publication, by kind:
     ///
     /// - aggregate check of a run: the run page;
-    /// - per-job check: the run page with `?job=<job id>`;
+    /// - per-job check: the job on the run page;
     /// - a check that belongs to no run (a refused delivery): none.
     pub fn of(&self, publication: &Publication) -> Option<String> {
         let mut url = self.run(publication.run?)?;
         if publication.scope != AGGREGATE_SCOPE
             && publication.scope.parse::<sentinel_core::JobId>().is_ok()
         {
-            url.push_str(&format!("?{JOB_PARAM}={}", publication.scope));
+            url.push_str(&format!("{JOB_ROUTE}/{}", publication.scope));
         }
         Some(url)
     }
@@ -104,14 +104,14 @@ mod tests {
         );
         assert_eq!(
             details.of(&publication(Some(run), &job.to_string())),
-            Some(format!("https://ci.example.com/runs/{run}?job={job}"))
+            Some(format!("https://ci.example.com/runs/{run}/jobs/{job}"))
         );
         // A refused delivery belongs to no run, so it has no page to link.
         assert_eq!(details.of(&publication(None, AGGREGATE_SCOPE)), None);
     }
 
     #[test]
-    fn an_unrecognised_scope_links_the_run_without_a_job_hint() {
+    fn an_unrecognised_scope_links_the_run() {
         let details = Details::new(Some("https://ci.example.com".into()));
         let run = RunId::new();
         assert_eq!(

@@ -192,6 +192,7 @@ fn list(host: &Host) -> Result<(), Error> {
                 "organization": slug,
                 "shared": facts.tenant.is_none(),
                 "webhook_path": sentinel_github::manifest::webhook_path(facts.id),
+                "sign_in_path": facts.sign_in_code.as_deref().map(stored::sign_in_path),
             })
         );
     }

@@ -7,17 +7,17 @@ import { cn } from "@/lib/utils";
 import { type Machine, type Standing, standingOf } from "./machines";
 import type { Past } from "./past";
 
-const NAMES: Record<Standing, string> = { ready: "Connected", draining: "Draining", removing: "Being removed", offline: "Offline", unfit: "Cannot run jobs" };
+const NAMES: Record<Standing, string> = { ready: "Connected", draining: "Draining", removing: "Being removed", offline: "Offline", unfit: "Cannot run jobs", "held-off": "Held off" };
 
 /** A machine's own mark, a case with its light: no state of a job looks like it. */
 export function MachineMark({ of }: { of: Machine }) {
   const standing = standingOf(of);
   const off = standing === "offline";
-  const tone = off || standing === "unfit" ? "text-warn" : standing === "ready" ? "text-foreground" : "text-muted-foreground";
+  const tone = off || standing === "unfit" || standing === "held-off" ? "text-warn" : standing === "ready" ? "text-foreground" : "text-muted-foreground";
   return (
     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" role="img" aria-label={NAMES[standing]} className={cn("size-4 shrink-0", tone)}>
       <rect x="1.75" y="3.75" width="12.5" height="8.5" rx="1.5" strokeDasharray={off ? "2.2 2.2" : undefined} />
-      {off ? null : standing === "unfit" ? <path d="m5.5 5.8 5 4.4m0-4.4-5 4.4" /> : standing === "ready" ? <circle cx="11" cy="8" r="1.5" fill="currentColor" stroke="none" className="text-pass" /> : <path d="M4.5 8h7" />}
+      {off ? null : standing === "unfit" ? <path d="m5.5 5.8 5 4.4m0-4.4-5 4.4" /> : standing === "ready" ? <circle cx="11" cy="8" r="1.5" fill="currentColor" stroke="none" className="text-pass" /> : <path d={standing === "held-off" ? "M6.25 6v4m3.5-4v4" : "M4.5 8h7"} />}
     </svg>
   );
 }
@@ -35,6 +35,8 @@ export function Doing({ of, past }: { of: Machine; past?: Past }): ReactNode {
       return <span className="text-warn">{last_seen_ms === null ? "Has never connected" : <>Offline, last seen <Ago ms={last_seen_ms} /></>}</span>;
     case "unfit":
       return <span className="text-warn">Connected, but cannot run jobs</span>;
+    case "held-off":
+      return <span className="text-warn">Held off, lost several jobs{jobs ? left : ""}</span>;
     case "removing":
       return `Being removed${left}`;
     case "draining":

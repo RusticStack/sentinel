@@ -165,6 +165,7 @@ fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness(
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].container, "/cc-cache");
     let c1 = Container::start(
+        tmp.path(),
         WorkerId::new(),
         AttemptId::new(),
         IMAGE,
@@ -203,6 +204,7 @@ fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness(
     assert!(a2.outcome.is_hit(), "{:?}", a2.outcome);
     assert_eq!(fs::read_dir(&a2.targets[0].dir).unwrap().count(), 2);
     let c2 = Container::start(
+        tmp.path(),
         WorkerId::new(),
         AttemptId::new(),
         IMAGE,

@@ -113,7 +113,15 @@ impl Bench {
         };
         let (worker, store, network) = (WorkerId::new(), Store::Shared, Network::None);
         let container = Container::start(
-            worker, attempt, IMAGE, limits, &ws, &mounts, &store, network,
+            self.dir.path(),
+            worker,
+            attempt,
+            IMAGE,
+            limits,
+            &ws,
+            &mounts,
+            &store,
+            network,
         )
         .unwrap();
         let step = StepCommand {
