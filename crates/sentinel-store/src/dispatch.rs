@@ -71,7 +71,9 @@ mod tests {
 
     use super::*;
     use super::{
-        capacity::{FREE_CAPACITY_SQL, HELD_BY_TENANT_SQL},
+        capacity::{
+            FREE_CAPACITY_SQL, HELD_BY_TENANT_SQL, HELD_BY_WORKER_SQL, RESERVED_ON_HOST_SQL,
+        },
         endings::QUEUED_TOO_LONG_SQL,
         placing::{
             ANY_HELD_SQL, ANY_QUEUED_SQL, CANDIDATES_SQL, DISK_WANTED_SQL, LARGE_WAITING_SQL,
@@ -174,6 +176,45 @@ mod tests {
             assert!(
                 !plans.iter().any(scans_queue),
                 "{name} scans the queue: {plans:?}"
+            );
+        }
+    }
+
+    /// A column that is missing in the index costs a look into the table for each attempt that is held, for each job placed.
+    #[test]
+    fn what_is_held_is_summed_from_an_index_alone() {
+        let conn = migrated();
+        for (name, sql, index) in [
+            ("tenant held", TENANT_HELD_SQL, "attempts_held_by_repo"),
+            ("repository held", REPO_HELD_SQL, "attempts_held_by_repo"),
+            ("held count", HELD_COUNT_SQL, "attempts_held_by_"),
+            (
+                "free capacity",
+                FREE_CAPACITY_SQL,
+                "attempts_held_by_worker",
+            ),
+            (
+                "held within a share",
+                HELD_BY_TENANT_SQL,
+                "attempts_held_by_worker",
+            ),
+            (
+                "held on workers",
+                HELD_BY_WORKER_SQL,
+                "attempts_held_by_worker",
+            ),
+            (
+                "reserved on a host",
+                RESERVED_ON_HOST_SQL,
+                "attempts_held_by_worker",
+            ),
+        ] {
+            let plans = explain(&conn, sql);
+            assert!(
+                plans
+                    .iter()
+                    .any(|p| p.contains(&format!("COVERING INDEX {index}"))),
+                "{name} reads the table beside {index}: {plans:?}"
             );
         }
     }
