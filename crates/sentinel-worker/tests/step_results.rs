@@ -232,7 +232,7 @@ fn run_with(
         let _ = tx.send(ended);
     });
     let Ok((verdict, summary)) = rx.recv_timeout(STUCK) else {
-        let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store);
+        let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store, false);
         panic!("the attempt did not end: the worker is stuck on what the job left");
     };
     isolation::put_away(attempt, &store);

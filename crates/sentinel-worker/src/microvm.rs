@@ -2051,10 +2051,7 @@ impl Vm {
             root, setup, attempt, image, engine, limits, workspace, mounts, store, network, cancel,
             &dir,
         );
-        if started.is_err() {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        started
+        started.map_err(|error| undo_start(OsStr::new(SYSTEMCTL), root, attempt, error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2202,7 +2199,6 @@ impl Vm {
                 true => e,
                 false => vm.blamed(e),
             };
-            let _ = vm.remove();
             return Err(e);
         }
         Ok(vm)
@@ -2665,7 +2661,7 @@ impl Vm {
         Ok(())
     }
 
-    fn remove(&self) -> Result<()> {
+    pub(crate) fn remove(&self) -> Result<()> {
         if self.gone.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2684,10 +2680,19 @@ impl Vm {
 
 /// A handle that goes away without `destroy` (an attempt thread that panics, an early return) must not leave
 /// its VM running: the scope is killed and the directory removed, as `destroy` does. A worker that dies
-/// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead.
+/// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead. After a
+/// failure here the directory is still there, and whoever holds the attempt removes the VM by it.
 impl Drop for Vm {
     fn drop(&mut self) {
         let _ = self.remove();
+    }
+}
+
+/// Removes what a failed start left. A machine that does not stop keeps its directory, by which it is found.
+fn undo_start(systemctl: &OsStr, root: &Path, attempt: AttemptId, error: Error) -> Error {
+    match remove_named_with(systemctl, root, attempt) {
+        Ok(()) => error,
+        Err(left) => Error::Unremoved(format!("{error}; its microVM is left: {left}")),
     }
 }
 
@@ -3138,6 +3143,12 @@ fn terminate_named_with(
 /// does not stop is an error and leaves the directory, so the VM is still found by name.
 pub fn remove_named(root: &Path, attempt: AttemptId) -> Result<()> {
     remove_named_with(OsStr::new(SYSTEMCTL), root, attempt)
+}
+
+/// Stops the VM's scope and keeps its directory.
+pub(crate) fn stop_named(root: &Path, attempt: AttemptId) -> Result<()> {
+    let dir = vm_dir(root, attempt);
+    stop_vm(OsStr::new(SYSTEMCTL), &dir, &unit_name(root, attempt))
 }
 
 fn remove_named_with(systemctl: &OsStr, root: &Path, attempt: AttemptId) -> Result<()> {
@@ -4375,6 +4386,14 @@ mod tests {
         let running = FakeSystemctl::new(temp.path(), "active", "", 0);
         assert!(remove_named_with(running.program.as_os_str(), &root, attempt).is_err());
         assert!(dir.exists(), "the VM is still found by name");
+        let failed = undo_start(
+            running.program.as_os_str(),
+            &root,
+            attempt,
+            canceled_start(),
+        );
+        std::assert_matches!(failed, Error::Unremoved(_));
+        assert!(dir.exists(), "and after a failed start too");
         assert!(reconcile_with(running.program.as_os_str(), &root).is_err());
         let stopped = FakeSystemctl::new(temp.path(), "inactive", "", 0);
         remove_named_with(stopped.program.as_os_str(), &root, attempt).unwrap();

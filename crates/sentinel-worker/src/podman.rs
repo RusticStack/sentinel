@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::File,
     io::{self, Seek as _, Write as _},
     mem::DropGuard,
@@ -1539,8 +1539,8 @@ pub struct Container {
     /// Absent in a handle that only removes.
     layer: Option<std::path::PathBuf>,
     store: Store,
-    /// Who starts its steps, and where their files are put. Absent in a handle that only removes.
-    steps: Option<Box<(StepAgent, StepFiles)>>,
+    /// Who starts its steps, where their files are put, and what takes memory. Absent in a handle that only removes.
+    steps: Option<Box<(StepAgent, StepFiles, Option<Footprint>)>>,
     _relief: Option<Relief>,
 }
 
@@ -1922,6 +1922,9 @@ impl Container {
             }
             _ => None,
         };
+        let footprint = cgroup
+            .as_deref()
+            .and_then(|cgroup| Footprint::of(cgroup, pod.is_some()));
         Ok(Container {
             name,
             attempt,
@@ -1930,7 +1933,7 @@ impl Container {
             init_pid,
             layer: Some(layer),
             store: store.clone(),
-            steps: Some(Box::new((agent, steps))),
+            steps: Some(Box::new((agent, steps, footprint))),
             _relief: relief,
         })
     }
@@ -1945,7 +1948,7 @@ impl Container {
         extra: &[(String, String)],
         sink: Option<process::Sink>,
     ) -> Result<Exit> {
-        let (agent, files) = self
+        let (agent, files, _) = self
             .steps
             .as_deref()
             .ok_or_else(|| Error::Runtime("the container has no agent".into()))?;
@@ -2094,7 +2097,7 @@ impl Container {
         self.remove_known(limit)
     }
 
-    fn remove_known(&self, limit: Duration) -> Result<()> {
+    pub(crate) fn remove_known(&self, limit: Duration) -> Result<()> {
         let removed = self.remove(limit);
         if removed.is_err() && self.is_gone() {
             return Ok(());
@@ -2124,6 +2127,10 @@ impl Container {
 
     pub fn attempt(&self) -> AttemptId {
         self.attempt
+    }
+
+    pub(crate) fn footprint(&self) -> Option<&Footprint> {
+        self.steps.as_ref()?.2.as_ref()
     }
 
     pub fn store(&self) -> &Store {
@@ -2179,9 +2186,104 @@ fn freeze(cgroup: &Path, on: bool, until: Instant) -> bool {
     settled(cgroup, if on { "frozen 1" } else { "frozen 0" }, until)
 }
 
+fn kill_all(cgroup: &Path) -> bool {
+    std::fs::write(cgroup.join("cgroup.kill"), "1").is_ok()
+}
+
+/// What takes memory for a job, its services included: their processes with all that is mounted for them alone, and the
+/// `/dev/shm` they share, which Podman mounts beside them.
+#[derive(Clone, Debug)]
+pub struct Footprint {
+    /// Of the pod when the job has one.
+    cgroup: std::path::PathBuf,
+    /// The containers seen in it. Podman mounts a file system in the directory of each.
+    ids: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl Footprint {
+    /// Of a container that runs in this cgroup.
+    fn of(cgroup: &Path, pod: bool) -> Option<Footprint> {
+        let own = container_id(cgroup.file_name()?)?;
+        let cgroup = match pod {
+            // Both of Podman's cgroup managers put the containers of a pod right below it.
+            true => cgroup
+                .parent()
+                .filter(|pod| pod.to_str().is_some_and(|path| path.contains("pod_")))?,
+            false => cgroup,
+        };
+        Some(Footprint {
+            cgroup: cgroup.to_owned(),
+            ids: Arc::new(Mutex::new(BTreeSet::from([own]))),
+        })
+    }
+
+    /// The containers known so far. A service can start after the job's container, and its cgroup goes with it.
+    fn ids(&self) -> BTreeSet<String> {
+        let mut ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
+        if let Ok(entries) = std::fs::read_dir(&self.cgroup) {
+            ids.extend(
+                entries
+                    .flatten()
+                    .filter_map(|entry| container_id(&entry.file_name())),
+            );
+        }
+        ids.clone()
+    }
+
+    /// Ends every process at once, without Podman and without waiting for the end.
+    pub(crate) fn kill(&self) {
+        self.ids();
+        kill_all(&self.cgroup);
+    }
+
+    /// Ends what still runs and answers whether nothing takes memory any more.
+    pub(crate) fn spent(&self) -> bool {
+        let ids = self.ids();
+        if !end_all(&self.cgroup, STOP_TIMEOUT) {
+            return false;
+        }
+        // Only the namespace of Podman has the mount.
+        let run = |args: &[&str]| {
+            let mut cmd = unshare_command();
+            cmd.args(args);
+            process::run(cmd, deadline(STOP_TIMEOUT), "podman unshare")
+                .ok()
+                .filter(|run| run.code == Some(0))
+        };
+        let Some(mounts) = run(&["cat", "/proc/self/mountinfo"]) else {
+            return false;
+        };
+        let mounts = String::from_utf8_lossy(&mounts.stdout);
+        let left = shared_memory(&mounts, &ids);
+        // The monitor of a container in a pod is in the pod's cgroup and ended with it, so nobody else unmounts it. A
+        // later removal by Podman does not mind.
+        left.is_empty() || run(&[&["umount", "--"], left.as_slice()].concat()).is_some()
+    }
+}
+
+/// Where the `/dev/shm` of these containers is mounted, by the lines of a `mountinfo`.
+fn shared_memory<'a>(mounts: &'a str, ids: &BTreeSet<String>) -> Vec<&'a str> {
+    mounts
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .filter(|path| {
+            path.strip_suffix("/userdata/shm")
+                .and_then(|path| path.rsplit_once('/'))
+                .is_some_and(|(_, id)| ids.contains(id))
+        })
+        .collect()
+}
+
+/// The id of the container that a cgroup is named for.
+fn container_id(cgroup: &std::ffi::OsStr) -> Option<String> {
+    let id = cgroup.to_str()?.strip_prefix("libpod-")?;
+    let id = id.trim_suffix(".scope");
+    (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_owned())
+}
+
 /// Kills everything in a container's cgroup and answers whether nothing is left within `limit`.
 fn end_all(cgroup: &Path, limit: Duration) -> bool {
-    let killed = std::fs::write(cgroup.join("cgroup.kill"), "1").is_ok();
+    let killed = kill_all(cgroup);
     // Podman removes the cgroup of a container that ended, and the kernel lets it only once no process is in it.
     (killed && settled(cgroup, "populated 0", Instant::now() + limit))
         || matches!(cgroup.try_exists(), Ok(false))
@@ -2359,6 +2461,42 @@ mod tests {
         assert_eq!(upper_dir(&root("c1/diff")), None, "not from here");
         assert_eq!(upper_dir(&root("/a\\040b/diff")), None, "escaped");
         assert_eq!(upper_dir("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"), None);
+    }
+
+    /// Lines of Podman 5.7, with shorter names.
+    #[test]
+    fn only_the_shared_memory_of_a_jobs_own_containers_is_unmounted() {
+        let mounts = "\
+3899 3709 0:98 / /run/overlay-containers/e50e/userdata/shm rw,nosuid - tmpfs shm rw,size=64000k
+3900 3709 0:99 / /run/overlay-containers/f148/userdata/shm rw,nosuid - tmpfs shm rw,size=64000k
+3901 3709 0:97 / /run/overlay/e50e/merged rw - overlay overlay rw
+";
+        let found = shared_memory(mounts, &BTreeSet::from(["e50e".to_owned()]));
+        assert_eq!(found, ["/run/overlay-containers/e50e/userdata/shm"]);
+    }
+
+    /// The names are those of Podman 5.7 with systemd.
+    #[test]
+    fn what_takes_memory_for_a_job_is_its_container_or_the_whole_pod() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, net) = ("a".repeat(64), "b".repeat(64));
+        let pod = dir
+            .path()
+            .join(format!("user-libpod_pod_{}.slice", "c".repeat(64)));
+        let container = pod.join(format!("libpod-{own}.scope"));
+        std::fs::create_dir_all(&container).unwrap();
+        std::fs::create_dir(pod.join(format!("libpod-{net}.scope"))).unwrap();
+        std::fs::create_dir(pod.join(format!("libpod-conmon-{net}.scope"))).unwrap();
+
+        let alone = Footprint::of(&container, false).unwrap();
+        assert_eq!(alone.cgroup, container);
+        assert_eq!(alone.ids(), BTreeSet::from([own.clone()]));
+        let whole = Footprint::of(&container, true).unwrap();
+        assert_eq!(whole.cgroup, pod);
+        whole.clone().ids();
+        std::fs::remove_dir_all(&pod).unwrap();
+        assert_eq!(whole.ids(), BTreeSet::from([own, net]));
+        assert!(Footprint::of(dir.path(), true).is_none());
     }
 
     #[test]
