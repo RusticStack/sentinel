@@ -381,10 +381,16 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
     assert_eq!(names, ["new"]);
     assert!(cache.path().join("restored").exists(), "left as it was");
 
-    let caches = Caches {
-        views: vec!["vendor".into()],
-        mounts: vec![cache.path().to_path_buf()],
-    };
+    let caches = [
+        Caches {
+            views: vec!["vendor".into()],
+            ..Caches::default()
+        },
+        Caches {
+            mounts: vec![cache.path().to_path_buf()],
+            ..Caches::default()
+        },
+    ];
     vm.sync_out(workspace.path(), &["out/app".into(), "missing".into()])
         .unwrap();
     assert!(
@@ -393,9 +399,9 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
     );
     let brought =
         |until| vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false), until);
-    brought(Instant::now()).unwrap_err();
+    assert_eq!(brought(Instant::now()), 0);
     vm.yield_cpu();
-    brought(Instant::now() + Duration::from_secs(60)).unwrap();
+    assert_eq!(brought(Instant::now() + Duration::from_secs(60)), 2);
     assert_eq!(
         fs::read_to_string(workspace.path().join("vendor/new")).unwrap(),
         "fresh\n"

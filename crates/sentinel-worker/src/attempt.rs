@@ -2427,11 +2427,9 @@ fn view(target: &sentinel_cache::attach::Target) -> Option<String> {
     (!target.mount).then(|| rel.to_owned())
 }
 
-/// Whether this verdict stores the cache.
+/// Whether this verdict stores the cache, and nothing has kept it from that yet.
 fn stores(verdict: &Verdict, attached: &sentinel_cache::attach::Attached) -> bool {
-    use sentinel_cache::{Committed, publish::SkipReason};
-    cache_worthy(verdict, attached.scope.class)
-        && attached.stats.committed != Some(Committed::Skipped(SkipReason::TooSlow))
+    cache_worthy(verdict, attached.scope.class) && attached.stats.committed.is_none()
 }
 
 /// Leaves out the caches that took too long not long ago, before anything of them is copied.
@@ -2470,17 +2468,44 @@ fn yield_thread() {
 /// What this verdict stores.
 fn stored_caches(job: &Job, verdict: &Verdict) -> Caches {
     let mut stored = Caches::default();
-    for target in attached(job)
+    for one in attached(job)
         .filter(|attached| stores(verdict, attached))
-        .flat_map(|attached| &attached.targets)
+        .map(trees)
     {
-        if target.mount {
-            stored.mounts.push(target.dir.clone());
-        } else {
-            stored.views.extend(view(target));
-        }
+        stored.views.extend(one.views);
+        stored.mounts.extend(one.mounts);
     }
     stored
+}
+
+fn trees(attached: &sentinel_cache::attach::Attached) -> Caches {
+    let mut trees = Caches::default();
+    for target in &attached.targets {
+        if target.mount {
+            trees.mounts.push(target.dir.clone());
+        } else {
+            trees.views.extend(view(target));
+        }
+    }
+    trees
+}
+
+/// The caches this verdict stores in the order in which they leave a microVM: the small ones first, so that a huge one
+/// costs only itself when the time runs out. How large a cache is that was not restored is unknown until it is copied;
+/// compiler output is mostly the largest.
+fn smallest_first(job: &Job, verdict: &Verdict) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..job.caches.len())
+        .filter(|index| stores(verdict, &job.caches[*index]))
+        .collect();
+    order.sort_by_key(|index| {
+        let attached = &job.caches[*index];
+        (
+            attached.stats.bytes == 0,
+            attached.stats.bytes,
+            attached.scope.class == Class::Compiler,
+        )
+    });
+    order
 }
 
 /// How what a job left is put away.
@@ -2491,8 +2516,8 @@ struct PutAway<'a> {
     until: Instant,
 }
 
-/// Brings the caches this verdict stores out of a sandbox that still has them, and stops it. They come whole or not at
-/// all: a cache of half a tree would pass for a whole one.
+/// Brings the caches this verdict stores out of a sandbox that still has them, and stops it. Each comes whole or is not
+/// stored: a cache of half a tree would pass for a whole one. Returns whether the trees of the job's result came too.
 fn bring_caches(
     job: &mut Job,
     verdict: &Verdict,
@@ -2501,38 +2526,47 @@ fn bring_caches(
     cache_root: &Path,
     away: &PutAway,
 ) -> bool {
-    let PutAway {
-        report,
-        cancel,
-        until,
-    } = *away;
-    let brought = sandbox.bring_caches(workspace, &stored_caches(job, verdict), cancel, until);
+    let order = smallest_first(job, verdict);
+    let mut wanted: Vec<Caches> = order
+        .iter()
+        .map(|index| trees(&job.caches[*index]))
+        .collect();
+    let result = job.reuse_seal.as_deref();
+    wanted.extend(result.filter(|result| stores(verdict, result)).map(trees));
+    let brought = sandbox.bring_caches(workspace, &wanted, away.cancel, away.until);
     // The copy was all it was up for. A failure is reported when the sandbox is removed.
     let _ = sandbox.halt();
-    if brought.is_ok() {
-        return true;
-    }
-    let late = Instant::now() >= until;
-    for attached in &mut job.caches {
-        if !stores(verdict, attached) {
-            continue;
-        }
-        if late {
+    let late = Instant::now() >= away.until;
+    leave_behind(
+        job,
+        order.get(brought..).unwrap_or_default(),
+        late,
+        cache_root,
+        away.report,
+    );
+    brought == wanted.len()
+}
+
+/// Notes of `left` that they were not copied out of the microVM. Of those that the time was too short for, only the
+/// first was being copied; the others may well fit next time, when that one is left out.
+fn leave_behind(job: &mut Job, left: &[usize], late: bool, cache_root: &Path, report: &dyn Report) {
+    for (at, index) in left.iter().enumerate() {
+        let attached = &mut job.caches[*index];
+        if late && at == 0 {
             sentinel_cache::publish::note_too_slow(&attached.entry_dir(cache_root));
             too_slow(job.attempt, attached, report);
-        } else {
-            attached.stats.committed = Some(sentinel_cache::Committed::Failed);
-            report.cache_note(
-                job.attempt,
-                CacheNote {
-                    name: attached.name.clone(),
-                    // Without the error, which can quote the guest and passes no redaction here.
-                    outcome: CacheOutcome::Failed("not copied out of the microVM".into()),
-                },
-            );
+            continue;
         }
+        attached.stats.committed = Some(sentinel_cache::Committed::Failed);
+        report.cache_note(
+            job.attempt,
+            CacheNote {
+                name: attached.name.clone(),
+                // Without the error, which can quote the guest and passes no redaction here.
+                outcome: CacheOutcome::Failed("not copied out of the microVM".into()),
+            },
+        );
     }
-    false
 }
 
 fn cache_record(attached: &sentinel_cache::attach::Attached, costly_hit: bool) -> CacheRecord {
@@ -2790,12 +2824,14 @@ fn settle(
                 Some(told) => told.is_ok().then(|| checkout.into_sources()),
             }
         });
-    let synced = match &sandbox {
+    // What did not come out of a guest is marked, and left out below.
+    let (synced, result_synced) = match &sandbox {
         Some(sandbox) if keeps_caches => {
             let workspace = workspace.path();
-            bring_caches(job, verdict, sandbox, workspace, &cache_root, &away)
+            let result = bring_caches(job, verdict, sandbox, workspace, &cache_root, &away);
+            (true, result)
         }
-        _ => synced,
+        _ => (synced, synced),
     };
     // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
     // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
@@ -2809,7 +2845,7 @@ fn settle(
     };
     // A result that ran is sealed here, over the declared trees, for the next run. A failed attempt seals none, so
     // it leaves nothing a later run could mistake for a passing result.
-    if synced && !served && cache_worthy(verdict, Class::Results) {
+    if result_synced && !served && cache_worthy(verdict, Class::Results) {
         publish_result(root, job, &away);
     } else {
         job.reuse_seal = None;
@@ -3688,6 +3724,55 @@ mod tests {
         assert!(sealed.is_empty());
         let record = cache_record(&job.caches[0], false);
         assert_eq!(record.publish.as_deref(), Some("too_slow"));
+    }
+
+    #[test]
+    fn a_huge_cache_leaves_a_microvm_last_and_costs_only_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = job(spec());
+        let mut other = job_caches(&temp);
+        let mut third = job_caches(&temp);
+        let mut first = job_caches(&temp);
+        (first.name, first.stats.bytes) = ("huge".into(), 1 << 34);
+        first.key = "huge".into();
+        (other.name, other.stats.bytes) = ("small".into(), 1 << 20);
+        third.name = "new".into();
+        job.caches = vec![third, first, other];
+        assert_eq!(smallest_first(&job, &Verdict::Passed), [2, 1, 0]);
+
+        let notes = Notes::default();
+        leave_behind(&mut job, &[1, 0], true, temp.path(), &notes);
+        let publish = |at: usize| cache_record(&job.caches[at], false).publish;
+        assert_eq!(publish(1).as_deref(), Some("too_slow"));
+        assert_eq!(publish(0).as_deref(), Some("failed"));
+        assert_eq!(publish(2), None);
+        let paused =
+            |at: usize| sentinel_cache::publish::too_slow(&job.caches[at].entry_dir(temp.path()));
+        assert!(paused(1) && !paused(0) && !paused(2));
+        assert_eq!(smallest_first(&job, &Verdict::Passed), [2]);
+    }
+
+    /// A cache as a job has it that found none.
+    fn job_caches(temp: &tempfile::TempDir) -> sentinel_cache::attach::Attached {
+        let (root, ws) = (temp.path().join("worker"), temp.path().join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("f.lock"), b"locked").unwrap();
+        let mut job = job(spec());
+        let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+        let image = format!("example.test/i@{}", job.digest);
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            &image,
+            None,
+            None,
+            false,
+            &Cancel::default(),
+        );
+        job.caches.remove(0)
     }
 
     /// Grants a total and moves nothing: only the size gate in front of the transfer is under test.
