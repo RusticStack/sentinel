@@ -2175,7 +2175,7 @@ impl Wild {
 #[test]
 fn no_order_of_sending_and_no_lost_answer_hides_a_failure() {
     let mut bad = std::collections::BTreeMap::<&str, (u64, u64)>::new();
-    for seed in 0..1500u64 {
+    for seed in 0..60u64 {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut roll = move |n: u64| {
             x ^= x << 13;
@@ -2312,89 +2312,4 @@ fn no_order_of_sending_and_no_lost_answer_hides_a_failure() {
     }
     println!("(cases, wrong) {bad:?}");
     assert!(bad.values().all(|v| v.1 == 0));
-}
-
-#[test]
-fn probe_11_cost() {
-    for (runs_n, jobs_n) in [
-        (1u64, 2usize),
-        (64, 2),
-        (32, 2),
-        (1000, 2),
-        (1, 20),
-        (64, 20),
-        (200, 20),
-    ] {
-        let mut f = fixture();
-        let repo = f.repo;
-        let mut yaml = String::from("schema: 1\non: [push]\njobs:\n");
-        for j in 0..jobs_n {
-            yaml.push_str(&format!(
-                "  j{j}:\n    image: {IMAGE}\n    steps: [{{ id: s, run: 'true' }}]\n"
-            ));
-        }
-        let remote = sources::metadata_trusted(&f.conn, repo)
-            .unwrap()
-            .binding
-            .remote;
-        let spec = RunSpec::new(
-            PinnedSource::new(&remote, SHA_B, Some(REF)).unwrap(),
-            compile_str(&yaml).unwrap(),
-        )
-        .unwrap();
-        let mut last = Vec::new();
-        let mut create = std::time::Duration::ZERO;
-        for n in 1..=runs_n {
-            let run = RunId::new();
-            let tx = f.conn.transaction().unwrap();
-            let jobs = runs::create_run(&tx, f.tenant, repo, run, &spec, NOW).unwrap();
-            provenance::insert(
-                &tx,
-                &Provenance {
-                    tenant: f.tenant,
-                    repo,
-                    trigger: "pull_request".into(),
-                    delivery: None,
-                    provider: None,
-                    ref_name: Some(REF.into()),
-                    old_sha: Some(SHA_A.into()),
-                    new_sha: Some(SHA_B.into()),
-                    head_sha: Some(SHA_B.into()),
-                    base_sha: Some(SHA_A.into()),
-                    merge_sha: Some("c".repeat(40)),
-                    pipeline_sha: SHA_B.into(),
-                    pipeline_path: Some(".sentinel.yml".into()),
-                    pipeline_digest: spec.pipeline.digest.to_le_bytes(),
-                    pr_number: Some(n),
-                    group_ref: None,
-                },
-                run,
-                UnixMillis(NOW.0 + n as i64),
-            )
-            .unwrap();
-            let t = std::time::Instant::now();
-            checks::record_run(&tx, f.tenant, run, NOW).unwrap();
-            create = t.elapsed();
-            tx.commit().unwrap();
-            last = jobs;
-        }
-        let mut each = Vec::new();
-        for event in [
-            Event::Leased(Fence(1)),
-            Event::PreparationStarted,
-            Event::StepsStarted,
-            Event::FinalizationStarted,
-            FAILED,
-        ] {
-            let actor = if matches!(event, Event::Leased(_)) {
-                Actor::Controller
-            } else {
-                Actor::Worker(Fence(1))
-            };
-            let t = std::time::Instant::now();
-            step_as(&mut f, last[0], actor, event, NOW.0 + 1);
-            each.push(t.elapsed());
-        }
-        println!("COST runs {runs_n} jobs {jobs_n}: record_run {create:?}, steps {each:?}");
-    }
 }

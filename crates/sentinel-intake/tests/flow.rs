@@ -593,7 +593,10 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
         })
         .map(|bytes| sentinel_core::DeliveryId::from_bytes(bytes).unwrap())
         .unwrap();
-    let closed = signed_pr("closed", "gh-8");
+    let (body_closed, _) = signed_pr("closed", "gh-8");
+    let mut payload: serde_json::Value = serde_json::from_slice(&body_closed).unwrap();
+    payload["pull_request"]["updated_at"] = "2026-01-02T03:04:05Z".into();
+    let closed = sign(payload, Some("gh-8"));
     let Github::Ingested(closed) = ingest::github(
         &f.store,
         (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
@@ -606,6 +609,17 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     .unwrap() else {
         panic!("the end of a pull request is an event");
     };
+    let happened: Option<i64> = f
+        .store
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT updated_ms FROM pr_deliveries WHERE delivery_id = ?1",
+                [closed.id.as_bytes()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(happened, Some(1767323045000));
     let row = f.store.read(move |c| intake::get(c, closed.id)).unwrap();
     assert_eq!(row.state, State::Ignored, "nothing is left to resolve");
     assert_eq!(row.reason.as_deref(), Some("pr_closed"));
