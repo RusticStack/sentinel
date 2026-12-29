@@ -12,8 +12,8 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, FailureClass, Fence, JobId, RepoId, RunId, TenantId, WorkerId};
-use sentinel_link::session::{EventContext, JobContext};
-use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
+use sentinel_link::session::JobContext;
+use sentinel_pipeline::{EventValues, PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{
     logs::Stream,
     summary::{AttemptSummary, StepOutcome},
@@ -110,18 +110,18 @@ fn run(image: &str, network: Network, job: &str) -> Ran {
             job: JobId::new(),
             job_name: "build".into(),
             sha,
-            event: EventContext {
+            event: EventValues {
                 name: "push".into(),
                 ref_name: "refs/heads/main".into(),
-                base_ref: None,
-                pr_number: None,
                 key: "services".into(),
+                ..Default::default()
             },
             cancelled: false,
             needs: Vec::new(),
             tenant: TenantId::new(),
             trust: sentinel_protocol::cache::Trust::Protected,
             reuse_fresh: false,
+            storage: Default::default(),
         },
         images: Images::for_worker_data_dir(&root).unwrap(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

@@ -327,6 +327,17 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         &tag,
     ]);
     let private_digest = fs::read_to_string(&digest_file).unwrap().trim().to_owned();
+    podman_ok(&[
+        "push",
+        "-q",
+        "--authfile",
+        &good.display().to_string(),
+        "--digestfile",
+        &digest_file.display().to_string(),
+        &tag,
+        &format!("docker://127.0.0.1:{port}/acme/beside:1"),
+    ]);
+    let beside_digest = fs::read_to_string(&digest_file).unwrap().trim().to_owned();
     let private = format!("127.0.0.1:{port}/acme/private@{private_digest}");
     let _ = podman_cmd(&["rmi", "-f", &tag]);
     assert!(!exists_in(&Store::Shared, &private));
@@ -559,6 +570,14 @@ jobs:
     );
     assert_eq!(detail(&live, job("unbound")), "secret NEVER_BOUND: unbound");
 
+    // Its image is pulled together with the job's, with the same credential.
+    let service = if isolation::microvm() {
+        String::new()
+    } else {
+        format!(
+            "    services: {{ beside: {{ image: '127.0.0.1:{port}/acme/beside:1@{beside_digest}' }} }}\n"
+        )
+    };
     let yaml = format!(
         "schema: 1
 on: [push]
@@ -568,7 +587,7 @@ jobs:
     resources: {{ cpu: 1, memory: 128MiB }}
     secrets: [TOKEN, CERT, OCI_AUTH]
     registry_auth: OCI_AUTH
-    steps:
+{service}    steps:
       - id: read
         run: 'test \"$(id -u)\" = 65534 && grep -q {marker} /private.txt && grep -q line-two-secret /run/sentinel-secrets/tls/cert.pem && test \"$TOKEN\" = declared-step-secret-xyz'
         secrets: [TOKEN]
