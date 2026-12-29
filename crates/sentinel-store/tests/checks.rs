@@ -682,7 +682,7 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
     let row = checks::of_delivery(&f.conn, accepted).unwrap().unwrap();
     assert_eq!(row.name, checks::AGGREGATE_NAME);
     assert_eq!(row.status, Status::Completed);
-    assert_eq!(row.conclusion, Some(Conclusion::Neutral));
+    assert_eq!(row.conclusion, Some(Conclusion::ActionRequired));
     assert_eq!(row.head_sha, SHA_A);
     assert_eq!(row.external_id, format!("sentinel:dlv:{accepted}"));
     assert!(row.summary.contains("fork"), "{}", row.summary);
@@ -801,17 +801,44 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
     );
 }
 
-/// GitHub's documentation of required checks: "Required status checks must have a successful, skipped, or neutral
-/// status", and the newest check of a name counts.
+/// "Successful check statuses are `success`, `skipped`, and `neutral`", says GitHub's page "Troubleshooting required
+/// status checks". So what nothing tested gets none of them, except where the repository's own pipeline wants no run.
 #[test]
-fn a_neutral_check_never_takes_the_place_of_a_runs_own() {
+fn a_required_check_is_not_satisfied_by_what_nothing_tested() {
+    let mut f = fixture();
+    let mut conclusion = |n: usize, reason: &'static str| {
+        let accepted = accept_pull(&mut f, &format!("pr-{n}"), &format!("{n:040x}"));
+        settle(&mut f, accepted, intake::Resolution::Ignored(reason));
+        checks::of_delivery(&f.conn, accepted)
+            .unwrap()
+            .map(|row| (row.conclusion.unwrap().as_str(), row.title, row.summary))
+    };
+    for (n, reason, help) in [
+        (1, "fork_pr", "push its branch to this repository"),
+        (2, "merge_unavailable", "resolve the conflict"),
+    ] {
+        let (conclusion, title, summary) = conclusion(n, reason).unwrap();
+        assert_eq!((conclusion, title.as_str()), ("action_required", "Not tested"));
+        assert!(summary.contains(help), "{summary}");
+    }
+    assert_eq!(conclusion(3, "merge_group_repository").unwrap().0, "failure");
+    assert_eq!(conclusion(4, "merge_group_merged"), None);
+    assert_eq!(conclusion(5, "merge_group_destroyed"), None);
+    assert_eq!(conclusion(6, "no_trigger").unwrap().0, "neutral");
+}
+
+/// GitHub goes by the newest check of a name.
+#[test]
+fn an_event_that_did_not_run_never_takes_the_place_of_a_runs_check() {
     let mut f = fixture();
     let repo = f.repo;
     let (run, _) = create_run(&mut f, repo, true);
     let head = publication(&f, run, checks::AGGREGATE_SCOPE).head_sha;
-    let beside = accept_pull(&mut f, "beside", &head);
-    settle(&mut f, beside, intake::Resolution::Ignored("no_trigger"));
-    assert!(checks::of_delivery(&f.conn, beside).unwrap().is_none());
+    for reason in ["no_trigger", "fork_pr", "merge_unavailable"] {
+        let beside = accept_pull(&mut f, reason, &head);
+        settle(&mut f, beside, intake::Resolution::Ignored(reason));
+        assert!(checks::of_delivery(&f.conn, beside).unwrap().is_none());
+    }
 
     let alone = accept_pull(&mut f, "alone", &"d".repeat(40));
     settle(&mut f, alone, intake::Resolution::Ignored("no_trigger"));

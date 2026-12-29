@@ -88,6 +88,7 @@ pub enum Conclusion {
     Cancelled,
     TimedOut,
     Skipped,
+    ActionRequired,
 }
 
 impl Conclusion {
@@ -99,6 +100,7 @@ impl Conclusion {
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timed_out",
             Self::Skipped => "skipped",
+            Self::ActionRequired => "action_required",
         }
     }
 
@@ -110,6 +112,7 @@ impl Conclusion {
             "cancelled" => Self::Cancelled,
             "timed_out" => Self::TimedOut,
             "skipped" => Self::Skipped,
+            "action_required" => Self::ActionRequired,
             _ => return None,
         })
     }
@@ -123,13 +126,13 @@ impl Conclusion {
             "own_token" => return None,
             // A repository without a pipeline did not ask for a check.
             "no_pipeline" => return None,
-            // Understood, deliberately not executed.
-            "no_trigger"
-            | "fork_pr"
-            | "merge_unavailable"
-            | "merge_group_merged"
-            | "merge_group_destroyed"
-            | "merge_group_repository" => Conclusion::Neutral,
+            // Nobody waits for a group that is gone. One that GitHub makes again under the same name must not find
+            // its commit approved.
+            "merge_group_merged" | "merge_group_destroyed" => return None,
+            // The repository's own pipeline says that nothing has to run.
+            "no_trigger" => Conclusion::Neutral,
+            // Nothing is wrong with the change, but nothing tested it: it must not satisfy a required check.
+            "fork_pr" | "merge_unavailable" => Conclusion::ActionRequired,
             _ => Conclusion::Failure,
         })
     }
@@ -788,17 +791,24 @@ pub fn record_delivery(
     let name = name.unwrap_or(AGGREGATE_NAME);
     // The push of a branch comes with the event of its pull request, and GitHub goes by the newest check of a name and
     // accepts a neutral one: it would let through what is not tested yet, or hide the failure of the run beside it.
-    if conclusion == Conclusion::Neutral
-        && ((push && reason == "no_trigger") || has_run_check(tx, repo, &new_sha, name)?)
+    if (push && reason == "no_trigger")
+        || (conclusion != Conclusion::Failure && has_run_check(tx, repo, &new_sha, name)?)
     {
         return Ok(());
     }
     let (title, why) = match reason {
         "no_trigger" => ("Not run", "the pipeline does not declare this event"),
-        "fork_pr" => ("Not executed", "fork pull requests are not executed yet"),
+        "fork_pr" => (
+            "Not tested",
+            "a pull request from a fork does not run here; somebody with write access can push its branch to this repository and open a pull request from there",
+        ),
         "merge_unavailable" => (
+            "Not tested",
+            "GitHub made no merge of this pull request that could be tested; resolve the conflict with the base branch and push",
+        ),
+        "merge_group_repository" => (
             "Not run",
-            "GitHub did not compute a tested merge for this pull request",
+            "the merge group belongs to another repository than the source",
         ),
         "binding_revoked" => ("Not run", "the source binding was revoked"),
         "tenant_suspended" => ("Not run", "the repository's tenant is suspended"),
