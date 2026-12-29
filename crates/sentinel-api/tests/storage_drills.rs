@@ -736,14 +736,13 @@ fn one_tenants_usage_notice_and_thresholds_move_nothing_of_anothers() {
 const DAY: i64 = 86_400_000;
 
 impl Api {
-    /// Ends the run, long ago or not, with everything it left.
-    fn ended(&self, run: RunId) {
+    fn ended(&self, run: RunId, at: UnixMillis) {
         self.store
             .writer()
             .write(move |tx| {
                 tx.execute(
-                    "UPDATE runs SET state = 16 WHERE id = ?1",
-                    [run.as_bytes().as_slice()],
+                    "UPDATE runs SET state = 16, finished_ms = ?2 WHERE id = ?1",
+                    (run.as_bytes().as_slice(), at.0),
                 )?;
                 Ok(())
             })
@@ -792,17 +791,19 @@ fn logs_that_somebody_had_deleted_go_after_the_delay_and_nothing_a_run_still_nee
     let api = start();
     let now = UnixMillis::now();
     let old = UnixMillis(now.0 - 3 * DAY);
-    let stored = |released, end: bool| {
+    let stored = |released, end: Option<UnixMillis>| {
         let (run, job, attempt) = api.released(api.acme, api.acme_repo, released);
-        if end {
-            api.ended(run);
+        if let Some(at) = end {
+            api.ended(run, at);
         }
         (run, attempt, api.logs.attempt_dir(run, job, attempt))
     };
-    let (_, gone, gone_dir) = stored(old, true);
-    let (_, _, running) = stored(old, false);
-    let (_, _, young) = stored(now, true);
-    let (pinned_run, _, pinned) = stored(old, true);
+    let (_, gone, gone_dir) = stored(old, Some(old));
+    let (_, _, running) = stored(old, None);
+    let (_, _, young) = stored(now, Some(now));
+    // The first try of a run that was started again and has ended since the preview.
+    let (_, _, again) = stored(old, Some(now));
+    let (pinned_run, _, pinned) = stored(old, Some(old));
     api.store
         .writer()
         .write(move |tx| {
@@ -817,7 +818,7 @@ fn logs_that_somebody_had_deleted_go_after_the_delay_and_nothing_a_run_still_nee
         })
         .unwrap();
     api.until("the pass stamps the logs", || {
-        api.count("SELECT COUNT(*) FROM attempts WHERE log_bytes > 0") == 4
+        api.count("SELECT COUNT(*) FROM attempts WHERE log_bytes > 0") == 5
     });
 
     let before = UnixMillis(now.0 - DAY - 1);
@@ -842,7 +843,7 @@ fn logs_that_somebody_had_deleted_go_after_the_delay_and_nothing_a_run_still_nee
             "SELECT COUNT(*) FROM storage_cleanups WHERE state = 1 AND items = 1 AND bytes > 0",
         ) == 1
     });
-    for kept in [&running, &young, &pinned] {
+    for kept in [&running, &young, &again, &pinned] {
         assert!(kept.exists(), "{}", kept.display());
     }
 
@@ -878,13 +879,18 @@ fn artifacts_that_somebody_had_deleted_leave_the_pinned_ones_and_their_space_com
     api.artifact(api.acme, api.acme_repo, "pinned", 101, old);
     api.artifact(api.acme, api.acme_repo, "young", 102, now);
     api.artifact(api.acme, api.acme_repo, "running", 103, old);
+    api.artifact(api.acme, api.acme_repo, "again", 105, old);
     api.artifact(api.beta, api.beta_repo, "theirs", 104, old);
     api.store
         .writer()
-        .write(|tx| {
+        .write(move |tx| {
             tx.execute(
-                "UPDATE runs SET state = 16 WHERE id NOT IN (SELECT run_id FROM artifacts WHERE name = 'running')",
-                [],
+                "UPDATE runs SET state = 16, finished_ms = ?1 WHERE id NOT IN (SELECT run_id FROM artifacts WHERE name = 'running')",
+                [old.0],
+            )?;
+            tx.execute(
+                "UPDATE runs SET finished_ms = ?1 WHERE id IN (SELECT run_id FROM artifacts WHERE name = 'again')",
+                [now.0],
             )?;
             tx.execute("UPDATE artifacts SET pinned_ms = 1 WHERE name = 'pinned'", [])?;
             Ok(())
@@ -926,7 +932,7 @@ fn artifacts_that_somebody_had_deleted_leave_the_pinned_ones_and_their_space_com
                 .collect::<Result<Vec<_>, _>>()?)
         })
         .unwrap();
-    assert_eq!(left, ["pinned", "running", "theirs", "young"]);
+    assert_eq!(left, ["again", "pinned", "running", "theirs", "young"]);
     // An object stays a day after the last artifact that had it, for an upload that is about to name it.
     assert_eq!(api.used(api.acme), used);
     api.store
