@@ -1262,6 +1262,7 @@ dependencies = [
  "libc",
  "postcard",
  "rustix",
+ "sentinel-auth",
  "sentinel-core",
  "sentinel-pipeline",
  "sentinel-protocol",
@@ -1297,6 +1298,7 @@ name = "sentinel-git"
 version = "0.1.0-dev"
 dependencies = [
  "libc",
+ "sentinel-auth",
  "sentinel-core",
  "sentinel-pipeline",
  "sentinel-protocol",
@@ -1448,6 +1450,7 @@ dependencies = [
  "serde_json",
  "tar",
  "tempfile",
+ "toml",
  "ureq",
 ]
 

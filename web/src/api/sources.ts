@@ -60,6 +60,8 @@ export interface BoundSource {
   github_repository_id: number | null;
   allowed_refs: string[];
   pipeline_path: string;
+  /** Where a job's GitHub token may write; null where the repository has no such tokens. Not `chosen`: the default branch and tags. */
+  write_refs: { refs: string[]; chosen: boolean } | null;
   polling: Polling | null;
   /** When the token of the Git hook was made. */
   hook_token_ms: number | null;

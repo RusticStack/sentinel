@@ -997,6 +997,7 @@
           "needs": [],
           "outputs": [],
           "paths": [],
+          "permissions": [],
           "repeatable": false,
           "reuse": null,
           "secrets": [],
@@ -1030,6 +1031,7 @@
           ],
           "outputs": [],
           "paths": [],
+          "permissions": [],
           "repeatable": false,
           "reuse": null,
           "secrets": [],
@@ -2606,7 +2608,8 @@
       "removed": null,
       "revoked": false,
       "trust_pinned": false,
-      "version": 1
+      "version": 1,
+      "write_refs": null
     },
     "module": "sources",
     "request": "/tenants/acme/repos/{repository}/source",

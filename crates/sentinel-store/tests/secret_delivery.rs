@@ -12,6 +12,7 @@ use sentinel_store::{
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
     intake::Authentication,
+    job_tokens,
     provenance::{self, Provenance},
     runs,
     secrets::{self, Binding, Scope},
@@ -25,7 +26,7 @@ const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const YAML: &str = "schema: 1\non: [push]\njobs:\n  build:\n    image: busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: { cpu: 1, memory: 128MiB }\n    secrets: [TOKEN, CERT, OCI_AUTH]\n    registry_auth: OCI_AUTH\n    steps:\n      - id: test\n        run: 'test -n \"$TOKEN\"'\n        secrets: [TOKEN]\n        secret_files: { CERT: tls/client.pem }\n";
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     store: Store,
     key: Arc<Key>,
     root: UserId,
@@ -148,7 +149,7 @@ fn fixture() -> Fixture {
         })
         .unwrap();
     Fixture {
-        _dir: dir,
+        dir,
         store,
         key,
         root,
@@ -171,9 +172,20 @@ fn create_run_as(
     trigger: Option<&'static str>,
     delivery: Option<Authentication>,
 ) -> (RunId, sentinel_core::JobId) {
+    create_run_of(f, now, trigger, delivery, YAML, "refs/heads/main")
+}
+
+fn create_run_of(
+    f: &Fixture,
+    now: UnixMillis,
+    trigger: Option<&'static str>,
+    delivery: Option<Authentication>,
+    yaml: &str,
+    reference: &'static str,
+) -> (RunId, sentinel_core::JobId) {
     let spec = RunSpec::new(
         PinnedSource::new("https://example.test/acme/app.git", SHA, Some("main")).unwrap(),
-        compile_str(YAML).unwrap(),
+        compile_str(yaml).unwrap(),
     )
     .unwrap();
     let (run, tenant, repo) = (RunId::new(), f.tenant, f.repo);
@@ -211,7 +223,7 @@ fn create_run_as(
                         trigger: trigger.into(),
                         provider: delivery.map(|_| "github".to_owned()),
                         delivery,
-                        ref_name: Some("refs/heads/main".into()),
+                        ref_name: Some(reference.into()),
                         old_sha: None,
                         new_sha: Some(SHA.into()),
                         head_sha: None,
@@ -220,7 +232,7 @@ fn create_run_as(
                         pipeline_sha: SHA.into(),
                         pipeline_path: (trigger != "manual").then(|| ".sentinel.yml".into()),
                         pipeline_digest: [0; 16],
-                        pr_number: None,
+                        pr_number: (trigger == "pull_request").then_some(7),
                         group_ref: None,
                     },
                     run,
@@ -427,6 +439,7 @@ fn preparation_is_acknowledgement_fenced_and_reruns_use_current_versions() {
             f.key.clone(),
             f.worker,
             second.attempt,
+            None,
             UnixMillis(2_850)
         ),
         Err(Error::NotFound)
@@ -551,11 +564,18 @@ fn use_audit(f: &Fixture, attempt: sentinel_core::AttemptId) -> Vec<(String, Str
 
 fn refuse(f: &Fixture, offer: &dispatch::Offer) -> Option<secrets::Refusal> {
     let (worker, attempt) = (f.worker, offer.attempt);
-    let delivered = secrets::deliver(&f.store, f.key.clone(), worker, attempt, UnixMillis(2_135));
+    let delivered = secrets::deliver(
+        &f.store,
+        f.key.clone(),
+        worker,
+        attempt,
+        None,
+        UnixMillis(2_135),
+    );
     let refusal = f
         .store
         .writer()
-        .write(move |tx| secrets::refuse_delivery(tx, worker, attempt))
+        .write(move |tx| secrets::refuse_delivery(tx, worker, attempt, None))
         .unwrap();
     assert_eq!(delivered.is_err(), refusal.is_some());
     refusal
@@ -636,10 +656,16 @@ fn only_a_run_from_an_authenticated_delivery_receives_secrets() {
         let refusal = f
             .store
             .writer()
-            .write(move |tx| secrets::refuse_delivery(tx, worker, attempt))
+            .write(move |tx| secrets::refuse_delivery(tx, worker, attempt, None))
             .unwrap();
-        let delivered =
-            secrets::deliver(&f.store, f.key.clone(), worker, attempt, UnixMillis(2_135));
+        let delivered = secrets::deliver(
+            &f.store,
+            f.key.clone(),
+            worker,
+            attempt,
+            None,
+            UnixMillis(2_135),
+        );
         let label = format!("{trigger:?} {authentication:?}");
         if receives {
             assert!(delivered.is_ok(), "{label}: {:?}", delivered.as_ref().err());
@@ -756,4 +782,232 @@ fn an_attempt_keeps_the_values_it_was_delivered_across_a_rotation_and_a_revocati
         .read(|c| secrets::attempt_values(c, &f.key, sentinel_core::AttemptId::new()))
         .unwrap();
     assert!(none.is_empty());
+}
+
+const PUBLISHES: &str = "schema: 1\non: [push]\njobs:\n  build:\n    image: busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    resources: { cpu: 1, memory: 128MiB }\n    permissions: { contents: ACCESS }\n    steps: [{ id: s, run: 'true' }]\n";
+const GITHUB_TOKEN: &[u8] = b"ghs_0123456789abcdefghij";
+
+fn issued(expires_ms: i64) -> job_tokens::Issued {
+    job_tokens::Issued {
+        app: sentinel_store::github_app::stand_in_id(),
+        secret: sentinel_protocol::secrets::SecretBytes::copy_from(GITHUB_TOKEN),
+        expires_ms,
+    }
+}
+
+/// Why the run's job gets no token, or `None` when it gets one.
+fn withheld(
+    f: &Fixture,
+    trigger: &'static str,
+    delivery: Option<Authentication>,
+    access: &str,
+    reference: &'static str,
+) -> Option<String> {
+    let yaml = PUBLISHES.replace("ACCESS", access);
+    let (run, _) = create_run_of(
+        f,
+        UnixMillis(2_000),
+        Some(trigger),
+        delivery,
+        &yaml,
+        reference,
+    );
+    let permissions = compile_str(&yaml).unwrap().jobs[0].spec.permissions.clone();
+    f.store
+        .read(|conn| job_tokens::withheld(conn, run, f.repo, &permissions))
+        .unwrap()
+}
+
+#[test]
+fn a_token_follows_the_rule_for_secrets_and_writes_only_on_the_refs_an_administrator_allows() {
+    let f = fixture();
+    let (signed, hook, polled) = (
+        Some(Authentication::SignedWebhook),
+        Some(Authentication::HookToken),
+        Some(Authentication::Observed),
+    );
+    let repo = f.repo;
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE repos SET default_branch = 'main' WHERE id = ?1",
+                [repo.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (main, topic, tag) = ("refs/heads/main", "refs/heads/topic", "refs/tags/v1");
+    for reference in [main, topic, tag] {
+        assert_eq!(withheld(&f, "push", signed, "read", reference), None);
+        assert_eq!(withheld(&f, "push", hook, "read", reference), None);
+        for (trigger, delivery) in [("push", polled), ("manual", None), ("schedule", None)] {
+            for access in ["read", "write"] {
+                assert!(withheld(&f, trigger, delivery, access, reference).is_some());
+            }
+        }
+        // Whoever holds the hook secret can name any ref with it.
+        assert!(withheld(&f, "push", hook, "write", reference).is_some());
+    }
+    assert_eq!(withheld(&f, "push", signed, "write", main), None);
+    assert_eq!(withheld(&f, "tag", signed, "write", tag), None);
+    let told = withheld(&f, "push", signed, "write", topic).unwrap();
+    assert_eq!(
+        told,
+        "permissions: contents: write is not given to a run of refs/heads/topic; \
+         the repository allows it for refs/heads/main, refs/tags/*"
+    );
+    // The base branch of a pull request is not where its code is.
+    let told = withheld(&f, "pull_request", signed, "write", main).unwrap();
+    assert!(told.contains("refs/pull/7/merge"), "{told}");
+
+    let admin = Authority::credential(Principal::new(f.root, Permissions::ALL, None, None));
+    let choose = |refs: Option<Vec<String>>| {
+        f.store.writer().write(move |tx| {
+            job_tokens::set_write_refs(tx, admin, repo, refs.as_deref(), UnixMillis(2_100))
+        })
+    };
+    choose(Some(vec!["refs/pull/*".into(), "refs/heads/rel/*".into()])).unwrap();
+    assert_eq!(withheld(&f, "pull_request", signed, "write", main), None);
+    assert_eq!(
+        withheld(&f, "push", signed, "write", "refs/heads/rel/2"),
+        None
+    );
+    assert!(withheld(&f, "push", signed, "write", main).is_some());
+    choose(Some(Vec::new())).unwrap();
+    assert!(withheld(&f, "push", signed, "write", main).is_some());
+    choose(None).unwrap();
+    assert_eq!(withheld(&f, "push", signed, "write", main), None);
+    for bad in ["main", "refs/heads/*x", "refs/pull/7/merge"] {
+        assert!(choose(Some(vec![bad.into()])).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_token_is_sealed_while_its_job_runs_and_due_when_it_has_ended() {
+    let f = fixture();
+    let yaml = PUBLISHES.replace("ACCESS", "read");
+    create_run_of(
+        &f,
+        UnixMillis(2_000),
+        Some("push"),
+        Some(Authentication::SignedWebhook),
+        &yaml,
+        "refs/heads/main",
+    );
+    let offer = next_offer(&f, UnixMillis(2_100));
+    acknowledge(&f, &offer, UnixMillis(2_120));
+    let deliver = |token| {
+        secrets::deliver(
+            &f.store,
+            f.key.clone(),
+            f.worker,
+            offer.attempt,
+            token,
+            UnixMillis(2_130),
+        )
+    };
+    // A job that declares one never starts without it.
+    assert!(matches!(deliver(None), Err(Error::Forbidden)));
+    let prepared = deliver(Some(issued(50_000))).unwrap();
+    let bundle =
+        sentinel_protocol::secrets::DeliveryBundle::decode(prepared.encoded.as_slice()).unwrap();
+    assert_eq!(bundle.targets.len(), 1);
+    assert_eq!(
+        bundle.targets[0].target,
+        sentinel_protocol::secrets::TargetKind::Token
+    );
+    assert_eq!(bundle.values[0].expose(), GITHUB_TOKEN);
+
+    let sealed: Vec<u8> = f
+        .store
+        .read(|conn| Ok(conn.query_row("SELECT sealed FROM job_tokens", [], |r| r.get(0))?))
+        .unwrap();
+    assert!(!sealed.windows(8).any(|part| part == &GITHUB_TOKEN[..8]));
+
+    // The key it is sealed with can be retired while the job runs.
+    let path = f.dir.path().join("master.key");
+    let backup = f.dir.path().join("before.key");
+    Key::rotate(
+        &path,
+        sentinel_auth::sealed::KeyBackup::create(&backup).unwrap(),
+    )
+    .unwrap();
+    let key = Arc::new(Key::load(&path).unwrap());
+    let stale = || {
+        f.store
+            .read(|conn| sentinel_store::reseal::stale(conn, &key))
+            .unwrap()
+    };
+    let before = stale();
+    let moved = sentinel_store::reseal::reseal_all(&f.store, Arc::clone(&key)).unwrap();
+    assert_eq!((moved.resealed, stale()), (before, 0));
+    let resealed: Vec<u8> = f
+        .store
+        .read(|conn| Ok(conn.query_row("SELECT sealed FROM job_tokens", [], |r| r.get(0))?))
+        .unwrap();
+    assert_ne!(sealed, resealed);
+
+    let due = |now| {
+        f.store
+            .read(|conn| job_tokens::due(conn, &key, UnixMillis(now), 8))
+            .unwrap()
+    };
+    let next = || f.store.read(job_tokens::next_due_ms).unwrap();
+    assert!(due(2_140).is_empty());
+    assert_eq!(next(), Some(50_000));
+    finish(&f, &offer);
+    let ended = due(2_600);
+    let (app, secret) = ended[0].token.as_ref().unwrap();
+    assert_eq!(*app, sentinel_store::github_app::stand_in_id());
+    assert_eq!(secret.as_slice(), GITHUB_TOKEN);
+
+    // One GitHub did not answer for waits; one that has expired needs nobody any more.
+    let seq = ended[0].seq;
+    f.store
+        .writer()
+        .write(move |tx| job_tokens::postpone(tx, seq, UnixMillis(2_600)))
+        .unwrap();
+    assert!(due(2_700).is_empty());
+    assert_eq!(due(next().unwrap()).len(), 1);
+    assert!(due(50_000)[0].token.is_none());
+    f.store
+        .writer()
+        .write(move |tx| job_tokens::ended(tx, seq))
+        .unwrap();
+    assert!(due(60_000).is_empty());
+    assert_eq!(next(), None);
+}
+
+#[test]
+fn a_token_is_not_recorded_for_a_run_that_may_not_have_it() {
+    let f = fixture();
+    create_run_of(
+        &f,
+        UnixMillis(2_000),
+        Some("push"),
+        Some(Authentication::SignedWebhook),
+        &PUBLISHES.replace("ACCESS", "write"),
+        "refs/heads/topic",
+    );
+    let offer = next_offer(&f, UnixMillis(2_100));
+    acknowledge(&f, &offer, UnixMillis(2_120));
+    let (worker, attempt) = (f.worker, offer.attempt);
+    let refused = secrets::deliver(
+        &f.store,
+        f.key.clone(),
+        worker,
+        attempt,
+        Some(issued(50_000)),
+        UnixMillis(2_130),
+    );
+    assert!(matches!(refused, Err(Error::Forbidden)));
+    let refusal = f
+        .store
+        .writer()
+        .write(move |tx| secrets::refuse_delivery(tx, worker, attempt, None))
+        .unwrap()
+        .unwrap();
+    assert!(refusal.detail.contains("refs/heads/topic"));
+    assert_eq!(f.store.read(job_tokens::next_due_ms).unwrap(), None);
 }

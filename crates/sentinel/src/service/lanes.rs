@@ -143,6 +143,7 @@ pub fn mail(
 /// The lanes that act as the GitHub Apps: started at boot when there is one, or when the first is put in force. They stop in the order of the fields.
 pub struct Github {
     _members: sentinel_checks::Members,
+    _job_tokens: sentinel_checks::JobTokens,
     _reconcile: sentinel_checks::Reconcile,
     _checks: sentinel_checks::Lane,
 }
@@ -156,13 +157,15 @@ pub fn on_activate(
     store: &Arc<Store>,
     slot: &GithubSlot,
     apps: &Apps,
+    key: &Arc<Key>,
     details_url: Option<String>,
 ) -> sentinel_api::OnActivate {
     let (store, slot, apps) = (Arc::clone(store), Arc::clone(slot), apps.clone());
+    let key = Arc::clone(key);
     Arc::new(move |app| {
         slot.lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get_or_insert_with(|| Github::start(&store, &apps, details_url.clone()));
+            .get_or_insert_with(|| Github::start(&store, &apps, &key, details_url.clone()));
         tracing::info!(
             event = "github_app_activated",
             app = %app.id,
@@ -187,7 +190,24 @@ pub fn apps(store: &Store, key: &Key) -> Result<Apps, String> {
 }
 
 impl Github {
-    pub fn start(store: &Arc<Store>, apps: &Apps, details_url: Option<String>) -> Github {
+    pub fn start(
+        store: &Arc<Store>,
+        apps: &Apps,
+        key: &Arc<Key>,
+        details_url: Option<String>,
+    ) -> Github {
+        let job_tokens = sentinel_checks::JobTokens::start(
+            Arc::clone(store),
+            apps.clone(),
+            Arc::clone(key),
+            |error| {
+                tracing::warn!(
+                    event = "job_token_not_revoked",
+                    error = %error,
+                    "GitHub did not end a job's token; it is asked again"
+                );
+            },
+        );
         let reconcile = sentinel_checks::Reconcile::start(
             Arc::clone(store),
             apps.clone(),
@@ -270,6 +290,7 @@ impl Github {
         );
         Github {
             _members: members,
+            _job_tokens: job_tokens,
             _reconcile: reconcile,
             _checks: checks,
         }
@@ -403,7 +424,13 @@ mod tests {
         tracing::dispatcher::set_global_default(dispatch).unwrap();
         let lanes = GithubSlot::default();
         let apps = Apps::default();
-        let hook = on_activate(&store, &lanes, &apps, Some("https://ci.example.com".into()));
+        let hook = on_activate(
+            &store,
+            &lanes,
+            &apps,
+            &key,
+            Some("https://ci.example.com".into()),
+        );
         let setup = sentinel_api::GithubAppSetup {
             web_url: fake.base(),
             api_url: fake.base(),
