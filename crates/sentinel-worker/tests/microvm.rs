@@ -614,6 +614,7 @@ fn a_cancel_during_the_start_leaves_no_vm() {
                 WorkerId::new(),
                 attempt,
                 IMAGE,
+                None,
                 limits(),
                 &workspace,
                 &[],

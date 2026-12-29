@@ -511,6 +511,30 @@ fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
     assert_eq!(ran.failure().0, FailureClass::ExecutionTimeout);
 }
 
+/// Also without a network, and also after a step whose timeout ended every process of the guest.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_job_that_asks_for_docker_has_an_engine_in_every_step() {
+    isolation::require();
+    let pulled = Command::new("podman")
+        .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
+        .status()
+        .unwrap();
+    assert!(pulled.success());
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    docker: true
+    steps:
+      - {id: image, run: 'tar -c /bin /lib /lib64 | docker import - local'}
+      - {id: use, run: 'test "$(docker run --rm local /bin/echo hi)" = hi'}
+      - {id: slow, run: 'docker run --rm local /bin/sleep 60', timeout: 3s, may_fail: true}
+      - {id: again, run: 'test -z "$(docker ps -aq)" && docker run --rm local /bin/true'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure, "{:?}", ran.summary);
+}
+
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_step_runs_after_the_job_ran_out_of_time_within_its_own_limit() {

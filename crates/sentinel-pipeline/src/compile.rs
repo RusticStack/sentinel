@@ -825,6 +825,9 @@ fn digest_of(
         if s.may_fail {
             d.str("may_fail");
         }
+        if s.docker {
+            d.str("docker");
+        }
         // Only when stated, so the digests of pipelines written before these fields stay the same.
         if s.history != crate::schema::History::Shallow || !s.checkouts.is_empty() {
             d.str("checkout");

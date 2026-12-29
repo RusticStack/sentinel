@@ -69,6 +69,8 @@ pub struct JobExplanation {
     pub repeatable: bool,
     /// A failure of the job does not fail the run.
     pub may_fail: bool,
+    /// The job has a Docker engine of its own.
+    pub docker: bool,
     pub secrets: Vec<String>,
     /// What the job's GitHub token may do, each as scope and access; empty when it gets none.
     pub permissions: Vec<(&'static str, &'static str)>,
@@ -351,6 +353,7 @@ impl Explanation {
                     .collect(),
                 repeatable: s.repeatable,
                 may_fail: s.may_fail,
+                docker: s.docker,
                 secrets: s.secrets.clone(),
                 permissions: s
                     .permissions
@@ -534,6 +537,9 @@ impl Explanation {
             }
             if j.may_fail {
                 let _ = writeln!(s, "  may fail without failing the run");
+            }
+            if j.docker {
+                let _ = writeln!(s, "  has a Docker engine, in a microVM");
             }
             if !j.secrets.is_empty() {
                 let _ = writeln!(s, "  secrets: {}", j.secrets.join(", "));

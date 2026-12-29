@@ -40,6 +40,26 @@ A `downloads` or `compiler` key is a fixed start and a hash at the end. Give bui
 
 Cache a tool's whole home, not a directory in it: Cargo also writes beside `registry`. Put what need not be kept in `/tmp`.
 
+## Docker layers
+
+A job with [`docker: true`](pipeline-schema.md#docker-docker) starts without images. BuildKit can write its layers to a directory and read them from there:
+
+```yaml
+docker: true
+cache:
+  - {name: layers, class: compiler, key: "layers-${{ hash_files('Dockerfile') }}", paths: [/cache/layers]}
+steps:
+  - id: build
+    run: |
+      from=
+      [ ! -f /cache/layers/now/index.json ] || from=--cache-from=type=local,src=/cache/layers/now
+      docker build -t app $from --cache-to type=local,dest=/cache/layers/new,mode=max .
+      rm -rf /cache/layers/now
+      mv /cache/layers/new /cache/layers/now
+```
+
+BuildKit decides itself which layers still fit. Writing to a new directory drops those that no longer do; in the same one they would pile up. It pays when making a layer takes longer than copying it: an image that only copies files is faster without.
+
 ## Dependencies without a network
 
 Jobs have no network unless they ask for a worker with the label `egress`. The examples work without one, because their dependencies are in the repository. In your own you can:
