@@ -664,7 +664,8 @@ fn rerun(
     let skipped = JobState::Terminal(sentinel_core::Outcome::Skipped);
     let first = *chosen.first().ok_or(Error::InvalidInput("jobs"))?;
     // Only a job behind another one needs the pipeline to say so.
-    let moves = |state: JobState| state == skipped || state == JobState::Blocked;
+    let moves =
+        |state: JobState| state == skipped || matches!(state, JobState::Blocked | JobState::Queued);
     let spec = if chosen.len() > 1 || states[first + 1..].iter().any(|(_, s)| moves(*s)) {
         Some(get_run_spec(tx, tenant, run)?)
     } else {
@@ -706,7 +707,10 @@ fn rerun(
             let next = reset_terminal_job(tx, tenant, job, &row, next, now, Some(by))?;
             out.push((job, next));
         } else {
-            if behind && state == JobState::Blocked && approvals::withdraw_open(tx, tenant, job)? {
+            if behind
+                && matches!(state, JobState::Blocked | JobState::Queued)
+                && approvals::withdraw_unused(tx, tenant, job)?
+            {
                 crate::checks::record_job(tx, tenant, job, now)?;
                 continue;
             }

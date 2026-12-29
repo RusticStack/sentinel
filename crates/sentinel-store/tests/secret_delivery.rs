@@ -195,7 +195,9 @@ fn create_run_of(
         .writer()
         .write(move |tx| {
             let jobs = runs::create_run(tx, tenant, repo, run, &spec, now)?;
-            runs::resolve_image(tx, tenant, jobs[0], DIGEST, "linux/amd64")?;
+            for job in &jobs {
+                runs::resolve_image(tx, tenant, *job, DIGEST, "linux/amd64")?;
+            }
             let delivery = delivery.map(|authentication| {
                 let id = DeliveryId::new();
                 tx.execute(
@@ -833,6 +835,109 @@ fn an_approval_opens_a_secret_for_one_job_of_one_run_until_it_is_run_again() {
     let third = next_offer(&f, UnixMillis(64_000));
     acknowledge(&f, &third, UnixMillis(64_010));
     assert!(refuse(&f, &third).is_none());
+}
+
+/// Takes the offered attempt to its end, or to a fault before its first step.
+fn run_through(f: &Fixture, offer: &dispatch::Offer, fault: bool, now: UnixMillis) {
+    acknowledge(f, offer, now);
+    let (worker, attempt, fence) = (f.worker, offer.attempt, offer.fence);
+    let events: &[Event] = if fault {
+        &[
+            Event::PreparationStarted,
+            Event::Failed(FailureClass::Preparation),
+        ]
+    } else {
+        &[
+            Event::PreparationStarted,
+            Event::StepsStarted,
+            Event::FinalizationStarted,
+            Event::Passed,
+        ]
+    };
+    f.store
+        .writer()
+        .write(move |tx| {
+            for event in events {
+                dispatch::report(tx, worker, attempt, fence, *event, None, now, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_approval_nobody_used_yet_ends_when_a_job_before_it_runs_again() {
+    for begun in [false, true] {
+        let f = fixture();
+        guard(&f, "TOKEN", Guard::Admins);
+        let first = format!(
+            "jobs:\n  test: {{ image: 'busybox@{DIGEST}', resources: {{ cpu: 1, memory: 128MiB }}, steps: [{{ id: s, run: 'true' }}] }}\n"
+        );
+        let yaml = asking("{ ask: 'Deploy?' }")
+            .replace("jobs:\n", &first)
+            .replace(
+                "    registry_auth: OCI_AUTH\n",
+                "    registry_auth: OCI_AUTH\n    needs: [test]\n",
+            );
+        let (run, test) = create_run_of(
+            &f,
+            UnixMillis(2_000),
+            Some("push"),
+            PUSH,
+            &yaml,
+            "refs/heads/main",
+        );
+        let build = f
+            .store
+            .read(|c| sentinel_store::jobs::for_run(c, f.tenant, run))
+            .unwrap()[1]
+            .0;
+        run_through(
+            &f,
+            &next_offer(&f, UnixMillis(2_100)),
+            false,
+            UnixMillis(2_200),
+        );
+        approve(&f, f.root, build, UnixMillis(2_300)).unwrap();
+        if begun {
+            let lost = next_offer(&f, UnixMillis(2_400));
+            assert_eq!(lost.job, build);
+            run_through(&f, &lost, true, UnixMillis(2_500));
+        }
+        assert_eq!(state(&f, build), JobState::Queued);
+
+        let (tenant, root) = (f.tenant, f.root);
+        f.store
+            .writer()
+            .write(move |tx| runs::rerun_job(tx, tenant, test, root, UnixMillis(3_000)))
+            .unwrap();
+        let question = || {
+            let run = f
+                .store
+                .read(|c| sentinel_store::status::run(c, f.tenant, run))
+                .unwrap();
+            run.jobs[1].approval.clone().unwrap()
+        };
+        if begun {
+            assert_eq!(state(&f, build), JobState::Queued);
+            assert_eq!(question().standing, approvals::Standing::Approved);
+            continue;
+        }
+        assert_eq!(state(&f, build), JobState::Blocked);
+        assert_eq!(question().standing, approvals::Standing::Unasked);
+        assert_eq!(question().answered_by, None);
+        let again = next_offer(&f, UnixMillis(3_100));
+        assert_eq!(again.job, test);
+        assert!(offered(&f, UnixMillis(3_110)).is_none());
+        run_through(&f, &again, false, UnixMillis(3_200));
+        assert_eq!(question().standing, approvals::Standing::Waiting);
+        assert!(offered(&f, UnixMillis(3_300)).is_none());
+        approve(&f, f.root, build, UnixMillis(3_400)).unwrap();
+        let offer = next_offer(&f, UnixMillis(3_500));
+        assert_eq!(offer.job, build);
+        acknowledge(&f, &offer, UnixMillis(3_510));
+        assert!(refuse(&f, &offer).is_none());
+    }
 }
 
 #[test]

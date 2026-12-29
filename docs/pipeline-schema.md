@@ -414,7 +414,7 @@ It asks when everything before it has ended and its `if` is true. Until somebody
 
 A run that asked has no usual time and does not count for that of others: its length is that of the answer. Its jobs keep theirs.
 
-A rerun of the job asks again, and so does one of a job before it: the open question is withdrawn and asked anew once that has ended. An answer is for the question that was shown and for no later one. When Sentinel itself runs the job again after a [fault](#running-again-after-a-fault-repeatable), the answer stays: it is the same job at the same commit. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
+A rerun of the job asks again, and so does one of a job before it: the question, or an approval with which the job has not begun yet, is withdrawn, and the job asks anew once that has ended. An answer is for the question that was shown and for no later one. When Sentinel itself runs the job again after a [fault](#running-again-after-a-fault-repeatable), the answer stays: it is the same job at the same commit. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
 
 Answer on the page of the run, with [`sentinel run approve`](cli.md#runs-jobs-and-logs) or over the [API](api.md#runs-and-jobs). A pull request from a fork never runs, so it cannot ask either.
 
@@ -424,7 +424,7 @@ An approval is part of the file, so whoever can push can also remove it. To hold
 
 ### Who counts as the author
 
-For `not_author`, whoever started a run by hand is its author, and for a run from GitHub the person whose push or pull request it is. Sentinel knows that person by the GitHub account linked to theirs, so only somebody whose link is older than the run can answer. An account linked later counts for later runs. A schedule has no author. A run that a service account started, an App's bot pushed or [polling](intake.md#ref-polling) found has one that Sentinel cannot name, so nobody can answer it. Start a new run by hand, whose author you then are, and somebody else answers, or leave `not_author` out.
+For `not_author`, whoever started a run by hand is its author, and for a run from GitHub the person whose push or pull request it is. Sentinel knows that person by the GitHub account linked to theirs, so only somebody whose link is older than the run can answer. An account linked later counts for later runs. Of somebody with two GitHub accounts Sentinel knows only what is linked: a push with the other one looks like somebody else's. A schedule has no author. A run that a service account started, an App's bot pushed or [polling](intake.md#ref-polling) found has one that Sentinel cannot name, so nobody can answer it. Start a new run by hand, whose author you then are, and somebody else answers, or leave `not_author` out.
 
 ## Concurrency
 

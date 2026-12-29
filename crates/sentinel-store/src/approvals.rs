@@ -13,6 +13,7 @@ use sentinel_pipeline::schema::{Approval, Approvers};
 use crate::{
     Error, Result,
     auth::{repo_query, repo_scope},
+    codec::encode_state,
     dispatch, jobs,
     secrets::Guard,
     sweep::{self, Swept},
@@ -133,21 +134,35 @@ pub(crate) fn proceed(
     Ok(JobState::Blocked)
 }
 
-/// A job before this one runs again, so what an open question is about will be another: it asks once more after that.
-pub(crate) fn withdraw_open(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Result<bool> {
-    let open = tx
-        .prepare_cached("SELECT 1 FROM jobs WHERE id = ?1 AND tenant_id = ?2 AND approval = 2")?
-        .exists(params![job.as_bytes(), tenant.as_bytes()])?;
-    if open {
+/// A job before this one runs again, so what was asked, and maybe approved, is about something that no longer stands: it
+/// asks once more after that. Once an attempt has begun the answer stays, also while a fault puts the job back in the
+/// queue. Says whether there was anything to withdraw.
+pub(crate) fn withdraw_unused(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Result<bool> {
+    let withdrawn =
+        tx.prepare_cached(
+            "UPDATE jobs SET state_code = ?3, queued_ms = NULL, lock_wait = NULL
+             WHERE id = ?1 AND tenant_id = ?2
+               AND (approval = 2 OR approval = 3 AND state_code = ?4 AND lost_reruns = 0)",
+        )?
+        .execute(params![
+            job.as_bytes(),
+            tenant.as_bytes(),
+            encode_state(JobState::Blocked),
+            encode_state(JobState::Queued)
+        ])? == 1;
+    if withdrawn {
         withdraw(tx, tenant, job)?;
     }
-    Ok(open)
+    Ok(withdrawn)
 }
 
-/// The job ended, or is to run again, so the question is no longer open.
+/// The question is no longer open, and no answer to it counts.
 pub(crate) fn withdraw(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Result<()> {
-    tx.prepare_cached("UPDATE approvals SET due_ms = NULL WHERE job_id = ?1 AND tenant_id = ?2")?
-        .execute(params![job.as_bytes(), tenant.as_bytes()])?;
+    tx.prepare_cached(
+        "UPDATE approvals SET due_ms = NULL, user_id = NULL, answered_ms = NULL, reason = NULL
+         WHERE job_id = ?1 AND tenant_id = ?2",
+    )?
+    .execute(params![job.as_bytes(), tenant.as_bytes()])?;
     stand(tx, tenant, job, Standing::Unasked)
 }
 
