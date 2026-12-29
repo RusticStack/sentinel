@@ -56,11 +56,11 @@ export function RunFilters({ filter, at, narrow, onType }: { filter: RunsFilter;
   };
   const hidden = Object.entries({ repository: everywhere ? repository : undefined, branch, pipeline, state, event, author, mine: mine && "1" });
   return (
-    <div className="flex items-center gap-2 px-(--gutter) py-3 max-lg:flex-wrap">
+    <div className="flex items-center gap-2 px-(--gutter) py-3 max-xl:flex-wrap">
       <form
         role="search"
         action={at}
-        className="min-w-48 flex-1 max-lg:w-full max-lg:flex-none lg:max-w-80"
+        className="min-w-48 flex-1 max-xl:w-full max-xl:flex-none xl:max-w-80"
         onSubmit={(event) => {
           event.preventDefault();
           search(input.current!.value.trim());
