@@ -151,9 +151,8 @@ test("what uses the disk", async ({ page }) => {
   const { press, presses } = counted();
   await press(side(page, "Platform"), page.getByRole("link", { name: "Storage and backups" }));
   await expect(page.getByText(/TiB free/)).toBeVisible();
-  await press(page.getByRole("link", { name: "By organization" }));
   await expect(page.getByRole("row", { name: /acme/ })).toContainText("GiB");
-  expect(presses()).toBe(3);
+  expect(presses()).toBe(2);
 });
 
 test("a run of last week by its branch", async ({ page }) => {
