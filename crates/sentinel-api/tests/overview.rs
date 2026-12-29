@@ -633,7 +633,9 @@ fn an_allowed_failure_has_a_state_of_its_own_and_still_says_what_failed() {
     let list = w.read("/runs?state=allowed_failure&include=failure");
     assert_eq!(list["runs"][0]["state"], "allowed_failure");
     assert_eq!(list["runs"][0]["failure"]["step"]["id"], "lint");
-    assert_eq!(w.read("/runs?state=passed")["runs"], serde_json::json!([]));
+    let passed = w.read("/runs?state=passed");
+    let mut listed = passed["runs"].as_array().unwrap().iter();
+    assert!(listed.all(|other| other["id"] != run.to_string()));
 }
 
 #[test]

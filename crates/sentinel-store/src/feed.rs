@@ -504,7 +504,7 @@ mod tests {
                 repo.as_bytes(),
                 format!("{i:040x}"),
                 i / 10,
-                if i % 100 == 0 { 20 } else { 16 }
+                if i % 100 == 0 { 21 } else { 16 }
             ])
             .unwrap();
             tx.prepare_cached(
@@ -869,7 +869,7 @@ mod tests {
             let mut jobs: Vec<([u8; 16], JobState)> = Vec::new();
             for step in 0..400 {
                 if jobs.len() < size && (step == 0 || pick(20) == 0) {
-                    let (job, state) = (*sentinel_core::JobId::new().as_bytes(), states[pick(12)]);
+                    let (job, state) = (*sentinel_core::JobId::new().as_bytes(), states[pick(13)]);
                     w.conn
                         .execute(
                             "INSERT INTO jobs(id, tenant_id, run_id, name, state_code, priority, created_seq, repo_id)
@@ -880,7 +880,7 @@ mod tests {
                         .unwrap();
                     jobs.push((job, state));
                 } else {
-                    let (at, state) = (pick(jobs.len()), states[pick(12)]);
+                    let (at, state) = (pick(jobs.len()), states[pick(13)]);
                     w.conn
                         .execute(
                             "UPDATE jobs SET state_code = ?2 WHERE id = ?1",

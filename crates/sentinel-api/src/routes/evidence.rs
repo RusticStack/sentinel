@@ -308,11 +308,10 @@ fn shown(bytes: &[u8]) -> String {
 }
 
 fn step_json(record: &StepRecord, scrub: &mut Scrub) -> Value {
-    json!({
+    let mut step = json!({
         "index": record.index,
         "id": scrub.text(&record.id),
         "outcome": step_state(record),
-        "allowed": record.allowed.then(|| step_outcome_name(record.outcome)),
         "exit_code": match record.outcome {
             StepOutcome::Failed { code } => Some(code),
             _ => None,
@@ -322,7 +321,11 @@ fn step_json(record: &StepRecord, scrub: &mut Scrub) -> Value {
             _ => None,
         },
         "duration_ns": record.duration_ns,
-    })
+    });
+    if record.allowed {
+        step["allowed"] = json!(step_outcome_name(record.outcome));
+    }
+    step
 }
 
 /// A diagnostic keeps its first bytes: Go, Cargo and JUnit put the assertion at the start.

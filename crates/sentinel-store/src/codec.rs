@@ -121,7 +121,7 @@ mod tests {
         }
         assert_eq!(encode_state(JobState::Queued), READY);
         assert_eq!(decode_state(6), None);
-        assert_eq!(decode_state(22), None);
+        assert_eq!(decode_state(23), None);
     }
 
     #[test]
