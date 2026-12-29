@@ -267,8 +267,65 @@ test("from the overview the error of a failed run is three presses away at most,
   expect(presses - inRepository).toBe(1);
   expect(presses).toBeLessThanOrEqual(3);
 
-  // What failed last stands on the overview itself.
-  await page.goto("/");
-  await page.locator(`main [data-run="${FAILED}"]`).getByRole("link").click();
-  await seen();
+  // What failed last stands on the overview itself, and in the list of all runs.
+  for (const address of ["/", "/runs"]) {
+    await page.goto(address);
+    await page.locator(`main [data-run="${FAILED}"]`).getByRole("link").click();
+    await seen();
+  }
+});
+
+test("new runs are announced while a pointer moves over the list, and come in once it is gone", async ({ page, fake }) => {
+  await page.goto("/runs");
+  await ready(page);
+  const first = page.locator(rows).first();
+  const id = await first.getAttribute("data-run");
+  const place = (await first.boundingBox())!;
+  await page.mouse.move(place.x + 80, place.y + 20);
+  await page.mouse.move(place.x + 90, place.y + 22);
+  await fake("arrive", { runs: 3 });
+  const news = page.getByRole("button", { name: "3 new runs" });
+  await expect(news).toBeVisible();
+  await expect(first).toHaveAttribute("data-run", id!);
+  expect((await first.boundingBox())!.y).toBe(place.y);
+  // The rows that stand go on meanwhile.
+  await fake("settle", { run: runId(1), jobs: { test: "failed", build: "passed" }, state: "failed" });
+  await expect(page.locator(`main [data-run="${runId(1)}"]`).getByRole("img", { name: "Failed" })).toBeVisible();
+  await expect(first).toHaveAttribute("data-run", id!);
+
+  await news.click();
+  await expect(news).toBeHidden();
+  await expect(page.locator(rows).nth(3)).toHaveAttribute("data-run", id!);
+
+  await page.mouse.move(place.x + 80, place.y + 20);
+  await fake("arrive", { runs: 2 });
+  await expect(page.getByRole("button", { name: "2 new runs" })).toBeVisible();
+  await page.mouse.move(place.x + 80, 5);
+  await expect(page.locator(rows).nth(5)).toHaveAttribute("data-run", id!);
+});
+
+test("no row of the overview or the queue moves away from a moving pointer", async ({ page, fake }) => {
+  for (const [address, list] of [["/", "main ul[aria-label='Needs you'] > li"], ["/queue", "main li"]] as const) {
+    await fake("reset");
+    await page.goto(address);
+    const first = page.locator(list).first();
+    await expect(first).toBeVisible();
+    await page.waitForFunction((of) => Object.keys(document.querySelector(of) ?? {}).some((key) => key.startsWith("__react")), list);
+    const says = (await first.innerText()).split("\n")[0]!;
+    const place = (await first.boundingBox())!;
+    const reads = async () => ((await fake("seen")) as string[]).filter((each) => each.includes("/queue")).length;
+    const before = await reads();
+    await page.mouse.move(place.x + 80, place.y + 20);
+    await fake("calm");
+    for (let i = 0; i < 70 && (await reads()) === before; i++) {
+      await page.mouse.move(place.x + 80 + (i % 9), place.y + 20);
+      await page.waitForTimeout(100);
+    }
+    expect(await reads(), address).toBeGreaterThan(before);
+    await page.mouse.move(place.x + 100, place.y + 20);
+    await page.waitForTimeout(500);
+    await expect(first).toContainText(says);
+    await page.mouse.move(place.x + 100, 5);
+    await expect(page.locator(list).filter({ hasText: says })).toHaveCount(0);
+  }
 });

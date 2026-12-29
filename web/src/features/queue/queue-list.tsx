@@ -9,6 +9,7 @@ import { useChanges } from "@/components/shell/changes";
 import { StateGlyph } from "@/components/state";
 import { ListRow } from "@/components/table/list-row";
 import { useRowKeys } from "@/components/table/use-row-keys";
+import { useStill } from "@/components/table/use-still";
 import { Elapsed } from "@/components/time/elapsed";
 import { TriangleAlertIcon } from "@/components/ui/icons";
 import { listed, refOf, titleOf } from "@/features/runs/names";
@@ -27,14 +28,14 @@ const PARTS: (keyof Work)[] = ["queue", "pending", "active"];
 const MOST_REASONS = 12;
 
 export function QueueList({ initial, about, at: first }: { initial: Work; about: About; /** When the server read it. */ at: number }) {
-  const [work, setWork] = useState(initial);
-  const [at, setAt] = useState(first);
+  const [newest, setNewest] = useState({ work: initial, at: first });
   const list = useRowKeys("run");
+  const { work, at } = useStill(list, newest);
   const { since, ended } = useChanges(TOPICS, first, async () => {
     const answer = await get<Work>(workPath(PARTS, about));
     if (!answer.ok) return answer.error;
-    setWork((was) => newerWork(was, answer.value));
-    if (answer.value.queue?.every(({ ok }) => ok)) setAt(now());
+    const read = answer.value.queue?.every(({ ok }) => ok) ? now() : null;
+    setNewest((was) => ({ work: newerWork(was.work, answer.value), at: read ?? was.at }));
     return faultIn(answer.value);
   });
   const waiting = useMemo(() => waitingOf(work), [work]);
