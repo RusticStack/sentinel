@@ -103,6 +103,15 @@ fn fill(store: &Store, dir: &std::path::Path) {
                 new_sha: SHA,
             };
             intake::accept(tx, repo, &delivery, None, NOW)?;
+            crate::forge_repos::set_default_branch(tx, repo, Some("main"))?;
+            let pushed = crate::overview::Pushed {
+                tenant,
+                repo,
+                ref_name: "refs/heads/main".into(),
+                received: NOW,
+                pipelines: vec![None, Some("docs".into())],
+            };
+            pushed.keep(tx)?;
             for job in runs::create_run(tx, tenant, repo, RunId::new(), &spec, NOW)? {
                 let digest = format!("sha256:{}", "a".repeat(64));
                 runs::resolve_image(tx, tenant, job, &digest, "linux/amd64")?;
