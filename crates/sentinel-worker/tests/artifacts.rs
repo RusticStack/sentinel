@@ -430,7 +430,7 @@ fn escapes_and_unreadable_entries_fail_the_capture() {
         &sink,
         attempt_id(),
     );
-    assert_eq!(outcome, Outcome::Failed);
+    assert_eq!(outcome, Outcome::Unfit);
 
     let sink = Scripted::stored();
     let outcome = artifacts::capture(

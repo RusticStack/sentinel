@@ -153,7 +153,7 @@ On the same machine after a loss, or on a new one after `sentinel server install
 ```sh
 sudo systemctl stop sentinel-server
 sudo mv /var/lib/sentinel /var/lib/sentinel.broken
-sudo install -d -m 700 -o sentinel -g sentinel /var/lib/sentinel
+sudo install -d -m 700 -o sentinel-server -g sentinel-server /var/lib/sentinel
 sudo sentinel admin restore --from /mnt/backup/sentinel --key /secure/master.key
 ```
 

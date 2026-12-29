@@ -109,7 +109,9 @@ type opened struct {
 	Expired  *int64         `json:"expired"`
 	// The services that had ended by themselves before the last step was over.
 	ServicesEnded []string `json:"services_ended"`
-	Given         *given   `json:"given"`
+	// How the job's finalizer went wrong; empty when it did not.
+	Finalizer string `json:"finalizer"`
+	Given     *given `json:"given"`
 	// The steps that are open at first.
 	Open []int `json:"open"`
 	// The line that was asked for.
@@ -340,9 +342,12 @@ func (r *reader) open(job openJob, attempt string, asked *spot, plan func() []lo
 	}
 
 	var settled struct {
-		Present bool      `json:"present"`
-		Steps   []logStep `json:"steps"`
-		Ended   []string  `json:"services_ended"`
+		Present   bool      `json:"present"`
+		Steps     []logStep `json:"steps"`
+		Ended     []string  `json:"services_ended"`
+		Finalizer *struct {
+			Annotation string `json:"annotation"`
+		} `json:"finalizer"`
 	}
 	var page *given
 	var group sync.WaitGroup
@@ -383,6 +388,9 @@ func (r *reader) open(job openJob, attempt string, asked *spot, plan func() []lo
 	out.Steps = plan()
 	if settled.Present {
 		out.ServicesEnded = settled.Ended
+		if settled.Finalizer != nil {
+			out.Finalizer = settled.Finalizer.Annotation
+		}
 		for _, step := range settled.Steps {
 			if at := slices.IndexFunc(out.Steps, func(each logStep) bool { return each.Index == step.Index }); at >= 0 {
 				out.Steps[at] = step

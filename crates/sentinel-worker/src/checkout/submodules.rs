@@ -104,7 +104,7 @@ fn place(
             let modules = sentinel_git::submodules(dir, remote, left()).map_err(map)?;
             total += modules.len();
             if total > MAX_SUBMODULES {
-                return Err(Error::Preparation(format!(
+                return Err(Error::Repository(format!(
                     "the checkout has more than {MAX_SUBMODULES} submodules"
                 )));
             }
@@ -115,7 +115,7 @@ fn place(
                 };
                 let dir = checkout_dir(dir, &module.path)?;
                 if dir.read_dir()?.next().is_some() {
-                    return Err(Error::Preparation(format!(
+                    return Err(Error::Repository(format!(
                         "submodule `{shown}`: something else is at its path"
                     )));
                 }
@@ -126,7 +126,7 @@ fn place(
             return Ok(());
         }
         if level == MAX_LEVELS {
-            return Err(Error::Preparation(format!(
+            return Err(Error::Repository(format!(
                 "submodules are nested more than {MAX_LEVELS} deep"
             )));
         }

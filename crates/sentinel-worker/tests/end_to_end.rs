@@ -651,12 +651,12 @@ jobs:
             .collect::<Vec<_>>(),
         vec![StepOutcome::Skipped, StepOutcome::Passed]
     );
-    eventually("unknown infra-failed", || {
-        state(unknown).state == JobState::Terminal(Outcome::InfraFailed)
+    eventually("unknown failed", || {
+        state(unknown).state == JobState::Terminal(Outcome::Failed)
     });
     assert_eq!(
         state(unknown).failure_class,
-        Some(sentinel_core::FailureClass::Preparation)
+        Some(sentinel_core::FailureClass::CommandFailed)
     );
     assert!(summary_of(unknown).detail.contains("step 1 `if`"));
 

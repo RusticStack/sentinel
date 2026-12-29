@@ -35,23 +35,22 @@ async function judge(page: Page, name: string, within?: string): Promise<string[
 }
 
 for (const theme of ["light", "dark"] as const) {
-  test(`the pages for working and administering pass the accessibility rules in the ${theme} theme`, async ({ page, fake }) => {
-    test.setTimeout(300_000);
-    await fake("office", { admin: true, platform: true });
-    await page.emulateMedia({ colorScheme: theme });
-    const found: string[] = [];
-    for (const address of PAGES) {
+  for (const address of PAGES) {
+    test(`${address} passes the accessibility rules in the ${theme} theme`, async ({ page, fake }) => {
+      await fake("office", { admin: true, platform: true });
+      await page.emulateMedia({ colorScheme: theme });
+      const found: string[] = [];
       for (const width of [360, 768, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(address);
         // A page without its heading is still being sent.
         await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
         await page.waitForTimeout(150);
-        found.push(...(await judge(page, `${address} at ${width}`)));
+        found.push(...(await judge(page, `at ${width}`)));
       }
-    }
-    expect(found).toEqual([]);
-  });
+      expect(found).toEqual([]);
+    });
+  }
 }
 
 const DIALOG = "dialog[open], [role=dialog], [role=alertdialog]";

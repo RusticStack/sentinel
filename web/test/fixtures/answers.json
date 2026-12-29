@@ -1315,8 +1315,9 @@
   },
   {
     "answer": {
-      "attempt": "att_785a7b79-2ab8-496f-a68b-78100946b6a0",
+      "attempt": "att_3321a534-a9a4-47e1-b4de-39f036c0776b",
       "detail": "step unit exited 1",
+      "finalizer": null,
       "guest_image": null,
       "image_present": null,
       "present": true,
