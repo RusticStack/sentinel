@@ -4,6 +4,7 @@
 mod registry;
 
 use std::{
+    assert_matches,
     collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
@@ -325,12 +326,12 @@ fn each_occurrence_pins_the_commit_its_ref_held_then() {
     let claims = claim(&f, B);
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].at_ms, B);
-    assert!(matches!(
+    assert_matches!(
         resolver
             .resolve_scheduled(&claims[0], UnixMillis(B))
             .unwrap(),
         sentinel_intake::Outcome::Dispatched { .. }
-    ));
+    );
 
     assert_eq!(
         runs(&f),
@@ -358,7 +359,7 @@ fn a_pipeline_that_does_not_accept_a_scheduled_run_is_recorded_as_such() {
     pipelines.set(&sha, "[push]");
     let resolver = resolver(&f, pipelines, tips);
     let claims = claim(&f, A);
-    assert!(matches!(
+    assert_matches!(
         resolver
             .resolve_scheduled(&claims[0], UnixMillis(A))
             .unwrap(),
@@ -366,7 +367,7 @@ fn a_pipeline_that_does_not_accept_a_scheduled_run_is_recorded_as_such() {
             reason: "no_trigger",
             ..
         }
-    ));
+    );
     assert_eq!(
         occurrences(&f),
         vec![(A, State::Failed as i64, Some("no_trigger".into()))]
@@ -410,15 +411,12 @@ pipelines:
     let outcome = resolver
         .resolve_scheduled(&claims[0], UnixMillis(A))
         .unwrap();
-    assert!(
-        matches!(
-            &outcome,
-            sentinel_intake::Outcome::Dispatched {
-                refused: Some(_),
-                ..
-            }
-        ),
-        "{outcome:?}"
+    assert_matches!(
+        outcome,
+        sentinel_intake::Outcome::Dispatched {
+            refused: Some(_),
+            ..
+        }
     );
     assert_eq!(occurrences(&f), vec![(A, State::Dispatched as i64, None)]);
     assert_eq!(runs(&f).len(), 1);
@@ -433,7 +431,7 @@ fn a_missing_pipeline_or_ref_is_recorded_against_the_occurrence() {
     let pipelines = Arc::new(Pipelines(Mutex::new(HashMap::new())));
     let resolver = resolver(&f, pipelines, tips);
     let claims = claim(&f, A);
-    assert!(matches!(
+    assert_matches!(
         resolver
             .resolve_scheduled(&claims[0], UnixMillis(A))
             .unwrap(),
@@ -441,7 +439,7 @@ fn a_missing_pipeline_or_ref_is_recorded_against_the_occurrence() {
             reason: "no_pipeline",
             ..
         }
-    ));
+    );
     assert_eq!(
         occurrences(&f),
         vec![(A, State::Failed as i64, Some("no_pipeline".into()))]
@@ -597,15 +595,12 @@ fn an_occurrence_outlives_a_short_outage_and_gives_up_after_a_long_one() {
             let outcome = resolver
                 .resolve_scheduled(&claimed, UnixMillis(now))
                 .unwrap();
-            assert!(
-                matches!(
-                    outcome,
-                    sentinel_intake::Outcome::Retried {
-                        reason: "source_unreachable",
-                        ..
-                    }
-                ),
-                "{outcome:?}"
+            assert_matches!(
+                outcome,
+                sentinel_intake::Outcome::Retried {
+                    reason: "source_unreachable",
+                    ..
+                }
             );
             // Only the outstanding occurrence: a newer one would take its place.
             now += schedule::CLAIM_TTL_MS;
@@ -626,10 +621,7 @@ fn an_occurrence_outlives_a_short_outage_and_gives_up_after_a_long_one() {
             .resolve_scheduled(&claimed, UnixMillis(now))
             .unwrap();
         if recovers {
-            assert!(
-                matches!(outcome, sentinel_intake::Outcome::Dispatched { .. }),
-                "{outcome:?}"
-            );
+            assert_matches!(outcome, sentinel_intake::Outcome::Dispatched { .. });
             assert_eq!(
                 occurrences(&f),
                 vec![(A, State::Dispatched as i64, Some("complete".into()))]

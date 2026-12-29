@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -99,7 +99,7 @@ fn fixture() -> Fixture {
         .write(move |tx| email::issue_link(tx, Authority::HostLocal, admin, None, NOW))
         .unwrap()
         .secret;
-    assert!(matches!(
+    assert_matches!(
         email::confirm(
             &store,
             &link,
@@ -112,7 +112,7 @@ fn fixture() -> Fixture {
         )
         .unwrap(),
         email::Confirmation::Verified { .. }
-    ));
+    );
     Fixture {
         dir,
         store,
@@ -345,13 +345,13 @@ fn a_restart_tells_nobody_again_about_a_crossing_already_told() {
             .is_empty(),
         "the arm state survived the restart"
     );
-    assert!(matches!(
+    assert_matches!(
         store
             .read(move |c| notices::notice(c, tenant))
             .unwrap()
             .map(|n| n.delivery),
         Some(Delivery::InApp)
-    ));
+    );
     // A stale crossing the new process read before the restart records nothing.
     let stale = notices::Crossing {
         tenant: f.tenant,

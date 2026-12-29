@@ -238,7 +238,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }
-    let body = String::from_utf8_lossy(&body).to_string();
+    let body = String::from_utf8_lossy_owned(body);
     // A path may carry a query; keep it whole for the assertions, the fake matches by prefix.
     Some((method, path, body))
 }

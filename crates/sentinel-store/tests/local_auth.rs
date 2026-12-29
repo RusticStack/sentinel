@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::{cookie, secret::Secret};
 use sentinel_core::{
     UnixMillis, UserId,
@@ -60,10 +62,10 @@ fn bootstrap_admits_exactly_one_first_admin_and_then_disables_itself() {
     let root = local_auth::bootstrap(&store, "root", "Root", PASSWORD, at(1_000)).unwrap();
 
     assert!(!store.read(local_auth::bootstrap_available).unwrap());
-    assert!(matches!(
+    assert_matches!(
         local_auth::bootstrap(&store, "second", "Second", OTHER, at(1_100)),
         Err(Error::Forbidden)
-    ));
+    );
     let count: i64 = store
         .read(|conn| {
             conn.query_row("SELECT COUNT(*) FROM local_credentials", [], |r| r.get(0))
@@ -95,10 +97,10 @@ fn an_existing_active_super_admin_blocks_bootstrap_even_without_the_latch() {
         .write(move |tx| provisioning::insert_human(tx, existing, "prior", true, at(1)))
         .unwrap();
     assert!(!store.read(local_auth::bootstrap_available).unwrap());
-    assert!(matches!(
+    assert_matches!(
         local_auth::bootstrap(&store, "root", "Root", PASSWORD, at(2)),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]
@@ -188,10 +190,10 @@ fn an_unrelated_or_forged_cookie_authenticates_nobody() {
     let (_dir, store) = store();
     let (_root, issued) = bootstrapped(&store);
     let forged = Secret::generate();
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &forged, at(3_000))),
         Err(Error::NotFound)
-    ));
+    );
 
     // The stored row is a digest: the database never holds a usable cookie.
     let mut text = String::new();
@@ -237,21 +239,21 @@ fn sessions_expire_on_idle_and_absolute_deadlines_and_refresh_cannot_exceed_them
         .unwrap();
     assert_eq!(session.idle_deadline.0, 2_500);
     assert!(!local_auth::refresh_due(&session, policy, at(1_800)));
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(2_500))),
         Err(Error::NotFound)
-    ));
+    );
     local_auth::refresh(&store, &issued.session, None, policy, at(2_600)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(2_600))),
         Err(Error::NotFound)
-    ));
+    );
 
     let idle = accept(local_auth::login(&store, "root", PASSWORD, policy, at(3_000)).unwrap());
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &idle.session, at(4_001))),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -262,10 +264,10 @@ fn logout_and_logout_all_revoke_immediately_and_irreversibly() {
         accept(local_auth::login(&store, "root", PASSWORD, Policy::default(), at(2_100)).unwrap());
 
     local_auth::logout(&store, &first.session, at(2_200)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &first.session, at(2_300))),
         Err(Error::NotFound)
-    ));
+    );
     let session = store
         .read(|conn| local_auth::authenticate(conn, &second.session, at(2_300)))
         .unwrap();
@@ -274,15 +276,15 @@ fn logout_and_logout_all_revoke_immediately_and_irreversibly() {
         local_auth::logout_all(&store, &session, at(2_400)).unwrap(),
         1
     );
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &second.session, at(2_500))),
         Err(Error::NotFound)
-    ));
+    );
     let revive = store.writer().write(move |tx| {
         tx.execute("UPDATE sessions SET revoked_ms = NULL", [])?;
         Ok(())
     });
-    assert!(matches!(revive, Err(Error::Sqlite(_))));
+    assert_matches!(revive, Err(Error::Sqlite(_)));
     assert!(events(&store).contains(&Event::LogoutAll));
 }
 
@@ -363,10 +365,10 @@ fn host_local_recovery_resets_the_password_revokes_sessions_and_is_audited() {
         local_auth::recover(&store, "root", OTHER, at(3_000)).unwrap(),
         root
     );
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(3_100))),
         Err(Error::NotFound)
-    ));
+    );
     assert!(matches!(
         local_auth::login(&store, "root", OTHER, policy, at(3_200)).unwrap(),
         Login::Accepted(_)
@@ -375,10 +377,10 @@ fn host_local_recovery_resets_the_password_revokes_sessions_and_is_audited() {
         local_auth::login(&store, "root", PASSWORD, policy, at(3_300)).unwrap(),
         Login::Rejected
     ));
-    assert!(matches!(
+    assert_matches!(
         local_auth::recover(&store, "absent", OTHER, at(3_400)),
         Err(Error::NotFound)
-    ));
+    );
 
     let recovery = store
         .read(|conn| local_auth::recent_audit(conn, 100))
@@ -411,22 +413,20 @@ fn changing_a_password_requires_the_current_one_and_rotates_every_session() {
         )
         .unwrap()
     );
-    assert!(
-        matches!(
-            local_auth::change_password(
-                &store,
-                &issued.session,
-                &session,
-                Policy::default(),
-                OTHER,
-                b"short",
-                at(2_250)
-            ),
-            Err(Error::InvalidInput("password"))
+    assert_matches!(
+        local_auth::change_password(
+            &store,
+            &issued.session,
+            &session,
+            Policy::default(),
+            OTHER,
+            b"short",
+            at(2_250)
         ),
+        Err(Error::InvalidInput("password")),
         "an invalid replacement is refused before the current password is judged"
     );
-    assert!(matches!(
+    assert_matches!(
         local_auth::change_password(
             &store,
             &issued.session,
@@ -437,7 +437,7 @@ fn changing_a_password_requires_the_current_one_and_rotates_every_session() {
             at(2_300)
         ),
         Err(Error::InvalidInput("password"))
-    ));
+    );
     assert!(
         local_auth::change_password(
             &store,
@@ -451,10 +451,10 @@ fn changing_a_password_requires_the_current_one_and_rotates_every_session() {
         .unwrap()
     );
 
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(2_500))),
         Err(Error::NotFound)
-    ));
+    );
     assert!(matches!(
         local_auth::login(&store, "root", PASSWORD, Policy::default(), at(2_600)).unwrap(),
         Login::Rejected
@@ -483,15 +483,12 @@ fn the_last_active_super_admin_cannot_be_demoted_suspended_or_deleted() {
             tx.execute(raw, [])?;
             Ok(())
         });
-        assert!(
-            matches!(refused, Err(Error::Sqlite(_))),
-            "{raw} was allowed"
-        );
+        assert_matches!(refused, Err(Error::Sqlite(_)), "{raw} was allowed");
     }
     let refused = store.writer().write(move |tx| {
         local_auth::set_super_admin(tx, stepped(principal), root, false, at(2_200))
     });
-    assert!(matches!(refused, Err(Error::Sqlite(_))));
+    assert_matches!(refused, Err(Error::Sqlite(_)));
 
     let deputy = UserId::new();
     store
@@ -501,14 +498,14 @@ fn the_last_active_super_admin_cannot_be_demoted_suspended_or_deleted() {
             local_auth::set_super_admin(tx, stepped(principal), root, false, at(2_400))
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(2_500))),
         Err(Error::NotFound)
-    ));
+    );
     let refused = store.writer().write(move |tx| {
         local_auth::set_super_admin(tx, stepped(principal), deputy, false, at(2_600))
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 }
 
 #[test]
@@ -543,10 +540,10 @@ fn suspending_an_account_invalidates_its_live_cookies_at_once() {
         .writer()
         .write(move |tx| local_auth::set_active(tx, stepped(admin), member, false, at(2_500)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| local_auth::authenticate(conn, &theirs.session, at(2_600))),
         Err(Error::NotFound)
-    ));
+    );
     assert!(matches!(
         local_auth::login(&store, "member", PASSWORD, Policy::default(), at(2_700)).unwrap(),
         Login::Rejected
@@ -591,7 +588,7 @@ fn credentials_and_sessions_are_refused_for_non_human_principals() {
     let refused = store.writer().write(move |tx| {
         local_auth::provision_credential(tx, stepped(admin), bot, "bot", &phc, at(2_300))
     });
-    assert!(matches!(refused, Err(Error::Sqlite(_))));
+    assert_matches!(refused, Err(Error::Sqlite(_)));
 }
 
 #[test]
@@ -611,7 +608,7 @@ fn administration_requires_explicit_platform_scope_not_merely_a_session() {
     let refused = store
         .writer()
         .write(move |tx| local_auth::set_active(tx, stepped(narrowed), target, false, at(2_300)));
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     store
         .writer()
         .write(move |tx| {
@@ -637,10 +634,7 @@ fn the_audit_trail_is_append_only_and_records_no_credential_material() {
             tx.execute(raw, [])?;
             Ok(())
         });
-        assert!(
-            matches!(refused, Err(Error::Sqlite(_))),
-            "{raw} was allowed"
-        );
+        assert_matches!(refused, Err(Error::Sqlite(_)), "{raw} was allowed");
     }
 
     let dumped: String = store

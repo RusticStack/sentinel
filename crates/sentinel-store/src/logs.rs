@@ -2710,6 +2710,8 @@ mod compressor_tests {
 
 #[cfg(test)]
 mod outline_tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn index(entries: impl Iterator<Item = (u64, i64)>) -> (tempfile::TempDir, usize) {
@@ -2765,6 +2767,6 @@ mod outline_tests {
         assert!(points.len() <= 64);
         assert_eq!(points[points.len() - 1].seq, 10_000);
         let empty = tempfile::tempdir().unwrap();
-        assert!(matches!(outline(empty.path(), 64), Err(Error::NotFound)));
+        assert_matches!(outline(empty.path(), 64), Err(Error::NotFound));
     }
 }

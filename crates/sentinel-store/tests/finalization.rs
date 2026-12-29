@@ -9,7 +9,7 @@ use sentinel_protocol::{
     logs::{Frame, Stream},
     negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion},
 };
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_store::{
     Durability, Error, Store, artifacts,
@@ -419,7 +419,7 @@ fn a_terminal_stamp_never_takes_back_a_completed_log() {
         )?;
         Ok(())
     });
-    assert!(matches!(regressed, Err(Error::Sqlite(_))));
+    assert_matches!(regressed, Err(Error::Sqlite(_)));
     assert_eq!(log_state(&f, run, job), Some(LogState::Complete));
 }
 
@@ -653,7 +653,7 @@ fn a_held_attempts_log_end_survives_a_stale_report() {
     f.logs.finish(run, job, attempt, 0, &[]).unwrap();
     // Fencing must run before the terminal stamp, or a stale report would stain the log record.
     let logs = Arc::clone(&f.logs);
-    assert!(matches!(
+    assert_matches!(
         f.store.writer().write(move |tx| dispatch::report(
             tx,
             w,
@@ -665,7 +665,7 @@ fn a_held_attempts_log_end_survives_a_stale_report() {
             Some(&logs),
         )),
         Err(Error::NotFound)
-    ));
+    );
     f.store
         .writer()
         .write(move |tx| dispatch::log_ended(tx, attempt))

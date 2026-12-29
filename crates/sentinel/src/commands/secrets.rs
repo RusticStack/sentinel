@@ -911,20 +911,13 @@ fn read_hidden() -> Result<Vec<u8>, Error> {
             "cannot disable terminal echo for secret input; use --file or --stdin",
         ));
     }
-    struct Restore {
-        fd: libc::c_int,
-        state: libc::termios,
-    }
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: restores the state captured from this same live fd;
-            // TCSAFLUSH also discards any unread (pasted) input.
-            unsafe {
-                libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.state);
-            }
+    let _restore = std::mem::DropGuard::new(old, |old| {
+        // SAFETY: restores the state captured from this same live fd;
+        // TCSAFLUSH also discards any unread (pasted) input.
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSAFLUSH, &old);
         }
-    }
-    let _restore = Restore { fd, state: old };
+    });
     prompt()?;
     let mut line = PromptLine::new(sentinel_protocol::secrets::MAX_SECRET_BYTES);
     let mut chunk = [0u8; 4096];

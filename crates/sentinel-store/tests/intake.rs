@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -228,7 +230,7 @@ fn merge_group_terms_are_bounded_immutable_and_follow_their_delivery() {
         Accepted::Duplicate(accepted)
     );
     // The same delivery ID naming other commits is a conflict, as for any delivery.
-    assert!(matches!(
+    assert_matches!(
         accept_merge(
             &mut f,
             "mg-1",
@@ -238,18 +240,16 @@ fn merge_group_terms_are_bounded_immutable_and_follow_their_delivery() {
             &"c".repeat(40)
         ),
         Err(Error::Conflict)
-    ));
+    );
     // Terms are validated before anything is written.
     for (action, queue, head) in [
         ("", QUEUE_A, SHA_A),
         ("checks_requested", "main", SHA_A),
         ("checks_requested", QUEUE_A, "not a sha"),
     ] {
-        assert!(
-            matches!(
-                accept_merge(&mut f, "mg-bad", action, queue, head, SHA_B),
-                Err(Error::InvalidInput(_))
-            ),
+        assert_matches!(
+            accept_merge(&mut f, "mg-bad", action, queue, head, SHA_B),
+            Err(Error::InvalidInput(_)),
             "{action} {queue} {head}"
         );
     }
@@ -291,7 +291,7 @@ fn a_groups_open_deliveries_see_each_other_as_duplicates_and_their_run() {
         .id();
     let state = |f: &Fixture, id: DeliveryId| {
         let row = fetch(f, id);
-        intake::merge_group_state(&f.conn, &row, QUEUE_A, SHA_B).unwrap()
+        intake::merge_group_state(&f.conn, &row, QUEUE_A, SHA_A).unwrap()
     };
     // Two deliveries of one group accepted in the same millisecond are ordered by
     // id, so exactly one stands for the group and the other is its duplicate,
@@ -306,7 +306,7 @@ fn a_groups_open_deliveries_see_each_other_as_duplicates_and_their_run() {
     assert_eq!(state(&f, first).run, None);
     assert!(!state(&f, first).gone);
     let other_row = fetch(&f, other);
-    let other_state = intake::merge_group_state(&f.conn, &other_row, QUEUE_B, SHA_B).unwrap();
+    let other_state = intake::merge_group_state(&f.conn, &other_row, QUEUE_B, SHA_A).unwrap();
     assert!(!other_state.earlier_open, "another group is another stream");
 
     // A destroyed group with no run leaves the group gone, which settles a
@@ -316,7 +316,7 @@ fn a_groups_open_deliveries_see_each_other_as_duplicates_and_their_run() {
         .id();
     let row = fetch(&f, destroyed);
     let tx = f.conn.unchecked_transaction().unwrap();
-    let reason = intake::destroy_merge_group(&tx, &row, QUEUE_A, SHA_B, NOW).unwrap();
+    let reason = intake::destroy_merge_group(&tx, &row, QUEUE_A, SHA_A, NOW).unwrap();
     tx.commit().unwrap();
     assert_eq!(reason, "merge_group_merged");
     assert!(state(&f, waiting).gone);
@@ -342,10 +342,10 @@ fn acceptance_is_deduplicated_and_redelivery_is_an_acknowledgement() {
     );
     assert_eq!(count(&f), 1);
     assert_eq!(fetch(&f, id).state, State::Pending);
-    assert!(matches!(
+    assert_matches!(
         accept_err(&mut f, "push-1", "refs/heads/other", SHA_B),
         Error::Conflict
-    ));
+    );
     let Accepted::Fresh(second) = accept(&mut f, "push-2", REF, SHA_B, SHA_A) else {
         panic!("distinct delivery must be fresh");
     };
@@ -364,10 +364,7 @@ fn acceptance_is_deduplicated_and_redelivery_is_an_acknowledgement() {
     .unwrap();
     tx.commit().unwrap();
     assert!(intake::token_issued(&f.conn, f.repo).unwrap().is_none());
-    assert!(matches!(
-        accept_err(&mut f, "push-3", REF, SHA_B),
-        Error::Forbidden
-    ));
+    assert_matches!(accept_err(&mut f, "push-3", REF, SHA_B), Error::Forbidden);
 }
 
 #[test]
@@ -382,8 +379,9 @@ fn malformed_terms_are_refused_before_anything_is_stored() {
         ("ok", REF, uppercase.as_str()),
     ] {
         let error = accept_err(&mut f, id, ref_name, new);
-        assert!(
-            matches!(error, Error::InvalidInput(_)),
+        assert_matches!(
+            error,
+            Error::InvalidInput(_),
             "{id:?} {ref_name:?} {new:?}: {error:?}"
         );
     }
@@ -413,10 +411,10 @@ fn the_admission_bound_refuses_new_events_but_still_acknowledges_duplicates() {
         .unwrap();
     }
     tx.commit().unwrap();
-    assert!(matches!(
+    assert_matches!(
         accept_err(&mut f, "one-too-many", REF, SHA_B),
         Error::Overloaded
-    ));
+    );
     let existing: DeliveryId = f
         .conn
         .query_row(
@@ -473,10 +471,10 @@ fn hook_secrets_are_digest_only_rotatable_and_revocable() {
     assert_eq!(intake::authenticate(&f.conn, &second).unwrap(), None);
     assert!(intake::token_issued(&f.conn, f.repo).unwrap().is_none());
     let tx = f.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         intake::revoke_token(&tx, Authority::HostLocal, f.repo, NOW),
         Err(Error::NotFound)
-    ));
+    );
     tx.rollback().unwrap();
 
     let (action, actor): (String, Option<[u8; 16]>) = f
@@ -521,10 +519,10 @@ fn github_targets_resolve_only_through_a_bound_installation() {
     sentinel_store::github_app::stand_in(&tx).unwrap();
     let installation = sources_forge::refresh(&tx, snapshot(0, false), NOW).unwrap();
     tx.commit().unwrap();
-    assert!(matches!(
+    assert_matches!(
         intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91),
         Err(Error::NotFound)
-    ));
+    );
     let tx = f.conn.transaction().unwrap();
     registration::bind_installation_trusted(&tx, installation, f.tenant, NOW).unwrap();
     let forge = binding("https://github.com/account/repo.git");
@@ -550,22 +548,22 @@ fn github_targets_resolve_only_through_a_bound_installation() {
             .unwrap(),
         (f.tenant, f.repo)
     );
-    assert!(matches!(
+    assert_matches!(
         intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 92),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "43", 91),
         Err(Error::NotFound)
-    ));
+    );
     let tx = f.conn.transaction().unwrap();
     sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(1, true), NOW).unwrap();
     tx.commit().unwrap();
-    assert!(matches!(
+    assert_matches!(
         intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91),
         Err(Error::NotFound)
-    ));
+    );
     let tx = f.conn.transaction().unwrap();
     sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(2, false), NOW).unwrap();
@@ -579,10 +577,10 @@ fn github_targets_resolve_only_through_a_bound_installation() {
     )
     .unwrap();
     tx.commit().unwrap();
-    assert!(matches!(
+    assert_matches!(
         intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91),
         Err(Error::NotFound)
-    ));
+    );
     let tx = f.conn.transaction().unwrap();
     sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(3, false), NOW).unwrap();
@@ -609,10 +607,10 @@ fn github_targets_resolve_only_through_a_bound_installation() {
             [f.tenant.as_bytes()],
         )
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -677,10 +675,10 @@ fn resolution_settles_every_case_with_an_explicit_reason() {
     intake::settle(&tx, ready, Resolution::Ignored("dispatch_skipped"), NOW).unwrap();
     tx.commit().unwrap();
     let tx = f.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         intake::settle(&tx, ready, Resolution::Ready, NOW),
         Err(Error::Conflict)
-    ));
+    );
     tx.rollback().unwrap();
 
     let revoked = accept(&mut f, "revoked", REF, SHA_A, SHA_B).id();
@@ -760,7 +758,7 @@ fn retries_back_off_doubling_and_stop_at_the_attempt_budget() {
     assert_eq!(delivery.reason.as_deref(), Some("resolution_attempts"));
     assert_eq!(delivery.settled, Some(NOW));
     let tx = f.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         intake::retry(
             &tx,
             accepted,
@@ -768,7 +766,7 @@ fn retries_back_off_doubling_and_stop_at_the_attempt_budget() {
             Resolution::Failed("resolution_attempts")
         ),
         Err(Error::Conflict)
-    ));
+    );
     tx.rollback().unwrap();
     assert_eq!(intake::backoff_ms(1), 2_000);
     assert_eq!(intake::backoff_ms(20), 5 * 60 * 1000);
@@ -796,10 +794,7 @@ fn retention_purges_settled_rows_only_and_terms_cannot_be_rewritten() {
         1
     );
     tx.commit().unwrap();
-    assert!(matches!(
-        intake::get(&f.conn, settled),
-        Err(Error::NotFound)
-    ));
+    assert_matches!(intake::get(&f.conn, settled), Err(Error::NotFound));
     assert_eq!(fetch(&f, pending).state, State::Pending);
     assert_eq!(fetch(&f, ready).state, State::Ready);
     for sql in [
@@ -1045,10 +1040,10 @@ fn a_ready_delivery_dispatches_one_immutable_run_with_its_provenance() {
     assert_eq!(facts.key, "manual");
 
     let tx = f.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         intake::dispatch(&tx, &delivery, &run_spec, &images, &provenance, NOW),
         Err(Error::Conflict)
-    ));
+    );
     tx.rollback().unwrap();
     let tx = f.conn.transaction().unwrap();
     assert_eq!(
@@ -1173,8 +1168,9 @@ fn pull_request_terms_are_stored_and_bounded() {
     let mut check = |terms: &intake::PrTerms<'_>| {
         cases += 1;
         let outcome = accept_pr(&mut f, "bad", terms);
-        assert!(
-            matches!(outcome, Err(Error::InvalidInput(_))),
+        assert_matches!(
+            outcome,
+            Err(Error::InvalidInput(_)),
             "{terms:?} -> {outcome:?}"
         );
     };

@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     thread,
@@ -242,7 +243,7 @@ fn an_unlinked_github_account_is_verified_but_admitted_to_nothing() {
         at(20),
     )
     .unwrap();
-    assert!(matches!(outcome, Outcome::NoAccount));
+    assert_matches!(outcome, Outcome::NoAccount);
     let sessions: i64 = f
         .store
         .read(|conn| {

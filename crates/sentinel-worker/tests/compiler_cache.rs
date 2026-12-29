@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::Path,
     time::{Duration, Instant},
 };
@@ -185,10 +185,7 @@ fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness(
     );
     assert_eq!(fs::read_dir(&a1.targets[0].dir).unwrap().count(), 2);
     let sealed = publish(&root, &a1);
-    assert!(
-        matches!(sealed, Published::Sealed { files: 2, .. }),
-        "{sealed:?}"
-    );
+    assert_matches!(sealed, Published::Sealed { files: 2, .. });
     c1.destroy_within(podman::PATIENT_REMOVE_TIMEOUT).unwrap();
     drop(a1);
 
@@ -221,10 +218,7 @@ fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness(
     assert!(out.contains("reused a.c"), "{out}");
     assert!(out.contains("built b.c"), "{out}");
     let sealed = publish(&root, &a2);
-    assert!(
-        matches!(sealed, Published::Sealed { files: 3, .. }),
-        "{sealed:?}"
-    );
+    assert_matches!(sealed, Published::Sealed { files: 3, .. });
     c2.destroy_within(podman::PATIENT_REMOVE_TIMEOUT).unwrap();
     drop(a2);
 

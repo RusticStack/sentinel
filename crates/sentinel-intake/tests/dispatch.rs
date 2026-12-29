@@ -30,10 +30,10 @@ use sentinel_store::{
 };
 
 const REF: &str = "refs/heads/main";
-/// GitHub names a group's queue branch after the pull request and the merge it
-/// built, so a group is identified by that branch and the base commit.
-fn queue_ref(head: &str) -> String {
-    format!("refs/heads/gh-readonly-queue/main/pr-7-{}", &head[..16])
+/// The branch of a merge group of pull request 7. GitHub's page "Managing a merge queue" promises only the prefix
+/// `gh-readonly-queue/{base_branch}`; in practice the pull request and the base commit follow, never the group's own.
+fn queue_ref(base: &str) -> String {
+    format!("refs/heads/gh-readonly-queue/main/pr-7-{base}")
 }
 const GITHUB_REPO_ID: u64 = 91;
 const GONE: &str = "0000000000000000000000000000000000000000";
@@ -464,6 +464,16 @@ impl Fixture {
     }
 
     fn accept_pr(&self, id: &str, head_repo: u64, merge: Option<&str>) -> DeliveryId {
+        self.accept_pr_as(id, "opened", head_repo, merge)
+    }
+
+    fn accept_pr_as(
+        &self,
+        id: &str,
+        action: &'static str,
+        head_repo: u64,
+        merge: Option<&str>,
+    ) -> DeliveryId {
         let (id, merge) = (id.to_owned(), merge.map(str::to_owned));
         let head_sha = "c".repeat(40);
         let base_sha = "d".repeat(40);
@@ -473,7 +483,7 @@ impl Fixture {
             .write(move |tx| {
                 let terms = PrTerms {
                     number: 7,
-                    action: "opened",
+                    action,
                     draft: false,
                     head_ref: "feature",
                     head_sha: &head_sha,
@@ -517,7 +527,7 @@ impl Fixture {
             .write(move |tx| {
                 let terms = intake::MergeTerms {
                     action: &action,
-                    head_ref: &queue_ref(&head_sha),
+                    head_ref: &queue_ref(&base_sha),
                     head_sha: &head_sha,
                     base_ref: "main",
                     base_sha: &base_sha,
@@ -695,8 +705,9 @@ fn out_of_order_pushes_never_dispatch_behind_or_cancel_the_tip() {
     let rewind = f.accept_push("push-rewind", REF, &d, &b);
     let _ = f.validate(rewind);
     let (outcome, _) = f.resolve(rewind);
-    assert!(
-        matches!(outcome, Outcome::Dispatched { .. }),
+    assert_matches!(
+        outcome,
+        Outcome::Dispatched { .. },
         "a forced rewind runs: {outcome:?}"
     );
 }
@@ -1112,16 +1123,10 @@ fn missing_and_invalid_sources_and_unknown_images_settle_explicitly() {
         let accepted = f.accept_push(id, REF, &f.commits[0], commit);
         let _ = f.validate(accepted);
         let (outcome, row) = f.resolve(accepted);
-        assert!(
-            matches!(
-                outcome,
-                Outcome::Failed {
+        assert_matches!(outcome, Outcome::Failed {
                     reason: got,
                     ..
-                } if got == reason
-            ),
-            "{id}: {outcome:?}"
-        );
+                } if got == reason, "{id}: {outcome:?}");
         let detail = outcome.into_detail();
         let expected = match reason {
             "pipeline_invalid" => Some("on: required"),
@@ -1362,9 +1367,9 @@ fn a_private_image_is_resolved_with_the_job_s_credential_however_the_event_came(
         resolver.resolve(&delivery, UnixMillis::now()).unwrap()
     };
     let outcome = resolve("polled-1", 0, false);
-    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+    assert_matches!(outcome, Outcome::Dispatched { .. });
     let outcome = resolve("signed-1", 1, true);
-    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+    assert_matches!(outcome, Outcome::Dispatched { .. });
     let used: Vec<(String, String, bool)> = f
         .store
         .read(|c| {
@@ -1455,7 +1460,7 @@ fn an_unreachable_remote_retries_within_the_attempt_budget() {
     let accepted = f.accept_push("offline-1", REF, &f.commits[0], &f.commits[1]);
     let _ = f.validate(accepted);
     let (outcome, row) = f.resolve(accepted);
-    assert!(matches!(outcome, Outcome::Retried { .. }), "{outcome:?}");
+    assert_matches!(outcome, Outcome::Retried { .. });
     assert_eq!(row.state, State::Ready, "an open delivery is retried later");
     let mut attempts = 1;
     loop {
@@ -1538,6 +1543,8 @@ struct FakeFetch {
     pipeline: String,
     merge: String,
     head: String,
+    /// The base the merge has to be for.
+    base: Option<String>,
 }
 
 impl Fetch for FakeFetch {
@@ -1554,6 +1561,13 @@ impl Fetch for FakeFetch {
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
         assert_eq!(request.merge_ref, "refs/pull/7/merge");
         assert_eq!(request.head, self.head, "the merge's required parent");
+        assert_eq!(
+            request.base,
+            self.base.as_deref().map(|sha| sentinel_git::Base {
+                r#ref: "refs/heads/main",
+                sha,
+            })
+        );
         Ok(sentinel_git::FetchedFile {
             commit: self.merge.clone(),
             bytes: self.pipeline.as_bytes().to_vec(),
@@ -1779,6 +1793,7 @@ fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
             pipeline: pipeline("[pull_request, push]"),
             merge: merge.clone(),
             head: head.clone(),
+            base: None,
         }),
     );
     let accepted = f.accept_pr("pr-1", GITHUB_REPO_ID, None);
@@ -1808,6 +1823,36 @@ fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
 }
 
 #[test]
+fn a_pull_request_that_gets_another_base_is_built_again_on_that_base() {
+    prerequisites();
+    let f = fixture();
+    let fetch = |base: Option<String>| {
+        Arc::new(FakeFetch {
+            pipeline: pipeline("[pull_request]"),
+            merge: "e".repeat(40),
+            head: "c".repeat(40),
+            base,
+        })
+    };
+    // It was at this base before, so nothing in the delivery is new, but the checks on its head are about the
+    // branch it had between.
+    for (id, action, base) in [
+        ("opened", "opened", None),
+        ("back", "edited", Some("d".repeat(40))),
+    ] {
+        let (resolver, _stub) = app_resolver(&f, id, fetch(base));
+        let accepted = f.accept_pr_as(id, action, GITHUB_REPO_ID, None);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        assert!(
+            matches!(outcome, Outcome::Dispatched { .. }),
+            "{id}: {outcome:?}"
+        );
+    }
+    assert_eq!(f.runs(), 2);
+}
+
+#[test]
 fn a_fork_or_unmergeable_pull_request_is_refused_before_any_fetch() {
     prerequisites();
     let f = fixture();
@@ -1820,15 +1865,12 @@ fn a_fork_or_unmergeable_pull_request_is_refused_before_any_fetch() {
     let accepted = f.accept_pr("pr-unmergeable", GITHUB_REPO_ID, None);
     let _ = f.validate(accepted);
     let (outcome, row) = f.resolve_with(&resolver, accepted);
-    assert!(
-        matches!(
-            outcome,
-            Outcome::Retried {
-                reason: "merge_pending",
-                ..
-            }
-        ),
-        "{outcome:?}"
+    assert_matches!(
+        outcome,
+        Outcome::Retried {
+            reason: "merge_pending",
+            ..
+        }
     );
     assert_eq!(row.state, State::Ready);
     loop {
@@ -1928,7 +1970,7 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
     assert_eq!(spec.source.sha, head);
     assert_eq!(
         spec.source.ref_name.as_deref(),
-        Some(queue_ref(&head).as_str())
+        Some(queue_ref(&base).as_str())
     );
     let recorded = f.provenance_of(run);
     assert_eq!(recorded.trigger, "merge_group");
@@ -1937,7 +1979,7 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
     assert_eq!(recorded.base_sha.as_deref(), Some(base.as_str()));
     assert_eq!(
         recorded.group_ref.as_deref(),
-        Some(queue_ref(&head).as_str())
+        Some(queue_ref(&base).as_str())
     );
     assert_eq!(recorded.ref_name.as_deref(), Some("refs/heads/main"));
     let facts = f
@@ -1945,11 +1987,11 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
         .read(move |c| provenance::event_facts(c, run))
         .unwrap();
     assert_eq!(facts.name, "merge_group");
-    assert_eq!(facts.ref_name, queue_ref(&head));
+    assert_eq!(facts.ref_name, queue_ref(&base));
     assert_eq!(facts.base_ref.as_deref(), Some("main"));
     assert_eq!(
         facts.key,
-        queue_ref(&head)
+        queue_ref(&base)
             .strip_prefix("refs/heads/")
             .unwrap()
             .to_owned()
@@ -1985,7 +2027,7 @@ fn a_redelivered_merge_group_runs_nothing_a_second_time() {
     let first = f.accept_merge_group("mg-dup-1", "checks_requested", &head, &base);
     let _ = f.validate(first);
     let (outcome, _) = f.resolve_with(&resolver, first);
-    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+    assert_matches!(outcome, Outcome::Dispatched { .. });
 
     // The same group delivered again under a new delivery ID — GitHub sends the
     // action again and a relay may replay it — dispatches nothing.
@@ -2002,8 +2044,9 @@ fn a_redelivered_merge_group_runs_nothing_a_second_time() {
     let push = f.accept_push("mg-dup-push", REF, &f.commits[1], &f.commits[2]);
     let _ = f.validate(push);
     let (outcome, _) = f.resolve(push);
-    assert!(
-        matches!(outcome, Outcome::Dispatched { .. }),
+    assert_matches!(
+        outcome,
+        Outcome::Dispatched { .. },
         "a push is its own stream: {outcome:?}"
     );
     let third = f.accept_merge_group("mg-dup-3", "checks_requested", &head, &base);
@@ -2077,6 +2120,56 @@ fn a_destroyed_merge_group_cancels_its_run_and_nothing_else() {
     assert_eq!(f.runs(), 2);
 }
 
+/// GitHub's page "Webhook events and payloads", `merge_group`: `checks_requested` asks for checks "on the head SHA",
+/// and `destroyed` ends those "running on the head SHA" when the group was merged, dequeued or invalidated. Nothing
+/// there orders the two events of different groups.
+#[test]
+fn a_pull_request_queued_again_on_the_same_base_is_a_group_of_its_own() {
+    prerequisites();
+    let f = fixture();
+    let base = "d".repeat(40);
+    let [first, second, third] = ["a", "b", "c"].map(|digit| digit.repeat(40));
+    let fetch = MergeFetch::new(pipeline("[merge_group, push]"));
+    let (resolver, _stub) = app_resolver(&f, "again", Arc::clone(&fetch) as Arc<dyn Fetch>);
+    let settle = |id| {
+        let _ = f.validate(id);
+        f.resolve_with(&resolver, id).0
+    };
+    let run_of = |outcome| match outcome {
+        Outcome::Dispatched { run, .. } => run,
+        other => panic!("the group did not run: {other:?}"),
+    };
+    let cancelled = |run| {
+        f.store
+            .read(move |c| status::run(c, f.tenant, run))
+            .unwrap()
+            .cancel_requested
+    };
+
+    let requested = f.accept_merge_group("mg-again-1", "checks_requested", &first, &base);
+    let first_run = run_of(settle(requested));
+    let destroyed = f.accept_merge_group("mg-again-2", "destroyed", &first, &base);
+    assert_eq!(settle(destroyed), Outcome::Ignored("merge_group_destroyed"));
+    assert!(cancelled(first_run));
+
+    let requested = f.accept_merge_group("mg-again-3", "checks_requested", &second, &base);
+    let second_run = run_of(settle(requested));
+
+    // The second group's end arrives after the third was asked for, and before it was looked at.
+    let requested = f.accept_merge_group("mg-again-4", "checks_requested", &third, &base);
+    let late = f.accept_merge_group("mg-again-5", "destroyed", &second, &base);
+    assert_eq!(settle(late), Outcome::Ignored("merge_group_destroyed"));
+    assert!(cancelled(second_run));
+    let third_run = run_of(settle(requested));
+
+    // The same end once more, now that the third group runs.
+    let later = f.accept_merge_group("mg-again-6", "destroyed", &second, &base);
+    settle(later);
+    assert!(!cancelled(third_run));
+    assert_eq!(fetch.seen(), [first, second, third]);
+    assert_eq!(f.runs(), 3);
+}
+
 #[test]
 fn unreadable_and_unknown_merge_groups_are_refused_with_a_reason() {
     prerequisites();
@@ -2139,7 +2232,7 @@ fn a_generic_binding_cannot_run_a_merge_group() {
         .store
         .writer()
         .write(move |tx| {
-            let queue = queue_ref(&head);
+            let queue = queue_ref(&base);
             let terms = intake::MergeTerms {
                 action: "checks_requested",
                 head_ref: &queue,
@@ -2401,7 +2494,7 @@ fn a_permission_the_app_lacks_refuses_the_pipeline_and_says_how_to_grant_it() {
         let _ = f.validate(accepted);
         let (outcome, _) = f.resolve_with(&resolver, accepted);
         if access == "read" {
-            assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+            assert_matches!(outcome, Outcome::Dispatched { .. });
             continue;
         }
         let Outcome::Failed {
@@ -2444,10 +2537,7 @@ fn what_a_job_pushes_starts_no_run_where_jobs_may_write() {
         let _ = f.validate(accepted);
         let (outcome, _) = f.resolve_with(&resolver, accepted);
         if runs {
-            assert!(
-                matches!(outcome, Outcome::Dispatched { .. }),
-                "{name}: {outcome:?}"
-            );
+            assert_matches!(outcome, Outcome::Dispatched { .. }, "{name}: {outcome:?}");
         } else {
             assert_eq!(outcome, Outcome::Ignored("own_token"), "{name}");
         }
@@ -2741,6 +2831,7 @@ fn a_pull_request_that_concerns_no_job_completes_its_checks_as_skipped() {
                     pipeline: text.clone(),
                     merge: "e".repeat(40),
                     head: "c".repeat(40),
+                    base: None,
                 },
                 changed,
             }),

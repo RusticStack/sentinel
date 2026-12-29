@@ -1,6 +1,8 @@
 //! Redeeming an enrollment: the secret authorizes the TLS fingerprint the machine presents, bound to the pool in
 //! the one transaction that spends it.
 
+use std::assert_matches;
+
 use sentinel_auth::secret::{Digest, Secret};
 use sentinel_core::{PoolId, UnixMillis, WorkerId};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
@@ -269,10 +271,10 @@ fn a_taken_identity_leaves_the_enrollment_for_the_real_machine() {
     let second = issue(&f.store, f.pool);
     // The fingerprint and the worker identifier of a bound machine are each taken.
     for (id, print) in [(WorkerId::new(), fp), (worker, fingerprint())] {
-        assert!(matches!(
+        assert_matches!(
             present(&f.store, secret_of(&second), id, print, 2_500),
             Err(Error::Conflict)
-        ));
+        );
         assert_eq!(status(&f, &second), workers::EnrollmentState::Pending);
     }
     assert!(
@@ -314,10 +316,10 @@ fn a_failure_between_the_steps_spends_nothing_and_survives_a_restart() {
     });
     assert!(attempt.is_err());
     assert_eq!(status(&f, &enrollment), workers::EnrollmentState::Pending);
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|c| workers::authenticate(c, &fp)),
         Err(Error::NotFound)
-    ));
+    );
 
     // The same state after the controller restarts: the enrollment is still redeemable, exactly once.
     let Fixture { dir, store, pool } = f;

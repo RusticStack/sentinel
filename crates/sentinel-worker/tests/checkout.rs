@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    fs,
+    assert_matches, fs,
     os::unix::fs::PermissionsExt,
     path::Path,
     process::Command,
@@ -166,10 +166,7 @@ fn private_https_checkout_checks_ca_rotated_credentials_and_cleanup() {
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let vanished = "0123456789abcdef0123456789abcdef01234567";
     let error = extra(ws.path(), &access, vanished, true);
-    assert!(
-        matches!(&error, Error::Preparation(what) if what.contains(vanished) && what.contains("no longer fetchable")),
-        "{error:?}"
-    );
+    assert_matches!(&error, Error::Preparation(what) if what.contains(vanished) && what.contains("no longer fetchable"));
     assert_eq!(git(ws.path(), &["ls-files"]), "", "nothing was substituted");
     ws.destroy().unwrap();
 
@@ -226,10 +223,7 @@ fn unknown_revisions_and_hung_fetches_are_preparation_failures() {
     let source = PinnedSource::new(repo.to_str().unwrap(), missing, None).unwrap();
     let refused =
         checkout::checkout(ws.path(), &source, None, Duration::from_secs(60)).unwrap_err();
-    assert!(
-        matches!(&refused, Error::Preparation(what) if what.starts_with("git fetch")),
-        "{refused}"
-    );
+    assert_matches!(&refused, Error::Preparation(what) if what.starts_with("git fetch"), "{refused}");
     assert!(!ws.path().join("file.txt").exists());
 
     let stalled = temp.path().join("stalled.git");
@@ -243,19 +237,16 @@ fn unknown_revisions_and_hung_fetches_are_preparation_failures() {
     .unwrap();
     let started = Instant::now();
     let outcome = checkout::checkout(ws2.path(), &source, None, Duration::from_millis(1500));
-    assert!(
-        matches!(
-            outcome,
-            Err(Error::Preparation(_)) | Err(Error::Timeout("git fetch"))
-        ),
-        "{outcome:?}"
+    assert_matches!(
+        outcome,
+        Err(Error::Preparation(_)) | Err(Error::Timeout("git fetch"))
     );
     assert!(started.elapsed() < Duration::from_secs(10));
     let source = PinnedSource::new("-oProxyCommand=true", missing, None).unwrap();
-    assert!(matches!(
+    assert_matches!(
         checkout::checkout(ws2.path(), &source, None, Duration::from_secs(5)),
         Err(Error::Preparation(_))
-    ));
+    );
 }
 
 #[test]
@@ -461,7 +452,7 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     let mut wrong_host = access.clone();
     wrong_host.binding.remote = remote.replacen("127.0.0.1", "localhost", 1);
     let ws = Workspace::create(&root, AttemptId::new()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         checkout::checkout_authorized(
             ws.path(),
             &source,
@@ -470,7 +461,7 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
             Duration::from_secs(5)
         ),
         Err(Error::Preparation(_))
-    ));
+    );
     assert!(!ws.path().with_extension("askpass").exists());
     ws.destroy().unwrap();
     access.binding.trust = "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n".into();
@@ -619,18 +610,9 @@ fn an_expired_monotonic_validity_refuses_a_direct_checkout_before_any_io() {
         Duration::from_secs(20),
     )
     .unwrap_err();
-    assert!(
-        matches!(&error, Error::Preparation(what) if what == "source access expired"),
-        "{error:?}"
-    );
+    assert_matches!(&error, Error::Preparation(what) if what == "source access expired");
     assert!(!ws.path().join(".git").exists(), "no git state was created");
-    assert!(
-        matches!(
-            listener.accept(),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
-        ),
-        "an expired access opened a connection"
-    );
+    assert_matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock, "an expired access opened a connection");
     ws.destroy().unwrap();
 }
 
@@ -686,19 +668,10 @@ fn a_source_access_for_another_repository_or_another_ref_is_refused_before_any_i
             Duration::from_secs(20),
         )
         .unwrap_err();
-        assert!(
-            matches!(&error, Error::Preparation(what) if what == "source access refused"),
-            "{error:?}"
-        );
+        assert_matches!(&error, Error::Preparation(what) if what == "source access refused");
     }
     assert!(!ws.path().join(".git").exists(), "no git state was created");
-    assert!(
-        matches!(
-            listener.accept(),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
-        ),
-        "a refused access opened a connection"
-    );
+    assert_matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock, "a refused access opened a connection");
     // The binding is what decides: the bound repository and an allowed ref get through to the remote.
     let allowed = PinnedSource::new(&access.binding.remote, &sha, Some("refs/heads/main")).unwrap();
     let _ =
@@ -768,10 +741,7 @@ fn an_additional_checkout_lands_where_it_declared_and_never_leaves_the_workspace
     fs::create_dir(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, ws.path().join("linked")).unwrap();
     let error = sentinel_worker::workspace::checkout_dir(ws.path(), "linked/repo").unwrap_err();
-    assert!(
-        matches!(&error, Error::Repository(what) if what.contains("not a directory")),
-        "{error:?}"
-    );
+    assert_matches!(&error, Error::Repository(what) if what.contains("not a directory"));
     assert!(!outside.join("repo").exists(), "the link was followed");
 
     // A file where a component belongs, an absolute path and a `..` segment are refused before any entry.
@@ -840,10 +810,7 @@ fn an_unreachable_remote_is_not_reported_as_a_vanished_revision() {
     let revision = "0123456789abcdef0123456789abcdef01234567";
     for recorded in [true, false] {
         let error = extra(ws.path(), &access, revision, recorded);
-        assert!(
-            matches!(&error, Error::Preparation(what) if what.starts_with("git fetch")),
-            "{error:?}"
-        );
+        assert_matches!(&error, Error::Preparation(what) if what.starts_with("git fetch"));
         assert_eq!(git(ws.path(), &["ls-files"]), "", "nothing was substituted");
     }
     ws.destroy().unwrap();

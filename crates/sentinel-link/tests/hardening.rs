@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     io::{Read, Write},
     net::TcpStream,
     sync::{
@@ -670,10 +671,7 @@ fn a_refusal_the_operator_has_to_resolve_is_returned_at_once() {
             &worker::Handle::new(),
             &|_| {},
         );
-        assert!(
-            matches!(&outcome, Err(Error::Rejected(why)) if format!("{why:?}") == expected),
-            "{expected}: {outcome:?}"
-        );
+        assert_matches!(&outcome, Err(Error::Rejected(why)) if format!("{why:?}") == expected, "{expected}: {outcome:?}");
     }
 }
 
@@ -773,7 +771,7 @@ fn a_welcome_outside_the_hellos_range_is_refused() {
         capacity(),
     )
     .unwrap_err();
-    assert!(matches!(refused, Error::Protocol(_)), "{refused}");
+    assert_matches!(refused, Error::Protocol(_), "{refused}");
 }
 
 #[test]

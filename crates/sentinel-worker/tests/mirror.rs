@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    fs,
+    assert_matches, fs,
     os::fd::AsRawFd,
     path::Path,
     process::Command,
@@ -177,7 +177,7 @@ fn an_absent_commit_is_a_preparation_failure_not_a_fallback() {
     )
     .unwrap_err();
     // Falling back would only ask the remote the same question again.
-    assert!(matches!(error, Error::Preparation(_)), "{error:?}");
+    assert_matches!(error, Error::Preparation(_));
     ws.destroy().unwrap();
 }
 
@@ -296,10 +296,7 @@ fn an_expired_source_validity_refuses_the_mirrored_and_direct_routes_before_any_
             Duration::from_secs(60),
         )
         .unwrap_err();
-        assert!(
-            matches!(&error, Error::Preparation(what) if what == "source access expired"),
-            "{name}: {error:?}"
-        );
+        assert_matches!(&error, Error::Preparation(what) if what == "source access expired", "{name}: {error:?}");
         assert!(!ws.path().join(".git").exists(), "{name}: no git state");
         assert!(
             !mirrors.is_some_and(|m| m.path(&repo_id).exists()),
@@ -319,18 +316,9 @@ fn an_expired_source_validity_refuses_the_mirrored_and_direct_routes_before_any_
         Duration::from_secs(60),
     )
     .unwrap_err();
-    assert!(
-        matches!(&error, Error::Preparation(what) if what == "source access expired"),
-        "{error:?}"
-    );
+    assert_matches!(&error, Error::Preparation(what) if what == "source access expired");
     ws.destroy().unwrap();
-    assert!(
-        matches!(
-            listener.accept(),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
-        ),
-        "an expired access opened a connection"
-    );
+    assert_matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock, "an expired access opened a connection");
 }
 
 #[test]
@@ -411,7 +399,7 @@ fn an_additional_checkout_falls_back_when_its_mirror_cannot_seed() {
         Duration::from_secs(4),
     )
     .unwrap_err();
-    assert!(matches!(error, Error::Timeout(_)), "{error:?}");
+    assert_matches!(error, Error::Timeout(_));
     let mut asked = 0;
     while listener.accept().is_ok() {
         asked += 1;

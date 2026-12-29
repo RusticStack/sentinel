@@ -433,6 +433,7 @@ fn invite(state: &State, request: &mut Request, slug: &str) -> Route {
                 )
             })?,
     };
+    let named = slug;
     let (slug, address) = (slug.to_owned(), body.email);
     let (principal, authority, reason) = (who.principal, who.authority(), body.reason);
     let key = state.secret_key.clone();
@@ -478,7 +479,27 @@ fn invite(state: &State, request: &mut Request, slug: &str) -> Route {
                 ErrorCode::InvalidRequest,
                 "this organization's members come from GitHub; email invitations do not apply",
             ),
-            StoreError::Overloaded => rate_limited(),
+            // Also what a busy controller answers, so ask whether it was the organization's own limit.
+            StoreError::Overloaded => match state
+                .store
+                .read(|c| {
+                    let tenant = authz::member_tenant_by_slug(c, principal, named)?;
+                    registration::next_email_invite(c, tenant, now)
+                })
+                .ok()
+                .flatten()
+            {
+                Some(at) => err(
+                    ErrorCode::RateLimited,
+                    format!(
+                        "an organization can send {} invitations an hour",
+                        registration::EMAIL_INVITES_PER_HOUR
+                    ),
+                )
+                .with_detail("reason", "invitation_limit")
+                .with_detail("retry_after_ms", at.0.saturating_sub(now.0)),
+                None => store_error(StoreError::Overloaded),
+            },
             e => store_error(e),
         })?;
     let mut value = json!({

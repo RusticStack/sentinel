@@ -1,6 +1,10 @@
 //! Where an attempt's steps run: a rootless container or a microVM, behind the calls the attempt makes.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
 
 use sentinel_core::AttemptId;
 use sentinel_pipeline::run::StepCommand;
@@ -10,6 +14,13 @@ use crate::{
     podman::{self, Container, Exit, Store, Terminated},
     process,
 };
+
+/// The caches of a job that are stored: directories of its workspace, and host directories of its writable mounts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Caches {
+    pub views: Vec<String>,
+    pub mounts: Vec<PathBuf>,
+}
 
 #[derive(Debug)]
 pub enum Sandbox {
@@ -48,18 +59,31 @@ impl Sandbox {
         }
     }
 
-    /// Makes what the host reads after the steps current on the host: a container shares the host's
-    /// directories already; a VM copies the artifact paths, the `replaced` workspace directories (cache
-    /// views) and its writable mounts back.
-    pub fn sync_out(
+    /// Makes what the verdict needs current on the host: a container shares the host's directories already; a VM
+    /// ends the job's processes, copies the artifact paths and answers whether all those processes have ended.
+    pub fn sync_out(&self, workspace: &Path, artifact_paths: &[String]) -> Result<bool> {
+        match self {
+            Sandbox::Container(_) => Ok(true),
+            Sandbox::Vm(vm) => vm.sync_out(workspace, artifact_paths),
+        }
+    }
+
+    /// Whether `caches` are still in the sandbox alone after [`Sandbox::sync_out`], so that it has to stay up for
+    /// [`Sandbox::bring_caches`].
+    pub fn keeps(&self, caches: &Caches) -> bool {
+        matches!(self, Sandbox::Vm(_)) && *caches != Caches::default()
+    }
+
+    /// Copies `caches` to the host, which can take minutes. After an error none of them is whole.
+    pub fn bring_caches(
         &self,
         workspace: &Path,
-        artifact_paths: &[String],
-        replaced: &[String],
+        caches: &Caches,
+        cancel: &AtomicBool,
     ) -> Result<()> {
         match self {
             Sandbox::Container(_) => Ok(()),
-            Sandbox::Vm(vm) => vm.sync_out(workspace, artifact_paths, replaced),
+            Sandbox::Vm(vm) => vm.bring_caches(workspace, caches, cancel),
         }
     }
 

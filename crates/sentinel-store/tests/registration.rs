@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
     InstallationId, RepoId, TenantId, UnixMillis, UserId,
@@ -134,10 +136,10 @@ fn the_default_policy_is_invite_only_and_an_uninvited_application_is_refused() {
         InstallationBinding::TenantAdmins
     );
 
-    assert!(matches!(
+    assert_matches!(
         f.apply_local("member", None),
         Admission::Refused(Refusal::InvitationRequired)
-    ));
+    );
     let accounts: i64 = f
         .store
         .read(|conn| {
@@ -160,14 +162,14 @@ fn an_invitation_admits_once_and_only_once() {
         Login::Accepted(_)
     ));
 
-    assert!(matches!(
+    assert_matches!(
         f.apply_local("second", Some(&invitation.secret)),
         Admission::Refused(Refusal::InvitationUnusable)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.apply_local("third", Some(&Secret::generate())),
         Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    );
     let records = f
         .store
         .read(|conn| registration::invitations(conn, Authority::credential(f.admin), None, 10))
@@ -186,7 +188,7 @@ fn invitations_expire_are_revocable_and_are_bounded_at_creation() {
         ..Terms::default()
     });
     assert_eq!(expiring.expires.0, 1_003);
-    assert!(matches!(
+    assert_matches!(
         registration::register(
             &f.store,
             Applicant::Local {
@@ -199,7 +201,7 @@ fn invitations_expire_are_revocable_and_are_bounded_at_creation() {
         )
         .unwrap(),
         Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    );
 
     let revoked = f.invite(Terms::default());
     let admin = f.admin;
@@ -210,10 +212,10 @@ fn invitations_expire_are_revocable_and_are_bounded_at_creation() {
             registration::revoke_invitation(tx, Authority::credential(admin), id, at(5))
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.apply_local("member", Some(&revoked.secret)),
         Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    );
 
     for lifetime in [0, -1, registration::MAX_INVITATION_MS + 1] {
         let refused = f.store.writer().write(move |tx| {
@@ -228,10 +230,7 @@ fn invitations_expire_are_revocable_and_are_bounded_at_creation() {
             )
             .map(|_| ())
         });
-        assert!(matches!(
-            refused,
-            Err(Error::InvalidInput("invitation lifetime"))
-        ));
+        assert_matches!(refused, Err(Error::InvalidInput("invitation lifetime")));
     }
 }
 
@@ -245,10 +244,10 @@ fn an_invitation_can_bind_a_tenant_role_and_a_verified_identity() {
         lifetime_ms: registration::DEFAULT_INVITATION_MS,
     });
 
-    assert!(matches!(
+    assert_matches!(
         f.apply_local("member", Some(&bound.secret)),
         Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    );
     let wrong = registration::register(
         &f.store,
         Applicant::External {
@@ -261,10 +260,7 @@ fn an_invitation_can_bind_a_tenant_role_and_a_verified_identity() {
         at(10),
     )
     .unwrap();
-    assert!(matches!(
-        wrong,
-        Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    assert_matches!(wrong, Admission::Refused(Refusal::InvitationUnusable));
 
     let user = admitted(
         registration::register(
@@ -292,10 +288,10 @@ fn an_invitation_can_bind_a_tenant_role_and_a_verified_identity() {
         })
         .unwrap();
     assert_eq!(role, Role::Operator as i64);
-    assert!(matches!(
+    assert_matches!(
         sign_in::complete(&f.store, "github", "4242", None, Policy::default(), at(12)).unwrap(),
         sign_in::Outcome::SignedIn(_)
-    ));
+    );
 }
 
 #[test]
@@ -314,7 +310,7 @@ fn approval_required_creates_a_pending_account_that_holds_nothing() {
     let refused = f.store.writer().write(move |tx| {
         local_auth::issue_session(tx, user, Policy::default(), at(21)).map(|_| ())
     });
-    assert!(matches!(refused, Err(Error::Sqlite(_))));
+    assert_matches!(refused, Err(Error::Sqlite(_)));
 
     let pending = f
         .store
@@ -344,7 +340,7 @@ fn approval_required_creates_a_pending_account_that_holds_nothing() {
         .store
         .writer()
         .write(move |tx| registration::approve(tx, Authority::credential(admin), user, at(24)));
-    assert!(matches!(again, Err(Error::NotFound)));
+    assert_matches!(again, Err(Error::NotFound));
 }
 
 #[test]
@@ -370,19 +366,19 @@ fn rejection_ends_access_and_keeps_the_identity_claimed() {
         .writer()
         .write(move |tx| registration::reject(tx, stepped(admin), user, at(22)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|conn| local_auth::authenticate(conn, &issued.session, at(23))),
         Err(Error::NotFound)
-    ));
+    );
     assert!(matches!(
         local_auth::login(&f.store, "member", PASSWORD, Policy::default(), at(24)).unwrap(),
         Login::Rejected
     ));
-    assert!(matches!(
+    assert_matches!(
         f.apply_local("member", None),
         Admission::Refused(Refusal::AlreadyRegistered)
-    ));
+    );
     let revive = f.store.writer().write(move |tx| {
         tx.execute(
             "UPDATE users SET active = 1 WHERE id = ?1",
@@ -390,7 +386,7 @@ fn rejection_ends_access_and_keeps_the_identity_claimed() {
         )?;
         Ok(())
     });
-    assert!(matches!(revive, Err(Error::Sqlite(_))));
+    assert_matches!(revive, Err(Error::Sqlite(_)));
 }
 
 #[test]
@@ -401,14 +397,14 @@ fn closing_registration_refuses_everyone_new_and_locks_nobody_out() {
 
     f.set_registration(Registration::Closed);
     let spare = f.invite(Terms::default());
-    assert!(matches!(
+    assert_matches!(
         f.apply_local("second", Some(&spare.secret)),
         Admission::Refused(Refusal::RegistrationClosed)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.apply_local("third", None),
         Admission::Refused(Refusal::RegistrationClosed)
-    ));
+    );
 
     assert!(matches!(
         local_auth::login(&f.store, "member", PASSWORD, Policy::default(), at(30)).unwrap(),
@@ -432,10 +428,10 @@ fn closing_registration_refuses_everyone_new_and_locks_nobody_out() {
         stepped_up: true,
     };
     sign_in::link(&f.store, stepped, "github", "4242", None, at(33)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         sign_in::complete(&f.store, "github", "4242", None, Policy::default(), at(34)).unwrap(),
         sign_in::Outcome::SignedIn(_)
-    ));
+    );
 }
 
 #[test]
@@ -456,7 +452,7 @@ fn only_a_platform_admin_sets_policy_approves_or_rejects() {
             at(20),
         )
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     assert_eq!(
         f.store.read(registration::policy).unwrap().registration,
         Registration::InviteOnly
@@ -466,23 +462,23 @@ fn only_a_platform_admin_sets_policy_approves_or_rejects() {
         .store
         .writer()
         .write(move |tx| registration::approve(tx, Authority::credential(theirs), member, at(21)));
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     let refused = f
         .store
         .writer()
         .write(move |tx| registration::reject(tx, Authority::credential(theirs), member, at(22)));
-    assert!(matches!(refused, Err(Error::Forbidden)));
-    assert!(matches!(
+    assert_matches!(refused, Err(Error::Forbidden));
+    assert_matches!(
         f.store
             .read(move |conn| registration::pending(conn, Authority::credential(theirs), 10)),
         Err(Error::Forbidden)
-    ));
+    );
 
     let narrowed = Principal::new(f.root, P::REPOSITORY, None, None);
     let refused = f.store.writer().write(move |tx| {
         registration::approve(tx, Authority::credential(narrowed), member, at(23))
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 }
 
 #[test]
@@ -512,16 +508,16 @@ fn a_tenant_admin_may_invite_only_into_the_tenant_they_administer() {
             )
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.apply_local("reader", Some(&their_invite.secret)),
         Admission::Admitted(_)
-    ));
+    );
 
     let refused = f.store.writer().write(move |tx| {
         registration::invite(tx, Authority::credential(theirs), Terms::default(), at(21))
             .map(|_| ())
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     let other = TenantId::new();
     let admin = f.admin;
     f.store
@@ -550,7 +546,7 @@ fn a_tenant_admin_may_invite_only_into_the_tenant_they_administer() {
         )
         .map(|_| ())
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 }
 
 #[test]
@@ -595,14 +591,14 @@ fn an_installation_is_known_but_inactive_until_an_authorized_binding_exists() {
         })
         .unwrap();
     assert_eq!(again, installation);
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|conn| registration::installation_tenant(
             conn,
             sentinel_store::github_app::stand_in_id(),
             "99999"
         )),
         Err(Error::NotFound)
-    ));
+    );
 
     f.store
         .writer()
@@ -637,7 +633,7 @@ fn an_installation_is_known_but_inactive_until_an_authorized_binding_exists() {
         .store
         .writer()
         .write(move |tx| registration::bind_installation(tx, admin, installation, other, at(24)));
-    assert!(matches!(refused, Err(Error::Conflict)));
+    assert_matches!(refused, Err(Error::Conflict));
     f.store
         .writer()
         .write(move |tx| registration::unbind_installation_trusted(tx, installation, at(25)))
@@ -693,7 +689,7 @@ fn binding_requires_administering_that_tenant_and_the_policy_to_allow_it() {
     let refused = f.store.writer().write(move |tx| {
         registration::bind_installation(tx, outsiders, installation, f.tenant, at(21))
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 
     f.store
         .writer()
@@ -717,7 +713,7 @@ fn binding_requires_administering_that_tenant_and_the_policy_to_allow_it() {
     let refused = f.store.writer().write(move |tx| {
         registration::bind_installation(tx, theirs, installation, f.tenant, at(25))
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     f.store
         .writer()
         .write(move |tx| registration::bind_installation(tx, admin, installation, f.tenant, at(26)))
@@ -726,7 +722,7 @@ fn binding_requires_administering_that_tenant_and_the_policy_to_allow_it() {
     let refused = f.store.writer().write(move |tx| {
         registration::bind_installation(tx, admin, InstallationId::new(), f.tenant, at(27))
     });
-    assert!(matches!(refused, Err(Error::Conflict)));
+    assert_matches!(refused, Err(Error::Conflict));
 }
 
 #[test]
@@ -763,10 +759,10 @@ fn admission_decisions_are_audited_and_spent_invitations_are_purged() {
     let purge = |now: i64| registration::purge_expired_invitations(&f.store, at(now), 10).unwrap();
     let forgotten = 3 + registration::DEFAULT_INVITATION_MS + registration::INVITATION_RETAIN_MS;
     assert_eq!(purge(forgotten - 1), 0);
-    assert!(matches!(
+    assert_matches!(
         f.apply_local("second", Some(&live.secret)),
         Admission::Admitted(_)
-    ));
+    );
     assert_eq!(purge(forgotten), 2, "nothing about either one is kept");
 }
 
@@ -788,10 +784,7 @@ fn a_stranger_refused_by_policy_costs_no_hash_and_cannot_grow_the_audit_trail() 
         .unwrap()
     };
     for _ in 0..40 {
-        assert!(matches!(
-            refused(),
-            Admission::Refused(Refusal::InvitationRequired)
-        ));
+        assert_matches!(refused(), Admission::Refused(Refusal::InvitationRequired));
     }
     let rows = f
         .events()
@@ -926,7 +919,7 @@ fn rejecting_an_approved_account_needs_step_up() {
         .store
         .writer()
         .write(move |tx| registration::reject(tx, Authority::credential(admin), member, at(20)));
-    assert!(matches!(refused, Err(Error::StepUpRequired)), "{refused:?}");
+    assert_matches!(refused, Err(Error::StepUpRequired));
     assert!(matches!(
         local_auth::login(&f.store, "member", PASSWORD, Policy::default(), at(21)).unwrap(),
         Login::Accepted(_)

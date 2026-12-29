@@ -406,7 +406,7 @@ fn read_tar(bytes: &[u8]) -> Vec<Item> {
         at += 512 + size.next_multiple_of(512) as usize;
         match kind {
             b'x' => {
-                let text = String::from_utf8_lossy(&body).into_owned();
+                let text = String::from_utf8_lossy_owned(body);
                 let path = text
                     .trim_end_matches('\n')
                     .split_once(" path=")

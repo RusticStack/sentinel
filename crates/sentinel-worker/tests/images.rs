@@ -4,7 +4,7 @@
 mod shim_dir;
 
 use std::{
-    fs,
+    assert_matches, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
@@ -188,13 +188,13 @@ fn the_pull_overlaps_the_checkout() {
         Verdict::Failed(FailureClass::Preparation, _) => {}
         other => panic!("expected a preparation failure, got {other:?}"),
     }
-    assert!(matches!(
+    assert_matches!(
         rec.events.lock().unwrap().as_slice(),
         [
             Event::PreparationStarted,
             Event::Failed(FailureClass::Preparation)
         ]
-    ));
+    );
     assert!(rec.summary.lock().unwrap().is_some());
 }
 
@@ -238,6 +238,10 @@ case "$1" in
     exit 1 ;;
   pull)
     echo "pull $key" >> "$dir/calls"
+    if [ -e "$dir/fails-$key" ]; then
+      while IFS= read -r line; do printf '%s\n' "$line"; done < "$dir/fails-$key" >&2
+      exit 125
+    fi
     : > "$dir/present-$key"
     : > "$dir/repaired-$key"
     exit 0 ;;
@@ -333,6 +337,42 @@ fn an_image_podman_cannot_confirm_is_pulled_again() {
             .unwrap()
     );
     assert_eq!(pulls_of(dir, &corrupt), 1);
+}
+
+#[test]
+fn a_failed_pull_tells_the_job_and_the_operator_each_their_part() {
+    // Podman 5.7.0 with two mirrors for the registry of the image.
+    let recorded = include_str!("recorded/podman-pull-errors.txt")
+        .split("### ")
+        .find_map(|case| case.strip_prefix("5.7 two-mirrors\n"))
+        .unwrap();
+    let dir = podman_shim();
+    let digest = digest_of(5);
+    fs::write(dir.join(format!("fails-{digest}")), recorded).unwrap();
+    let journal = Arc::new(Mutex::new(Vec::new()));
+    let images = Images::telling(PathBuf::from("unused-auth.json"), {
+        let journal = Arc::clone(&journal);
+        move |error| journal.lock().unwrap().push(error)
+    });
+    let error = images
+        .pull(
+            &format!("docker.io/library/busybox@{digest}"),
+            Duration::from_secs(10),
+            &uncanceled(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.ends_with("manifest unknown"), "{error}");
+    assert!(
+        !error.contains("corp") && !error.contains("127.0.0"),
+        "{error}"
+    );
+    let journal = journal.lock().unwrap();
+    assert_eq!(journal.len(), 1);
+    assert!(
+        journal[0].contains("mirror-one.corp.invalid:5000/hub/path/"),
+        "{journal:?}"
+    );
 }
 
 #[test]

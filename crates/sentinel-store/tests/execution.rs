@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
     AttemptId, Event, FailureClass, Fence, JobId, JobState, Outcome, PoolId, RepoId, RunId,
@@ -244,12 +246,12 @@ fn a_decline_is_fenced_and_hands_back_an_acknowledged_attempt_that_never_started
     ack(&f, w, &offer, at(2_150));
     let (attempt, fence) = (offer.attempt, offer.fence);
     for (who, fence) in [(other, fence), (w, Fence(fence.0 + 1))] {
-        assert!(matches!(
+        assert_matches!(
             f.store
                 .writer()
                 .write(move |tx| dispatch::decline(tx, who, attempt, fence, at(2_200))),
             Err(Error::NotFound)
-        ));
+        );
     }
     assert_eq!(state(&f, offer.job), JobState::Leased);
     assert_eq!(
@@ -285,12 +287,12 @@ fn a_decline_is_fenced_and_hands_back_an_acknowledged_attempt_that_never_started
             )
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .writer()
             .write(move |tx| dispatch::decline(tx, w, attempt, fence, at(2_700))),
         Err(Error::Conflict)
-    ));
+    );
     assert_eq!(state(&f, ids[0]), JobState::Preparing);
 }
 
@@ -307,14 +309,14 @@ fn the_spec_is_served_only_after_the_acknowledgement() {
             .unwrap()
     };
     assert_eq!(gate(&f), dispatch::SpecGate::Unacknowledged);
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|c| dispatch::spec_bytes(c, w, attempt)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store.read(|c| dispatch::job_context(c, w, attempt)),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(
         f.store
             .read(|c| dispatch::spec_gate(c, WorkerId::new(), attempt))
@@ -586,7 +588,7 @@ fn a_duplicate_report_is_refused_and_leaves_the_job_where_it_was() {
         })
         .unwrap();
     // The same report again: no edge leaves `preparing` for `preparing`.
-    assert!(matches!(
+    assert_matches!(
         f.store.writer().write(move |tx| {
             dispatch::report(
                 tx,
@@ -602,7 +604,7 @@ fn a_duplicate_report_is_refused_and_leaves_the_job_where_it_was() {
         Err(Error::Transition(
             sentinel_core::TransitionError::Invalid { .. }
         ))
-    ));
+    );
     assert_eq!(state(&f, ids[0]), JobState::Preparing);
     f.store
         .writer()
@@ -619,12 +621,12 @@ fn a_duplicate_report_is_refused_and_leaves_the_job_where_it_was() {
         .unwrap();
     assert_eq!(state(&f, ids[0]), JobState::Terminal(Outcome::Passed));
     // The completion again, after the attempt was released: the report names no live attempt.
-    assert!(matches!(
+    assert_matches!(
         f.store.writer().write(move |tx| {
             dispatch::report(tx, w, attempt, fence, Event::Passed, None, at(2_260), None)
         }),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(state(&f, ids[0]), JobState::Terminal(Outcome::Passed));
 }
 
@@ -656,20 +658,20 @@ fn renegotiation_records_what_the_worker_states_now_but_not_a_new_architecture()
         arch: Arch::Aarch64,
         ..negotiated(more)
     };
-    assert!(matches!(
+    assert_matches!(
         f.store
             .writer()
             .write(move |tx| workers::renegotiate(tx, w, arm)),
         Err(Error::Conflict)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store.writer().write(move |tx| workers::renegotiate(
             tx,
             WorkerId::new(),
             negotiated(more)
         )),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]

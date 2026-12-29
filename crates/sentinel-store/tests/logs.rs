@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use std::time::{Duration, Instant};
 
 use sentinel_core::{AttemptId, JobId, RunId, UnixMillis};
@@ -46,10 +48,10 @@ fn frames_are_stored_in_sequence_acknowledged_once_durable_and_completed_with_ga
     let temp = tempfile::tempdir().unwrap();
     let logs = LogStore::open(temp.path().join("logs")).unwrap();
     let attempt = AttemptId::new();
-    assert!(matches!(
+    assert_matches!(
         logs.tail(run(), job(), attempt, 0, 10, None),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(
         logs.append(run(), job(), attempt, &frame(1, "one\n"))
             .unwrap(),
@@ -96,23 +98,23 @@ fn frames_are_stored_in_sequence_acknowledged_once_durable_and_completed_with_ga
             .len(),
         1
     );
-    assert!(matches!(
+    assert_matches!(
         logs.finish(run(), job(), attempt, 1, &[]),
         Err(Error::Conflict)
-    ));
+    );
     logs.finish(run(), job(), attempt, 6, &[(9, 9)]).unwrap();
     let tail = logs.tail(run(), job(), attempt, 0, 10, None).unwrap();
     assert!(tail.complete);
     assert_eq!(tail.gaps, vec![(5, 6), (9, 9)]);
-    assert!(matches!(
+    assert_matches!(
         logs.append(run(), job(), attempt, &frame(3, "late\n")),
         Err(Error::Conflict)
-    ));
+    );
     logs.finish(run(), job(), attempt, 6, &[]).unwrap();
-    assert!(matches!(
+    assert_matches!(
         logs.finish(run(), job(), attempt, 7, &[]),
         Err(Error::Conflict)
-    ));
+    );
 }
 
 #[test]
@@ -620,7 +622,7 @@ fn deferred_frames_are_readable_and_a_window_syncs_once_before_it_is_acknowledge
     let temp = tempfile::tempdir().unwrap();
     let logs = LogStore::open(temp.path().join("logs")).unwrap();
     let attempt = AttemptId::new();
-    assert!(matches!(logs.sync(attempt), Err(Error::Conflict)));
+    assert_matches!(logs.sync(attempt), Err(Error::Conflict));
     for seq in 1..=5 {
         assert_eq!(
             logs.append_deferred(
@@ -781,10 +783,10 @@ fn a_line_is_found_in_the_frame_holding_its_first_byte() {
     assert_eq!(beyond.after, 5);
     assert!(beyond.exact);
     assert!(!beyond.complete);
-    assert!(matches!(
+    assert_matches!(
         logs.seek_line(run(), job(), attempt, 0),
         Err(Error::InvalidInput(_))
-    ));
+    );
     logs.finish(run(), job(), attempt, 5, &[]).unwrap();
     let ended = at(5);
     assert!(!ended.found && ended.complete);
@@ -792,10 +794,10 @@ fn a_line_is_found_in_the_frame_holding_its_first_byte() {
     let dir = logs.attempt_dir(run(), job(), attempt);
     let tail = read_dir(&dir, at(3).after, 10, None).unwrap();
     assert_eq!(tail.frames.first().map(|f| f.seq), Some(4));
-    assert!(matches!(
+    assert_matches!(
         seek_line(&temp.path().join("absent"), 1),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 /// Every line of a log whose frames cut lines anywhere resolves to the frame a byte-by-byte model names, across
@@ -1226,10 +1228,10 @@ fn a_wall_time_lookup_brackets_the_frames_between_two_checkpoints() {
     assert_eq!(at(late), seek(3, None));
     logs.finish(run(), job(), attempt, 3, &[]).unwrap();
     assert!(at(late).complete);
-    assert!(matches!(
+    assert_matches!(
         seek_time(&temp.path().join("absent"), early),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 /// A seal record is a wall-time checkpoint too, and a segment before the instant need not be read to place it.

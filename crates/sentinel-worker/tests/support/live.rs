@@ -4,6 +4,7 @@
 
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -11,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sentinel_auth::secret::Digest;
 use sentinel_core::{
     AttemptId, DeliveryId, JobId, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal},
@@ -87,6 +89,78 @@ pub struct Live {
     settled: bool,
 }
 
+/// What a worker, in this process or another, needs to connect as the one that is enrolled.
+pub struct Seat {
+    controller: SocketAddr,
+    server: Digest,
+    worker: WorkerId,
+    identity: PathBuf,
+}
+
+impl Seat {
+    const CERT: &str = "worker.crt";
+    const KEY: &str = "worker.key";
+
+    /// As text, for another process; [`Seat::read`] is the way back.
+    pub fn write(&self) -> String {
+        let server: String = self.server.0.iter().map(|b| format!("{b:02x}")).collect();
+        let (controller, worker) = (&self.controller, self.worker);
+        format!("{controller}|{server}|{worker}|{}", self.identity.display())
+    }
+
+    pub fn read(text: &str) -> Seat {
+        let parts: Vec<&str> = text.splitn(4, '|').collect();
+        let byte = |n: usize| u8::from_str_radix(&parts[1][2 * n..2 * n + 2], 16).unwrap();
+        Seat {
+            controller: parts[0].parse().unwrap(),
+            server: Digest(std::array::from_fn(byte)),
+            worker: parts[2].parse().unwrap(),
+            identity: PathBuf::from(parts[3]),
+        }
+    }
+
+    pub fn worker(&self) -> WorkerId {
+        self.worker
+    }
+
+    /// Works for the controller until `handle` is stopped.
+    pub fn hold(
+        &self,
+        executor: &impl Executor,
+        handle: &Handle,
+        protocol_max: u16,
+        capabilities: Capabilities,
+    ) -> sentinel_link::Result<()> {
+        let config = worker::Config {
+            controller: self.controller.into(),
+            dialed: Default::default(),
+            server: self.server,
+            also_pinned: Vec::new(),
+            worker: self.worker,
+            hello: Hello {
+                protocol_min: ProtocolVersion(1),
+                protocol_max: ProtocolVersion(protocol_max),
+                capabilities,
+                arch: Arch::X86_64,
+                software: "test".into(),
+            },
+            capacity: Capacity {
+                cpu_millis: 4_000,
+                memory_bytes: 4 << 30,
+            },
+            profile: sentinel_protocol::negotiate::Profile {
+                // A profile-protocol worker must state its scratch disk; zero offers none and every job declares some.
+                disk_bytes: 64 << 30,
+                ..sentinel_protocol::negotiate::Profile::default()
+            },
+            remote_cache: false,
+        };
+        let at = |name| self.identity.join(name);
+        let identity = Identity::load(&at(Self::CERT), &at(Self::KEY))?;
+        worker::run(config, identity, executor, handle, &|_| {})
+    }
+}
+
 pub fn containers_of(worker: WorkerId) -> Option<Vec<String>> {
     let output = Command::new("podman")
         .args(["ps", "-a", "--filter"])
@@ -123,6 +197,13 @@ impl Live {
         capabilities: Capabilities,
         key: Option<Arc<sentinel_auth::sealed::Key>>,
     ) -> (Live, Arc<E>) {
+        let mut live = Self::without_worker(key);
+        let executor = live.join(make, protocol_max, capabilities);
+        (live, executor)
+    }
+
+    /// A controller whose one worker is enrolled and not there.
+    pub fn without_worker(key: Option<Arc<sentinel_auth::sealed::Key>>) -> Live {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("origin");
         fs::create_dir(&repo).unwrap();
@@ -191,66 +272,70 @@ impl Live {
         let worker_dir = temp.path().join("worker");
         fs::create_dir(&worker_dir).unwrap();
         let worker_id = WorkerId::new();
-        let executor = Arc::new(make(&worker_dir, worker_id));
-        let handle = Arc::new(Handle::new());
-        let link = {
-            let (executor, handle) = (Arc::clone(&executor), Arc::clone(&handle));
-            let config = worker::Config {
-                controller: controller.local_addr().into(),
-                dialed: Default::default(),
-                server: controller.fingerprint(),
-                also_pinned: Vec::new(),
-                worker: worker_id,
-                hello: Hello {
-                    protocol_min: ProtocolVersion(1),
-                    protocol_max: ProtocolVersion(protocol_max),
-                    capabilities,
-                    arch: Arch::X86_64,
-                    software: "test".into(),
-                },
-                capacity: Capacity {
-                    cpu_millis: 4_000,
-                    memory_bytes: 4 << 30,
-                },
-                profile: sentinel_protocol::negotiate::Profile {
-                    // A profile-protocol worker must state its scratch disk; zero offers none and every job declares some.
-                    disk_bytes: 64 << 30,
-                    ..sentinel_protocol::negotiate::Profile::default()
-                },
-                remote_cache: false,
-            };
-            let identity = Identity::generate("worker").unwrap();
-            sentinel_link::testing::enroll(&store, &enrollment, config.worker, &identity).unwrap();
-            thread::spawn(move || worker::run(config, identity, &*executor, &handle, &|_| {}))
-        };
+        let identity = Identity::generate("worker").unwrap();
+        identity
+            .save(&temp.path().join(Seat::CERT), &temp.path().join(Seat::KEY))
+            .unwrap();
+        sentinel_link::testing::enroll(&store, &enrollment, worker_id, &identity).unwrap();
+        Live {
+            temp,
+            store,
+            logs,
+            controller: Some(controller),
+            tenant,
+            repo_id,
+            pool,
+            root,
+            worker: worker_id,
+            storage: sentinel_auth::storage::StorageKey::derive(
+                key.as_deref(),
+                worker_id.as_bytes(),
+                tenant.as_bytes(),
+            ),
+            worker_dir,
+            repo,
+            sha,
+            handle: Arc::new(Handle::new()),
+            link: None,
+            settled: false,
+        }
+    }
+
+    pub fn seat(&self) -> Seat {
+        Seat {
+            controller: self.controller().local_addr(),
+            server: self.controller().fingerprint(),
+            worker: self.worker,
+            identity: self.temp.path().to_owned(),
+        }
+    }
+
+    /// Starts the worker in this process, in the place of one that is gone.
+    pub fn join<E: Executor + Send + Sync + 'static>(
+        &mut self,
+        make: impl FnOnce(&Path, WorkerId) -> E,
+        protocol_max: u16,
+        capabilities: Capabilities,
+    ) -> Arc<E> {
+        let executor = Arc::new(make(&self.worker_dir, self.worker));
+        self.handle = Arc::new(Handle::new());
+        let (seat, held, handle) = (self.seat(), Arc::clone(&executor), Arc::clone(&self.handle));
+        self.link = Some(thread::spawn(move || {
+            seat.hold(&*held, &handle, protocol_max, capabilities)
+        }));
+        let there = vec![self.worker];
         eventually("worker connected", Duration::from_secs(60), || {
-            controller.connected() == vec![worker_id]
+            self.controller().connected() == there
         });
-        (
-            Live {
-                temp,
-                store,
-                logs,
-                controller: Some(controller),
-                tenant,
-                repo_id,
-                pool,
-                root,
-                worker: worker_id,
-                storage: sentinel_auth::storage::StorageKey::derive(
-                    key.as_deref(),
-                    worker_id.as_bytes(),
-                    tenant.as_bytes(),
-                ),
-                worker_dir,
-                repo,
-                sha,
-                handle,
-                link: Some(link),
-                settled: false,
-            },
-            executor,
-        )
+        executor
+    }
+
+    /// Ends the session of the worker in this process.
+    pub fn leave(&mut self) {
+        self.handle.stop();
+        if let Some(link) = self.link.take() {
+            let _ = link.join();
+        }
     }
 
     pub fn controller(&self) -> &Controller {
@@ -367,10 +452,7 @@ external_id, event, ref_name, old_sha, new_sha, state, received_ms,
     }
 
     pub fn stop(mut self) {
-        self.handle.stop();
-        if let Some(link) = self.link.take() {
-            let _ = link.join();
-        }
+        self.leave();
         if let Some(controller) = self.controller.take() {
             assert!(controller.shutdown(Duration::from_secs(10)));
         }
