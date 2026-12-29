@@ -63,6 +63,10 @@ MemoryMax=2G
 TasksMax=4096
 LimitNOFILE=65536
 LimitCORE=0
+# When the whole machine runs out of memory, the kernel ends jobs before anything else that runs on it. Every job
+# process inherits this and cannot go below it. Steps go 200 above it, so that they end before the worker does, and
+# what is left to 1000 is for the processes a step itself would rather lose.
+OOMScoreAdjust=700
 
 # Sandbox. Only what rootless Podman tolerates. NoNewPrivileges would disable the
 # setuid helpers, PrivateDevices, the Protect* kernel switches and
