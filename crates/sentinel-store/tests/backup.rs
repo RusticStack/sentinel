@@ -236,6 +236,7 @@ jobs:
             &self.data,
             &self.target(),
             "test",
+            backup::Made::BySchedule,
         )
         .unwrap()
     }
@@ -435,7 +436,15 @@ fn a_backup_holds_the_maintenance_lock_and_waits_for_it() {
         f.target(),
     );
     let run = std::thread::spawn(move || {
-        backup::create(&store, &objects, &data, &target, "test").unwrap()
+        backup::create(
+            &store,
+            &objects,
+            &data,
+            &target,
+            "test",
+            backup::Made::ByHand,
+        )
+        .unwrap()
     });
     std::thread::sleep(Duration::from_millis(300));
     assert!(
@@ -469,8 +478,11 @@ fn pruning_keeps_the_newest_and_exactly_what_they_name() {
     let two = f.backup();
     std::thread::sleep(Duration::from_millis(1_100));
     let three = f.backup();
-    assert_matches!(backup::prune(&f.target(), 0), Err(Error::InvalidInput(_)));
-    let pruned = backup::prune(&f.target(), 2).unwrap();
+    assert_matches!(
+        backup::prune(&f.target(), backup::Made::BySchedule, 0),
+        Err(Error::InvalidInput(_))
+    );
+    let pruned = backup::prune(&f.target(), backup::Made::BySchedule, 2).unwrap();
     assert_eq!(pruned.backups, vec![one.id]);
     assert_eq!(pruned.objects, 1, "the first object had no other backup");
     fn walk(dir: &std::path::Path) -> u64 {
@@ -561,7 +573,7 @@ fn an_interrupted_backup_leaves_nothing_the_next_one_does_not_clean() {
         backup::list(&f.target()).unwrap(),
         vec![first.id.clone(), second.id.clone()]
     );
-    backup::prune(&f.target(), 2).unwrap();
+    backup::prune(&f.target(), backup::Made::BySchedule, 2).unwrap();
     assert!(!stray.exists(), "no kept backup names the part file");
     assert!(backup::verify(&f.target(), &first.id).unwrap().ok());
 }
@@ -614,7 +626,8 @@ fn pruning_waits_for_a_running_backup_instead_of_deleting_its_files() {
         .unwrap();
     holder.lock().unwrap();
     let target = f.target();
-    let pruning = std::thread::spawn(move || backup::prune(&target, 1).unwrap());
+    let pruning =
+        std::thread::spawn(move || backup::prune(&target, backup::Made::BySchedule, 1).unwrap());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         backup::list(&f.target()).unwrap().len(),
@@ -1048,6 +1061,7 @@ fn backups_killed_at_staggered_points_leave_only_complete_ones() {
                 &data,
                 std::path::Path::new(&target),
                 "child",
+                backup::Made::BySchedule,
             );
         }
     }
@@ -1101,7 +1115,15 @@ fn backups_killed_at_staggered_points_leave_only_complete_ones() {
     let store = Arc::new(Store::open(data.join("metadata.sqlite"), Durability::Normal).unwrap());
     let objects = Arc::new(Objects::open(&data).unwrap());
     let survivors = backup::list(&target).unwrap().len();
-    let report = backup::create(&store, &objects, &data, &target, "after").unwrap();
+    let report = backup::create(
+        &store,
+        &objects,
+        &data,
+        &target,
+        "after",
+        backup::Made::BySchedule,
+    )
+    .unwrap();
     assert!(report.objects_corrupt.is_empty() && report.objects_missing.is_empty());
     assert!(
         fs::read_dir(&target)
@@ -1110,7 +1132,7 @@ fn backups_killed_at_staggered_points_leave_only_complete_ones() {
             .all(|e| !e.file_name().to_string_lossy().ends_with(".partial")),
         "the next backup removed every staging directory"
     );
-    backup::prune(&target, 2).unwrap();
+    backup::prune(&target, backup::Made::BySchedule, 2).unwrap();
     let ids = backup::list(&target).unwrap();
     assert!(ids.len() <= 2 && ids.contains(&report.id));
     for id in &ids {
@@ -1179,7 +1201,15 @@ fn backup_and_restore_leave_nothing_readable_by_group_or_other() {
         let open = f.dir.path().join("open");
         fs::create_dir(&open).unwrap();
         assert_ne!(fs::metadata(&open).unwrap().permissions().mode() & 0o077, 0);
-        let again = backup::create(&f.store, &f.objects, &f.data, &open, "test").unwrap();
+        let again = backup::create(
+            &f.store,
+            &f.objects,
+            &f.data,
+            &open,
+            "test",
+            backup::Made::ByHand,
+        )
+        .unwrap();
         assert!(again.target_open_to_others);
         let into = f.dir.path().join("open-restore");
         fs::create_dir(&into).unwrap();
@@ -1278,6 +1308,80 @@ fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_
         &scheduler(&fresh),
         Duration::from_secs(30)
     ));
+}
+
+/// Makes one as the scheduler does and names it `id`, so that the next one need not wait for another second.
+fn made_as(f: &Fixture, scheduler: &backup::Scheduler, made: backup::Made, id: &str) {
+    let report = scheduler.once(made).unwrap();
+    fs::rename(f.target().join(report.id), f.target().join(id)).unwrap();
+}
+
+// Whoever repeated a backup by hand pushed every older one out.
+#[test]
+fn twenty_backups_by_hand_leave_every_one_of_the_schedule_and_the_schedule_leaves_those_by_hand() {
+    use backup::Made::{ByHand, BySchedule};
+    let f = fixture();
+    sentinel_store::settings::change(
+        &f.store,
+        sentinel_store::auth::Authority::HostLocal,
+        serde_json::json!({ "backup": { "keep": 3 } }),
+        UnixMillis::now(),
+    )
+    .unwrap();
+    let first = f.put(b"only in the oldest backup of the schedule");
+    let scheduler = scheduler(&f);
+    for n in 1..=3 {
+        made_as(&f, &scheduler, BySchedule, &format!("20250101T00000{n}Z"));
+    }
+    let tenant = f.tenant;
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "DELETE FROM objects WHERE tenant_id = ?1 AND digest = ?2",
+                (tenant.as_bytes().as_slice(), first.as_bytes().as_slice()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for n in 1..=20 {
+        made_as(&f, &scheduler, ByHand, &format!("20250102T0000{n:02}Z"));
+    }
+    let of_schedule = |n: u32| format!("20250101T00000{n}Z");
+    let by_hand = |n: u32| format!("20250102T0000{n:02}Z");
+    let expected: Vec<_> = (1..=3)
+        .map(of_schedule)
+        .chain((18..=20).map(by_hand))
+        .collect();
+    assert_eq!(backup::list(&f.target()).unwrap(), expected);
+    for id in &expected {
+        assert!(backup::verify(&f.target(), id).unwrap().ok(), "{id}");
+    }
+
+    for n in 1..=4 {
+        made_as(&f, &scheduler, BySchedule, &format!("20250103T00000{n}Z"));
+    }
+    let expected: Vec<_> = (18..=20)
+        .map(by_hand)
+        .chain((2..=4).map(|n| format!("20250103T00000{n}Z")))
+        .collect();
+    assert_eq!(backup::list(&f.target()).unwrap(), expected);
+}
+
+// One by hand counted as the schedule's, so repeating it put the next one of the schedule off for ever.
+#[test]
+fn a_backup_by_hand_does_not_put_the_schedule_off() {
+    let f = fixture();
+    scheduler(&f).once(backup::Made::ByHand).unwrap();
+    let restarted = scheduler(&f);
+    assert!(takes_a_backup_within(&restarted, Duration::from_secs(30)));
+    let target = f.target();
+    let kinds: Vec<_> = backup::list(&target)
+        .unwrap()
+        .iter()
+        .map(|id| backup::made(&backup::manifest(&target, id).unwrap()))
+        .collect();
+    assert_eq!(kinds, [backup::Made::ByHand, backup::Made::BySchedule]);
 }
 
 // The database lands last, so a restore killed at any instant leaves a directory without one, never half of a controller.

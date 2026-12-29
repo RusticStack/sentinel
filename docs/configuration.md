@@ -74,7 +74,7 @@ A change is checked as a whole, recorded in the audit log and in force when the 
 | `source_destinations` | none | The servers repositories may be fetched from, exactly: `https://host[:port]` or `ssh://user@host[:port]`, at most 128. A repository of the GitHub App needs no entry ([sources](sources.md#git-servers)). An `https` entry also lets the controller look up [image tags](pipeline-schema.md#images) at a registry inside your network |
 | `auto_join` | none | [Domain auto-join](#domain-auto-join) |
 | `runners.classes`, `runners.group_id` | none, 1 | [Runner classes](#runner-classes) |
-| `backup.interval_secs`, `backup.keep` | 3000, 24 | When the controller backs up to `[backup] dir`: every 300 to 604,800 seconds, the newest 1 to 1,000 kept |
+| `backup.interval_secs`, `backup.keep` | 3000, 24 | When the controller backs up to `[backup] dir`: every 300 to 604,800 seconds, the newest 1 to 1,000 kept. Those [made by hand](operate.md#back-up) are not counted |
 | `storage.quota_bytes` | 0 | What all organizations may store together; 0 is unlimited |
 | `storage.tenant_quota_bytes`, `storage.personal_quota_bytes` | from the disk | What an organization and a personal namespace inherit: a 20th of the disk (8 to 50 GiB) and a 100th (2 to 10 GiB); 0 is unlimited |
 | `storage.soft_percent`, `storage.hard_percent` | 80, 100 | Of a quota: where an organization is warned, and where its caches go and its artifacts are refused |

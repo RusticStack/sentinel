@@ -928,6 +928,7 @@ fn list_backups(state: &State, request: &Request) -> Route {
                 "took_ms": m["took_ms"],
                 "schema": m["schema"],
                 "version": m["version"],
+                "by_hand": sentinel_store::backup::made(&m) == sentinel_store::backup::Made::ByHand,
                 "metadata_bytes": m["metadata"]["bytes"],
                 "objects": m["objects"]["rows"],
                 "key_required": m["key"]["required"],
@@ -1002,7 +1003,12 @@ fn diagnostics(state: &State, request: &Request, query: &str) -> Route {
 }
 
 fn start_backup(state: &State, request: &mut Request) -> Route {
-    platform(state, request, true)?;
+    let authority = platform(state, request, true)?.authority();
+    // It deletes the oldest of those made by hand.
+    state
+        .store
+        .read(move |c| authority.require_fresh(c))
+        .map_err(store_error)?;
     let Some(backups) = state.objects.backups() else {
         return Err(err(
             ErrorCode::Conflict,
