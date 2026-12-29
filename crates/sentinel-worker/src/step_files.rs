@@ -13,7 +13,10 @@ use sentinel_core::AttemptId;
 
 use crate::{
     Result,
-    attempt::{create_mounted_dir, create_mounted_file, create_private_dir, wipe_file},
+    attempt::{
+        create_delivery_root, create_mounted_dir, create_mounted_file, create_private_dir,
+        wipe_file,
+    },
     podman::Mount,
 };
 
@@ -34,10 +37,7 @@ pub struct StepFiles {
 impl StepFiles {
     pub fn create(data_dir: &Path, attempt: AttemptId) -> Result<StepFiles> {
         let base = root(data_dir);
-        if let Some(runtime) = base.parent() {
-            create_private_dir(runtime, true)?;
-        }
-        create_private_dir(&base, true)?;
+        create_delivery_root(&base)?;
         let private = base.join(attempt.to_string());
         create_private_dir(&private, false)?;
         let files = StepFiles {

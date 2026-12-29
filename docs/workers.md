@@ -91,6 +91,8 @@ This restarts the worker, as an upgrade does, which [cuts off the jobs that run 
 
 It runs as the account `sentinel-worker`, which has no login, its own range of subordinate ids and, on a machine with `/dev/kvm`, that group. Firewalls, sysctls, Docker, sshd and other services are not touched.
 
+Where SELinux is on (Fedora, RHEL), jobs in containers stay confined by it. The worker gives its own directories the type `container_file_t` when it starts, so do not run `restorecon` on `/var/lib/sentinel-worker`: jobs could then not read the caches that are there. If it has happened, stop the worker, delete `/var/lib/sentinel-worker/cache` and start it again.
+
 `systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, in the end about every 30 seconds. One that was removed on the controller stops for good with status 3.
 
 ### What somebody with root on it can read

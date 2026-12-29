@@ -826,6 +826,11 @@ impl Executor {
         ] {
             crate::private_dir_all(&root.join(dir))?;
         }
+        crate::selinux::open_to_containers([
+            root.as_path(),
+            &root.join(crate::workspace::WORKSPACES_DIR),
+            &root.join(sentinel_cache::attach::ROOT_DIR),
+        ])?;
         let mirrors = if git_mirrors {
             match crate::checkout::Mirrors::open(&root.join(crate::checkout::MIRRORS_DIR)) {
                 Ok(mirrors) => Some(mirrors),

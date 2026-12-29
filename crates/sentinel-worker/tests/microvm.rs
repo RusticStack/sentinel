@@ -1736,8 +1736,15 @@ fn the_rules_are_accepted_by_nft() {
     let file = dir.path().join("egress.nft");
     fs::write(&file, &rules).unwrap();
     let out = std::process::Command::new("podman")
-        .args(["unshare", "unshare", "--net", "nft", "-c", "-f"])
+        .args([
+            "unshare",
+            "sh",
+            "-c",
+            sentinel_worker::runner::LOAD_RULES,
+            "sh",
+        ])
         .arg(&file)
+        .args(["unshare", "--net", "nft", "-c"])
         .output()
         .unwrap();
     assert!(

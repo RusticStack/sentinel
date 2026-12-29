@@ -1180,6 +1180,7 @@ impl Container {
                 "{WORKSPACE_MOUNT}/{private}:ro,size=4k,mode=0555,notmpcopyup"
             ));
         }
+        cmd.args(crate::selinux::container_arguments());
         cmd.args(limits.file_size_argument());
         for mount in mounts.iter().chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {

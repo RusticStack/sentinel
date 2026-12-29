@@ -1455,6 +1455,7 @@ dependencies = [
  "libc",
  "rcgen",
  "rusqlite",
+ "rustix",
  "rustls",
  "sentinel-api",
  "sentinel-auth",

@@ -60,6 +60,12 @@ const NAME_PREFIX: &str = "sentinel-runner-";
 
 /// Every lease's directory on this host, by the lease's hex.
 const RUNNERS_DIR: &str = "runners";
+/// Hands the rules in a file to the command that follows it. SELinux has a domain for `nft` that may not read the
+/// worker's files; what cannot be read here ends the script before `nft` could take nothing for the rules.
+pub const LOAD_RULES: &str = r#"set -eu
+rules=$(cat -- "$1")
+shift
+printf '%s\n' "$rules" | "$@" -f -"#;
 
 /// The label every runner container carries, beside [`LABEL_WORKER`].
 pub const LABEL_RUNNER: &str = "io.sentinel.runner";
@@ -340,6 +346,9 @@ impl Plan {
         ] {
             text(&mut args, pair.to_owned());
         }
+        for argument in crate::selinux::container_arguments() {
+            text(&mut args, (*argument).to_owned());
+        }
         text(&mut args, "--userns".to_owned());
         text(&mut args, user_mapping());
         // No host path backs either tmpfs, so neither a job's output nor the runner's settings
@@ -539,10 +548,11 @@ impl Plan {
             return Ok(());
         }
         let mut cmd = podman::unshare_command();
-        cmd.arg("nsenter")
+        cmd.args(["sh", "-c", LOAD_RULES, "sh"])
+            .arg(self.dir.join("egress.nft"))
+            .arg("nsenter")
             .arg(format!("--net=/proc/{pid}/ns/net"))
-            .args(["nft", "-f"])
-            .arg(self.dir.join("egress.nft"));
+            .arg("nft");
         let out =
             process::run_canceled(cmd, deadline(CREATE_TIMEOUT), "runner rules", Some(cancel))?;
         if out.success() {

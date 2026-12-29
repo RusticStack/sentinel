@@ -311,7 +311,9 @@ if [ -f "$dir/egress.nft" ]; then
 	ip addr add 10.211.0.1/30 dev vmtap
 	ip link set vmtap up
 	echo 1 > /proc/sys/net/ipv4/ip_forward
-	nft -f "$dir/egress.nft"
+	# SELinux has a domain for nft that may not read the worker's files.
+	rules=$(cat "$dir/egress.nft")
+	printf '%s\n' "$rules" | nft -f -
 fi
 jail_file() {
 	: > "$dir/$2"

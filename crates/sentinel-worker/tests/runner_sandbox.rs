@@ -20,7 +20,7 @@ use sentinel_core::{RunnerLeaseId, WorkerId};
 use sentinel_worker::{
     microvm::{self, net},
     podman::{self, Limits, Network},
-    runner::{Image, MAX_CONFIG_BYTES, Plan, Policy, START, Sandbox, guest},
+    runner::{Image, LOAD_RULES, MAX_CONFIG_BYTES, Plan, Policy, START, Sandbox, guest},
 };
 
 /// The canary this suite looks for in every sink. It is the marker a real answer would carry: a fake
@@ -347,8 +347,9 @@ fn the_generated_rules_are_accepted_by_nft() {
         plan.stage().unwrap();
         let rules = plan.dir().join("egress.nft");
         let out = Command::new("podman")
-            .args(["unshare", "unshare", "--net", "nft", "-c", "-f"])
+            .args(["unshare", "sh", "-c", LOAD_RULES, "sh"])
             .arg(&rules)
+            .args(["unshare", "--net", "nft", "-c"])
             .output()
             .unwrap();
         assert!(
