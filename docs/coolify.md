@@ -5,7 +5,7 @@ For a machine on which Coolify already runs. Its proxy, Traefik or Caddy, holds 
 The controller and the web interface listen on loopback only, and a container does not reach the loopback of its host. So the proxy gets a Docker network that holds nobody else, and systemd passes on what comes from there:
 
 ```text
-browser, GitHub ── 443 ──> coolify-proxy ── network "sentinel" ──> 172.30.71.1:7080, :3000 ──> 127.0.0.1
+browser, GitHub ── 443 ──> coolify-proxy ── network "sentinel" ──> 172.30.71.1:7080, :7081 ──> 127.0.0.1
 workers ── 7443 ──────────────────────────────────────────────────────────────────────────> controller
 ```
 
@@ -31,7 +31,7 @@ workers ── 7443 ────────────────────
    sudo docker network create --internal --subnet 172.30.71.0/29 --gateway 172.30.71.1 --opt com.docker.network.bridge.name=sentinel0 sentinel
    sudo cp /etc/sentinel/proxy/coolify/sentinel-bridge@.socket /etc/sentinel/proxy/coolify/sentinel-bridge@.service /etc/systemd/system/
    sudo systemctl daemon-reload
-   sudo systemctl enable --now sentinel-bridge@7080.socket sentinel-bridge@3000.socket
+   sudo systemctl enable --now sentinel-bridge@7080.socket sentinel-bridge@7081.socket
    ```
 
    If 172.30.71.0/29 is taken, choose another network and write its address into the socket file and into the file of step 4.
@@ -70,10 +70,10 @@ workers ── 7443 ────────────────────
 
    ```sh
    sudo ufw allow 7443/tcp
-   sudo ufw allow in on sentinel0 to 172.30.71.1 port 7080,3000 proto tcp
+   sudo ufw allow in on sentinel0 to 172.30.71.1 port 7080,7081 proto tcp
    ```
 
-   Open neither 7080 nor 3000 to anybody else. If all workers are in a private network, install with `--listen` and that network's address, and leave 7443 shut ([workers](workers.md#only-on-a-private-network)).
+   Open neither 7080 nor 7081 to anybody else. If all workers are in a private network, install with `--listen` and that network's address, and leave 7443 shut ([workers](workers.md#only-on-a-private-network)).
 
 Then open `https://ci.example.com` and [set up](accounts.md#the-first-administrator) the administrator.
 
@@ -99,8 +99,8 @@ Delete the dynamic configuration and the lines of step 3, then:
 
 ```sh
 sudo docker network disconnect sentinel coolify-proxy
-sudo systemctl disable --now sentinel-bridge@7080.socket sentinel-bridge@3000.socket
-sudo systemctl stop sentinel-bridge@7080.service sentinel-bridge@3000.service
+sudo systemctl disable --now sentinel-bridge@7080.socket sentinel-bridge@7081.socket
+sudo systemctl stop sentinel-bridge@7080.service sentinel-bridge@7081.service
 sudo rm /etc/systemd/system/sentinel-bridge@.socket /etc/systemd/system/sentinel-bridge@.service
 sudo systemctl daemon-reload
 sudo docker network rm sentinel

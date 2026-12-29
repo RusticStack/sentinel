@@ -397,7 +397,7 @@ class Proof:
             os.chmod(work, 0o755)
             self.git_server()
             both = (self.work, self.record, base)
-            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (3000, 3000)], memory=1536 if self.args.tcg else 4096)
+            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (7081, 7081)], memory=1536 if self.args.tcg else 4096)
             memory = 2048 if self.args.tcg else 6144
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
             try:
@@ -582,6 +582,8 @@ services:
             s.ok(f"sudo tee {at}/dynamic/Caddyfile >/dev/null", "import /dynamic/*.caddy")
             labels = ["caddy=old.example.com", "caddy.reverse_proxy={{upstreams 80}}"]
         self.restart_proxy()
+        # What such a machine often has already: a person or a program called like us, and something on the usual port.
+        s.ok("sudo useradd --create-home sentinel; sudo docker run -d --name other --restart unless-stopped -p 3000:80 nginx:alpine 2>&1", timeout=900)
         # An application of the owner's, on the network Coolify gives it.
         s.ok("sudo docker run -d --name app --restart unless-stopped --network coolify " + " ".join(f"--label {shlex.quote(label)}" for label in labels)
              + " nginx:alpine sh -c 'echo the old site >/usr/share/nginx/html/index.html; exec nginx -g \"daemon off;\"' 2>&1", timeout=900)
@@ -643,7 +645,7 @@ services:
             return
         a, s = self.api, self.server
         ask = "timeout 4 wget -T 3 -q -O /dev/null http://{}:{}{}"
-        paths = {7080: "/api/v1/ready", 3000: "/setup"}
+        paths = {7080: "/api/v1/ready", 7081: "/setup"}
         for port, path in paths.items():
             code, text = s.run(f"sudo docker exec coolify-proxy {ask.format('172.30.71.1', port, path)}")
             self.show(f"the proxy reaches port {port}", code == 0, text or "answered")
@@ -675,7 +677,7 @@ services:
         self.show("Coolify starts its proxy anew, and the controller is behind it", True, "ready")
         s.ok("sudo systemctl restart docker")
         self.retry(lambda: a.call("GET", "/api/v1/ready"))
-        self.show("Docker starts anew, and the controller is behind it", True, s.ok("systemctl is-active sentinel-bridge@7080.socket sentinel-bridge@3000.socket"))
+        self.show("Docker starts anew, and the controller is behind it", True, s.ok("systemctl is-active sentinel-bridge@7080.socket sentinel-bridge@7081.socket"))
 
     def stream(self):
         """An event stream over the proxy: longer than its timeouts, and each event at once."""
@@ -812,7 +814,7 @@ services:
 
     def services(self):
         s = self.server
-        for unit in ("sentinel-server", "sentinel-web", *(["sentinel-bridge@7080.socket", "sentinel-bridge@3000.socket"] if self.behind else [self.args.proxy])):
+        for unit in ("sentinel-server", "sentinel-web", *(["sentinel-bridge@7080.socket", "sentinel-bridge@7081.socket"] if self.behind else [self.args.proxy])):
             state = s.ok(f"systemctl show {unit} -p ActiveState,SubState,Type,StatusText,User,NRestarts,ProtectSystem,NoNewPrivileges,UnitFileState")
             facts = dict(line.split("=", 1) for line in state.splitlines())
             wanted = {"ActiveState": "active", "UnitFileState": "enabled"}
@@ -820,16 +822,16 @@ services:
             if product:
                 wanted |= {"NRestarts": "0", "ProtectSystem": "strict", "NoNewPrivileges": "yes"}
             if unit == "sentinel-server":
-                wanted |= {"Type": "notify", "User": "sentinel"}
+                wanted |= {"Type": "notify", "User": "sentinel-server"}
             self.show(f"{unit} is active under its sandbox" if product else f"{unit} is active", all(facts.get(k) == v for k, v in wanted.items()), state)
         exposure = s.run("systemd-analyze security --no-pager sentinel-server sentinel-web")[1]
         self.show("systemd's own rating of the sandboxes", True, "; ".join(line for line in exposure.splitlines() if "exposure level" in line))
         socket_path = "/var/lib/sentinel/admin.sock"
         facts = s.ok(f"sudo stat -c '%A %U:%G' /var/lib/sentinel {socket_path}")
         code = {}
-        for account in ("root", "sentinel", "sentinel-web", "nobody", "owner"):
+        for account in ("root", "sentinel-server", "sentinel-web", "nobody", "owner"):
             code[account] = s.run(f"sudo runuser -u {account} -- sentinel admin status")[0]
-        self.show("admin.sock is for root and the service account", [a for a, c in code.items() if c == 0] == ["root", "sentinel"], f"{facts}; exit status by account: {code}")
+        self.show("admin.sock is for root and the service account", [a for a, c in code.items() if c == 0] == ["root", "sentinel-server"], f"{facts}; exit status by account: {code}")
         denied = s.run("sudo journalctl -k --no-pager | grep -iE 'avc: +denied|type=1326|apparmor=\"DENIED\"' | grep -E 'sentinel|caddy|nginx|node' | tail -5")[1]
         self.show("the kernel refused the services nothing", not denied.strip(), denied or "no denial in the kernel's log")
 
