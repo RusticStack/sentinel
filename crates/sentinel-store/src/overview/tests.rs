@@ -253,6 +253,7 @@ impl World {
             delivery,
             &intake::Said {
                 sender: Some(sender),
+                sender_app: None,
                 default_branch: Some("main"),
                 ..intake::Said::default()
             },

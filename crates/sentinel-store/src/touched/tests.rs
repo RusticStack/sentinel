@@ -64,6 +64,7 @@ const QUIET_TABLES: &[&str] = &[
     "secret_bindings",
     "secret_idempotency",
     "secret_audit",
+    "job_tokens",
     "objects",
     "manifests",
     "manifest_refs",
@@ -134,7 +135,10 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
         "memberships",
         &["tenant_id", "user_id", "synced_ms", "last_here_day"],
     ),
-    ("repos", &["id", "tenant_id", "created_ms", "last_run"]),
+    (
+        "repos",
+        &["id", "tenant_id", "created_ms", "last_run", "write_refs"],
+    ),
     (
         "repo_grants",
         &["tenant_id", "repo_id", "user_id", "synced_ms"],

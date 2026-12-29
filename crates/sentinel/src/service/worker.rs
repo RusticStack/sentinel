@@ -10,6 +10,7 @@ use std::{
 use sentinel_core::vital;
 use sentinel_link::{address::Endpoint, session::Capacity};
 use sentinel_worker::{
+    attempt::Verdict,
     executor::{Executor, Notice},
     host::Selection,
     microvm::{Setup, net::Guard},
@@ -32,6 +33,32 @@ const JOBS_LIMIT: Duration = Duration::from_secs(20);
 const STOP_LIMIT: Duration = Duration::from_secs(45);
 /// The exit status of a worker its controller does not take. The service manager does not start it to be refused again.
 const NOT_TAKEN: u8 = 3;
+
+/// The words of Podman, Git or a runtime without what names somebody: addresses, images and hosts. A path on this machine
+/// stays, because the worker's own names in it are random.
+fn without_addresses(text: &str) -> String {
+    let names = |word: &str| {
+        !word.starts_with('/')
+            && (word.contains(['/', '@'])
+                || word.rsplit_once('.').is_some_and(|(host, last)| {
+                    let last = last.split_once(':').map_or(last, |(last, _)| last);
+                    host.ends_with(|c: char| c.is_ascii_alphanumeric())
+                        && last.len() > 1
+                        && last.bytes().all(|b| b.is_ascii_alphabetic())
+                }))
+    };
+    text.split_inclusive(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;=".contains(c))
+        .map(|piece| {
+            let word = piece
+                .trim_end_matches(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;=:.".contains(c));
+            if names(word) {
+                format!("(address){}", &piece[word.len()..])
+            } else {
+                piece.to_owned()
+            }
+        })
+        .collect()
+}
 
 /// What `--check` says about this machine under this configuration.
 pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
@@ -309,13 +336,18 @@ fn executor(
             }
             Notice::NotReady { error, retry } => {
                 status.runtime(Some(error.clone()));
-                tracing::warn!(event = "executor_unavailable", error = %error, retry_ms = retry.as_millis() as u64, "this worker states no capacity and takes no work until this is resolved");
+                tracing::warn!(event = "executor_unavailable", error = %without_addresses(&error), retry_ms = retry.as_millis() as u64, "this worker states no capacity and takes no work until this is resolved");
             }
             Notice::Started(attempt) => {
                 tracing::info!(event = "attempt_started", attempt = %attempt);
             }
             Notice::Finished(attempt, verdict) => {
-                tracing::info!(event = "attempt_finished", attempt = %attempt, verdict = ?verdict);
+                // The class alone: the text can name an image, an address or what a step printed. The run shows it.
+                let verdict = match &verdict {
+                    Verdict::Passed => "passed",
+                    Verdict::Failed(class, _) => class.as_str(),
+                };
+                tracing::info!(event = "attempt_finished", attempt = %attempt, verdict);
             }
             Notice::SpecRefused(attempt) => {
                 tracing::warn!(event = "attempt_spec_refused", attempt = %attempt);
@@ -339,13 +371,13 @@ fn executor(
                 tracing::warn!(event = "lease_lost", attempts = ?attempts, "no renewal before the deadline; attempts ended without a report");
             }
             Notice::MirrorsUnavailable(why) => {
-                tracing::warn!(event = "mirrors_unavailable", reason = %why, "checkouts will fetch directly for this process");
+                tracing::warn!(event = "mirrors_unavailable", reason = %without_addresses(&why), "checkouts will fetch directly for this process");
             }
             Notice::SpoolRefused { attempt, refused } => {
                 tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
             }
             Notice::CachePublished { attempt, note } => {
-                tracing::info!(event = "cache_published", attempt = %attempt, cache = %note.name, outcome = ?note.outcome);
+                tracing::info!(event = "cache_published", attempt = %attempt, outcome = ?note.outcome);
             }
             Notice::CacheSwept(stats) => {
                 tracing::info!(event = "cache_swept", stats = ?stats);
@@ -355,11 +387,11 @@ fn executor(
             }
             Notice::CostlyCacheHit {
                 attempt,
-                name,
+                name: _,
                 costly,
                 stats,
             } => {
-                tracing::warn!(event = "cache_costly_hit", attempt = %attempt, cache = %name, reason = costly.as_str(), copied_bytes = stats.copied_bytes, bytes = stats.bytes, lock_wait_ns = ?stats.lock_wait_ns, clone_ns = ?stats.clone_ns, "nominal hit paid rebuild-scale restore cost (docs/cache.md)");
+                tracing::warn!(event = "cache_costly_hit", attempt = %attempt, reason = costly.as_str(), copied_bytes = stats.copied_bytes, bytes = stats.bytes, lock_wait_ns = ?stats.lock_wait_ns, clone_ns = ?stats.clone_ns, "nominal hit paid rebuild-scale restore cost (docs/cache.md)");
             }
             Notice::OfferRefused {
                 attempt,
@@ -380,7 +412,7 @@ fn executor(
                 what,
                 error,
             } => {
-                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %error, "a tree the attempt left could not be removed; the worker retries while it runs, and its disk stays held until it succeeds");
+                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %without_addresses(&error), "a tree the attempt left could not be removed; the worker retries while it runs, and its disk stays held until it succeeds");
             }
             Notice::RunnerStarted { lease, start } => {
                 tracing::info!(
@@ -399,7 +431,7 @@ fn executor(
                 );
             }
             Notice::RunnerImageUnusable { error, retry } => {
-                tracing::warn!(event = "runner_image_unusable", error = %error, retry_secs = retry.as_secs(), "no runner can start from the configured image: this worker declines every runner offer");
+                tracing::warn!(event = "runner_image_unusable", error = %without_addresses(&error), retry_secs = retry.as_secs(), "no runner can start from the configured image: this worker declines every runner offer");
             }
             Notice::RunnerEnded {
                 lease,
@@ -409,7 +441,7 @@ fn executor(
                 tracing::info!(event = "runner_ended", lease = %lease, code = ?code, canceled);
             }
             Notice::RunnerFailed { lease, error } => {
-                tracing::warn!(event = "runner_failed", lease = %lease, error = %error, "a runner sandbox did not run to a clean end; its lease ends once nothing of it is left");
+                tracing::warn!(event = "runner_failed", lease = %lease, error = %without_addresses(&error), "a runner sandbox did not run to a clean end; its lease ends once nothing of it is left");
             }
             Notice::WorkspacesReaped(removed) => {
                 tracing::info!(event = "workspaces_reaped", removed);
@@ -700,6 +732,30 @@ mod worker_id_tests {
         match worker_id(dir) {
             Ok(id) => id,
             Err(error) => panic!("{}", error.message),
+        }
+    }
+
+    #[test]
+    fn an_error_is_logged_without_the_addresses_in_it() {
+        for (text, logged) in [
+            (
+                "Error: initializing source docker://registry.example.org:5000/acme/app@sha256:ab: denied",
+                "Error: initializing source (address): denied",
+            ),
+            (
+                "dial tcp: lookup registry.example.org on 10.0.0.2:53: no such host",
+                "dial tcp: lookup (address) on 10.0.0.2:53: no such host",
+            ),
+            (
+                "unable to access 'https://git.example.org/acme/app.git/'",
+                "unable to access '(address)'",
+            ),
+            (
+                "remove /var/lib/sentinel/workspaces/att_1: io: Permission denied (os error 13).",
+                "remove /var/lib/sentinel/workspaces/att_1: io: Permission denied (os error 13).",
+            ),
+        ] {
+            assert_eq!(without_addresses(text), logged);
         }
     }
 

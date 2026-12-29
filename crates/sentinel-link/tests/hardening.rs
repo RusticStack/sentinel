@@ -541,6 +541,7 @@ fn a_context_reaches_the_worker_whatever_its_dependencies_declared() {
         trust: sentinel_protocol::cache::Trust::Protected,
         outputs,
         reuse_fresh: true,
+        storage: Default::default(),
     };
     let handler = Arc::new(Scripted {
         spec: Mutex::new(Some(context.clone())),

@@ -199,7 +199,11 @@ fn stored_credential(
 }
 
 /// The tenant of a repository whose source the caller may change.
-fn administered(conn: &Connection, authority: Authority, repo: RepoId) -> Result<TenantId> {
+pub(crate) fn administered(
+    conn: &Connection,
+    authority: Authority,
+    repo: RepoId,
+) -> Result<TenantId> {
     match authority.principal() {
         Some(principal) => {
             let tenant = crate::auth::require_repo(conn, principal, repo, Permissions::READ)?;

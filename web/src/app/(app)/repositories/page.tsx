@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import { notFound, redirect } from "next/navigation";
-import { Suspense } from "react";
 import { Problem } from "@/components/page/load";
 import { Refresh } from "@/components/shell/changes";
 import { TopBar } from "@/components/shell/top-bar";
@@ -14,6 +13,7 @@ import { type RepositoryTab, repositoryHref } from "@/lib/routes";
 import { summaryOf } from "@/server/history";
 import { repositoriesOf } from "@/server/organizations";
 import { scope } from "@/server/scope";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Repositories" };
 
@@ -40,14 +40,12 @@ export default async function RepositoriesPage({ searchParams }: PageProps<"/rep
           </Link>
         ) : null}
       </TopBar>
-      <Suspense fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>
-        <All />
-      </Suspense>
+      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{every()}</Soon>
     </>
   );
 }
 
-async function All() {
+async function every() {
   const at = Date.now();
   const found = await summaryOf(MOST);
   if (!found.ok) return <Problem fault={found.error} what="the repositories" />;

@@ -174,6 +174,7 @@ mod tests {
             may_fail: false,
             secrets: Vec::new(),
             registry_auth: None,
+            permissions: Vec::new(),
             outputs: Vec::new(),
             handoff: Vec::new(),
             finalize: None,

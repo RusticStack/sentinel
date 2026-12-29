@@ -573,6 +573,9 @@ struct ManifestBody {
     /// so; a shared one that nobody else can install would serve nobody.
     #[serde(default)]
     public: Option<bool>,
+    /// Ask for the permissions with which jobs publish, too.
+    #[serde(default)]
+    jobs_write: bool,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -608,6 +611,7 @@ fn create_manifest(state: &State, request: &mut Request, slug: Option<&str>) -> 
     let runtime = &state.github_app;
     let public = body.public.unwrap_or(slug.is_none());
     let (authority, principal, now) = (who.authority(), who.principal, UnixMillis::now());
+    let jobs_write = body.jobs_write;
     let (of, reason) = (slug.map(str::to_owned), body.reason);
     let own_account = owner == Owner::User && !public;
     let app = GithubAppId::new();
@@ -677,6 +681,7 @@ fn create_manifest(state: &State, request: &mut Request, slug: Option<&str>) -> 
         public_url: runtime.public_url.as_deref().unwrap_or_default(),
         hook_active: runtime.reachable.is_ok(),
         public,
+        jobs_write,
     });
     ok(json!({
         "action_url": manifest::action_url(&web_url, &owner, &state_value),

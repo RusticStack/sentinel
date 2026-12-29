@@ -85,6 +85,16 @@ test.describe("before the first run", () => {
     await expect(page.locator("main").getByRole("link")).toHaveCount(0);
   });
 
+  test("who administers only an organization goes on with the pipeline while somebody else adds the worker", async ({ page, fake }) => {
+    await fake("office", { admin: true });
+    await fake("empty", { repositories: ["infrastructure"], workers: 0 });
+    await page.goto("/");
+    await expect(page.locator(heading).first()).toHaveText("Two steps to the first run");
+    await expect(steps(page).nth(1)).toContainText("Somebody who administers this Sentinel has to add one");
+    await expect(steps(page).nth(1).getByRole("link")).toHaveCount(0);
+    await expect(next(page).getByRole("link", { name: "Choose its pipeline" })).toBeVisible();
+  });
+
   test("a worker that is offline is not a worker", async ({ page, fake }) => {
     const [worker] = office().workers;
     await fake("office", { admin: true, platform: true, set: { workers: [{ ...worker, connected: false }] } });

@@ -42,6 +42,7 @@ const git = (remote: string, extra: Partial<BoundSource> = {}): BoundSource => (
   github_repository_id: null,
   allowed_refs: ["refs/heads/*", "refs/tags/*"],
   pipeline_path: ".sentinel.yml",
+  write_refs: null,
   polling: null,
   hook_token_ms: null,
   trust_pinned: false,
@@ -50,7 +51,7 @@ const git = (remote: string, extra: Partial<BoundSource> = {}): BoundSource => (
   version: 1,
   ...extra,
 });
-const fromGithub = (name: string, id: number, extra: Partial<BoundSource> = {}) => git(`https://github.com/acme/${name}.git`, { kind: "github", installation: INSTALLATION, github_repository_id: id, ...extra });
+const fromGithub = (name: string, id: number, extra: Partial<BoundSource> = {}) => git(`https://github.com/acme/${name}.git`, { kind: "github", installation: INSTALLATION, github_repository_id: id, write_refs: { refs: ["refs/heads/main", "refs/tags/*"], chosen: false }, ...extra });
 
 export const pipeline = (extra: Partial<PipelineState> = {}): PipelineState => ({
   state: "valid",
@@ -224,7 +225,8 @@ export function sourceRoute(it: Sources, name: string, method: string, what: str
     return ok({ removed: true });
   }
   if (body.version !== source.version) return refuse(409, "conflict", "the source changed meanwhile", { reason: "version" });
-  const { version: _, credential: __, trust, polling, ...rest } = body;
+  const { version: _, credential: __, trust, polling, write_refs, ...rest } = body;
+  if (write_refs !== undefined) source.write_refs = write_refs ? { refs: write_refs, chosen: true } : { refs: ["refs/heads/main", "refs/tags/*"], chosen: false };
   Object.assign(source, rest, { version: source.version + 1, removed: null, revoked: false, ...(trust === undefined ? null : { trust_pinned: Boolean(trust) }) });
   if (polling !== undefined) source.polling = polling && { ...polling, failures: 0, last_error: null, next_poll_ms: Date.now() + polling.interval_ms };
   return ok(source);

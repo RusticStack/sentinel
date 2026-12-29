@@ -35,6 +35,18 @@ const SHOTS: Record<string, Shot> = {
     },
   },
   overview: { path: "/" },
+  "first-steps": { path: "/", before: () => fake("office", { admin: true, platform: true }).then(() => fake("empty", { repositories: [], workers: 0 })) },
+  "first-steps-organization": { path: "/", before: () => fake("office", { admin: true }).then(() => fake("empty", { repositories: ["infrastructure"], workers: 0 })) },
+  "runs-news": {
+    path: "/runs",
+    then: async (page) => {
+      const row = (await page.locator("main li[data-run]").first().boundingBox())!;
+      await page.mouse.move(row.x + 80, row.y + 20);
+      await page.mouse.move(row.x + 90, row.y + 22);
+      await fake("arrive", { runs: 3 });
+      await page.getByRole("button", { name: "3 new runs" }).waitFor();
+    },
+  },
   runs: { path: "/runs" },
   "runs-filtered": { path: "/runs?state=failed&event=push" },
   "runs-filter-open": {

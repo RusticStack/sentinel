@@ -70,6 +70,8 @@ pub struct JobExplanation {
     /// A failure of the job does not fail the run.
     pub may_fail: bool,
     pub secrets: Vec<String>,
+    /// What the job's GitHub token may do, each as scope and access; empty when it gets none.
+    pub permissions: Vec<(&'static str, &'static str)>,
     /// The step outputs this job publishes to the jobs that need it.
     pub outputs: Vec<String>,
     /// The artifacts this job takes from the jobs it needs, as `<job>/<artifact>` into their directory.
@@ -350,6 +352,11 @@ impl Explanation {
                 repeatable: s.repeatable,
                 may_fail: s.may_fail,
                 secrets: s.secrets.clone(),
+                permissions: s
+                    .permissions
+                    .iter()
+                    .map(|p| (p.scope.as_str(), p.access.as_str()))
+                    .collect(),
                 outputs: s.outputs.clone(),
                 handoff: s
                     .handoff
@@ -530,6 +537,14 @@ impl Explanation {
             }
             if !j.secrets.is_empty() {
                 let _ = writeln!(s, "  secrets: {}", j.secrets.join(", "));
+            }
+            if !j.permissions.is_empty() {
+                let named: Vec<String> = j
+                    .permissions
+                    .iter()
+                    .map(|(scope, access)| format!("{scope} {access}"))
+                    .collect();
+                let _ = writeln!(s, "  GitHub token: {}", named.join(", "));
             }
             if !j.outputs.is_empty() {
                 let _ = writeln!(s, "  outputs: {}", j.outputs.join(", "));

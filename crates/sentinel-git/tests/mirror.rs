@@ -74,11 +74,7 @@ fn the_pinned_commit_lands_with_separate_phases_and_a_private_store() {
     let mirror = mirrors.path(&repo_id);
     assert!(mirror.join("HEAD").is_file());
     assert!(mirror.join("objects").is_dir());
-    assert!(
-        temp.path()
-            .join(format!("mirrors/{repo_id}.lock"))
-            .is_file()
-    );
+    assert!(mirrors.path(&repo_id).with_extension("lock").is_file());
     assert_eq!(
         git(&mirror, &["rev-parse", "refs/sentinel/event"]),
         repo.second
@@ -183,7 +179,7 @@ fn concurrent_checkouts_serialize_writes_and_each_lands_its_sha() {
         handle.join().unwrap();
     }
     assert!(git_ok(&mirrors.path(&repo_id), &["fsck", "--strict"]));
-    let leases = temp.path().join(format!("mirrors/{repo_id}.leases"));
+    let leases = mirrors.path(&repo_id).with_extension("leases");
     assert!(
         fs::read_dir(&leases)
             .map(|mut d| d.next().is_none())
@@ -230,7 +226,7 @@ fn a_reader_lease_holds_gc_off_and_an_expired_one_is_swept() {
     };
     assert!(git_ok(&mirror, &["cat-file", "-e", &garbage]));
 
-    let leases = temp.path().join(format!("mirrors/{repo_id}.leases"));
+    let leases = mirrors.path(&repo_id).with_extension("leases");
     fs::create_dir_all(&leases).unwrap();
     let lease = leases.join("att_holder");
     fs::write(
@@ -394,11 +390,7 @@ fn a_damaged_or_partial_mirror_is_rebuilt() {
     assert_eq!(out.sha, repo.first);
 
     fs::write(mirror.join("CANARY"), b"x").unwrap();
-    fs::write(
-        temp.path().join(format!("mirrors/{repo_id}.suspect")),
-        b"bad\n",
-    )
-    .unwrap();
+    fs::write(mirrors.path(&repo_id).with_extension("suspect"), b"bad\n").unwrap();
     let out = mirrors
         .checkout(
             &work(temp.path(), "c"),
@@ -446,7 +438,7 @@ fn the_writer_lock_bounds_the_wait() {
     let repo = repository(temp.path());
     let mirrors = Mirrors::open(&temp.path().join("mirrors")).unwrap();
     let repo_id = RepoId::new();
-    let lock_path = temp.path().join(format!("mirrors/{repo_id}.lock"));
+    let lock_path = mirrors.path(&repo_id).with_extension("lock");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -604,7 +596,7 @@ fn a_leftover_lease_temp_file_does_not_block_a_retry() {
     let repo = repository(temp.path());
     let mirrors = Mirrors::open(&temp.path().join("mirrors")).unwrap();
     let repo_id = RepoId::new();
-    let leases = temp.path().join(format!("mirrors/{repo_id}.leases"));
+    let leases = mirrors.path(&repo_id).with_extension("leases");
     fs::create_dir_all(&leases).unwrap();
     fs::write(leases.join(".att_retry.tmp"), b"torn").unwrap();
     mirrors
