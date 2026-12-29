@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Suspense } from "react";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { TopBar } from "@/components/shell/top-bar";
@@ -10,6 +9,7 @@ import { RepositoryTabs } from "@/features/repository/tabs";
 import { ALL_REPOSITORIES } from "@/lib/routes";
 import { standing } from "@/server/organizations";
 import { repositoryOf, repositorySummaryPath, sourceOf } from "@/server/repositories";
+import { Soon } from "@/server/soon";
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
   const found = await repositoryOf((await params).id);
@@ -40,9 +40,7 @@ export default async function RepositoryLayout({ children, params }: LayoutProps
         facts={
           <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <BranchStanding key={id} initial={found.value} at={at} path={repositorySummaryPath(id)} />
-            <Suspense fallback={null}>
-              <Origin slug={tenant} name={name} />
-            </Suspense>
+            <Soon fallback={null}>{origin(tenant, name)}</Soon>
           </span>
         }
       />
@@ -53,7 +51,7 @@ export default async function RepositoryLayout({ children, params }: LayoutProps
 }
 
 /** Where its code is. Only GitHub's address is known to be a page. */
-async function Origin({ slug, name }: { slug: string; name: string }) {
+async function origin(slug: string, name: string) {
   const found = await sourceOf(slug, name);
   if (!found.ok || !found.value.bound) return null;
   const where = place(found.value);

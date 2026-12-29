@@ -12,6 +12,7 @@ import { count } from "@/lib/format";
 import { type RunsFilter, runsHref } from "@/lib/routes";
 import { toast } from "@/components/form/messages";
 import { useRowKeys } from "@/components/table/use-row-keys";
+import { useStill } from "@/components/table/use-still";
 import { RunFilters } from "./filters";
 import { isMatch } from "./query";
 import { type Feed, readRuns } from "./read";
@@ -20,6 +21,8 @@ import { RunRow } from "./row";
 /** More stay out of the document: the list then goes on at an address of its own. */
 const MOST = 300;
 const TOPICS: readonly Topic[] = ["runs", "queue"];
+/** For as long as a pointer over the list has rested less than this, new runs are announced above and not put in. */
+const REST_MS = 15_000;
 /** Near enough to the top to see a row come in. */
 const TOP_PX = 120;
 
@@ -51,7 +54,14 @@ export function RunList({ initial, at: serverAt, filter, page, narrow }: { initi
   feedNow.current = feed;
 
   const words = useDeferredValue(typed.trim());
-  const rows = useMemo(() => (words && words !== filter.q ? feed.runs.filter((run) => isMatch(run, words)) : feed.runs), [feed.runs, words, filter.q]);
+  const still = useStill(list, feed.runs, REST_MS);
+  /** The rows that stand, each with the newest that is known of it. */
+  const standing = useMemo(() => {
+    if (still === feed.runs) return still;
+    const known = new Map(feed.runs.map((run) => [run.id, run]));
+    return still.map((run) => known.get(run.id) ?? run);
+  }, [still, feed.runs]);
+  const rows = useMemo(() => (words && words !== filter.q ? standing.filter((run) => isMatch(run, words)) : standing), [standing, words, filter.q]);
 
   const take = useCallback((next: Feed) => {
     const known = new Set(feedNow.current.runs.map(({ id }) => id));
@@ -86,34 +96,37 @@ export function RunList({ initial, at: serverAt, filter, page, narrow }: { initi
       const added = answer.value.runs.filter(({ id }) => !known.has(id));
       setFeed((was) => ({ runs: [...was.runs, ...added], next: answer.value.next, among: was.among === null ? null : was.among + (answer.value.among ?? 0), waits: { ...was.waits, ...answer.value.waits } }));
     });
-  const news = waiting ? waiting.runs.filter(({ id }) => !feed.runs.some((each) => each.id === id)).length : 0;
+  const top = standing[0]?.created_ms ?? 0;
+  const news = (waiting ?? feed).runs.filter(({ id, created_ms }) => created_ms >= top && !standing.some((each) => each.id === id)).length;
 
   return (
     <div className="flex min-w-0 flex-1 flex-col" data-stale={since || ended ? "" : undefined}>
       <RunFilters filter={filter} at={page} narrow={narrow} onType={setTyped} />
       <Says filter={filter} among={feed.among} found={rows.length} typed={words && words !== filter.q ? words : ""} of={feed.runs.length} since={since} ended={ended} />
-        {news ? (
-          <div className="sticky top-[calc(var(--sticky-top)+2.5rem)] z-10 h-0 text-center">
-            <Button
-              size="sm"
-              variant="primary"
-              className="arrive shadow-overlay"
-              onClick={() => {
-                take(waiting!);
-                scrollTo({ top: 0 });
-              }}
-            >
-              <ArrowUpIcon className="size-3.5" />
-              {count(news, "new run")}
-            </Button>
+        <div ref={list}>
+          {news ? (
+            <div className="sticky top-[calc(var(--sticky-top)+2.5rem)] z-10 h-0 text-center">
+              <Button
+                size="sm"
+                variant="primary"
+                className="arrive -translate-y-1/2 shadow-overlay"
+                onClick={() => {
+                  if (waiting) take(waiting);
+                  scrollTo({ top: 0 });
+                }}
+              >
+                <ArrowUpIcon className="size-3.5" />
+                {count(news, "new run")}
+              </Button>
+            </div>
+          ) : null}
+          <div className="border-t">
+            <ul aria-label="Runs">
+              {rows.map((run) => (
+                <RunRow key={run.id} run={run} wait={feed.waits[run.id]} first={serverAt} mixed={!filter.repository} calm={filter.state === "failed"} fresh={fresh.has(run.id)} />
+              ))}
+            </ul>
           </div>
-        ) : null}
-        <div ref={list} className="border-t">
-          <ul aria-label="Runs">
-            {rows.map((run) => (
-              <RunRow key={run.id} run={run} wait={feed.waits[run.id]} first={serverAt} mixed={!filter.repository} calm={filter.state === "failed"} fresh={fresh.has(run.id)} />
-            ))}
-          </ul>
         </div>
         {rows.length ? null : <p className="px-(--gutter) py-10 text-muted-foreground">None of these runs matches “{words}”.</p>}
         <div className="flex flex-wrap items-center gap-3 px-(--gutter) py-4 text-xs text-faint">

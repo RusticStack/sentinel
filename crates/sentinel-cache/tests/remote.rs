@@ -72,6 +72,11 @@ fn entry_of(root: &Path, scope: &Scope) -> PathBuf {
     scope.entry_dir(root, attach::entry_key(scope.class, KEY))
 }
 
+/// Where the controller keeps its copy.
+fn kept_at(store: &Path, scope: &Scope) -> PathBuf {
+    entry_of(&store.join(scope.repo.to_string()), scope)
+}
+
 fn seal_generation(
     root: &Path,
     scope: &Scope,
@@ -938,7 +943,7 @@ fn the_controller_store_keeps_one_bundle_per_entry_and_a_byte_budget() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("remote-cache");
     let scope = test_scope(Trust::Protected);
-    let entry = entry_of(&store, &scope);
+    let entry = kept_at(&store, &scope);
     receive(&store, &scope, &[1u8; 3000]);
     receive(&store, &scope, &[2u8; 3000]);
     assert_eq!(bundles(&entry).len(), 1, "the superseded bundle is gone");
@@ -966,7 +971,7 @@ fn the_controller_store_keeps_one_bundle_per_entry_and_a_byte_budget() {
     assert!(!stale.exists());
     assert_eq!(swept.entries_evicted, 1, "{swept:?}");
     assert!(!entry.exists(), "the least recently served entry went");
-    assert!(entry_of(&store, &other).exists());
+    assert!(kept_at(&store, &other).exists());
     assert_eq!(swept.bytes, 5000);
 }
 
@@ -980,7 +985,7 @@ fn an_abandoned_upload_leaves_nothing_behind() {
     let mut receiving =
         remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES).unwrap();
     receiving.push(0, &stream[..1000]).unwrap();
-    let writing = entry_of(&store, &scope).join(scope::WRITING_NAME);
+    let writing = kept_at(&store, &scope).join(scope::WRITING_NAME);
     assert!(fs::read_dir(&writing).unwrap().count() > 0);
     drop(receiving);
     assert!(
@@ -990,7 +995,7 @@ fn an_abandoned_upload_leaves_nothing_behind() {
         "no staging file or lock survives"
     );
     receive(&store, &scope, &stream);
-    assert_eq!(bundles(&entry_of(&store, &scope)).len(), 1);
+    assert_eq!(bundles(&kept_at(&store, &scope)).len(), 1);
 }
 
 #[test]
@@ -1010,7 +1015,7 @@ fn uploads_verify_as_they_land_and_serves_resume_only_proven_prefixes() {
         Err(Refusal::Store)
     );
     drop(lying);
-    assert!(bundles(&entry_of(&store, &scope)).is_empty());
+    assert!(bundles(&kept_at(&store, &scope)).is_empty());
 
     receive(&store, &scope, &stream);
     let have = *blake3::hash(&stream[..70_000]).as_bytes();
@@ -1053,7 +1058,7 @@ fn the_store_takes_a_digest_only_when_the_bytes_prove_it() {
         receiving.push(0, &stream).unwrap();
         assert_eq!(receiving.end(wrong), Err(Refusal::Store));
         drop(receiving);
-        assert!(bundles(&entry_of(&store, &scope)).is_empty());
+        assert!(bundles(&kept_at(&store, &scope)).is_empty());
     }
     let mut receiving =
         remote::Receiving::begin(&store, &late, remote::STORE_BUDGET_BYTES).unwrap();
@@ -1065,7 +1070,7 @@ fn the_store_takes_a_digest_only_when_the_bytes_prove_it() {
         .unwrap()
         .plan();
     assert_eq!(served.digest, digest);
-    assert_eq!(bundles(&entry_of(&store, &scope)).len(), 1);
+    assert_eq!(bundles(&kept_at(&store, &scope)).len(), 1);
 }
 
 /// Grants a total and moves no byte, so only the size gate in front of the transfer is under test.
@@ -1270,16 +1275,16 @@ fn the_store_refuses_a_bundle_past_its_budget_cap_and_sweeps_an_oversize_one_fir
     for older in [&small_a, &small_b] {
         fs::OpenOptions::new()
             .write(true)
-            .open(entry_of(&store, older).join(scope::CURRENT_NAME))
+            .open(kept_at(&store, older).join(scope::CURRENT_NAME))
             .unwrap()
             .set_modified(past)
             .unwrap();
     }
     let swept = remote::sweep_store(&store, 7000, 1000, UnixMillis::now().0);
     assert_eq!(swept.entries_evicted, 1, "{swept:?}");
-    assert!(!entry_of(&store, &big).exists());
-    assert!(entry_of(&store, &small_a).exists());
-    assert!(entry_of(&store, &small_b).exists());
+    assert!(!kept_at(&store, &big).exists());
+    assert!(kept_at(&store, &small_a).exists());
+    assert!(kept_at(&store, &small_b).exists());
     assert_eq!(swept.bytes, 6000);
 }
 
@@ -1357,10 +1362,10 @@ fn a_tenant_eviction_takes_the_least_recently_served_first_and_only_its_own_repo
     for (scope, byte) in [(&cold, 1u8), (&warm, 2), (&hot, 3), (&outsider, 4)] {
         receive(&store, scope, &[byte; 3000]);
     }
-    served_ago(&entry_of(&store, &cold), Duration::from_secs(3600));
-    served_ago(&entry_of(&store, &warm), Duration::from_secs(600));
-    served_ago(&entry_of(&store, &hot), Duration::from_secs(60));
-    served_ago(&entry_of(&store, &outsider), Duration::from_secs(7200));
+    served_ago(&kept_at(&store, &cold), Duration::from_secs(3600));
+    served_ago(&kept_at(&store, &warm), Duration::from_secs(600));
+    served_ago(&kept_at(&store, &hot), Duration::from_secs(60));
+    served_ago(&kept_at(&store, &outsider), Duration::from_secs(7200));
 
     // Keep one entry's worth: the two that answered longest ago go, in that order.
     let evicted = remote::evict_repos(&store, &[repo], 3000, 1000, UnixMillis::now().0);
@@ -1368,16 +1373,16 @@ fn a_tenant_eviction_takes_the_least_recently_served_first_and_only_its_own_repo
     assert_eq!(evicted.entries, 2, "{evicted:?}");
     assert_eq!(evicted.bytes, 6000);
     assert!(
-        !entry_of(&store, &cold).exists(),
+        !kept_at(&store, &cold).exists(),
         "the entry served first went"
     );
-    assert!(!entry_of(&store, &warm).exists());
+    assert!(!kept_at(&store, &warm).exists());
     assert!(
-        entry_of(&store, &hot).exists(),
+        kept_at(&store, &hot).exists(),
         "the bundle served last survives a keep target that fits it"
     );
     assert!(
-        entry_of(&store, &outsider).exists(),
+        kept_at(&store, &outsider).exists(),
         "another repository's bundle is not this tenant's to give up"
     );
 
@@ -1385,7 +1390,7 @@ fn a_tenant_eviction_takes_the_least_recently_served_first_and_only_its_own_repo
     // directories the first pass left are visited before or after the second bundle.
     let extra = tenant_scope(tenant, repo, "extra");
     receive(&store, &extra, &[5u8; 3000]);
-    served_ago(&entry_of(&store, &extra), Duration::from_secs(30));
+    served_ago(&kept_at(&store, &extra), Duration::from_secs(30));
     let partial = remote::evict_repos(&store, &[repo], 0, 1, UnixMillis::now().0);
     assert!(
         !partial.complete,
@@ -1405,8 +1410,8 @@ fn a_tenant_eviction_never_removes_a_bundle_a_transfer_is_using() {
     );
     receive(&store, &in_use, &[1u8; 3000]);
     receive(&store, &other, &[2u8; 3000]);
-    served_ago(&entry_of(&store, &in_use), Duration::from_secs(3600));
-    served_ago(&entry_of(&store, &other), Duration::from_secs(60));
+    served_ago(&kept_at(&store, &in_use), Duration::from_secs(3600));
+    served_ago(&kept_at(&store, &other), Duration::from_secs(60));
 
     // A transfer into the oldest entry holds its writer lock: the bundle is in use and the pass must skip it,
     // even as the least recently served of the tenant's entries.
@@ -1418,13 +1423,13 @@ fn a_tenant_eviction_never_removes_a_bundle_a_transfer_is_using() {
 
     let evicted = remote::evict_repos(&store, &[repo], 0, 1000, UnixMillis::now().0);
     assert_eq!(evicted.entries, 1, "{evicted:?}");
-    assert!(!entry_of(&store, &other).exists());
+    assert!(!kept_at(&store, &other).exists());
     assert!(
-        entry_of(&store, &in_use).exists(),
+        kept_at(&store, &in_use).exists(),
         "a bundle a transfer holds survives the pass"
     );
     assert_eq!(
-        bundles(&entry_of(&store, &in_use)).len(),
+        bundles(&kept_at(&store, &in_use)).len(),
         1,
         "its bundle is whole"
     );
@@ -1432,5 +1437,5 @@ fn a_tenant_eviction_never_removes_a_bundle_a_transfer_is_using() {
     drop(uploading);
     let evicted = remote::evict_repos(&store, &[repo], 0, 1000, UnixMillis::now().0);
     assert_eq!(evicted.entries, 1, "{evicted:?}");
-    assert!(!entry_of(&store, &in_use).exists());
+    assert!(!kept_at(&store, &in_use).exists());
 }

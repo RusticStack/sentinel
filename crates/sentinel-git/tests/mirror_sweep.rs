@@ -28,7 +28,7 @@ fn the_sweep_bounds_mirror_disk() {
             )
             .unwrap();
     }
-    let lock = temp.path().join(format!("mirrors/{old}.lock"));
+    let lock = mirrors.path(&old).with_extension("lock");
     fs::OpenOptions::new()
         .write(true)
         .open(&lock)

@@ -2585,7 +2585,8 @@ fn the_tenant_cache_gives_way_before_the_artifact_is_refused() {
         receiving.push(0, &stream).unwrap();
         receiving.end(*blake3::hash(&stream).as_bytes()).unwrap();
     }
-    let entry_of = |scope: &Scope| scope.entry_dir(&store_root, "deps-key");
+    let entry_of =
+        |scope: &Scope| scope.entry_dir(&store_root.join(scope.repo.to_string()), "deps-key");
     assert!(entry_of(&ours).exists() && entry_of(&elsewhere).exists());
     d.controller().set_remote_cache(store_root.clone());
 

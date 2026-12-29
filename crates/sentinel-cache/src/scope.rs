@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use sentinel_auth::storage::StorageKey;
 use sentinel_core::{RepoId, TenantId};
 use sentinel_pipeline::schema::valid_id;
 use sentinel_protocol::{
@@ -53,7 +54,7 @@ impl std::fmt::Display for ScopeError {
 }
 impl std::error::Error for ScopeError {}
 
-/// The tenant stays out of the path: the manifest records it, so a moved directory cannot serve another tenant.
+/// The path says nothing of what lies there. The manifest does, so a moved directory cannot serve another tenant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
     pub tenant: TenantId,
@@ -63,6 +64,7 @@ pub struct Scope {
     pub platform: Platform,
     pub toolchain: [u8; 32],
     pub name: String,
+    names: StorageKey,
 }
 
 impl Scope {
@@ -86,7 +88,14 @@ impl Scope {
             platform,
             toolchain,
             name: name.to_owned(),
+            names: StorageKey::default(),
         })
+    }
+
+    /// With the tenant's key for this worker, without which the names could be guessed.
+    pub fn named_by(mut self, names: &StorageKey) -> Scope {
+        self.names = names.clone();
+        self
     }
 
     pub fn toolchain_digest(descriptor: &[u8]) -> [u8; 32] {
@@ -94,13 +103,15 @@ impl Scope {
     }
 
     pub fn rel_path(&self) -> PathBuf {
-        let mut p = PathBuf::from(self.repo.to_string());
-        p.push(self.class.as_str());
-        p.push(self.trust.as_str());
-        p.push(self.platform.component());
-        p.push(toolchain16(&self.toolchain));
-        p.push(&self.name);
-        p
+        PathBuf::from(self.names.name(&[
+            b"cache",
+            self.repo.as_bytes(),
+            self.class.as_str().as_bytes(),
+            self.trust.as_str().as_bytes(),
+            self.platform.component().as_bytes(),
+            &self.toolchain,
+            self.name.as_bytes(),
+        ]))
     }
 
     pub fn dir(&self, cache_root: &Path) -> PathBuf {
@@ -108,7 +119,8 @@ impl Scope {
     }
 
     pub fn entry_dir(&self, cache_root: &Path, key: &str) -> PathBuf {
-        self.dir(cache_root).join(entry_name(key))
+        self.dir(cache_root)
+            .join(self.names.name(&[b"entry", key.as_bytes()]))
     }
 }
 
@@ -121,37 +133,6 @@ pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
         out.push(char::from(HEX[usize::from(byte >> 4)]));
         out.push(char::from(HEX[usize::from(byte & 0x0F)]));
     }
-}
-
-pub fn toolchain16(digest: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(16);
-    push_hex(&mut s, &digest[..8]);
-    s
-}
-
-/// The digest tail keeps distinct keys in distinct directories even when their slugs collide.
-pub fn entry_name(key: &str) -> String {
-    let mut slug = String::with_capacity(48);
-    for b in key.bytes() {
-        if slug.len() == 48 {
-            break;
-        }
-        slug.push(match b {
-            b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => b as char,
-            b'A'..=b'Z' => b.to_ascii_lowercase() as char,
-            _ => '-',
-        });
-    }
-    let slug = slug.trim_matches(|c| c == '-' || c == '_');
-    let mut name = String::with_capacity(65);
-    if slug.is_empty() {
-        name.push('x');
-    } else {
-        name.push_str(slug);
-    }
-    name.push('-');
-    name.push_str(&toolchain16(blake3::hash(key.as_bytes()).as_bytes()));
-    name
 }
 
 /// Collection takes this name's order for the order of creation, so the time has to stay first and keep its width.
@@ -239,25 +220,30 @@ mod tests {
     }
 
     #[test]
-    fn scope_components_are_single_safe_names() {
+    fn a_path_names_nothing_and_follows_the_workers_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        sentinel_auth::sealed::Key::create(&path).unwrap();
+        let key = sentinel_auth::sealed::Key::load(&path).unwrap();
         let s = base();
-        let rel = s.rel_path();
-        let parts: Vec<_> = rel.iter().collect();
-        assert_eq!(parts.len(), 6);
-        for part in &parts {
-            let text = part.to_str().expect("utf8 names");
-            assert!(!text.is_empty());
+        let on = |worker: u8| {
+            let names = StorageKey::derive(Some(&key), &[worker; 16], s.tenant.as_bytes());
+            s.clone()
+                .named_by(&names)
+                .entry_dir(Path::new(""), "deps-lock-9f8e7d6c")
+        };
+        let entry = on(1);
+        assert_eq!(entry, on(1));
+        assert_eq!(entry.iter().count(), 2);
+        for part in &entry {
+            let part = part.to_str().unwrap();
             assert!(
-                text.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-                "{text}"
+                part.len() == 32 && part.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{part}"
             );
         }
-        assert_eq!(parts[1], "dependencies");
-        assert_eq!(parts[2], "protected");
-        assert_eq!(parts[3], "linux-x86_64");
-        assert_eq!(parts[4].to_str().unwrap().len(), 16);
-        assert_eq!(parts[5], "deps");
+        let other = on(2);
+        assert!(entry.iter().zip(&other).all(|(a, b)| a != b));
     }
 
     #[test]
@@ -290,46 +276,9 @@ mod tests {
     }
 
     #[test]
-    fn entries_differ_per_key_and_stay_safe() {
-        let s = base();
-        let a = entry_name("cargo-9f8e7d6c");
-        let b = entry_name("cargo-00000000");
-        assert_ne!(a, b, "different keys, different entries");
-        for name in [
-            a,
-            b,
-            entry_name(""),
-            entry_name("!!!"),
-            entry_name("a/b\\c d"),
-        ] {
-            assert!(!name.is_empty());
-            assert!(name.len() <= 65);
-            assert!(
-                name.bytes().all(|b| b.is_ascii_lowercase()
-                    || b.is_ascii_digit()
-                    || b == b'-'
-                    || b == b'_'),
-                "{name}"
-            );
-        }
-        assert_eq!(entry_name("cargo-9f8e7d6c"), entry_name("cargo-9f8e7d6c"));
-        assert_ne!(entry_name("a/b"), entry_name("a\\b"));
-        let root = Path::new("/cache");
-        let dir = s.entry_dir(root, "cargo-9f8e7d6c");
-        assert_eq!(dir.parent().unwrap(), s.dir(root));
-    }
-
-    #[test]
     fn generation_names_order_and_differ() {
         assert_eq!(gen_name(1_700_000_000_000, 1), "gen-1700000000000-00000001");
         assert_ne!(gen_name(1, 1), gen_name(1, 2));
         assert!(gen_name(1_700_000_000_000, 9) < gen_name(1_700_000_000_001, 0));
-    }
-
-    #[test]
-    fn toolchain16_is_the_lower_case_hex_of_the_first_eight_bytes() {
-        let mut digest = [0xEEu8; 32];
-        digest[..8].copy_from_slice(&[0x01, 0x23, 0xab, 0xcd, 0xef, 0x00, 0xff, 0x10]);
-        assert_eq!(toolchain16(&digest), "0123abcdef00ff10");
     }
 }

@@ -1194,7 +1194,7 @@ impl Executor {
             .cache_bytes;
         // Decided once: the cancel, stop, lease-loss and shutdown paths run podman against this store, so the
         // attempt must run in the same one. A store that cannot be prepared fails the attempt; it never falls back.
-        let Ok(store) = attempt::store_for(&self.root, &secret_bundle, context.tenant) else {
+        let Ok(store) = attempt::store_for(&self.root, &secret_bundle, &context.storage) else {
             self.state().live.remove(&offer.attempt);
             logs.discard();
             self.send(
@@ -3331,6 +3331,7 @@ mod bookkeeping_tests {
             tenant,
             trust: Trust::Protected,
             reuse_fresh: false,
+            storage: Default::default(),
         }
     }
 

@@ -644,7 +644,7 @@ pub enum ArtifactOfferReply {
 }
 
 /// `trust` is never defaulted: an undecodable byte is a protocol error, not a guessed cache boundary.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct WireContext {
     pub attempt: [u8; 16],
     pub tenant: [u8; 16],
@@ -660,6 +660,16 @@ pub struct WireContext {
     pub reuse_fresh: bool,
     pub needs: Vec<(String, u8)>,
     pub event: EventValues,
+    pub storage: [u8; 32],
+}
+
+/// Without the storage key.
+impl std::fmt::Debug for WireContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireContext")
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -685,6 +695,8 @@ pub struct JobContext {
     pub outputs: Vec<(String, String, String)>,
     /// This run asked for fresh execution of every reusable task, so no sealed result may be served to it.
     pub reuse_fresh: bool,
+    /// Names what this worker keeps for the tenant. It never reaches the disk.
+    pub storage: sentinel_auth::storage::StorageKey,
 }
 
 /// A resolved revision as it travels: a full object id, so nothing else can be asked for by name.
@@ -778,6 +790,7 @@ impl JobContext {
                 .map(|(name, outcome)| (name.clone(), outcome_code(*outcome)))
                 .collect(),
             event: self.event.clone(),
+            storage: self.storage.to_bytes(),
         }
     }
 
@@ -801,6 +814,7 @@ impl JobContext {
                 trust: Trust::from_u8(wire.trust).ok_or(Error::Protocol("trust"))?,
                 outputs: Vec::new(),
                 reuse_fresh: wire.reuse_fresh,
+                storage: sentinel_auth::storage::StorageKey::from_bytes(wire.storage),
             },
         ))
     }
@@ -5060,6 +5074,7 @@ mod tests {
             tenant: TenantId::new(),
             trust,
             reuse_fresh: false,
+            storage: Default::default(),
         }
     }
 

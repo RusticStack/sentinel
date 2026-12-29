@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { Suspense } from "react";
 import { PageHead } from "@/components/page/page-head";
 import { Problem } from "@/components/page/load";
 import { TopBar } from "@/components/shell/top-bar";
@@ -8,13 +7,14 @@ import { WorkersSkeleton } from "@/features/workers/skeleton";
 import { WorkerView } from "@/features/workers/worker-view";
 import { workersHref } from "@/lib/places";
 import { readFleet, readRan } from "@/server/fleet";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Worker" };
 
 export default async function WorkerPage({ params }: PageProps<"/workers/[id]">) {
   const { id } = await params;
   return (
-    <Suspense
+    <Soon
       fallback={
         <>
           <TopBar trail={[{ label: "Workers", href: workersHref() }]} page="Worker" />
@@ -22,12 +22,12 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
         </>
       }
     >
-      <One id={id} />
-    </Suspense>
+      {one(id)}
+    </Soon>
   );
 }
 
-async function One({ id }: { id: string }) {
+async function one(id: string) {
   const find = (from: Awaited<ReturnType<typeof readFleet>>) => (from.ok ? from.value.fleet.machines.find((each) => each.id === id) : null);
   let answer = await readFleet();
   // The address may be that of a worker which only another organization of the reader uses.
