@@ -4,7 +4,7 @@ use sentinel_auth::secret::Secret;
 use sentinel_core::{
     Actor, AttemptId, Event, FailureClass, Fence, JobId, JobState, Outcome, PoolId, RepoId, RunId,
     TenantId, UnixMillis, UserId, WorkerId,
-    auth::{Namespace, Permissions as P, Principal},
+    auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::cache::Trust;
@@ -34,6 +34,7 @@ fn at(ms: i64) -> UnixMillis {
 struct Fixture {
     _dir: tempfile::TempDir,
     store: Store,
+    root: UserId,
     tenant: TenantId,
     repo: RepoId,
     pool: PoolId,
@@ -69,6 +70,7 @@ fn fixture() -> Fixture {
     Fixture {
         _dir: dir,
         store,
+        root,
         tenant,
         repo,
         pool,
@@ -2503,6 +2505,26 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
     }
     assert_ne!(version(), before);
     assert_eq!(fault(&told()), [Some("{\"a\":2}".to_owned()), None]);
+    let reader = Principal::new(f.root, P::ALL, None, None);
+    let root = f.root;
+    f.store
+        .writer()
+        .write(move |tx| auth::set_membership(tx, reader, tenant, root, Role::TenantAdmin))
+        .unwrap();
+    let queue = f
+        .store
+        .read(|c| dispatch::list_queue(c, reader, tenant, &[], 10))
+        .unwrap();
+    let faults: Vec<_> = queue.jobs.iter().map(|job| job.fault.clone()).collect();
+    let newest = dispatch::Fault {
+        class: Some(FailureClass::Preparation),
+        failure: Some("{\"a\":2}".into()),
+    };
+    assert_eq!(
+        faults,
+        [Some(newest), None],
+        "the other job waits for the first"
+    );
     assert_eq!(
         (job.earlier[1].started, job.earlier[1].finished),
         (at(2_000), at(3_000))

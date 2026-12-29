@@ -305,6 +305,7 @@ fn withdraw(state: &State, request: &Request, enrollment: &str) -> Route {
 
 fn view_json(view: &workers::HostView) -> Value {
     let over = view.over_cap();
+    let usual = sentinel_pipeline::ResourcePolicy::DEFAULT.default;
     json!({
         "approved": policy_json(&view.policy),
         "exposed": view.exposed,
@@ -322,6 +323,11 @@ fn view_json(view: &workers::HostView) -> Value {
             "cpu_millis": view.reserved_cpu_millis,
             "memory_bytes": view.reserved_memory_bytes,
             "disk_bytes": view.reserved_disk_bytes,
+        },
+        "usual_job": {
+            "cpu_millis": usual.cpu_millis,
+            "memory_bytes": usual.memory_bytes,
+            "disk_bytes": usual.disk_bytes,
         },
         "over_cap": {
             "over": over.is_over(),

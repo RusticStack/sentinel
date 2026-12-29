@@ -25,6 +25,8 @@ import { stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { Address, Command } from "./command";
 import { useWorkerActions } from "./controls";
+import { SmallNote } from "./note";
+import { tooSmall } from "./usual-job";
 
 const EVERY_MS = 2000;
 /** After this long without news somebody wonders whether it works. */
@@ -43,6 +45,7 @@ export default function Issued({ issued, network, at, address, onAgain }: { issu
   const ready = state === "connected" && machine?.ready === true;
   const late = useOverTime((time) => Number(time - since > HELP_MS), !over && !ready) === 1;
   const name = machine?.name ?? "the machine";
+  const small = ready ? tooSmall(machine.host) : null;
 
   const title = removed
     ? "The worker was removed again"
@@ -57,7 +60,9 @@ export default function Issued({ issued, network, at, address, onAgain }: { issu
             : state === "enrolled"
               ? `Waiting for ${name} to connect`
               : ready
-                ? `${name} is ready for jobs`
+                ? small
+                  ? `${name} is ready, but only for small jobs`
+                  : `${name} is ready for jobs`
                 : `${name} is connected, but cannot run jobs`;
 
   return (
@@ -104,6 +109,7 @@ export default function Issued({ issued, network, at, address, onAgain }: { issu
           </div>
         </div>
       ) : null}
+      {small ? <SmallNote of={small} /> : null}
       {over ? null : (
         <ol aria-label="How far the machine is" className="border-t">
           <Step at={0} reached={reached} name="Command run" since={since} doing={<Expiry ms={issued.expires_ms} />} help={late ? <WaitingHelp url={issued.script.url} /> : null} />
