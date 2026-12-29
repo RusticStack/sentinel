@@ -330,6 +330,8 @@ fn next_attempt(d: &Deployment, offers: &mpsc::Receiver<Offer>) -> Offer {
 fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
     let d = deployment();
     let (holder, offers) = Holder::new();
+    // The machine the copies are for. It is off.
+    drop(WorkerProcess::start(&d, WorkerId::new(), Holder::new().0));
     let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
     let offer = next_attempt(&d, &offers);
     let first = offer.attempt;
@@ -463,6 +465,52 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
             .load(std::sync::atomic::Ordering::Relaxed)
             > opened_before
     );
+}
+
+#[test]
+fn the_controller_keeps_a_copy_only_while_another_machine_could_use_it() {
+    let d = deployment();
+    let enroll = || {
+        let other = WorkerId::new();
+        drop(WorkerProcess::start(&d, other, Holder::new().0));
+        other
+    };
+    let other = enroll();
+    let (holder, offers) = Holder::new();
+    let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
+    let attempt = next_attempt(&d, &offers).attempt;
+    let remote = holder.reporter().remote_cache().unwrap();
+    let stream = b"what the job built".to_vec();
+    let offered = upload(&d, attempt, &stream);
+    let soon = || Instant::now() + Duration::from_secs(20);
+    let offer = || remote.offer(&offered, soon(), &mut Cursor::new(stream.clone()));
+    let fetch = || remote.fetch(&need(&offered, attempt), soon(), &mut Collect::default());
+    offer().unwrap();
+    fetch().unwrap();
+
+    let set = |other: WorkerId, column: &'static str, value: &'static str| {
+        d.store
+            .writer()
+            .write(move |tx| {
+                let sql = format!("UPDATE workers SET {column} = {value} WHERE id = ?1");
+                Ok(tx.execute(&sql, [other.as_bytes()])?)
+            })
+            .unwrap();
+    };
+    let kept_for_nobody = |why: &str| {
+        assert_eq!(offer(), Err(Refusal::Denied), "{why}");
+        assert_eq!(fetch(), Err(Refusal::NoBundle), "{why}");
+    };
+    set(other, "arch", "'aarch64'");
+    kept_for_nobody("another architecture");
+    set(other, "arch", "'x86_64'");
+    offer().unwrap();
+    set(other, "uninstall_ms", "1");
+    kept_for_nobody("leaving");
+    let other = enroll();
+    offer().unwrap();
+    set(other, "revoked_ms", "1");
+    kept_for_nobody("revoked");
 }
 
 #[test]
