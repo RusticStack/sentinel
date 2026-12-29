@@ -194,6 +194,7 @@ mod tests {
 
     fn record(index: u32) -> StepRecord {
         StepRecord {
+            allowed: false,
             index,
             id: format!("step{index}"),
             outcome: StepOutcome::Passed,

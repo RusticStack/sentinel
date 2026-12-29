@@ -425,6 +425,82 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
 /// Every step has a file of its own, needs no declaration for it, and is read whatever it ended as.
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_job_fetches_submodules_and_files_of_git_lfs_only_as_its_checkout_says() {
+    use sentinel_link::session::CheckoutSource;
+    use sentinel_protocol::source::{Access, Binding, Credential};
+
+    isolation::require();
+    let ran = |checkout: &str, private: bool| {
+        let temp = tempfile::tempdir().unwrap();
+        let steps = "    steps: [{ id: s, run: test ! -e libs/x/file && grep -q ^oid a.bin }]\n";
+        let yaml = yaml(&format!("{IMAGE}:1.36"), &format!("{checkout}{steps}"));
+        let origin = temp.path().join("origin");
+        run_with(temp.path(), &yaml, DIGEST, None, |job| {
+            fs::write(origin.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+            let oid = "0".repeat(64);
+            let pointer =
+                format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\n");
+            fs::write(origin.join("a.bin"), pointer).unwrap();
+            let modules =
+                "[submodule \"x\"]\n\tpath = libs/x\n\turl = https://forge.invalid:1/team/x.git\n";
+            fs::write(origin.join(".gitmodules"), modules).unwrap();
+            git(&origin, &["add", "."]);
+            let link = format!("160000,{},libs/x", "1".repeat(40));
+            git(&origin, &["update-index", "--add", "--cacheinfo", &link]);
+            git(&origin, &["commit", "-q", "-m", "two"]);
+            job.spec.source.sha = git(&origin, &["rev-parse", "HEAD"]);
+            if private {
+                let access = Access {
+                    binding: Binding {
+                        remote: "https://forge.invalid:1/team/x.git".into(),
+                        allowed_refs: vec!["refs/heads/main".into()],
+                        pipeline_path: ".sentinel.yml".into(),
+                        trust: String::new(),
+                    },
+                    version: 1,
+                    expires_ms: i64::MAX,
+                    credential: Credential::Https {
+                        username: "u".into(),
+                        secret: "s3cret".into(),
+                    },
+                };
+                job.context.checkouts.push(CheckoutSource::at_arrival(
+                    1,
+                    RepoId::new(),
+                    None,
+                    false,
+                    access,
+                ));
+            }
+        })
+    };
+    let plain = ran("", false);
+    assert!(
+        matches!(plain.verdict, Verdict::Passed),
+        "{:?}",
+        plain.verdict
+    );
+    // Nothing answers at these addresses, so each failure says what was tried.
+    let hint = "checkout.submodules.private";
+    let public = ran("    checkout: { submodules: true }\n", false);
+    let (_, why) = public.failure();
+    assert!(
+        why.contains("submodule `libs/x`") && why.contains(hint),
+        "{why}"
+    );
+    let private = ran("    checkout: { submodules: { private: [x] } }\n", true);
+    let (_, why) = private.failure();
+    assert!(
+        why.contains("submodule `libs/x`") && !why.contains(hint),
+        "{why}"
+    );
+    assert!(!why.contains("s3cret"), "{why}");
+    let lfs = ran("    checkout: { lfs: true }\n", false);
+    assert!(lfs.failure().1.contains("Git LFS"), "{:?}", lfs.verdict);
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn what_steps_write_about_themselves_is_published_and_a_planted_link_is_not_followed() {
     isolation::require();
     let temp = tempfile::tempdir().unwrap();
