@@ -38,6 +38,18 @@ test("a repository whose default branch nobody knows is never shown as passed", 
   await expect(page.getByText(/^Default branch not known, newest run passed on feature\//)).toBeVisible();
 });
 
+test("on a phone the branch of a repository without a known default branch is read whole", async ({ page, fake }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fake("ugly");
+  for (const [path, text] of [["/repositories?show=500", /^newest run passed on feature\//], ["/", /^failed on feature\//]] as const) {
+    await page.goto(path);
+    const words = page.locator("main").getByText(text).first();
+    await words.scrollIntoViewIfNeeded();
+    await expect(words).toBeVisible();
+    expect(await words.evaluate((each) => each.scrollHeight <= each.clientHeight && each.scrollWidth <= each.clientWidth), path).toBe(true);
+  }
+});
+
 test("a big screen has the repositories beside the runs, and the page begins at the sidebar", async ({ page }) => {
   await page.setViewportSize({ width: 2560, height: 1300 });
   await page.goto("/");

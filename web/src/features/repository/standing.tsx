@@ -21,21 +21,13 @@ export function BranchStanding({ initial, at, path }: { initial: RepositorySumma
     if (JSON.stringify(answer.value.unstarted) !== JSON.stringify(initial.unstarted)) router.refresh();
     return null;
   });
-  if (!state && instead) return <span>Default branch not known, {insteadWords(instead)}</span>;
-  if (!state) return <span>{branch ? `No finished run of ${branch} yet` : "No finished run yet"}</span>;
+  if (!state) return <span>{instead ? `Default branch not known, ${insteadWords(instead)}` : `No finished run${branch ? ` of ${branch}` : ""} yet`}</span>;
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5">
       <StateGlyph state={state} size={14} />
       <span className="truncate">
-        {branch ? (
-          <>
-            {branch} <StateWord state={state} />
-          </>
-        ) : (
-          <>
-            <StateWord state={state} /> on {instead?.branch}
-          </>
-        )}
+        {branch} <StateWord state={state} />
+        {branch ? null : ` on ${instead?.branch}`}
       </span>
     </span>
   );
