@@ -794,7 +794,7 @@ impl Network {
             e => e,
         })?;
         if !loaded.success() {
-            return Err(failed(&loaded.stderr_excerpt()));
+            return Err(failed(&net::complaint(&loaded.stderr)));
         }
         Ok(())
     }

@@ -682,6 +682,13 @@ fn a_container_reaches_only_the_private_networks_that_are_named() {
     };
     assert!(reaches(neighbour::IN_NAMED));
     assert!(!reaches(neighbour::IN_OTHER));
+    // Whoever may set the interface down may take the rules away. A user namespace of the job's own gives it no right to
+    // the network it was started in.
+    let script = "grep -q '^CapBnd:[[:space:]]*0*$' /proc/self/status && echo NONE; \
+                  for as in '' 'unshare -Ur'; do $as ip link set beside down 2>/dev/null && echo TOOK; done; true";
+    let exit = container.exec(&sh(script, 30), &[]).unwrap();
+    assert_eq!(String::from_utf8_lossy(&exit.stdout), "NONE\n");
+    assert!(!reaches(neighbour::IN_OTHER));
     container
         .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
         .unwrap();
