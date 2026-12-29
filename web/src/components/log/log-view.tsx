@@ -2,7 +2,7 @@
 import { type ClipboardEvent, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { StateGlyph } from "@/components/state";
 import { ChevronRightIcon } from "@/components/ui/icons";
-import { HEAD, LEAD, type LogStep, ROW, type Section } from "@/features/logs/document";
+import { HEAD, LEAD, type LogStep, ROW, type Section, SPARE } from "@/features/logs/document";
 import { linesOf, storedAt } from "@/features/logs/outline";
 import { compare, FOOT, isOutput, type LogStore, type Spot } from "@/features/logs/store";
 import type { Line } from "@/features/logs/window";
@@ -174,6 +174,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
         <div role="status" style={{ height: FOOT }} className="sticky left-0 flex w-[100cqw] items-start gap-2 px-(--gutter) pt-3 font-sans text-xs text-muted-foreground">
           {foot}
         </div>
+        {opens ? <div aria-hidden="true" style={{ height: `${SPARE * 100}dvh` }} className="md:hidden" /> : null}
       </div>
     </div>
     {served && (opens || store.following) ? <script nonce={nonce} data-at={opens ? `${opens.seq}.${opens.row}` : ""} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: OPENS }} /> : null}

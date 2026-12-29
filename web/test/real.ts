@@ -57,7 +57,7 @@ try {
   });
   await step("the list holds both repositories", async () => {
     await page.goto("/runs");
-    for (const name of ["app", "web"]) await expect(page.locator("#main").getByRole("listitem").filter({ hasText: new RegExp(`^${name}`) }).first()).toBeVisible();
+    for (const name of ["app", "web"]) await expect(page.locator("#main").getByRole("listitem").filter({ hasText: `${name} · #` }).first()).toBeVisible();
   });
   await step("a live log is followed", async () => {
     await page.goto(`/runs/${run}?attempt=${config.live_attempt}`);

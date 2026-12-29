@@ -1,3 +1,4 @@
+import dynamic from "next/dynamic";
 import { useContext } from "react";
 import type { Opened } from "@/api/aggregate";
 import type { Fault } from "@/api/loaded";
@@ -21,6 +22,9 @@ import { isFailure, stateLabel } from "@/lib/states";
 import { ErrorPanel, MACHINE } from "./error-panel";
 import { Took } from "./job-column";
 import { Choose, PaneHead } from "./pane-head";
+
+// Most jobs have begun when somebody looks.
+const JobWait = dynamic(() => import("@/features/queue/job-wait").then((all) => all.JobWait));
 
 export interface JobPaneProps {
   run: Run;
@@ -46,7 +50,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
   const group = !earlier && isFailure(job.state) ? failureGroups(run.jobs).find(({ jobs }) => jobs.some(({ id }) => id === job.id)) : undefined;
   return (
     <>
-      <PaneHead run={run} job={job} mark={before ? <StateGlyph state={before.state} size={12} label /> : undefined} action={<Act job={job} onRerun={onRerun} onCancel={onCancel} />}>
+      <PaneHead run={run} job={job} mark={before ? <StateGlyph state={before.state} size={12} label /> : undefined} action={earlier ? undefined : <Act job={job} onRerun={onRerun} onCancel={onCancel} />}>
         {earlier ? (
           before ? (
             <span>
@@ -132,6 +136,16 @@ function NotBegun({ run, job, pipeline }: { run: Run; job: Job; pipeline: Pipeli
   const steps = pipeline?.jobs.find(({ name }) => name === job.name)?.steps ?? [];
   const queued = job.timestamps.queued_ms;
   const said = noteOf(job, barOf(job, run.queued_ms), run, pipeline);
+  if (job.state === "queued") {
+    return (
+      <div className="min-h-0 flex-1 md:overflow-y-auto">
+        <p className="px-(--gutter) pt-4 font-medium">
+          Waits for a worker{queued !== null ? <> for <Elapsed since={queued} words /></> : null}
+        </p>
+        <JobWait job={job} tenant={run.repository.tenant} pipeline={pipeline} />
+      </div>
+    );
+  }
   return (
     <Nothing title={said ?? (job.terminal ? "It never began" : "Waits for a worker")}>
       {!said && !job.terminal && queued !== null ? (

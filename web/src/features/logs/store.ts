@@ -6,7 +6,7 @@ import type { Link, LogChunk } from "../../api/live.ts";
 import type { Fault, Loaded } from "../../api/loaded.ts";
 import type { AttemptId, LogFrame, LogPage } from "../../api/types.ts";
 import { plain, settled } from "./ansi.ts";
-import { type Anchor, HEAD, leadOf, LogDocument, type LogStep, ROW, type Section } from "./document.ts";
+import { type Anchor, HEAD, leadOf, LogDocument, type LogStep, ROW, SPARE, type Section } from "./document.ts";
 import { addPoint, beforeStep, frameAt, type Points } from "./outline.ts";
 import { type Line, LIMITS, LogWindow, type Stretch } from "./window.ts";
 
@@ -157,7 +157,7 @@ export class LogStore {
     const { start } = this.#o;
     if (this.following) return this.#bottom();
     const found = typeof start === "object" ? this.#find(start) : null;
-    return found ? Math.min(this.#bottom(), this.#before(found.section, found.index)) : 0;
+    return found ? Math.min(this.#bottom() + this.#spare, this.#before(found.section, found.index)) : 0;
   }
   #before = (section: Section, index: number) => Math.max(0, Math.round(this.doc.topOf(section, index) - leadOf(this.viewport)));
 
@@ -202,10 +202,14 @@ export class LogStore {
     return this.doc.height + FOOT;
   }
 
+  /** Room below the last line, which the view draws where the log opens at a line: see `SPARE`. */
+  get #spare() {
+    return typeof this.#o.start === "object" && globalThis.innerWidth < 768 ? Math.round(globalThis.innerHeight * SPARE) : 0;
+  }
   #bottom = () => Math.max(0, this.height - this.viewport);
 
   #go(y: number) {
-    const to = Math.min(this.#bottom(), Math.max(0, Math.round(y)));
+    const to = Math.min(this.#bottom() + (Number.isFinite(y) ? this.#spare : 0), Math.max(0, Math.round(y)));
     if (to === this.top) return;
     this.top = to;
     this.goal = to;

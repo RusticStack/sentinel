@@ -368,6 +368,8 @@ test("a live run is watched without anything moving", async ({ page, fake }) => 
   for (const width of [390, 1440]) {
     await fake("reset");
     await sized(page, width);
+    // Low enough for the lines to fill it: above that a new one moves the head of the next step, as it should.
+    await page.setViewportSize({ width, height: 800 });
     await page.goto(`/runs/${LIVE}`);
     await toLog(page);
     await expect(log(page).getByText("case_030")).toBeInViewport();
@@ -421,6 +423,13 @@ test("canceling asks first, reports a refusal in place and gives focus back", as
   await page.getByRole("button", { name: "Cancel run" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Cancel run" }).click();
   await expect(page.getByRole("button", { name: "Canceling…" })).toBeDisabled();
+});
+
+test("a job that waits names the workers that could take it", async ({ page }) => {
+  await page.goto(`/runs/${runId(4)}`);
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
+  await expect(page.getByRole("region", { name: "Workers for lint" })).toBeVisible();
 });
 
 test("one job of a run is canceled where its log is", async ({ page, fake }) => {
