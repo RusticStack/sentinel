@@ -3,6 +3,7 @@ use sentinel_core::{
     AttemptId, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
 };
 use sentinel_store::{
+    on_github::Check,
     provenance::RunActor,
     status::{Earlier, JobStatus, RunStatus},
 };
@@ -38,6 +39,7 @@ pub(crate) fn run_json(view: &RunStatus, logs: bool) -> impl Serialize {
         pipeline: view.pipeline.as_deref(),
         actor: named(view.actor.as_ref()),
         jobs: Jobs(&view.jobs, logs),
+        on_github: OnGithub(&view.on_github),
     }
 }
 
@@ -108,6 +110,33 @@ impl Serialize for Jobs<'_> {
     }
 }
 
+struct OnGithub<'a>(&'a [Check]);
+
+impl Serialize for OnGithub<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(self.0.iter().map(|check| GithubCheck {
+            name: &check.name,
+            app: &check.app,
+            status: check.status.as_str(),
+            conclusion: check.conclusion.as_deref(),
+            started_ms: ms(check.started),
+            completed_ms: ms(check.completed),
+            url: check.url.as_deref(),
+        }))
+    }
+}
+
+#[derive(Serialize)]
+struct GithubCheck<'a> {
+    name: &'a str,
+    app: &'a str,
+    status: &'static str,
+    conclusion: Option<&'a str>,
+    started_ms: Option<i64>,
+    completed_ms: Option<i64>,
+    url: Option<&'a str>,
+}
+
 /// Declared outputs are public within the tenant: plain text the worker refused to store if it repeated a delivered
 /// secret ([pipeline schema](../docs/pipeline-schema.md)).
 struct Outputs<'a>(&'a [(String, String)]);
@@ -172,6 +201,7 @@ struct Run<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     actor: Option<Actor<'a>>,
     jobs: Jobs<'a>,
+    on_github: OnGithub<'a>,
 }
 
 #[derive(Serialize)]

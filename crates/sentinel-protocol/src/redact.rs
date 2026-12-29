@@ -388,15 +388,23 @@ pub fn excerpt(bytes: &[u8]) -> String {
     } else {
         last
     };
-    let mut out: String = line
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(EXCERPT_CHARS)
-        .collect();
-    if out.is_empty() {
-        out.push_str("no diagnostic output");
+    let said: Vec<char> = line.chars().filter(|c| !c.is_control()).collect();
+    if said.is_empty() {
+        return "no diagnostic output".to_owned();
     }
-    out
+    if said.len() <= EXCERPT_CHARS {
+        return said.into_iter().collect();
+    }
+    // An error that wraps another says what failed at its start and why at its end.
+    let (start, end) = (
+        EXCERPT_CHARS / 4,
+        said.len() + 1 + EXCERPT_CHARS / 4 - EXCERPT_CHARS,
+    );
+    said[..start]
+        .iter()
+        .chain(&['…'])
+        .chain(&said[end..])
+        .collect()
 }
 
 fn carries_material(line: &[u8]) -> bool {
@@ -841,6 +849,26 @@ mod tests {
         assert_eq!(masked(8..16), b"*** two ***");
         assert!(matches!(mask(text, 0..4, &spans), Cow::Borrowed(b"one ")));
         assert!(matches!(mask(text, 10..14, &spans), Cow::Borrowed(b" two")));
+    }
+
+    #[test]
+    fn a_long_error_keeps_the_cause_at_its_end() {
+        // What Podman 5 says of a digest that Docker Hub does not have.
+        let image = format!("docker://busybox@sha256:{}", "a1".repeat(32));
+        let line = format!(
+            "Error: unable to copy from source {image}: initializing source {image}: reading manifest sha256:{} in docker.io/library/busybox: manifest unknown",
+            "a1".repeat(32)
+        );
+        let said = excerpt(line.as_bytes());
+        assert!(
+            said.starts_with("Error: unable to copy from source"),
+            "{said}"
+        );
+        assert!(
+            said.ends_with("in docker.io/library/busybox: manifest unknown"),
+            "{said}"
+        );
+        assert_eq!(said.chars().count(), EXCERPT_CHARS);
     }
 
     #[test]

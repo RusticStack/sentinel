@@ -50,7 +50,7 @@ started   sentinel-worker.service
 connected build-1 is ready for jobs (microVM and container isolation)
 ```
 
-The secret in the command works once and expires after an hour, so it may stay in the shell history. It is sent to `public_url` over HTTPS and appears in no URL, process argument, file or log. If you would rather not paste it, save it to a file and run the script yourself: `sudo sh install.sh install --name build-1 < secret-file`. The command ends in `--with-packages`, which lets the installer install what is missing; it never replaces an installed package, such as Docker's. Without that option it names what is missing and changes nothing. If your controller's certificate comes from an authority of your own, the machine has to trust that authority first.
+The secret in the command works once and expires after an hour, so it may stay in the shell history. It is sent to `public_url` over HTTPS and appears in no URL, process argument, file or log. If you would rather not paste it, save it to a file and run the script yourself: `sudo sh install.sh install --name build-1 < secret-file`. The command ends in `--with-packages`, which lets the installer install what is missing; it never replaces an installed package, such as Docker's. Without that option it names what is missing and changes nothing. If your controller's certificate comes from an authority of your own, the machine has to trust that authority first. If `curl` calls the certificate not yet valid or expired, the machine's clock is wrong: `sudo timedatectl set-ntp true` sets it.
 
 A new cloud machine can join on its first boot: use the same command as its user data. Without the page, `sentinel admin worker enroll --pool NAME` on the controller prints a secret, and `https://ci.example.com/api/v1/worker/install.sh` is the script.
 
@@ -78,7 +78,7 @@ The command from the page carries the choice as `--job-network egress`, which wh
 sudo sentinel-worker job-network egress --with-packages   # or none
 ```
 
-This restarts the worker, as an upgrade does, and jobs that run at that moment are handed back. If it then cannot run jobs, the old setting comes back. `egress` needs `ip`, `nft` and `pasta`; with `--with-packages` they are installed if they are missing. The same install command with another value also works on a machine that is a worker already.
+This restarts the worker, as an upgrade does, which [cuts off the jobs that run at that moment](#upgrade). If it then cannot run jobs, the old setting comes back. `egress` needs `ip`, `nft` and `pasta`; with `--with-packages` they are installed if they are missing. The same install command with another value also works on a machine that is a worker already.
 
 ## What is on the machine
 
@@ -143,6 +143,8 @@ Upgrade the controller first. The page marks workers of another release; on each
 ```sh
 sudo sentinel-worker upgrade
 ```
+
+**Drain it first**, with *Drain* on the Workers page or `sentinel workers drain WORKER`, and wait until it has no job. New jobs wait or go to other workers. After the upgrade, choose *Take jobs again* or run `sentinel workers undrain WORKER`. An upgrade restarts the worker and cuts off the jobs that still run: those with [`repeatable: true`](pipeline-schema.md#running-again-after-a-fault-repeatable) run again, the others end as `infra_failed`.
 
 It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
 

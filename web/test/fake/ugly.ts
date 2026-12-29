@@ -5,7 +5,7 @@
  */
 import type { FailureReason, Failure, JobState, Outcome, Pipeline, RepositorySummary, RunState } from "../../src/api/types.ts";
 import type { Host } from "../../src/api/administration.ts";
-import { attemptId, FAILED_ATTEMPT, type HeldJob, type HeldRun, IMAGE, LIVE, job, type Origin, pull, push, run, runId, schedule, type World } from "./data.ts";
+import { attemptId, FAILED_ATTEMPT, type HeldJob, type HeldRun, IMAGE, LIVE, job, onGithub, type Origin, pull, push, run, runId, schedule, type World } from "./data.ts";
 import { GrowingLog } from "./log.ts";
 import type { Office } from "./office.ts";
 
@@ -232,6 +232,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
         results: quiet ? [] : Array.from({ length: n % 6 === 5 ? 4 : 60 }, (_, i) => (i === 41 ? ["canceled", length(i) / 3] : i % 23 === 5 ? ["allowed_failure", length(i)] : [bad(i) ? "failed" : "passed", i % 37 === 9 ? null : length(i)])),
         days: quiet ? [] : Array.from({ length: 14 }, (_, i) => ({ day_ms: today - (14 - i) * DAY, median_ms: i === 6 ? null : Math.round(usual * (n % 5 === 1 && i > 9 ? 1.3 : 1.1 - i * 0.012)), passed: 20 + ((i * 7) % 11), failed: (i + n) % 5 })),
         change_ms: quiet || n % 6 === 5 ? null : n % 5 === 1 ? 38_000 : -Math.round(usual * 0.08),
+        unstarted: null,
       };
     });
 
@@ -267,6 +268,8 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       host: { ...twin.host!, reported: size, effective: size },
     };
   });
+  const said = `Prüfung der Wiederherstellung mit allen Bereitschaftsgruppen ${"und-ohne-Trennstelle".repeat(6)}`;
+  state.onGithub.set(UGLY.uneven, Array.from({ length: 100 }, (_, n) => onGithub(n % 2 ? said : "GitHub Actions", n % 3 ? said : `<b>${n}</b>`, n % 5 ? "a_word_nobody_here_knows" : "success", 1_767_000_000_000, n * 97_000)));
   const waiting = state.runs.get(UGLY.waiting)!.run;
   books.queue.acme!.jobs.unshift(
     { job: waiting.jobs[0]!.id, name: "image", run: waiting.id, repo: "repo_infra", age_ms: 6 * MINUTE, reason: { code: "label_missing", arch: "aarch64", labels: ["machine-room-2-with-the-signing-hardware", "release"], nowhere: ["machine-room-2-with-the-signing-hardware", "release"], closest: { id: id(1), name: "arm-2", lacks: ["machine-room-2-with-the-signing-hardware", "release"] }, text: "no worker has the labels machine-room-2-with-the-signing-hardware or release" } },

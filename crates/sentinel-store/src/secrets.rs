@@ -1667,7 +1667,9 @@ pub fn refuse_delivery(
         let reason = match resolve(tx, repo, &job_name, step, name) {
             Ok(_) => continue,
             Err(Error::NotFound) => None,
-            Err(Error::Conflict) => Some("ambiguous"),
+            Err(Error::Conflict) => Some(
+                "the repository and the organization both have it, and its binding does not say which",
+            ),
             Err(e) => return Err(e),
         };
         let bound: Option<(bool, bool)> = tx
@@ -1689,7 +1691,7 @@ pub fn refuse_delivery(
             (None, Some((false, _))) => "deleted",
             (None, Some((true, false))) => "revoked",
             (None, _) if for_all(tx, repo, name)?.is_some() => "revoked",
-            (None, _) => "unbound",
+            (None, _) => "not set for this job",
         };
         return Ok(Some(Refusal {
             fence: Fence(fence as u64),

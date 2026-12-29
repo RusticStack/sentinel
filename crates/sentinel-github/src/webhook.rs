@@ -460,6 +460,91 @@ pub fn parse_workflow_job(body: &[u8]) -> Result<WorkflowJob> {
     })
 }
 
+/// What an App reports of a commit, in GitHub's words. Every App with the permission for checks hears of the checks of
+/// all Apps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckRun {
+    pub installation: u64,
+    pub repository: u64,
+    pub id: i64,
+    pub suite: i64,
+    pub head: String,
+    pub name: String,
+    /// The App that reports it; 0 and "Unknown App" for one that GitHub no longer names.
+    pub app: i64,
+    pub app_name: String,
+    pub in_progress: bool,
+    /// How it ended, once it has.
+    pub conclusion: Option<String>,
+    pub started_ms: Option<i64>,
+    pub completed_ms: Option<i64>,
+    /// Where to read more: the address the App gave, or GitHub's page of the check.
+    pub url: Option<String>,
+}
+
+const MAX_CHECK_NAME_CHARS: usize = 255;
+const MAX_APP_NAME_CHARS: usize = 100;
+const MAX_CHECK_URL_LEN: usize = 1024;
+
+/// `None` for an activity that says nothing new of the check.
+pub fn parse_check_run(body: &[u8]) -> Result<Option<CheckRun>> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| Error::Response("payload is not JSON"))?;
+    if !matches!(value["action"].as_str(), Some("created" | "completed")) {
+        return Ok(None);
+    }
+    let number = |v: &Value| {
+        v.as_i64()
+            .filter(|n| *n > 0)
+            .ok_or(Error::Response("identifier"))
+    };
+    let check = &value["check_run"];
+    let over = check["status"] == "completed";
+    let conclusion = check["conclusion"].as_str().filter(|s| {
+        (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    });
+    if over != conclusion.is_some() {
+        return Err(Error::Response("conclusion"));
+    }
+    let at = |key: &str| {
+        let text = check[key].as_str()?;
+        let at = time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+            .ok()?;
+        i64::try_from(at.unix_timestamp_nanos() / 1_000_000)
+            .ok()
+            .filter(|ms| *ms > 0)
+    };
+    let url = |key: &str| {
+        check[key]
+            .as_str()
+            .filter(|s| {
+                s.starts_with("https://")
+                    && s.len() <= MAX_CHECK_URL_LEN
+                    && s.bytes().all(|b| b.is_ascii_graphic())
+            })
+            .map(str::to_owned)
+    };
+    Ok(Some(CheckRun {
+        installation: number(&value["installation"]["id"])? as u64,
+        repository: number(&value["repository"]["id"])? as u64,
+        id: number(&check["id"])?,
+        suite: number(&check["check_suite"]["id"])?,
+        head: check["head_sha"]
+            .as_str()
+            .ok_or(Error::Response("head sha"))?
+            .to_owned(),
+        name: line(check.get("name"), MAX_CHECK_NAME_CHARS).ok_or(Error::Response("name"))?,
+        app: check["app"]["id"].as_i64().unwrap_or(0),
+        app_name: line(check["app"].get("name"), MAX_APP_NAME_CHARS)
+            .unwrap_or_else(|| "Unknown App".to_owned()),
+        in_progress: check["status"] == "in_progress",
+        conclusion: conclusion.map(str::to_owned),
+        started_ms: at("started_at"),
+        completed_ms: over.then(|| at("completed_at")).flatten(),
+        url: url("details_url").or_else(|| url("html_url")),
+    }))
+}
+
 fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     sentinel_core::hex::decode(hex.as_bytes(), &mut out)?;

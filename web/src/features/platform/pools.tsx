@@ -1,14 +1,15 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { Pool } from "@/api/administration";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { Button } from "@/components/ui/button";
 import { count } from "@/lib/format";
+import { later } from "@/lib/later";
 import { shareWords } from "./shares";
 
 const load = () => import("./pool-dialogs");
-const UsersDialog = lazy(() => load().then((all) => ({ default: all.UsersDialog })));
-const CreateDialog = lazy(() => load().then((all) => ({ default: all.CreateDialog })));
+const UsersDialog = later(() => load().then((all) => ({ default: all.UsersDialog })));
+const CreateDialog = later(() => load().then((all) => ({ default: all.CreateDialog })));
 /** More organizations than this are counted, not named. */
 const NAMED = 6;
 
@@ -77,7 +78,7 @@ export function PoolTable({ pools }: { pools: Pool[] }) {
   return (
     <>
       <DataTable label="Pools" columns={columns} groups={[{ key: "all", rows: pools }]} rowKey={({ id }) => id} />
-      <Suspense fallback={null}>{chosen ? <UsersDialog pool={chosen} onClose={() => setChanging(null)} /> : null}</Suspense>
+      {chosen ? <UsersDialog pool={chosen} onClose={() => setChanging(null)} /> : null}
     </>
   );
 }
@@ -89,7 +90,7 @@ export function CreatePool({ small }: { small?: boolean }) {
       <Button variant="primary" size={small ? "sm" : undefined} aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => setOpen(true)}>
         Create a pool
       </Button>
-      <Suspense fallback={null}>{open ? <CreateDialog onClose={() => setOpen(false)} /> : null}</Suspense>
+      {open ? <CreateDialog onClose={() => setOpen(false)} /> : null}
     </>
   );
 }

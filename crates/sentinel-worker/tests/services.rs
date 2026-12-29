@@ -30,6 +30,14 @@ use sentinel_worker::{
 const POSTGRES: &str = "docker.io/library/postgres@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57";
 const REDIS: &str = "docker.io/library/redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe";
 
+/// Its entry point gives up capabilities for good before it becomes another user.
+const REDIS_8: &str = "docker.io/library/redis@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71";
+/// Without an entry point.
+const BUSYBOX: &str = "docker.io/library/busybox@sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339";
+/// Both write beside the volumes of their image: the one its database, which has none, the other its configuration.
+const MEILISEARCH: &str = "docker.io/getmeili/meilisearch@sha256:f1bb81f1a6289a7d46be936666d330de67302787f15200796beda3a0e7d8373e";
+const COUCHDB: &str = "docker.io/library/couchdb@sha256:5f8a06dd9abc87a90bebd86aee882d402314d68ebc3149b916f82677d63ade8e";
+
 fn require() {
     assert!(
         std::env::var_os("SENTINEL_PODMAN_TESTS").is_some(),
@@ -213,6 +221,87 @@ fn a_job_reaches_its_services_by_name_with_and_without_a_network() {
 
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_service_writes_to_its_own_system_and_starts_with_the_command_it_is_given() {
+    require();
+    let ran = run(
+        REDIS,
+        Network::None,
+        &format!(
+            "    resources: {{cpu: 2, memory: 2GiB}}
+    services:
+      search:
+        image: {MEILISEARCH}
+        ready: curl -sf http://localhost:7700/health
+      documents:
+        image: {COUCHDB}
+        env: {{COUCHDB_USER: example, COUCHDB_PASSWORD: example}}
+        ready: curl -sf http://localhost:5984/_up
+      cache:
+        image: {REDIS_8}
+        command: [redis-server, --requirepass, a b]
+        ready: redis-cli -a 'a b' ping | grep PONG
+    steps:
+      - id: search
+        run: wget -qO- http://search:7700/health
+      - id: documents
+        run: wget -qO- http://documents:5984/_up
+      - id: cache
+        run: test \"$(redis-cli -h cache --no-auth-warning -a 'a b' ping)\" = PONG; redis-cli -h cache ping | grep NOAUTH
+"
+        ),
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{}", ran.log);
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn what_services_write_counts_against_the_jobs_disk_before_and_during_the_steps() {
+    require();
+    let job = |service: &str, step: &str| {
+        run(
+            REDIS,
+            Network::None,
+            &format!(
+                "    resources: {{cpu: 2, memory: 512MiB, disk: 1GiB}}
+    services:
+      cache:
+        image: {REDIS}
+{service}    steps:
+      - id: write
+        run: {step}
+"
+            ),
+        )
+    };
+    // Two files, as no single one can be larger than the disk.
+    let write = "dd if=/dev/zero of=/srv/a bs=1M count=700; dd if=/dev/zero of=/var/b bs=1M count=700; sleep 60";
+    let early = job(
+        &format!("        ready: {write}\n        timeout: 2m\n"),
+        "'true'",
+    );
+    let Verdict::Failed(FailureClass::CommandFailed, why) = &early.verdict else {
+        panic!("{:?}", early.verdict);
+    };
+    assert!(why.contains("the job's disk limit"), "{why}");
+    assert_eq!(early.summary.steps[0].outcome, StepOutcome::NotRun);
+
+    // Neither half is over the limit: 600 MiB of the service, then 600 MiB of the job.
+    let late = job(
+        "        ready: dd if=/dev/zero of=/srv/a bs=1M count=600\n",
+        "dd if=/dev/zero of=held bs=1M count=600; sleep 60",
+    );
+    let Verdict::Failed(FailureClass::CommandFailed, why) = &late.verdict else {
+        panic!("{:?}", late.verdict);
+    };
+    assert!(
+        why.contains("exceeded the job's disk limit") && why.contains("its services"),
+        "{why}"
+    );
+    assert_eq!(late.summary.services_ended, ["cache"]);
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
 fn a_service_that_does_not_come_up_fails_the_job_with_its_log() {
     require();
     let job = |service: &str| {
@@ -232,7 +321,7 @@ fn a_service_that_does_not_come_up_fails_the_job_with_its_log() {
         )
     };
     let refused = job("        ready: pg_isready -h localhost\n");
-    let Verdict::Failed(FailureClass::Preparation, why) = &refused.verdict else {
+    let Verdict::Failed(FailureClass::CommandFailed, why) = &refused.verdict else {
         panic!("{:?}", refused.verdict);
     };
     assert!(
@@ -245,10 +334,25 @@ fn a_service_that_does_not_come_up_fails_the_job_with_its_log() {
         refused.log
     );
 
+    let absent = run(
+        REDIS,
+        Network::None,
+        &format!(
+            "    services: {{db: {{image: {BUSYBOX}, command: /nowhere}}}}\n    steps: [{{id: never, run: 'true'}}]\n"
+        ),
+    );
+    let Verdict::Failed(FailureClass::CommandFailed, why) = &absent.verdict else {
+        panic!("{:?}", absent.verdict);
+    };
+    assert!(
+        why.contains("service db: its command is not in the image"),
+        "{why}"
+    );
+
     let deaf = job(
         "        env: {POSTGRES_PASSWORD: example}\n        ready: exit 1\n        timeout: 5s\n",
     );
-    let Verdict::Failed(FailureClass::Preparation, why) = &deaf.verdict else {
+    let Verdict::Failed(FailureClass::CommandFailed, why) = &deaf.verdict else {
         panic!("{:?}", deaf.verdict);
     };
     assert!(
@@ -306,7 +410,7 @@ fn a_job_and_its_services_share_the_jobs_memory_and_the_failed_step_shows_their_
     services:
       cache:
         image: {REDIS}
-        ready: dd if=/dev/zero of=/tmp/held bs=1M count=160
+        ready: dd if=/dev/zero of=/data/held bs=1M count=160
     steps:
       - id: small
         run: 'true'
@@ -469,6 +573,7 @@ fn a_restarted_worker_removes_the_services_a_killed_one_left() {
         name: "cache".into(),
         image: REDIS.into(),
         env: Vec::new(),
+        command: Vec::new(),
         ready: Some("redis-cli ping".into()),
         timeout: Duration::from_secs(60),
     }];

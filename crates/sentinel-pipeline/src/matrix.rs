@@ -253,6 +253,11 @@ fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError
             *value = render_text(&path, value, cell)?;
             one_line(value).map_err(|message| CompileError::Matrix { path, message })?;
         }
+        for (index, argument) in service.command.iter_mut().enumerate() {
+            let path = at(&format!("command[{index}]"));
+            *argument = render_text(&path, argument, cell)?;
+            one_line(argument).map_err(|message| CompileError::Matrix { path, message })?;
+        }
     }
     let lookup = |axis: &str| cell.iter().find(|(n, _)| n == axis).map(|(_, v)| v.clone());
     let substituted = |path: String, value: &Template| {
@@ -325,7 +330,7 @@ fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
             Some(axis) => Err(CompileError::Matrix {
                 path,
                 message: format!(
-                    "`matrix.{axis}` reaches a job's image, env, paths, run, if and cache keys and a service's image and env; it cannot be used here"
+                    "`matrix.{axis}` reaches a job's image, env, paths, run, if and cache keys and a service's image, env and command; it cannot be used here"
                 ),
             }),
         }

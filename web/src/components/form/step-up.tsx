@@ -1,9 +1,10 @@
 "use client";
-import { lazy, Suspense, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import type { Loaded } from "@/api/loaded";
+import { later } from "@/lib/later";
 
 /** Asked for by a few changes on a few pages, so it is fetched with the first of them. */
-const StepUpDialog = lazy(() => import("./step-up-dialog"));
+const StepUpDialog = later(() => import("./step-up-dialog"));
 
 let asked: { answer: Promise<boolean>; settle: (confirmed: boolean) => void } | null = null;
 const listeners = new Set<() => void>();
@@ -45,13 +46,11 @@ export function StepUp() {
   );
   if (!open) return null;
   return (
-    <Suspense fallback={null}>
-      <StepUpDialog
-        onDone={(confirmed) => {
-          set(null);
-          open.settle(confirmed);
-        }}
-      />
-    </Suspense>
+    <StepUpDialog
+      onDone={(confirmed) => {
+        set(null);
+        open.settle(confirmed);
+      }}
+    />
   );
 }
