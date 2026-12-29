@@ -430,7 +430,7 @@ mod tests {
     use sentinel_protocol::negotiate::Arch;
 
     use super::*;
-    use crate::scope::{Os, entry_name};
+    use crate::scope::Os;
 
     fn scope() -> Scope {
         Scope::new(
@@ -732,7 +732,7 @@ mod tests {
     fn lookup_combines_read_and_compatibility() {
         let s = scope();
         let dir = tempfile::tempdir().unwrap();
-        let entry = dir.path().join(entry_name("deps-aa00"));
+        let entry = dir.path().join("entry");
         let generation = entry.join(crate::scope::gen_name(1_700_000_000_000, 1));
         std::fs::create_dir_all(&generation).unwrap();
         let m = manifest(&s, "deps-aa00", deps_compat());
