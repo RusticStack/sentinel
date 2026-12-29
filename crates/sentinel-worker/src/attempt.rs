@@ -1528,7 +1528,7 @@ fn execute(
             Ok(values) => values,
             Err(e) => {
                 summary.steps.push(record);
-                failure = Some((FailureClass::Preparation, format!("step {index} {e}")));
+                course.fail((FailureClass::Preparation, format!("step {index} {e}")));
                 continue;
             }
         };
