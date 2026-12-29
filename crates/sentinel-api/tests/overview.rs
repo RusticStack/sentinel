@@ -285,6 +285,18 @@ impl World {
     }
 
     fn end_with(&self, a: &Attempt, frames: u64, outcome: StepOutcome, network: Option<bool>) {
+        self.end_as(
+            a,
+            frames,
+            outcome,
+            AttemptSummary {
+                network,
+                ..AttemptSummary::default()
+            },
+        );
+    }
+
+    fn end_as(&self, a: &Attempt, frames: u64, outcome: StepOutcome, summary: AttemptSummary) {
         let event = match outcome {
             StepOutcome::Passed => Event::Passed,
             StepOutcome::TimedOut => Event::Failed(FailureClass::ExecutionTimeout),
@@ -298,8 +310,7 @@ impl World {
                 allowed: false,
                 duration_ns: Some(1),
             }],
-            network,
-            ..AttemptSummary::default()
+            ..summary
         }
         .encode()
         .unwrap();
@@ -500,6 +511,35 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
             (none.clone(), none.clone(), none, group.clone())
         );
     }
+}
+
+#[test]
+fn what_a_service_wrote_below_a_failed_step_is_not_why_it_failed() {
+    let w = World::new();
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let attempt = w.lease(run, ids[0]);
+    // As the worker writes it: a line that names the service, and the last 50 of its own.
+    let services = format!(
+        "--- service postgres: running\n{}ERROR:  relation \"orders\" does not exist\n",
+        "LOG:  checkpoint complete\n".repeat(49)
+    );
+    let written = w.write(
+        &attempt,
+        &[
+            (Stream::Stdout, b"migrating\nError: quota reached\n"),
+            (Stream::Stderr, services.as_bytes()),
+        ],
+    );
+    let summary = AttemptSummary {
+        services_ns: Some(1),
+        ..AttemptSummary::default()
+    };
+    w.end_as(&attempt, written, StepOutcome::Failed { code: 1 }, summary);
+    let failure = &w.explained(run)["jobs"][0]["failure"];
+    assert_eq!(
+        (&failure["log_line"], &failure["end_line"]),
+        (&json!(2), &json!(2))
+    );
 }
 
 #[test]
