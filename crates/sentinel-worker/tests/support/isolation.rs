@@ -55,7 +55,6 @@ fn setup() -> Option<Arc<Setup>> {
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots: true,
-        guard: Default::default(),
     };
     setup.check().unwrap();
     Some(Arc::new(setup))

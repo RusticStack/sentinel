@@ -177,10 +177,10 @@ fn assert_nothing_left(worker: WorkerId, root: &Path) {
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
 fn a_job_reaches_its_services_by_name_with_and_without_a_network() {
     require();
-    for network in [Network::None, Network::Egress] {
+    for network in [Network::None, Network::Egress(Default::default())] {
         let ran = run(
             POSTGRES,
-            network,
+            network.clone(),
             &format!(
                 "    resources: {{cpu: 2, memory: 1GiB}}
     services:

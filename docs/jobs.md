@@ -49,7 +49,9 @@ Before the first step there are limits too: 10 minutes for all checkouts, 10 for
     runs_on: { labels: [egress] }
 ```
 
-On such a worker a job can also reach other machines on the worker's network, unless a firewall stops it. Names from the worker's own `/etc/hosts` do not work in a job; put them in a name server. In a microVM it cannot reach the worker itself, cloud metadata addresses or the controller, and has no IPv6.
+On such a worker a job reaches the internet over IPv4, and its own [services](pipeline-schema.md#services-services) as always. It does not reach the worker itself, the controller's port for workers, cloud metadata addresses, or any private network: other machines beside the worker, and databases in the worker's container networks. A connection to one of them times out. The worker's owner can [name private networks](workers.md#private-networks) that jobs may reach. All of this is the same in a container and in a microVM.
+
+Names from the worker's own `/etc/hosts` do not work in a job; put them in a name server. A name that leads to a private address is resolved, and the address stays closed.
 
 A step that fails on a worker without network, with a line such as "Could not resolve host" at its end, is marked with that reason and these two lines in the run and in `sentinel status`.
 

@@ -631,7 +631,7 @@ pub fn run(
     report.event(job.attempt, job.fence, Event::PreparationStarted);
     let remote = report.remote();
     let mut summary = AttemptSummary {
-        network: Some(job.network == podman::Network::Egress),
+        network: Some(job.network.is_egress()),
         ..AttemptSummary::default()
     };
     let prepared = prepare(
@@ -1057,7 +1057,7 @@ fn prepare(
                 attempt: job.attempt,
                 tenant: *job.context.tenant.as_bytes(),
                 store: job.store.clone(),
-                network: job.network,
+                network: job.network.clone(),
                 limits,
                 images: job.images.clone(),
                 authfile: authfile.clone(),
@@ -1347,7 +1347,7 @@ fn prepare(
                 workspace.path(),
                 &mounts,
                 &store,
-                job.network,
+                job.network.clone(),
                 pod,
                 cancel,
             )?),
@@ -1369,7 +1369,7 @@ fn prepare(
                     workspace.path(),
                     &mounts,
                     &store,
-                    job.network,
+                    job.network.clone(),
                     cancel,
                 )?;
                 // The digest the guest ran is the one it was built and checked against.

@@ -1,14 +1,20 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/neighbour.rs"]
+mod neighbour;
+
 use std::{fs, time::Duration};
 
 use sentinel_auth::storage::StorageKey;
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
 use sentinel_worker::{
+    microvm::net::{Guard, Net},
     podman::{self, Container, Limits},
     workspace::Workspace,
 };
+
+use neighbour::Neighbour;
 
 pub const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 const DEBIAN: &str = "docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
@@ -633,8 +639,8 @@ fn an_image_a_container_holds_is_never_reclaimed() {
 }
 
 #[test]
-#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
-fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopback() {
+#[ignore = "needs rootless Podman and nft: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_reaches_only_the_private_networks_that_are_named() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();
     let authfile = authfile(temp.path());
@@ -646,7 +652,56 @@ fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopbac
         &std::sync::atomic::AtomicBool::new(false),
     )
     .unwrap();
-    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let attempt = AttemptId::new();
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let container = Container::start(
+        temp.path(),
+        WorkerId::new(),
+        attempt,
+        IMAGE,
+        Limits {
+            cpu_millis: 500,
+            memory_bytes: 64 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        podman::Network::Egress(Guard {
+            private: [Net::private(neighbour::NAMED).unwrap()].into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let _neighbour = Neighbour::of(temp.path(), IMAGE, neighbour::pid_of(container.name()));
+    let reaches = |address: &str| {
+        let script = format!("nc -w 3 {address} {} </dev/null", neighbour::PORT);
+        container.exec(&sh(&script, 30), &[]).unwrap().code == Some(0)
+    };
+    assert!(reaches(neighbour::IN_NAMED));
+    assert!(!reaches(neighbour::IN_OTHER));
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "needs rootless Podman and nft: SENTINEL_PODMAN_TESTS=1"]
+fn a_granted_egress_container_has_a_route_out_but_reaches_nothing_of_the_host() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let authfile = authfile(temp.path());
+    podman::pull(
+        IMAGE,
+        &authfile,
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let host = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     host.set_nonblocking(true).unwrap();
     let port = host.local_addr().unwrap().port();
     let (worker, attempt) = (WorkerId::new(), AttemptId::new());
@@ -666,13 +721,19 @@ fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopbac
         ws.path(),
         &[],
         &podman::Store::Shared,
-        podman::Network::Egress,
+        podman::Network::Egress(Guard::default()),
     )
     .unwrap();
+    let addresses: Vec<String> = sentinel_worker::microvm::net::host_addresses()
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let addresses = addresses.join(" ");
     let script = format!(
         "ls /sys/class/net | grep -vx lo | head -1; ip route | grep -q '^default' && echo ROUTE; \
          gw=$(ip route | awk '/^default/ {{print $3}}'); \
-         for a in 127.0.0.1 $gw; do nc -w 2 $a {port} </dev/null && echo REACHED $a || echo REFUSED; done"
+         for a in {addresses} $gw; do nc -w 2 $a {port} </dev/null && echo REACHED $a || echo REFUSED; done"
     );
     let exit = container.exec(&sh(&script, 30), &[]).unwrap();
     let text = String::from_utf8_lossy(&exit.stdout).to_string();
@@ -685,7 +746,7 @@ fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopbac
     assert!(!text.contains("REACHED"), "{text}");
     assert!(
         host.accept().is_err(),
-        "the host's loopback listener took a connection"
+        "a listener of the host took a connection"
     );
     container
         .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
