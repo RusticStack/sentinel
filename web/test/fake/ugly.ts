@@ -7,7 +7,7 @@ import type { FailureReason, Failure, JobState, Outcome, Pipeline, RepositorySum
 import type { Host } from "../../src/api/administration.ts";
 import { attemptId, FAILED_ATTEMPT, type HeldJob, type HeldRun, IMAGE, LIVE, job, onGithub, type Origin, pull, push, run, runId, schedule, type World } from "./data.ts";
 import { GrowingLog } from "./log.ts";
-import type { Office } from "./office.ts";
+import { type Office, REMOTE_WORKER } from "./office.ts";
 
 export interface Ugly {
   /** Machines, 40 by default. */
@@ -272,6 +272,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       host: { ...twin.host!, reported: size, effective: size },
     };
   });
+  if (books.workers[2]) crowd(state, books, 2, now);
   const said = `Prüfung der Wiederherstellung mit allen Bereitschaftsgruppen ${"und-ohne-Trennstelle".repeat(6)}`;
   state.onGithub.set(UGLY.uneven, Array.from({ length: 100 }, (_, n) => onGithub(n % 2 ? said : "GitHub Actions", n % 3 ? said : `<b>${n}</b>`, n % 5 ? "a_word_nobody_here_knows" : "success", 1_767_000_000_000, n * 97_000)));
   const waiting = state.runs.get(UGLY.waiting)!.run;
@@ -284,4 +285,29 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
   state.pipelines.set(LIVE, structuredClone(state.pipelines.get(LIVE)!));
   Object.assign(state.pipelines.get(LIVE)!.jobs.find(({ name }) => name === "build")!, { cpu_millis: 120_000, memory_bytes: 128 * GIB });
   state.pipelines.get(runId(4))!.jobs[0]!.cpu_millis = 144_000;
+}
+
+/** The worst a page about one machine can get: the longest names, every note, and more jobs than it lists. */
+function crowd(state: World, books: Office, n: number, now: number) {
+  const worker = books.workers[n]!;
+  const host = books.hosts[n]!;
+  const old = "sentinel 0.1.9";
+  const name = "machine-room-2-rack-17-shelf-3-dedicated-builder-for-release-jobs-that-need-the-signing-hardware-of-the-operations-department-3";
+  const size = { cpu_millis: 128_000, memory_bytes: 512 * GIB, disk_bytes: 1280 * GIB };
+  books.elsewhere[REMOTE_WORKER] = books.elsewhere[worker.id]!;
+  delete books.elsewhere[worker.id];
+  Object.assign(worker, { id: REMOTE_WORKER, name, software: old, capacity: size, exposed: true, labels: Array.from({ length: 16 }, (_, i) => (i % 3 ? `label-${i}` : `machine-room-2-with-the-signing-hardware-${i}`)), cache_bytes: 1.9 * 1024 * GIB });
+  worker.transport = { reconnects: 41_207, bytes_in: 91_000 * GIB, bytes_out: 120_000 * GIB, rtt_ns: 1_284_300_000 };
+  Object.assign(host, { id: REMOTE_WORKER, name, software: old, outdated: true, source: "2001:db8:85a3:8d3:1319:8a2e:370:7348", isolation: ["container", "microvm", "native"] });
+  host.missing_images = ["docker", "runner"].map((image) => `registry.internal.example.com/platform-team/mirrors/library/${image}@sha256:${"4f0a".repeat(16)}`);
+  host.host = { ...host.host, reported: size, effective: size, exposed: true, over_cap: { over: true, cpu_millis: 12_500, memory_bytes: 96 * GIB, disk_bytes: 210 * GIB } };
+  const titles = ["test (ubuntu-24.04, postgres 17, node 24, shard 12/32, with-the-payment-provider-sandbox)", "e2e", "prüfe-die-wiederherstellung-der-auftragsdatenbank-ohne-trennstelle", "build"];
+  const runs = [...state.runs.values()].filter(({ run }) => run.jobs.some(({ attempt }) => attempt));
+  books.ran[REMOTE_WORKER] = Array.from({ length: 70 }, (_, i) => {
+    const { run } = runs[i % runs.length]!;
+    const job = run.jobs.find(({ attempt }) => attempt)!;
+    const from_ms = now - (i < 6 ? 25 - i * 4 : 1 + ((i * 7) % 29)) * MINUTE;
+    const states: JobState[] = ["passed", "failed", "timed_out", "canceled", "infra_failed", "passed"];
+    return { attempt: attemptId(9000 + i), job: job.id, name: titles[i % titles.length]!, run: run.id, repository: run.repository, state: i < 6 ? "running" : i % 9 === 8 ? null : states[i % states.length]!, cpu_millis: [16_000, 500, 4000, 32_000, 1000, 2000][i % 6]!, memory_bytes: 2 * GIB, from_ms, to_ms: i < 6 ? null : from_ms + (i % 5 ? (i % 11) * 7000 + 300 : 50_000) };
+  });
 }

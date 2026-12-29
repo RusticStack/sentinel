@@ -871,7 +871,7 @@ export function arrange(state: World, it: Office, input: Arrangement) {
       const host = it.hosts.at(-1)!;
       host.connected = input.enroll !== "enrolled";
       host.ready = input.enroll === "connected";
-      if (input.tiny) host.host.effective = { ...host.host.effective, cpu_millis: 1000, memory_bytes: 2 * GIB };
+      if (input.tiny) host.host.reported = host.host.effective = { ...host.host.effective, cpu_millis: 1000, memory_bytes: 2 * GIB };
       it.ran[host.id] ??= [];
       if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, labels: it.network === "egress" ? ["egress"] : [] });
     }
