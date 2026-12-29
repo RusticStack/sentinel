@@ -1150,6 +1150,8 @@ impl Container {
                 "no-new-privileges",
                 "--ulimit",
                 "core=0:0",
+                // An image's own check would run outside the job's limits, as often as the image says.
+                "--no-healthcheck",
                 "--workdir",
                 WORKSPACE_MOUNT,
                 "--pull",
