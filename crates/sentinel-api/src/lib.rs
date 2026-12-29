@@ -13,6 +13,7 @@ mod github_app;
 mod http;
 mod interfaces;
 mod login_guard;
+mod markdown;
 mod mcp;
 mod metrics;
 mod no_network;

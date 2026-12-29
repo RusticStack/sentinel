@@ -61,19 +61,19 @@ A secret of the organization goes to chosen repositories, or to all of them. On 
 
 ## Which runs get secrets
 
-Only a run that came from an authenticated event: a GitHub webhook with a valid signature, or a request with the repository's [hook secret](intake.md#hook-secrets). It then runs the pipeline as committed.
+Every run whose pipeline is the file of its commit, as the Git server has it. The commit has to be on a ref the repository's source allows. The same rule decides about a [GitHub token](pipeline-schema.md#github-token-permissions) that reads; one that writes needs more.
 
 | Run | Secrets |
 |---|---|
-| Push, tag, pull request from the same repository, merge queue | Yes |
-| Started by hand, from the CLI, the API or an agent | Never, whoever starts it: that person may have written the pipeline |
-| Found by polling, or started by a schedule | Never: nothing authenticated it |
+| Push, tag, pull request from the same repository, merge queue | Yes, also when [polling](intake.md#ref-polling) found it or a [hook secret](intake.md#hook-secrets) reported it |
+| Started by a schedule | Yes |
+| Started by hand, for the newest commit of a ref or an older one on it | Yes, whoever starts it: the pipeline is the repository's |
+| Started by hand with a pipeline that was sent along | Never: whoever starts it may have written the pipeline. It is refused at once (`pipeline_sent_along`) |
 
-A pipeline started by hand that names a secret is refused at once (`manual_run_secrets`). A [GitHub token](pipeline-schema.md#github-token-permissions) is not a secret of yours and has rules of its own: scheduled and polled runs, and those started by hand, can have one.
-
-Two consequences:
+Three consequences:
 
 - Whoever can push to a ref the repository's binding allows can write a pipeline that uses its secrets. Bind a secret to the narrowest job, and protect the branch.
+- Whoever may start runs can start one with secrets for any commit on an allowed ref, an old one too, and choose its [inputs](pipeline-schema.md). Treat an input like any other text from outside.
 - Whoever has the hook secret can start such a run for any commit. Guard it like a deployment key.
 
 ## What protects a value, and what does not

@@ -23,6 +23,7 @@ fn machine() -> (tempfile::TempDir, Layout, PathBuf) {
         ("etc/caddy/Caddyfile", "old.example.com {\n}\n"),
         ("usr/bin/git", ""),
         ("usr/bin/ssh", ""),
+        ("usr/lib/libatomic.so.1", ""),
         ("usr/bin/caddy", ""),
     ] {
         write(&root, path, text);
@@ -180,7 +181,7 @@ fn data_that_is_there_is_taken_over_and_survives_a_failure_and_an_uninstall() {
 #[test]
 fn what_cannot_work_is_refused_untouched() {
     type Change = fn(&Path, &mut Fake, &mut ServerInstallArgs);
-    let cases: [(Change, &str); 8] = [
+    let cases: [(Change, &str); 9] = [
         (
             |r, _, _| fs::remove_dir_all(r.join("run/systemd")).unwrap(),
             "systemd",
@@ -188,6 +189,10 @@ fn what_cannot_work_is_refused_untouched() {
         (
             |r, _, _| fs::remove_file(r.join("usr/bin/git")).unwrap(),
             "apt-get install --yes --no-remove git",
+        ),
+        (
+            |r, _, _| fs::remove_file(r.join("usr/lib/libatomic.so.1")).unwrap(),
+            "apt-get install --yes --no-remove libatomic1",
         ),
         (|_, h, _| h.taken.push(7080), "127.0.0.1:7080"),
         (|_, h, _| h.taken.push(7443), "--listen"),

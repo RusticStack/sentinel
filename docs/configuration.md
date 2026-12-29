@@ -45,7 +45,7 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `job_network` | `none` | `egress` gives jobs outbound network and adds the label `egress`; for code you trust ([executor](architecture.md#isolation)) |
 | `manual_destinations` | none | Internal `https://host[:port]` that a run without a bound repository may be fetched from ([sources](sources.md)) |
 | `isolation` | `auto` | `container` or `microvm` instead of the strongest one the machine has; `microvm` refuses to start without it. A container's limits, its disk limit above all, hold against mistakes, a microVM's against intent ([isolation](architecture.md#isolation)) |
-| `[microvm] firecracker`, `kernel`, `agent` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |
+| `[microvm] firecracker`, `kernel` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |
 | `[runner] image`, `sandbox` | no runners | [Runner image](#runner-image) |
 | `metrics_listen` | off | A loopback address for `GET /metrics` ([monitoring](operate.md#metrics)) |
 | `log_format`, `log_level` | `text`, `info` | As above |

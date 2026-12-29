@@ -34,7 +34,7 @@ There are no time zones. `0 8 * * *` is 09:00 in Lisbon in summer and 08:00 in w
 
 It takes the newest commit of the ref at that moment, with the pipeline of that commit. If the file has several pipelines, each one with `schedule` in its `on` runs.
 
-- It gets no [secrets](secrets.md#which-runs-get-secrets), because no authenticated event started it. A job can have a [GitHub token](pipeline-schema.md#github-token-permissions), also one that writes, on the refs where jobs may write.
+- Its jobs get their [secrets](secrets.md#which-runs-get-secrets), and can have a [GitHub token](pipeline-schema.md#github-token-permissions), also one that writes, on the refs where jobs may write.
 - It reads no caches of protected branches ([cache](cache.md#who-shares-a-cache)).
 - It reports no check to GitHub.
 

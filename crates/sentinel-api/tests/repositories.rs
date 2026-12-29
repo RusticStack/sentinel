@@ -930,7 +930,7 @@ fn a_run_started_by_hand_takes_the_pipeline_of_the_repository_and_its_token() {
     // Text that came along with the run is not what the repository holds.
     let sent = json!({"pipeline": writes, "source": {"repo": remote("widget"), "sha": COMMIT}});
     let (status, refused) = d.call(&who, "POST", &runs, sent);
-    assert_eq!((status, reason(&refused)), (403, "token_withheld"));
+    assert_eq!((status, reason(&refused)), (403, "pipeline_sent_along"));
     let told = refused["message"].as_str().unwrap();
     assert!(told.contains("without `pipeline`"), "{told}");
 
@@ -1040,4 +1040,56 @@ fn a_run_started_by_hand_takes_the_pipeline_of_the_repository_and_its_token() {
     d.shown
         .put(&remote("widget"), Some(&file("manual", "read")), &[]);
     assert_eq!(start().0, 201);
+}
+
+#[test]
+fn a_run_started_by_hand_uses_the_secrets_its_commit_names() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    let digest = format!("sha256:{}", "c".repeat(64));
+    d.registry.tag("acme/ci:1", &digest);
+    d.registry.private("acme/ci", "dTpw");
+    let text = "schema: 1\non: [manual]\njobs:\n  build:\n    image: ghcr.io/acme/ci:1\n    secrets: [REGISTRY]\n    registry_auth: REGISTRY\n    steps: [{ id: s, run: 'true' }]\n";
+    d.shown.put(&remote("widget"), Some(text), &[]);
+    let runs = format!("{TENANT}/repos/widget/runs");
+    // Nothing is bound yet, so the registry is asked as anybody.
+    let (status, refused) = d.call(&who, "POST", &runs, json!({}));
+    assert_eq!(status, 400, "{refused}");
+
+    let (root, sealing) = (d.root, key(d.dir.path()));
+    d.store
+        .writer()
+        .write(move |tx| {
+            use sentinel_store::secrets::{self, Scope};
+            let admin = Principal::new(root, Permissions::ALL, None, None);
+            let tenant = sentinel_store::lookup::tenant_by_slug(tx, "acme")?;
+            let repo = sentinel_store::lookup::repo_by_name(tx, tenant, "widget")?;
+            let update = secrets::Update {
+                scope: Scope::Repo(repo),
+                name: "REGISTRY",
+                expected: 0,
+                value: br#"{"auths":{"ghcr.io":{"auth":"dTpw"}}}"#,
+            };
+            let secret = secrets::put(tx, admin, update, &sealing, UnixMillis::now())?.id;
+            let binding = secrets::Binding {
+                repo,
+                job: "build".into(),
+                step: String::new(),
+                name: "REGISTRY".into(),
+                secret,
+                override_tenant: false,
+            };
+            secrets::bind(tx, admin, &binding, UnixMillis::now())
+        })
+        .unwrap();
+    // The same text from the caller gets nothing of it.
+    let sent = json!({"pipeline": text, "source": {"repo": remote("widget"), "sha": COMMIT}});
+    let (status, refused) = d.call(&who, "POST", &runs, sent);
+    assert_eq!((status, reason(&refused)), (403, "pipeline_sent_along"));
+    let (status, run) = d.call(&who, "POST", &runs, json!({}));
+    assert_eq!(status, 201, "{run}");
+    let id = run["id"].as_str().unwrap();
+    let (_, body) = d.get(&who, &format!("/api/v1/runs/{id}/sources"));
+    assert_eq!(body["images"][0]["digest"], digest);
 }

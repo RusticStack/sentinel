@@ -44,6 +44,9 @@ const COPY_MAX_BYTES: u64 = 48 << 20;
 const WAIT_POLL: Duration = Duration::from_millis(25);
 /// Added to the reader's own deadline, so a lease never ends before the copy it protects.
 const LEASE_MARGIN: Duration = Duration::from_secs(60);
+/// Files from Git LFS under the hash of their content. Beside the objects, so nobody but the repository gets them and
+/// they count and go with its mirror.
+const LFS_DIR: &str = "sentinel-lfs";
 const REMOTE_FILE: &str = "sentinel-remote";
 /// Present in a store whose first fetch finished; until then every fetch asks for all history.
 const SEEDED_FILE: &str = "sentinel-seeded";
@@ -167,6 +170,12 @@ impl Mirrors {
     pub fn path(&self, repo: &RepoId) -> PathBuf {
         self.root
             .join(self.names.name(&[b"mirror", repo.as_bytes()]))
+    }
+
+    /// Where files from Git LFS of `repo` are kept, if it has a mirror. It can vanish at any time.
+    pub fn lfs(&self, repo: &RepoId) -> Option<PathBuf> {
+        let mirror = self.path(repo);
+        Self::looks_bare(&mirror).then(|| mirror.join(LFS_DIR))
     }
 
     pub fn checkout(
@@ -793,6 +802,14 @@ impl Mirrors {
         Ok(())
     }
 
+    /// Puts the content of `from` into the empty file `to`, sharing its blocks where the disk can.
+    pub fn copy(from: &File, to: &mut File) -> std::io::Result<()> {
+        if ficlone(to, from).is_err() {
+            std::io::copy(&mut &*from, to)?;
+        }
+        Ok(())
+    }
+
     fn copy_file(src: &Path, dst: &Path, reflink: bool) -> Result<()> {
         if reflink && Self::reflink_file(src, dst).is_ok() {
             return Ok(());
@@ -857,7 +874,8 @@ impl Mirrors {
                 }
                 continue;
             }
-            out.tmp_removed += remove_stale_tmp(&path.join("objects"), now);
+            out.tmp_removed += remove_stale_tmp(&path.join("objects"), now)
+                + remove_stale_tmp(&path.join(LFS_DIR), now);
             kept.push((used, tree_bytes(&path), path));
         }
         let mut total: u64 = kept.iter().map(|(_, bytes, _)| bytes).sum();

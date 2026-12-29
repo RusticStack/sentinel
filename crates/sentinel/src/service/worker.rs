@@ -126,7 +126,7 @@ fn setup(config: &WorkerConfig, guard: Guard) -> Option<Setup> {
     config.microvm.as_ref().map(|files| Setup {
         firecracker: files.firecracker.clone(),
         kernel: files.kernel.clone(),
-        agent: files.agent.clone(),
+        agent: sentinel_worker::step_agent::program().to_owned(),
         snapshots: true,
         guard,
     })

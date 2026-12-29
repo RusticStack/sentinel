@@ -1412,9 +1412,9 @@ fn prepare(
             encoded: encoded(&DeliveryBundle::empty())?,
         });
     }
-    // Bindings match any job and step, so only a verified delivery keeps caller-authored and polled runs from receiving secrets.
+    // Bindings match any job and step, so nothing else keeps a pipeline of the caller's from the repository's secrets.
     if let Some((step, name)) = declared_targets(compiled).next()
-        && !crate::provenance::may_receive_secrets(tx, run)?
+        && !crate::provenance::basis(tx, run)?.word.of_repository()
     {
         *refusal = Some(AuditedRefusal {
             tenant,
@@ -1655,14 +1655,12 @@ pub fn refuse_delivery(
     else {
         return Err(Error::Corrupt("job spec index"));
     };
-    if !crate::provenance::may_receive_secrets(tx, run)?
-        && let Some((_, name)) = declared_targets(compiled).next()
+    if let Some((_, name)) = declared_targets(compiled).next()
+        && !crate::provenance::basis(tx, run)?.word.of_repository()
     {
         return Ok(Some(Refusal {
             fence: Fence(fence as u64),
-            detail: format!(
-                "secret {name}: withheld from a run without a verified webhook delivery"
-            ),
+            detail: format!("secret {name}: {}", crate::job_tokens::SENT_ALONG),
         }));
     }
     for (step, name) in declared_targets(compiled) {

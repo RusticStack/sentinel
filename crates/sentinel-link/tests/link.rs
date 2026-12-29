@@ -1359,16 +1359,53 @@ fn artifact_publication_commits_and_refusals_are_terminal() {
             .any(|r| r.name == "cov" && r.state == sentinel_store::artifacts::State::Absent)
     );
 
+    // What the steps wrote about themselves needs no declaration, and is no artifact of the run's list.
+    use sentinel_protocol::step_summary;
+    let text = b"## 3 passed";
+    let entry = step_summary::entry(0, "test");
+    let name = step_summary::ARTIFACT;
+    reporter.artifact_begin(offer.attempt, name).unwrap();
+    offer_files(&reporter, offer.attempt, name, &[(&entry, 11, text)]);
+    reporter
+        .artifact_file(offer.attempt, &entry, 11, 0o644)
+        .unwrap();
+    reporter.artifact_data(offer.attempt, 0, text).unwrap();
+    reporter.artifact_end(offer.attempt, name).unwrap();
+    eventually("stored summaries", || {
+        recorder
+            .artifact_verdicts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v.1 == name && v.2 == session::ArtifactCode::Stored)
+    });
+    let (listed, reports, summaries) = d
+        .store
+        .read(move |c| {
+            use sentinel_store::artifacts;
+            Ok((
+                artifacts::for_run(c, tenant, run)?.len(),
+                artifacts::captured_for_attempt(c, tenant, offer.attempt, 8)?.len(),
+                artifacts::step_summaries(c, tenant, run, None)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((listed, reports), (2, 1));
+    assert_eq!(summaries.len(), 1);
+    assert_eq!((summaries[0].bytes, summaries[0].entries), (11, 1));
+
     reporter
         .artifact_begin(offer.attempt, "undeclared")
         .unwrap();
     reporter.artifact_begin(offer.attempt, "dist").unwrap();
-    eventually("terminal refusals", || {
+    // A worker that lost the first answer with its connection asks again, and is told what is recorded.
+    reporter.artifact_absent(offer.attempt, "cov", 1).unwrap();
+    eventually("a refusal and the recorded answers", || {
         let v = recorder.artifact_verdicts.lock().unwrap();
-        v.iter()
-            .any(|v| v.1 == "undeclared" && v.2 == session::ArtifactCode::NotDeclared)
-            && v.iter()
-                .any(|v| v.1 == "dist" && v.2 == session::ArtifactCode::Duplicate)
+        let count = |name, code| v.iter().filter(|v| v.1 == name && v.2 == code).count();
+        count("undeclared", session::ArtifactCode::NotDeclared) == 1
+            && count("dist", session::ArtifactCode::Stored) == 2
+            && count("cov", session::ArtifactCode::Absent) == 2
     });
     process.stop().unwrap();
 }

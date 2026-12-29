@@ -202,7 +202,7 @@ fn worker_check_names_every_missing_microvm_piece() {
     fs::write(
         &config,
         format!(
-            "data_dir = \"{root}/data\"\ncontroller = \"10.0.0.5:7443\"\ncontroller_fingerprint = \"{}\"\n\n[microvm]\nfirecracker = \"{root}/firecracker\"\nkernel = \"{root}/vmlinux\"\nagent = \"{root}/sentinel-agent\"\n",
+            "data_dir = \"{root}/data\"\ncontroller = \"10.0.0.5:7443\"\ncontroller_fingerprint = \"{}\"\n\n[microvm]\nfirecracker = \"{root}/firecracker\"\nkernel = \"{root}/vmlinux\"\n",
             "ab".repeat(32)
         ),
     )
