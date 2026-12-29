@@ -2688,9 +2688,6 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
-    if let Some(services) = services {
-        remove_services(report, job.attempt, services);
-    }
     let synced = match &sandbox {
         Some(sandbox) if keeps_caches => {
             bring_caches(job, verdict, report, sandbox, workspace.path(), cancel)
@@ -2698,7 +2695,8 @@ fn settle(
         _ => synced,
     };
     // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
-    // the verdict, and nothing else can write to what is sealed here. Sealing only reads it.
+    // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
+    // reads it.
     let sealed = if synced {
         let sources = sources
             .filter(|_| cache_worthy(verdict, Class::Compiler))
@@ -2714,7 +2712,7 @@ fn settle(
     } else {
         job.reuse_seal = None;
     }
-    remove_sandbox(report, job.attempt, sandbox, None);
+    remove_sandbox(report, job.attempt, sandbox, services);
     discard_workspace(report, job.attempt, workspace);
     sealed
 }

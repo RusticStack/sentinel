@@ -762,3 +762,36 @@ fn a_starting_worker_is_patient_with_the_removal_of_what_was_left() {
     assert!(podman::owned(worker).unwrap().is_empty());
     assert_eq!(recovered.unwrap().0.containers_removed, 1);
 }
+
+/// The services share nothing with the job that a cache is made from.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_slow_removal_of_the_services_does_not_hold_back_the_caches() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-rm");
+    let (live, probe) = live_with_services();
+    fs::write(&slow, "20").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let (_, jobs) = live.enqueue(&format!(
+        "{}    cache: [{{ name: deps, class: dependencies, key: one, paths: [/deps] }}]\n",
+        job_with_service(
+            "ready: 'true'",
+            "      - id: work\n        run: 'echo made > /deps/mark'\n"
+        )
+    ));
+    eventually("the job ended", Duration::from_secs(120), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    eventually("the cache is stored", Duration::from_secs(90), || {
+        probe.noticed("Sealed")
+    });
+    assert!(
+        !podman::owned(live.worker).unwrap().is_empty(),
+        "the services were removed first"
+    );
+    fs::remove_file(&slow).unwrap();
+    live.stop();
+}
