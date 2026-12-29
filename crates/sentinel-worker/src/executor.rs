@@ -79,6 +79,8 @@ pub enum Notice {
     },
     CacheSwept(sentinel_cache::gc::GcStats),
     ImagesReclaimed(usize),
+    /// What a store holds is not known, so nothing of it goes, however full the disk is.
+    ImagesUnread(String),
     CostlyCacheHit {
         attempt: AttemptId,
         name: String,
@@ -1714,6 +1716,10 @@ impl Inner {
     }
 
     fn sweep_images(&self, budget: u64) {
+        self.sweep_stores(budget, &podman::Store::all(&self.root));
+    }
+
+    fn sweep_stores(&self, budget: u64, stores: &[podman::Store]) {
         // One that gives way to jobs can take longer than the time until the next is due.
         let _alone = match self.image_sweep.try_lock() {
             Ok(alone) => alone,
@@ -1736,23 +1742,28 @@ impl Inner {
         let guest_total: u64 = guests.iter().map(|g| g.bytes).sum();
         let podman_budget = budget.saturating_sub(guest_total);
         let mut podman_left = 0u64;
+        let mut unread = None;
         // The runner image stays: in the store its containers start from, or as the disk its guests boot from.
         let runner = self
             .runner_policy
             .get()
             .and_then(|policy| Some((policy.sandbox, policy.image.as_ref()?.as_str())));
-        for store in podman::Store::all(&self.root) {
+        for store in stores {
             let pinned = || match runner {
                 Some((crate::runner::Sandbox::Container, image))
-                    if store == podman::Store::Shared =>
+                    if *store == podman::Store::Shared =>
                 {
-                    podman::image_id(&store, image)
+                    podman::image_id(store, image)
                 }
                 _ => None,
             };
-            let (gone, left) = self.reclaim(&store, podman_budget, pinned);
-            removed += gone;
-            podman_left = podman_left.max(left);
+            match self.reclaim(store, podman_budget, pinned) {
+                Ok((gone, left)) => {
+                    removed += gone;
+                    podman_left = podman_left.max(left);
+                }
+                Err(error) => unread = Some(error.to_string()),
+            }
         }
         let over = crate::images::guest_overage(guest_total, podman_left, budget);
         let pinned = runner
@@ -1767,9 +1778,12 @@ impl Inner {
             }
         }
         self.images_over.store(
-            guests_left.saturating_add(podman_left) > budget,
+            unread.is_some() || guests_left.saturating_add(podman_left) > budget,
             Ordering::Release,
         );
+        if let Some(error) = unread {
+            (self.notify)(Notice::ImagesUnread(error));
+        }
         crate::microvm::sweep_guest_orphans(&self.root);
         if removed > 0 {
             (self.notify)(Notice::ImagesReclaimed(removed));
@@ -1783,12 +1797,9 @@ impl Inner {
         store: &podman::Store,
         budget: u64,
         pinned: impl Fn() -> Option<String>,
-    ) -> (usize, u64) {
+    ) -> Result<(usize, u64)> {
         let look = || podman::stored(store, &podman::graph_of(store)?);
-        let mut left = match look() {
-            Ok(stored) => stored.bytes(),
-            Err(_) => return (0, 0),
-        };
+        let mut left = look()?.bytes();
         let mut removed = 0;
         let mut tried = HashSet::new();
         while left > budget && tried.len() < crate::images::MAX_IMAGE_REMOVALS {
@@ -1809,7 +1820,7 @@ impl Inner {
             }
             tried.insert(id);
         }
-        (removed, left)
+        Ok((removed, left))
     }
 
     /// Whether images have to be looked at again although no attempt ends. A worker whose disk they fill is offered no
@@ -3293,7 +3304,7 @@ mod bookkeeping_tests {
     #[test]
     fn a_worker_full_of_fresh_images_looks_again_though_it_gets_no_job() {
         let root = tempfile::tempdir().unwrap();
-        let (executor, _) = executor(root.path());
+        let (executor, notices) = executor(root.path());
         let images = root.path().join(crate::microvm::DIR).join("images");
         std::fs::create_dir_all(&images).unwrap();
         let marker = images.join(format!("{}.json", "a".repeat(32)));
@@ -3305,7 +3316,7 @@ mod bookkeeping_tests {
         let later = |by: Duration| {
             *executor.image_swept.lock().unwrap() = Instant::now().checked_sub(by);
         };
-        executor.sweep_images(1);
+        executor.sweep_stores(1, &[]);
         assert!(marker.exists(), "an attempt may be about to boot from it");
         assert!(!executor.images_due(), "it is as fresh as before");
         later(crate::images::IMAGE_KEEP);
@@ -3319,7 +3330,7 @@ mod bookkeeping_tests {
             .set_modified(std::time::SystemTime::now() - crate::images::IMAGE_KEEP)
             .unwrap();
         later(crate::images::IMAGE_KEEP);
-        executor.sweep_images(1);
+        executor.sweep_stores(1, &[]);
         assert!(!marker.exists());
         later(crate::images::IMAGE_KEEP);
         assert!(
@@ -3329,9 +3340,26 @@ mod bookkeeping_tests {
 
         // A sweep that came too soon to look does not know.
         later(Duration::ZERO);
-        executor.sweep_images(1);
+        executor.sweep_stores(1, &[]);
         later(crate::images::IMAGE_KEEP);
         assert!(executor.images_due());
+
+        // Neither does one that cannot read a store.
+        let file = root.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let broken = podman::Store::Private {
+            graph: file.join("graph"),
+            run: file.join("run"),
+            names: None,
+        };
+        executor.sweep_stores(u64::MAX, &[broken]);
+        later(crate::images::IMAGE_KEEP);
+        assert!(executor.images_due());
+        let told = notices.lock().unwrap();
+        assert!(
+            told.iter().any(|n| n.starts_with("ImagesUnread")),
+            "{told:?}"
+        );
     }
 
     #[test]
@@ -3376,12 +3404,12 @@ mod bookkeeping_tests {
         }
         let (executor, _) = executor(root.path());
         let within = all.bytes() - (4 << 20);
-        assert_eq!(executor.reclaim(&store, all.bytes(), || None).0, 0);
+        assert_eq!(executor.reclaim(&store, all.bytes(), || None).unwrap().0, 0);
 
         let began = Instant::now();
         let start = podman::turn(&store, &never, &|| {}).unwrap();
         let (removed, left) = thread::scope(|scope| {
-            let sweep = scope.spawn(|| executor.reclaim(&store, within, || None));
+            let sweep = scope.spawn(|| executor.reclaim(&store, within, || None).unwrap());
             thread::sleep(Duration::from_secs(2));
             assert_eq!(look().images.len(), 4, "a container starts");
             drop(start);

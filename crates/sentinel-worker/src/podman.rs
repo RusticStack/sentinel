@@ -648,7 +648,8 @@ pub fn image_bytes(image: &str) -> Option<u64> {
 pub struct StoredImage {
     pub id: String,
     pub containers: u32,
-    pub digest: String,
+    /// All it is known by: a job may name the index or the manifest of its architecture, and Podman lists one of them.
+    pub digests: Vec<String>,
     /// When it came into the store.
     pub arrived: SystemTime,
     /// Its layers in [`Stored::layers`].
@@ -666,8 +667,39 @@ pub struct Stored {
 
 impl Stored {
     pub fn bytes(&self) -> u64 {
-        self.layers.iter().sum()
+        self.layers
+            .iter()
+            .fold(0, |all, layer| all.saturating_add(*layer))
     }
+}
+
+/// The lists of a store with a thousand images take a few MiB.
+const MAX_LIST: u64 = 16 << 20;
+/// Podman's storage stacks at most 500.
+const MAX_LAYERS: usize = 512;
+
+/// One of the lists of a store. Jobs start only after it was read, so nothing in its place may hold that up.
+fn read_list(path: &Path) -> Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let file = match file {
+        // An empty store has neither list.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(b"[]".to_vec()),
+        file => file?,
+    };
+    let mut list = Vec::new();
+    if file.metadata()?.is_file() {
+        file.take(MAX_LIST + 1).read_to_end(&mut list)?;
+        if list.len() as u64 <= MAX_LIST {
+            return Ok(list);
+        }
+    }
+    Err(Error::Runtime(
+        "podman's lists of images are too large or no files".into(),
+    ))
 }
 
 /// What a store holds, by the lists Podman's storage keeps beside the layers. Podman itself tells the size of a layer only by
@@ -689,15 +721,10 @@ pub fn stored(store: &Store, graph: &Path) -> Result<Stored> {
         )));
     }
     let kept = graph.join("overlay-images");
-    // An empty store has neither list.
-    let list = |path: PathBuf| match std::fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(b"[]".to_vec()),
-        read => read,
-    };
     parse_stored(
         &output.stdout,
-        &list(kept.join("images.json"))?,
-        &list(graph.join("overlay-layers/layers.json"))?,
+        &read_list(&kept.join("images.json"))?,
+        &read_list(&graph.join("overlay-layers/layers.json"))?,
         |id| kept.join(id).metadata()?.modified(),
     )
 }
@@ -766,8 +793,10 @@ fn parse_stored(
         let mut own = Vec::new();
         // The others are copies of the uppermost one for user mappings.
         let copies = top["mapped-layers"].as_array().into_iter().flatten();
-        for mut layer in std::iter::once(&top["layer"]).chain(copies) {
-            while let Some((id, found)) = layer.as_str().and_then(|id| all.get_key_value(id)) {
+        for mut layer in std::iter::once(&top["layer"]).chain(copies.take(MAX_LAYERS)) {
+            while own.len() < MAX_LAYERS
+                && let Some((id, found)) = layer.as_str().and_then(|id| all.get_key_value(id))
+            {
                 let place = *places.entry(id).or_insert_with(|| {
                     stored.layers.push(found["diff-size"].as_u64().unwrap_or(0));
                     stored.layers.len() - 1
@@ -780,10 +809,16 @@ fn parse_stored(
                 layer = &found["parent"];
             }
         }
+        let names = top["names"].as_array().into_iter().flatten();
+        let named = names.filter_map(|name| Some(name.as_str()?.split_once('@')?.1));
+        let digests = std::iter::once(digest)
+            .chain(named.take(MAX_LAYERS))
+            .map(str::to_owned)
+            .collect();
         stored.images.push(StoredImage {
             id: id.to_owned(),
             containers,
-            digest: digest.to_owned(),
+            digests,
             arrived,
             layers: own,
         });
@@ -1854,7 +1889,7 @@ mod tests {
             abcd 0 md5:dead\n\
             \n";
         let images = br#"[
-            {"id":"a1","digest":"sha256:73aa","names":["x@sha256:73aa"],"layer":"a-top","mapped-layers":["a-mapped"],"created":"2023-05-18T22:34:17Z"},
+            {"id":"a1","digest":"sha256:73aa","names":["x@sha256:73aa","x@sha256:1dex","localhost/x:1"],"layer":"a-top","mapped-layers":["a-mapped"],"created":"2023-05-18T22:34:17Z"},
             {"id":"b2","digest":"sha256:beef","layer":"b-top","metadata":"{}"}]"#;
         let layers = br#"[
             {"id":"base","diff-digest":"sha256:0","diff-size":1000,"compression":2},
@@ -1877,6 +1912,10 @@ mod tests {
             })
             .collect();
         assert_eq!(told, [("a1", 0, 1021), ("b2", 2, 1020)]);
+        assert_eq!(
+            stored.images[0].digests,
+            ["sha256:73aa", "sha256:73aa", "sha256:1dex"]
+        );
         assert_eq!(stored.images[0].arrived, SystemTime::UNIX_EPOCH);
         assert_eq!(
             parse_stored(b"", b"[]", b"[]", came).unwrap(),
@@ -1884,6 +1923,40 @@ mod tests {
         );
         assert!(!remove_image(&Store::Shared, "not-hex; rm -rf /"));
         assert!(!remove_image(&Store::Shared, ""));
+    }
+
+    #[test]
+    fn a_list_of_images_that_is_no_file_or_too_large_or_goes_on_for_ever_holds_nothing_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("images.json");
+        assert_eq!(read_list(&list).unwrap(), b"[]");
+        std::fs::File::create(&list)
+            .unwrap()
+            .set_len(MAX_LIST + 1)
+            .unwrap();
+        assert!(read_list(&list).is_err());
+        let other = dir.path().join("other");
+        std::fs::rename(&list, &other).unwrap();
+        std::fs::write(&other, "[]").unwrap();
+        std::os::unix::fs::symlink(&other, &list).unwrap();
+        assert!(read_list(&list).is_err());
+        std::fs::remove_file(&list).unwrap();
+        let made = Command::new("mkfifo").arg(&list).status().unwrap();
+        assert!(made.success());
+        assert!(read_list(&list).is_err());
+
+        let layers: Vec<_> = (0..5000)
+            .map(|n| serde_json::json!({"id": n.to_string(), "parent": (n + 1).to_string(), "diff-size": u64::MAX}))
+            .collect();
+        let stored = parse_stored(
+            b"a1 0 sha256:73aa",
+            br#"[{"id":"a1","layer":"0"}]"#,
+            &serde_json::to_vec(&layers).unwrap(),
+            |_| Ok(SystemTime::UNIX_EPOCH),
+        )
+        .unwrap();
+        assert_eq!(stored.images[0].layers.len(), MAX_LAYERS);
+        assert_eq!(stored.bytes(), u64::MAX);
     }
 
     #[test]

@@ -600,7 +600,10 @@ fn an_image_a_container_holds_stays_and_a_layer_of_two_counts_once() {
     let alone = look();
     assert_eq!(alone.images.len(), 1, "{alone:?}");
     let image = alone.images[0].clone();
-    assert_eq!(format!("docker.io/library/busybox@{}", image.digest), IMAGE);
+    assert_eq!(
+        format!("docker.io/library/busybox@{}", image.digests[0]),
+        IMAGE
+    );
     assert!(alone.bytes() > 1 << 20, "{alone:?}");
     assert_eq!(image.containers, 0);
     let age = image.arrived.elapsed().unwrap_or_default();

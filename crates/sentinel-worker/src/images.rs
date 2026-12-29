@@ -346,8 +346,8 @@ impl Images {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     return self.pull_keyed(key.clone(), image, authfile, remaining, cancel);
                 }
-                if outcome.is_ok() && key.store == podman::Store::Shared {
-                    self.record(image);
+                if outcome.is_ok() {
+                    self.record(image, &key.store);
                 }
                 return outcome.map_err(Shared::into_error);
             }
@@ -392,8 +392,8 @@ impl Images {
             answer: Err(Shared::Abandoned),
         };
         let outcome = (self.inner.download)(image, authfile, &key.store, timeout, cancel);
-        if outcome.is_ok() && key.store == podman::Store::Shared {
-            self.record(image);
+        if outcome.is_ok() {
+            self.record(image, &key.store);
         }
         // A pull killed by its leader's cancel says nothing about the image: followers pull for themselves.
         leading.answer = match &outcome {
@@ -524,7 +524,8 @@ impl Images {
         self.state().pulling.len()
     }
 
-    fn record(&self, image: &str) {
+    /// That a job is about to use the image. Only what the shared store has is told to the controller.
+    fn record(&self, image: &str, store: &podman::Store) {
         let Some((_, digest)) = image.split_once('@') else {
             return;
         };
@@ -532,19 +533,25 @@ impl Images {
         let now = Instant::now();
         if let Some(used) = state.used.get_mut(digest) {
             *used = now;
+        } else {
+            if state.used.len() >= MAX_HELD
+                && let Some(oldest) = state.used.iter().min_by_key(|(_, at)| **at)
+            {
+                let oldest = oldest.0.clone();
+                state.used.remove(&oldest);
+            }
+            state.used.insert(digest.into(), now);
         }
-        if state.held.contains(digest) {
+        if *store != podman::Store::Shared || state.held.contains(digest) {
             return;
         }
         if state.held.len() >= MAX_HELD
             && let Some(oldest) = state.order.pop_front()
         {
             state.held.remove(&oldest);
-            state.used.remove(&oldest);
         }
         let digest: Box<str> = digest.into();
         state.order.push_back(digest.clone());
-        state.used.insert(digest.clone(), now);
         state.held.insert(digest);
         state.version += 1;
     }
@@ -573,8 +580,8 @@ impl Images {
             .collect();
         let idle = |image: &podman::StoredImage| {
             let here = image.arrived.elapsed().unwrap_or_default();
-            let used = state.used.get(image.digest.as_str());
-            used.map_or(here, |at| at.elapsed().min(here))
+            let used = image.digests.iter().filter_map(|d| state.used.get(&**d));
+            used.max().map_or(here, |at| at.elapsed().min(here))
         };
         let (candidates, kept): (Vec<_>, Vec<_>) = stored
             .images
@@ -583,7 +590,7 @@ impl Images {
             .partition(|(image, idle)| {
                 image.containers == 0
                     && *idle >= IMAGE_KEEP
-                    && !pulling.contains(image.digest.as_str())
+                    && !image.digests.iter().any(|d| pulling.contains(&**d))
                     && !tried.contains(&image.id)
                     && pinned.as_ref() != Some(&image.id)
             });
@@ -732,7 +739,7 @@ mod tests {
         podman::StoredImage {
             id: id.into(),
             containers: 0,
-            digest: format!("sha256:{id}"),
+            digests: vec![format!("sha256:{id}")],
             arrived: SystemTime::now() - came,
             layers: layers.into(),
         }
@@ -755,7 +762,7 @@ mod tests {
     }
 
     fn last_used(images: &Images, id: &str, before: Duration) {
-        images.record(&format!("r@sha256:{id}"));
+        images.record(&format!("r@sha256:{id}"), &podman::Store::Shared);
         let at = Instant::now().checked_sub(before).unwrap();
         images
             .state()
@@ -1316,6 +1323,29 @@ mod tests {
         assert_eq!(images.in_flight(), 0);
         assert_eq!(images.held(), vec![DIGEST.to_string()]);
         assert!(!images.holds("sha256:never-pulled"));
+    }
+
+    #[test]
+    fn an_image_a_job_is_about_to_use_stays_in_a_private_store_too_and_by_every_digest_it_has() {
+        let images = Images::with_download(|_, _, _, _, _| Ok(false));
+        let private = podman::Store::Private {
+            graph: "/graph".into(),
+            run: "/run".into(),
+            names: None,
+        };
+        let auth = Path::new("auth.json");
+        images
+            .pull_for_tenant(IMAGE, [1; 16], [2; 32], auth, &private, HOUR, &cancel())
+            .unwrap();
+        assert!(images.held().is_empty(), "nobody is told of a private one");
+        let mut image = stored("listed", HOUR, &[0]);
+        let left = |image: &podman::StoredImage| podman::Stored {
+            images: vec![image.clone()],
+            layers: vec![10],
+        };
+        assert_eq!(reclaimed(&images, &left(&image), 0), ["listed"]);
+        image.digests.push(DIGEST.into());
+        assert!(reclaimed(&images, &left(&image), 0).is_empty());
     }
 
     #[test]
