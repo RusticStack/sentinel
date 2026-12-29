@@ -1443,11 +1443,12 @@
   },
   {
     "answer": {
-      "attempt": "att_3321a534-a9a4-47e1-b4de-39f036c0776b",
+      "attempt": "att_0971d094-f36c-4abb-969b-0ee5cea7303e",
       "detail": "step unit exited 1",
       "finalizer": null,
       "guest_image": null,
       "image_present": null,
+      "oom_kills": 0,
       "present": true,
       "reuse": null,
       "services_ended": [],
