@@ -152,7 +152,7 @@ export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=verify
 export GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=verify@sentinel.invalid
 export GIT_CONFIG_KEY_2=init.defaultBranch GIT_CONFIG_VALUE_2=main
 # One store of commits for all names, so that only what is new travels. 93 asks for everything.
-commits=/var/tmp/sv/.git
+commits=/var/tmp/sv/.commits
 [ -d "$commits/objects" ] || git init -q --bare "$commits" || exit 91
 git -C "$commits" -c gc.auto=0 -c maintenance.auto=false fetch -q --no-write-fetch-head "$root/bundle" "+refs/verify/$1:refs/verify/$1" 2>"$root/fetch.log" || exit 93
 [ -d "$root/src/.git" ] || git init -q "$root/src" || exit 91
