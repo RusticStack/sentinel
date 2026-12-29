@@ -206,6 +206,10 @@ pub struct Job {
     pub finalize: Option<Finalize>,
     /// How much history of the run's own repository the job's checkout needs.
     pub history: History,
+    /// The run's own checkout includes its submodules.
+    pub submodules: Option<Submodules>,
+    /// Files the repository keeps in Git LFS have their content.
+    pub lfs: bool,
     /// Additional repositories fetched into the workspace beside the run's own checkout.
     pub checkouts: Vec<Checkout>,
     /// Opt-in task-result reuse. Absent, the job always executes.
@@ -268,7 +272,20 @@ pub struct Checkout {
     pub history: History,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submodules {
+    /// Repositories of the run's tenant whose own access fetches the submodules at their addresses. Every other
+    /// submodule is fetched without a credential.
+    pub private: Vec<String>,
+}
+
 impl Job {
+    /// The repositories of the run's tenant the job reads besides its own, with every one it checks out first.
+    pub fn repositories(&self) -> impl Iterator<Item = &String> {
+        let private = self.submodules.iter().flat_map(|s| &s.private);
+        self.checkouts.iter().map(|c| &c.repo).chain(private)
+    }
+
     /// Every variable the job declares, for itself, for a step and for its finalizer.
     pub fn declared_env(&self) -> impl Iterator<Item = &(String, Template)> {
         self.env
@@ -427,6 +444,20 @@ pub struct Artifact {
     pub required: bool,
     /// The deployment's retention class, by name; `None` takes the deployment's default class.
     pub class: Option<String>,
+}
+
+impl Artifact {
+    /// What every job may publish without declaring it: the summaries its steps wrote.
+    pub fn step_summaries() -> Self {
+        Self {
+            name: sentinel_protocol::step_summary::ARTIFACT.to_owned(),
+            paths: vec!["*.md".to_owned()],
+            when: ArtifactWhen::Always,
+            retain_secs: sentinel_protocol::step_summary::RETAIN_SECS,
+            required: false,
+            class: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1574,11 +1605,13 @@ fn artifact(path: &str, node: &Node, steps: &[Step]) -> Result<Artifact> {
 ///   history: full
 ///   repositories:
 ///     - {repo: tools, path: vendor/tools, ref: refs/heads/main, history: {depth: 50}}
+///   submodules: {private: [engine]}     # or true
+///   lfs: true
 /// ```
 ///
 /// The run's own repository is the implicit primary checkout at the workspace root; `history` states
 /// how much of it the job needs. The primary has no remote or revision here: the run pins those.
-fn checkout(path: &str, node: &Node) -> Result<(History, Vec<Checkout>)> {
+fn checkout(path: &str, node: &Node) -> Result<Sources> {
     let mut map = Map::new(path, node)?;
     let history = match map.take("history") {
         None => History::Shallow,
@@ -1594,6 +1627,14 @@ fn checkout(path: &str, node: &Node) -> Result<(History, Vec<Checkout>)> {
                 .map(|(i, n)| repository(&format!("{child}[{i}]"), n))
                 .collect::<Result<Vec<_>>>()?
         }
+    };
+    let submodules = match map.take("submodules") {
+        None => None,
+        Some(n) => submodules(&map.child("submodules"), n, MAX_CHECKOUTS - checkouts.len())?,
+    };
+    let lfs = match map.take("lfs") {
+        None => false,
+        Some(n) => expect_bool(&map.child("lfs"), n)?,
     };
     map.finish()?;
     for (i, extra) in checkouts.iter().enumerate() {
@@ -1625,7 +1666,43 @@ fn checkout(path: &str, node: &Node) -> Result<(History, Vec<Checkout>)> {
             }
         }
     }
-    Ok((history, checkouts))
+    Ok(Sources {
+        history,
+        checkouts,
+        submodules,
+        lfs,
+    })
+}
+
+#[derive(Default)]
+struct Sources {
+    history: History,
+    checkouts: Vec<Checkout>,
+    submodules: Option<Submodules>,
+    lfs: bool,
+}
+
+/// `left` is how many repositories the job may still name.
+fn submodules(path: &str, node: &Node, left: usize) -> Result<Option<Submodules>> {
+    if matches!(node, Node::Bool(_)) {
+        return Ok(expect_bool(path, node)?.then(Submodules::default));
+    }
+    let mut map = Map::new(path, node)?;
+    let child = map.child("private");
+    let private = map
+        .take("private")
+        .ok_or_else(|| err(&child, SchemaErrorKind::Missing))
+        .and_then(|n| string_list(&child, n, left, MAX_REPO_NAME_BYTES))?;
+    map.finish()?;
+    for (i, name) in private.iter().enumerate() {
+        if name.is_empty() || name.bytes().any(|b| b < 32 || b == 127) {
+            return Err(err(
+                &format!("{child}[{i}]"),
+                SchemaErrorKind::Invalid("must name a repository of the run's tenant".into()),
+            ));
+        }
+    }
+    Ok(Some(Submodules { private }))
 }
 
 const GIT_DIR: &str = ".git";
@@ -2033,8 +2110,13 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         Some(n) => Some(relative_path(&map.child("workdir"), n)?),
         None => None,
     };
-    let (history, checkouts) = match map.take("checkout") {
-        None => (History::Shallow, Vec::new()),
+    let Sources {
+        history,
+        checkouts,
+        submodules,
+        lfs,
+    } = match map.take("checkout") {
+        None => Sources::default(),
         Some(n) => checkout(&map.child("checkout"), n)?,
     };
     let steps_path = map.child("steps");
@@ -2230,6 +2312,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                     outputs: &outputs,
                     handoff: &handoff,
                     checkouts: &checkouts,
+                    submodules: submodules.is_some(),
                     finalize: &finalize,
                     steps: &steps,
                     artifacts: &artifacts,
@@ -2265,6 +2348,8 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             handoff,
             finalize,
             history,
+            submodules,
+            lfs,
             checkouts,
             reuse,
         },
@@ -2287,6 +2372,7 @@ struct Shapes<'a> {
     outputs: &'a [String],
     handoff: &'a [Handoff],
     checkouts: &'a [Checkout],
+    submodules: bool,
     finalize: &'a Option<Finalize>,
     steps: &'a [Step],
     artifacts: &'a [Artifact],
@@ -2428,6 +2514,15 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
                 "a job that opts into reuse cannot check out another repository, found one at `{}`; the commit it brings is not in the key",
                 extra.path
             )),
+        ));
+    }
+    if shapes.submodules {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "a job that opts into reuse cannot check out submodules: the commits they are at are not in the key"
+                    .into(),
+            ),
         ));
     }
     // A finalizer runs once the steps have ended, and a served job runs none of them.
@@ -2914,6 +3009,28 @@ mod tests {
                 matches!(&error, crate::Error::Schema(e) if e.path.contains("path")),
                 "{path}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn a_checkout_can_have_submodules_and_files_from_git_lfs() {
+        let spec = |text: &str| job_with(text).map(|p| p.jobs[0].spec.clone());
+        let plain = spec("checkout: {submodules: false}").unwrap();
+        assert_eq!((plain.submodules, plain.lfs), (None, false));
+        let all = spec("checkout: {submodules: true, lfs: true}").unwrap();
+        assert_eq!(all.submodules, Some(Submodules::default()));
+        assert!(all.lfs);
+        let named = spec("checkout: {submodules: {private: [engine]}, repositories: [{repo: shared, path: x, ref: refs/heads/main}]}").unwrap();
+        assert!(named.repositories().eq(["shared", "engine"]));
+        for bad in [
+            "checkout: {submodules: recursive}",
+            "checkout: {submodules: {}}",
+            "checkout: {submodules: {private: ['']}}",
+            "checkout: {submodules: {private: [a, b, c, d, e, f, g, h, i]}}",
+            "checkout: {lfs: 1}",
+            "checkout: {submodules: true}\n    reuse: {inputs: [Cargo.lock], paths: [dist]}",
+        ] {
+            assert!(spec(bad).is_err(), "{bad}");
         }
     }
 
