@@ -716,6 +716,63 @@ fn out_of_order_pushes_never_dispatch_behind_or_cancel_the_tip() {
     );
 }
 
+/// GitHub sends a webhook again up to three days later, and says nothing about that in it.
+#[test]
+fn a_push_that_comes_after_its_branch_was_rewritten_or_deleted_runs_nothing() {
+    prerequisites();
+    let f = fixture();
+    let git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let reset = |to: &str| {
+        run(Command::new("git")
+            .args(["reset", "-q", "--hard", to])
+            .current_dir(&git.git));
+    };
+    let first = git.rev("HEAD");
+    let on = pipeline("{push: {}, delete: {}}");
+    let lost = git.commit("lost", &[(".sentinel.yml", &on)]);
+    reset(&first);
+    let b = git.commit("b", &[(".sentinel.yml", &on), ("src/lib.txt", "b\n")]);
+    let c = git.commit("c", &[("src/lib.txt", "c\n")]);
+    let push = |id: &str, reference: &str, old: &str, new: &str| {
+        let accepted = f.accept_push(id, reference, old, new);
+        let _ = f.validate(accepted);
+        f.resolve(accepted).0
+    };
+    assert_matches!(push("b", REF, &lost, &b), Outcome::Dispatched { .. });
+    assert_matches!(push("c", REF, &b, &c), Outcome::Dispatched { .. });
+    assert_eq!(
+        push("lost", REF, &first, &lost),
+        Outcome::Ignored("superseded")
+    );
+    assert_eq!(f.runs(), 2);
+
+    // The branch is rewritten and the push before that one never came: this is what stands there now.
+    reset(&first);
+    let now = git.commit("now", &[(".sentinel.yml", &on), ("src/lib.txt", "now\n")]);
+    assert_matches!(
+        push("now", REF, &"9".repeat(40), &now),
+        Outcome::Dispatched { .. }
+    );
+
+    let topic = "refs/heads/feature/a";
+    assert_matches!(push("gone", topic, &b, GONE), Outcome::Dispatched { .. });
+    assert_eq!(
+        push("before-gone", topic, &first, &lost),
+        Outcome::Ignored("superseded")
+    );
+    // Its deletion is told after somebody made it again.
+    run(Command::new("git")
+        .args(["branch", "feature/a"])
+        .current_dir(&git.git));
+    assert_eq!(
+        push("gone-before", topic, &lost, GONE),
+        Outcome::Ignored("superseded")
+    );
+    assert_eq!(f.runs(), 4);
+}
+
 /// One push runs every named pipeline the document declares for it: each gets its own run, its own
 /// jobs and its own check namespace, and a pipeline declared for another trigger is untouched.
 #[test]
@@ -2094,6 +2151,32 @@ fn serve_github(mut stream: std::net::TcpStream, pull: &std::sync::Mutex<Pull>) 
     );
 }
 
+/// A remote without the ref that is asked for, as after its deletion.
+struct NoRef;
+
+impl sentinel_intake::poll::Lister for NoRef {
+    fn refs(
+        &self,
+        _: &sentinel_intake::ListRequest<'_>,
+    ) -> Result<Vec<sentinel_git::RefTip>, sentinel_git::Error> {
+        panic!("one ref is asked for, never a listing")
+    }
+
+    fn tip(
+        &self,
+        _: &sentinel_intake::poll::TipRequest<'_>,
+    ) -> Result<sentinel_git::Asked, sentinel_git::Error> {
+        Ok(sentinel_git::Asked::default())
+    }
+
+    fn head(
+        &self,
+        _: &sentinel_intake::ListRequest<'_>,
+    ) -> Result<Option<String>, sentinel_git::Error> {
+        panic!("GitHub's events name the default branch")
+    }
+}
+
 fn app_resolver(f: &Fixture, name: &str, fetch: Arc<dyn Fetch>) -> (Resolver, GithubStub) {
     let key_file = f.dir.path().join(format!("{name}.pem"));
     run(Command::new("openssl")
@@ -2115,7 +2198,7 @@ fn app_resolver(f: &Fixture, name: &str, fetch: Arc<dyn Fetch>) -> (Resolver, Gi
             inner: fetch,
             pull: Arc::clone(&stub.pull),
         }),
-        Arc::new(sentinel_intake::GitLister),
+        Arc::new(NoRef),
         f.dir.path().join(format!("work-{name}")),
         Config {
             budget: Duration::from_secs(5),

@@ -116,7 +116,7 @@ While the branch is not known, because HEAD is detached or the server has not an
 
 Deliveries are handled oldest first, eight at a time, at most two of one tenant and one of a repository, so a slow Git server delays only its own tenant.
 
-**Order.** Events can arrive late or out of order. A push whose commit is already contained in what last ran for that branch is `superseded` and does not run, so an old push never cancels the run of a newer one. A force-push back to an older commit runs when it starts from the commit that ran last.
+**Order.** Events can arrive late or out of order. A push whose commit is already contained in what last ran for that branch is `superseded` and does not run, so an old push never cancels the run of a newer one. A force-push back to an older commit runs when it starts from the commit that ran last. If a push neither follows nor is contained in what ran last, Sentinel asks where the branch stands now: a commit that is no longer on it is `superseded`, and so is the deletion of a branch or tag that exists again.
 
 **Faults.** When a Git server or GitHub does not answer, the delivery is tried again with growing pauses, eight times, and then fails as `resolution_attempts`. For an image registry that does not answer or limits requests it waits up to 6 hours ([images](pipeline-schema.md#images)); a schedule does too, until its next occurrence takes over. `detail` says what it waits for, `next_attempt_ms` when it is looked at again.
 
