@@ -121,6 +121,20 @@ From [`rest.jsonl`](../bench/records/rest.jsonl), taken on 2026-12-29 on `kvm-ho
 
 What is not a process's own memory is mostly pages of the executable, which the kernel can drop and read again. A job costs the worker little. The agent that is the first process of each container took 0.7 MiB for one job and 1.0 MiB for four together, with pages they share counted once. The containers' monitors are not counted, and nobody had the web interface open: one page was fetched before it was watched.
 
+### While the disk stands still
+
+From [`stall.jsonl`](../bench/records/stall.jsonl), taken on 2026-12-30 on `reference-host` with the release packages of `bbe8efed` and of the older `19591169`. Every write and sync below the controller's data directory waited for 5, 15 or 40 seconds, in half of the runs the worker's too, while nine jobs were running or about to start. Six runs for each length and commit:
+
+| The disk stands for | Jobs lost at `19591169` | Jobs lost at `bbe8efed` | A run asked for meanwhile starts at `bbe8efed` |
+|---|---|---|---|
+| 5 s | 0 of 54 | 0 of 54 | within 7.0 s of the disk's return |
+| 15 s | 0 of 54 | 0 of 54 | within 2.2 s |
+| 40 s | **54 of 54**, their leases expired | **0 of 54**, every line of their logs kept | within 2.2 s |
+
+- **What waits:** no job starts while the disk stands. A request for a run and a sign-in wait for it, and after 10 seconds they are answered with 503. That answer does not mean refused: every such run was created once the disk was back, so repeat the request with its idempotency key.
+- **What goes on:** running jobs, and the lists of runs and the runs themselves, over the API within 14 ms. The log of a running job, and its page, waited for the disk in 3 of the 18 runs at `bbe8efed`. Reads no longer wait for a flush, which tests prove; that has not been measured again.
+- **Limits:** the standing disk was simulated by a library loaded into Sentinel's processes. Podman's own storage went on, and reads came from memory. Four installations ran side by side, and jobs ran in containers. The 15 and 40 second runs had the machine to themselves, the 5 second runs did not. Runs of 15 and 40 seconds beside other work are in the record, marked as not exclusive, and not in the table: at 15 seconds the older commit lost 7 jobs in one of them, `bbe8efed` none in any, though starts and results came up to 40 seconds late. One more run of the older commit ended without a result. The program that took these numbers is not in the repository.
+
 ## How to run it
 
 From a committed checkout, one command takes each of the numbers that decide a release, on a [verification host](../scripts/verify/on-host.sh) that it waits to have to itself, and appends the record:
@@ -188,4 +202,5 @@ The `ssh` command must open a shell without a prompt, as an account with rootles
 - The pilot lanes cold and after a small edit, and a series of them in microVMs instead of containers.
 - A cache volume that can clone files (XFS, btrfs), where restore and publish would not copy.
 - `arm64-host`, and on `reference-host` anything but the verdicts under faults.
+- A block device that stands still or answers with errors, and many workers or microVMs while it does.
 - Memory and CPU with many workers or a large store, sign-in and token checks, backup and restore times, microVM start with and without a Docker engine, transfer between workers and the controller, and anything on Blacksmith.
