@@ -381,7 +381,12 @@ export function office(now = Date.now()): Office {
       run_artifact_bytes: 4 * GIB,
       artifact_classes: { default_class: "standard", classes: [{ name: "long", max_age_ms: 90 * DAY, weight: 1 }, { name: "standard", max_age_ms: 30 * DAY, weight: 1 }] },
     },
-    windows: { editions: ["ServerStandard", "ServerDatacenter"], key: { edition: "ServerDatacenter", ends_in: "EEE12", by: "Dana Reyes", set_ms: now - 3 * DAY } },
+    windows: { editions: ["ServerStandard", "ServerDatacenter"], key: { edition: "ServerDatacenter", ends_in: "EEE12", by: "Dana Reyes", set_ms: now - 3 * DAY },
+      images: [
+        { worker: id("wrk", 1), worker_name: "build-1", name: "server-2025", licence: { state: "trial", ends_ms: now + 171.5 * DAY }, refusal: "it is an evaluation, and this worker does not take jobs on one", failed: null, said_ms: now - 20_000, activation: null },
+        { worker: id("wrk", 2), worker_name: "build-2", name: "server-2025", licence: { state: "activated", edition: "ServerDatacenter", channel: "Volume:MAK" }, refusal: null, failed: null, said_ms: now - 20_000, activation: null },
+      ],
+    },
     backups: {
       configured: true,
       scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, stored_bytes: 96 * GIB, same_disk: false, schedule: { last_success_ms: now - 3 * HOUR, last_backup: { id: "2026-12-24T0600Z", took_ms: 41_000, metadata_bytes: 1.4 * GIB, objects: 48_112, objects_copied: 611, object_bytes_copied: 3.1 * GIB, objects_corrupt: 0, objects_missing: 0, log_bytes_copied: 0.2 * GIB, target_open_to_others: false }, last_failure_ms: null, last_failure: null }, by_hand: { last_success_ms: null, last_backup: null, last_failure_ms: null, last_failure: null } },
@@ -853,6 +858,12 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (a === "backups") {
       if (change) it.backups.scheduler!.running = true;
       return change ? ok({ started: true }, 202) : ok(it.backups);
+    }
+    if (a === "windows" && b === "images") {
+      if (wrong("windows")) return true;
+      const image = it.windows.images.find(({ worker }) => worker === path.split("/").at(-2))!;
+      image.activation = { by: state.me.display_name, asked_ms: now, given: false };
+      return ok(it.windows);
     }
     if (a === "windows") {
       if (method === "DELETE") return wrong("windows") || ((it.windows.key = null), ok({ removed: true }));

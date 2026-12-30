@@ -1,0 +1,70 @@
+# Windows jobs
+
+How to give a Linux worker Windows jobs. Each job gets a virtual machine of its own, made from an image you build on that worker, and nothing of it is left afterwards. For what a pipeline says, see [`os: windows`](pipeline-schema.md#windows-os-windows).
+
+Sentinel contains no Windows and fetches none by itself. You build the image from Microsoft's files, on your word that you accept Microsoft's terms, and which licence your use needs is between you and Microsoft.
+
+## What the worker needs
+
+- x86_64 with `/dev/kvm`, and [microVMs](workers.md) that work.
+- 70 GiB of free disk while an image is built. A finished one takes 15 to 35 GiB.
+- Memory for a job's machine: what the job asks for, 4 GiB at least, and as much again for the short time in which a [snapshot](#start-times) is made.
+- `job_network = "egress"` for jobs that use the network, and for activation.
+
+## Build an image
+
+As root on the worker:
+
+```sh
+sentinel-worker windows-image --accept-microsoft-terms --build-tools --rust 1.101.0
+```
+
+This takes an hour or more. It downloads Microsoft's evaluation of Windows Server 2025, checks it against the digest in Sentinel, installs it in a virtual machine and adds:
+
+| Part | From | Licence |
+|---|---|---|
+| Drivers for the virtual disk, network and random numbers | [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts) 0.1.302, pinned by digest | see the files in the medium |
+| A display of 1920x1080, so that programs with a window can be tested | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) 26.12.3, pinned by digest, signed by SignPath Foundation. Its certificate is trusted in the image for this driver alone | MIT |
+| `--build-tools`: Visual Studio Build Tools 2022 with the C++ workload | Microsoft, the newest | Microsoft's own terms |
+| `--rust VERSION` | static.rust-lang.org, checked by its published sums | MIT or Apache-2.0 |
+| `--script FILE`: a PowerShell script of yours, run as administrator at the end | you | |
+
+Nothing of this is in Sentinel's packages. `--medium ISO` takes an installation medium of your own. What was downloaded is kept beside the images for the next build.
+
+Then name the image in `/etc/sentinel-worker/worker.toml` and restart the worker:
+
+```toml
+[microvm.windows]
+cloud_hypervisor = "/opt/sentinel-worker/current/microvm/cloud-hypervisor"
+firmware = "/opt/sentinel-worker/current/microvm/CLOUDHV.fd"
+agent = "/opt/sentinel-worker/current/microvm/sentinel-agent.exe"
+image = "server"
+```
+
+`sentinel-worker --check` says whether Windows jobs are taken, and if not, why.
+
+## Evaluation or licence
+
+An evaluation takes no jobs unless you add `trial = true`, which is for trying this out. It stops taking them a day before the evaluation ends. A Windows that says it is not activated takes none either: a job then waits, and does not fail.
+
+<a id="activation"></a>
+### Activate an image
+
+With a product key of your own:
+
+1. On **Platform > Windows**, enter the edition and the key. Sentinel stores it sealed and shows only its last group. On the command line it is `sentinel admin windows set-key`, which reads the key from standard input.
+2. Press **Activate** beside the image, or run `sentinel admin windows activate --worker ID`.
+
+The worker then works on a copy of the image. It changes the edition in a machine without a network, starts it once more and looks at the edition. What goes wrong up to here costs no activation. Only then does a machine get to Microsoft, once, to activate. The image is replaced only by a Windows that says it is activated; otherwise the page shows Microsoft's reason and the image takes no jobs. Sentinel never tries again by itself.
+
+The key goes to that one worker, over the connection of the worker, for this one time. It is in memory there and never on its disk, except inside the machine that changes the edition, where every copy found is overwritten afterwards. A worker on [a machine where others have root](workers.md#a-machine-where-others-have-root) is given no key.
+
+An activation belongs to the image. All its machines share it, and a new snapshot or a new Sentinel does not use another. **A new image needs a new activation**, and Windows does not say how many a key has left.
+
+## Start times
+
+The first job of a size boots Windows. Beside it the worker makes a snapshot, and later jobs of that size start from it. An image that was replaced, a new worker version or a new kernel of the host needs a new snapshot. The agent in a machine is always the worker's own, whatever the image was built with.
+
+## Keep it current
+
+The machine of a job has the updates its image was built with. Build a new image to get newer ones.

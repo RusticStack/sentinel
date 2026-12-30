@@ -3,6 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::{sealed::Key, secret::wipe_string};
 use sentinel_core::{UnixMillis, UserId};
+use sentinel_protocol::secrets::SecretBytes;
 
 use crate::{
     Error, Result,
@@ -127,6 +128,17 @@ pub fn remove(tx: &Transaction<'_>, authority: Authority, actor: Option<UserId>)
         )?;
     }
     Ok(gone)
+}
+
+/// The edition and the key itself, for the worker that activates an image.
+pub fn open(conn: &Connection, key: &Key) -> Result<Option<(String, SecretBytes)>> {
+    let Some((edition, sealed)) = row(conn)? else {
+        return Ok(None);
+    };
+    let plain = key
+        .open(&context(&edition), &sealed)
+        .map_err(|_| Error::Corrupt("windows_key.sealed"))?;
+    Ok(Some((edition, SecretBytes::copy_from(&plain))))
 }
 
 /// The edition and the sealed key.

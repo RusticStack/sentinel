@@ -3,6 +3,7 @@
 
 use std::{
     fs, io,
+    ops::Range,
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
 };
@@ -12,6 +13,10 @@ const CLUSTER: u64 = 1 << CLUSTER_BITS;
 /// What one entry of the first table covers: a cluster of entries that cover a cluster each.
 const L1_REACH: u64 = CLUSTER / 8 * CLUSTER;
 const HEADER_BYTES: u32 = 104;
+/// The bits of an entry that say where its cluster lies, and those that say it is packed or reads as zeros.
+const OFFSET: u64 = 0x00ff_ffff_ffff_fe00;
+const COMPRESSED: u64 = 1 << 62;
+const ZERO: u64 = 1;
 const BACKING_FORMAT: u32 = 0xe279_2aca;
 /// The largest disk whose first table fits one cluster.
 pub(super) const MAX_BYTES: u64 = CLUSTER / 8 * L1_REACH;
@@ -74,6 +79,72 @@ fn header(bytes: u64, below: &str, kind: Below) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Writes what the overlay `path` holds into `below`, the raw disk under it. The parts of the disk that were written.
+pub(super) fn merge(path: &Path, below: &fs::File) -> io::Result<Vec<Range<u64>>> {
+    let unread =
+        |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("overlay: {what}"));
+    let file = fs::File::open(path)?;
+    let mut header = [0; HEADER_BYTES as usize];
+    file.read_exact_at(&mut header, 0)?;
+    let long =
+        |at: usize| u64::from_be_bytes(*header[at..].first_chunk().expect("inside the header"));
+    let word =
+        |at: usize| u32::from_be_bytes(*header[at..].first_chunk().expect("inside the header"));
+    if header[..4] != *b"QFI\xfb" || word(4) != 3 || word(20) != CLUSTER_BITS || word(32) != 0 {
+        return Err(unread("another format"));
+    }
+    // A feature that has to be known, one of which says that its monitor did not close it.
+    if long(72) != 0 {
+        return Err(unread("it was not closed"));
+    }
+    let bytes = long(24);
+    if bytes == 0 || bytes > MAX_BYTES || bytes != below.metadata()?.len() {
+        return Err(unread("it has another size than the disk below it"));
+    }
+    let table = |at: u64| -> io::Result<Vec<u8>> {
+        let mut table = vec![0; CLUSTER as usize];
+        file.read_exact_at(&mut table, at)?;
+        Ok(table)
+    };
+    let mut written: Vec<Range<u64>> = Vec::new();
+    let mut data = vec![0; CLUSTER as usize];
+    let first = table(long(40))?;
+    let first = first.as_chunks::<8>().0;
+    for (index, entry) in first
+        .iter()
+        .take(bytes.div_ceil(L1_REACH) as usize)
+        .enumerate()
+    {
+        let at = u64::from_be_bytes(*entry) & OFFSET;
+        if at == 0 {
+            continue;
+        }
+        for (cluster, entry) in table(at)?.as_chunks::<8>().0.iter().enumerate() {
+            let entry = u64::from_be_bytes(*entry);
+            let to = index as u64 * L1_REACH + cluster as u64 * CLUSTER;
+            if entry & COMPRESSED != 0 {
+                return Err(unread("a compressed cluster"));
+            }
+            let zero = entry & ZERO != 0;
+            if (entry & OFFSET == 0 && !zero) || to >= bytes {
+                continue;
+            }
+            if zero {
+                data.fill(0);
+            } else {
+                file.read_exact_at(&mut data, entry & OFFSET)?;
+            }
+            let end = bytes.min(to + CLUSTER);
+            below.write_all_at(&data[..(end - to) as usize], to)?;
+            match written.last_mut() {
+                Some(last) if last.end == to => last.end = end,
+                _ => written.push(to..end),
+            }
+        }
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +185,57 @@ mod tests {
             assert!(create(&other, bytes, "/x", Below::Raw).is_err());
         }
         assert!(!other.exists());
+    }
+
+    /// Laid out by hand after the format's description: a table in its fifth cluster, then data.
+    #[test]
+    fn what_an_overlay_holds_goes_into_the_disk_below_it_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, raw) = (dir.path().join("disk"), dir.path().join("raw"));
+        let bytes = L1_REACH + 3 * CLUSTER + 512;
+        let below = fs::File::create_new(&raw).unwrap();
+        below.set_len(bytes).unwrap();
+        for at in [0, CLUSTER, 2 * CLUSTER, bytes - 512] {
+            below.write_all_at(&[7; 512], at).unwrap();
+        }
+        create(&path, bytes, "/x", Below::Raw).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let entry = |at: u64, value: u64| file.write_all_at(&value.to_be_bytes(), at).unwrap();
+        const USED: u64 = 1 << 63;
+        file.set_len(8 * CLUSTER).unwrap();
+        entry(3 * CLUSTER, (4 * CLUSTER) | USED);
+        entry(3 * CLUSTER + 8, (6 * CLUSTER) | USED);
+        entry(4 * CLUSTER + 8, (5 * CLUSTER) | USED);
+        entry(4 * CLUSTER + 16, ZERO);
+        entry(6 * CLUSTER + 24, (7 * CLUSTER) | USED);
+        file.write_all_at(&[1; CLUSTER as usize], 5 * CLUSTER)
+            .unwrap();
+        file.write_all_at(&[2; CLUSTER as usize], 7 * CLUSTER)
+            .unwrap();
+
+        let below = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&raw)
+            .unwrap();
+        let written = merge(&path, &below).unwrap();
+        assert_eq!(written, [CLUSTER..3 * CLUSTER, bytes - 512..bytes]);
+        let read = |at: u64| {
+            let mut found = [0; 512];
+            below.read_exact_at(&mut found, at).unwrap();
+            found
+        };
+        assert_eq!(read(0), [7; 512]);
+        assert_eq!(read(CLUSTER), [1; 512]);
+        assert_eq!(read(2 * CLUSTER - 512), [1; 512]);
+        assert_eq!(read(2 * CLUSTER), [0; 512]);
+        assert_eq!(read(bytes - 512), [2; 512]);
+
+        entry(4 * CLUSTER + 24, COMPRESSED | 512);
+        assert!(merge(&path, &below).is_err());
+        entry(4 * CLUSTER + 24, 0);
+        // The first feature that has to be known: its monitor did not close it.
+        entry(72, 1);
+        assert!(merge(&path, &below).is_err());
     }
 }

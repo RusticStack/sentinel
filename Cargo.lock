@@ -1460,6 +1460,7 @@ dependencies = [
  "base64",
  "blake3",
  "libc",
+ "memchr",
  "rcgen",
  "rusqlite",
  "rustix",

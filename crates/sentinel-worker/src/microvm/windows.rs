@@ -5,8 +5,11 @@
 //! from the image; its snapshots are those of [`snapshot`], one for each shape.
 
 mod build;
+mod licence;
 
 pub use build::Order;
+pub use licence::Key;
+pub use sentinel_protocol::windows::Licence;
 
 use std::{
     ffi::OsStr,
@@ -47,20 +50,6 @@ pub struct Windows {
     pub trial: bool,
 }
 
-/// The right to use an image, as its build found it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Licence {
-    /// Microsoft's evaluation, until it ends.
-    Trial {
-        ends: UnixMillis,
-    },
-    Activated,
-    /// Windows was not activated, for this reason.
-    Refused {
-        reason: String,
-    },
-}
-
 /// An image that is complete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -89,33 +78,6 @@ fn is_digest(id: &str) -> bool {
     id.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
-}
-
-impl Licence {
-    fn to_json(&self) -> serde_json::Value {
-        match self {
-            Licence::Trial { ends } => serde_json::json!({ "trial_ends": ends.0 }),
-            Licence::Activated => serde_json::json!({ "activated": true }),
-            Licence::Refused { reason } => serde_json::json!({ "refused": reason }),
-        }
-    }
-
-    fn parse(value: &serde_json::Value) -> Option<Licence> {
-        let (kind, value) = match value.as_object()?.iter().collect::<Vec<_>>()[..] {
-            [only] => only,
-            _ => return None,
-        };
-        Some(match kind.as_str() {
-            "trial_ends" => Licence::Trial {
-                ends: UnixMillis(value.as_i64()?),
-            },
-            "activated" if value.as_bool()? => Licence::Activated,
-            "refused" => Licence::Refused {
-                reason: value.as_str()?.to_owned(),
-            },
-            _ => return None,
-        })
-    }
 }
 
 impl Image {
@@ -153,7 +115,7 @@ impl Image {
                 .filter(|id| is_digest(id))?
                 .to_owned(),
             bytes: value.get("bytes")?.as_u64().filter(|bytes| *bytes > 0)?,
-            licence: Licence::parse(value.get("licence")?)?,
+            licence: serde_json::from_value(value.get("licence")?.clone()).ok()?,
         })
     }
 
@@ -168,7 +130,7 @@ impl Image {
             "format": META_FORMAT,
             "id": self.id,
             "bytes": self.bytes,
-            "licence": self.licence.to_json(),
+            "licence": self.licence,
         });
         fs::write(&staged, text.to_string())?;
         fs::rename(staged, meta)
@@ -179,13 +141,13 @@ impl Image {
     pub fn refusal(&self, trial: bool, now: UnixMillis) -> Option<String> {
         let name = &self.name;
         match &self.licence {
-            Licence::Activated => None,
+            Licence::Activated { .. } => None,
             Licence::Trial { .. } if !trial => Some(format!(
                 "Windows image {name} is an evaluation, which takes jobs only where [microvm.windows] says trial = true"
             )),
-            Licence::Trial { ends } => {
+            Licence::Trial { ends_ms } => {
                 let margin = i64::try_from(TRIAL_MARGIN.as_millis()).unwrap_or(i64::MAX);
-                (now.0.saturating_add(margin) >= ends.0).then(|| {
+                (now.0.saturating_add(margin) >= *ends_ms).then(|| {
                     format!("the evaluation in Windows image {name} has ended or ends within a day")
                 })
             }
@@ -225,7 +187,21 @@ impl Windows {
 
     /// Removes the snapshots of a former Cloud Hypervisor or firmware. The count removed.
     pub fn remove_former(&self, root: &Path) -> io::Result<usize> {
+        build::sweep(root);
         self.setup().remove_former_snapshots(root, None)
+    }
+
+    /// What the controller is told of the image, if there is one.
+    pub fn said(&self, root: &Path, now: UnixMillis) -> Option<sentinel_protocol::windows::Image> {
+        let image = Image::open(root, &self.image).ok()?;
+        Some(sentinel_protocol::windows::Image {
+            refusal: self.check(root, now).err(),
+            name: image.name,
+            id: image.id,
+            licence: image.licence,
+            activating: false,
+            failed: None,
+        })
     }
 
     /// Whether this worker can take a Windows job now, or why not.
@@ -257,6 +233,32 @@ pub fn start(
     let image = windows
         .check(root, UnixMillis::now())
         .map_err(Error::Preparation)?;
+    boot(
+        root,
+        &windows.setup(),
+        &image,
+        attempt,
+        limits,
+        workspace,
+        mounts,
+        network,
+        cancel,
+    )
+}
+
+/// Starts a machine from an image, whatever its licence.
+#[allow(clippy::too_many_arguments)]
+fn boot(
+    root: &Path,
+    setup: &Setup,
+    image: &Image,
+    attempt: AttemptId,
+    limits: Limits,
+    workspace: &Path,
+    mounts: &[Mount],
+    network: Network,
+    cancel: &AtomicBool,
+) -> Result<Vm> {
     let shape = snapshot::Shape {
         system: System::Windows,
         vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
@@ -283,7 +285,7 @@ pub fn start(
     fs::create_dir_all(&dir)?;
     let started = Vm::boot(
         root,
-        &windows.setup(),
+        setup,
         attempt,
         &image.key(),
         guest,
@@ -323,10 +325,11 @@ mod tests {
     fn only_a_complete_image_opens_and_it_is_the_one_that_was_built() {
         let root = tempfile::tempdir().unwrap();
         for licence in [
-            Licence::Trial {
-                ends: UnixMillis(7 * DAY),
+            Licence::Trial { ends_ms: 7 * DAY },
+            Licence::Activated {
+                edition: "ServerDatacenter".into(),
+                channel: "Retail".into(),
             },
-            Licence::Activated,
             Licence::Refused {
                 reason: "0xC004F050".into(),
             },
@@ -350,12 +353,7 @@ mod tests {
     #[test]
     fn an_image_that_would_stop_working_takes_no_jobs() {
         let root = tempfile::tempdir().unwrap();
-        let trial = image(
-            root.path(),
-            Licence::Trial {
-                ends: UnixMillis(10 * DAY),
-            },
-        );
+        let trial = image(root.path(), Licence::Trial { ends_ms: 10 * DAY });
         let refusal = |image: &Image, trial, day: i64| image.refusal(trial, UnixMillis(day * DAY));
         assert_eq!(refusal(&trial, true, 1), None);
         assert!(refusal(&trial, false, 1).unwrap().contains("trial = true"));
@@ -365,7 +363,13 @@ mod tests {
                 .contains("ends within a day")
         );
         assert!(refusal(&trial, true, 20).unwrap().contains("ended"));
-        let bought = image(root.path(), Licence::Activated);
+        let bought = image(
+            root.path(),
+            Licence::Activated {
+                edition: "ServerDatacenter".into(),
+                channel: "Retail".into(),
+            },
+        );
         assert_eq!(refusal(&bought, false, 2000), None);
         let refused = image(
             root.path(),

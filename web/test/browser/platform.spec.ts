@@ -367,6 +367,18 @@ test("a product key for Windows goes in with the password and shows only its las
   await expect(main).not.toContainText("BBBBB");
 });
 
+test("a Windows image is activated once, with the password", async ({ page }) => {
+  await page.goto("/platform/windows");
+  const image = page.locator("#main").getByRole("listitem").filter({ hasText: "on build-1" });
+  await expect(image).toContainText("Takes no jobs. it is an evaluation");
+  await expect(page.locator("#main").getByRole("listitem").filter({ hasText: "on build-2" }).getByRole("button")).toHaveCount(0);
+  await image.getByRole("button", { name: "Activate" }).click();
+  await expect(page.getByRole("dialog")).toContainText("the key that ends in EEE12");
+  await confirmed(page, "windows", "Activate");
+  await expect(image).toContainText("Waits for the worker to be activated");
+  await expect(image.getByRole("button")).toHaveCount(0);
+});
+
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);

@@ -1,0 +1,468 @@
+//! Turns an evaluation into a licensed Windows: once for an image, because every activation may be one of a few.
+//!
+//! It happens on a copy of the image's disk, in machines like those of jobs, so that Windows finds the same hardware later.
+//! What they wrote is put into the copy after each. The edition is changed in machines without a network, and only when
+//! Windows names the new one after a restart is there a machine with a way to Microsoft: what goes wrong before costs no
+//! activation. The evaluation is replaced only by a Windows that says it is activated.
+
+use std::{
+    fs, io,
+    ops::Range,
+    os::unix::fs::{FileExt, PermissionsExt},
+    path::Path,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
+use sentinel_core::AttemptId;
+use sentinel_pipeline::run::StepCommand;
+use sentinel_protocol::{agent::SYSTEM, secrets::SecretBytes};
+
+use super::{DISK, Image, Licence, Windows, build};
+use crate::{
+    Error, Result,
+    microvm::{Network, Vm, qcow2, templates},
+    podman::{Exit, Limits},
+};
+
+const MEMORY: u64 = 4 << 30;
+const CPU_MILLIS: u32 = 4000;
+/// Turning one edition into another installs packages.
+const CONVERT: Duration = Duration::from_secs(1800);
+const ACTIVATE: Duration = Duration::from_secs(600);
+const STOP: Duration = Duration::from_secs(600);
+const MAX_REASON: usize = 400;
+
+/// The key is in the environment of this one process. DISM takes it only as an argument, and writes that to its log.
+const CONVERT_SCRIPT: &str = include_str!("image/convert.ps1");
+const ACTIVATE_SCRIPT: &str = include_str!("image/activate.ps1");
+const STATE_SCRIPT: &str = include_str!("image/state.ps1");
+
+/// What the administrator entered. The key is wiped when this goes.
+pub struct Key {
+    pub edition: String,
+    pub key: SecretBytes,
+}
+
+/// What Windows says of itself: `state STATUS MINUTES EDITION CHANNEL`, where a one means licensed.
+#[derive(Debug, PartialEq, Eq)]
+struct State {
+    licensed: bool,
+    /// Zero for a licence that does not end.
+    minutes: u64,
+    edition: String,
+    channel: String,
+}
+
+fn state(said: &str) -> Option<State> {
+    let mut words = said
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("state "))?
+        .splitn(4, ' ');
+    Some(State {
+        licensed: words.next()? == "1",
+        minutes: words.next()?.parse().ok()?,
+        edition: words.next()?.to_owned(),
+        channel: words
+            .next()
+            .filter(|channel| (1..=64).contains(&channel.len()))?
+            .to_owned(),
+    })
+}
+
+/// Why a Windows that was to become `edition` may not be activated, from what it said after its restart.
+fn not_converted(said: &str, edition: &str) -> Option<String> {
+    match state(said) {
+        Some(now) if now.edition.eq_ignore_ascii_case(edition) => None,
+        Some(now) => Some(format!(
+            "after its restart it is {} and not {edition}",
+            now.edition
+        )),
+        None => Some("after its restart it does not say what it is".into()),
+    }
+}
+
+/// Microsoft's words in what DISM or slmgr said, without the key.
+fn reason(said: &str, key: &[u8]) -> String {
+    let lines: Vec<&str> = said
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("state "))
+        .collect();
+    let from = lines
+        .iter()
+        .position(|line| line.to_ascii_lowercase().starts_with("error"))
+        .unwrap_or(0);
+    let mut text = lines[from.min(lines.len())..].join(" ");
+    text.retain(|c| !c.is_control());
+    if let Ok(key) = str::from_utf8(key) {
+        text = text.replace(key, "(key)");
+    }
+    text.truncate(text.floor_char_boundary(MAX_REASON));
+    if text.is_empty() {
+        text = "Windows gave no reason".into();
+    }
+    text
+}
+
+/// Overwrites every copy of `key` that lies in the `written` parts of the disk, in the two ways Windows writes text: in
+/// files that are gone, a log or the swap file. How many there were.
+fn wipe(disk: &fs::File, written: &[Range<u64>], key: &[u8]) -> io::Result<usize> {
+    const PIECE: u64 = 4 << 20;
+    let wide: Vec<u8> = key.iter().flat_map(|byte| [*byte, 0]).collect();
+    let longest = wide.len() as u64;
+    let end = disk.metadata()?.len();
+    let mut buffer = vec![0; (PIECE + 2 * longest) as usize];
+    let mut found = 0;
+    for range in written {
+        let mut at = range.start;
+        while at < range.end {
+            // A copy can begin before the part that was written, or end after it.
+            let from = at.saturating_sub(longest);
+            let to = end.min(at + PIECE.min(range.end - at) + longest);
+            let piece = &mut buffer[..(to - from) as usize];
+            disk.read_exact_at(piece, from)?;
+            for needle in [key, &wide] {
+                let mut start = 0;
+                while let Some(index) = memchr::memmem::find(&piece[start..], needle) {
+                    let place = start + index;
+                    let blank = vec![0; needle.len()];
+                    piece[place..place + needle.len()].copy_from_slice(&blank);
+                    disk.write_all_at(&blank, from + place as u64)?;
+                    found += 1;
+                    start = place + needle.len();
+                }
+            }
+            at += PIECE.min(range.end - at);
+        }
+    }
+    Ok(found)
+}
+
+impl Windows {
+    /// Turns the evaluation in the image into the edition of `key` and activates it, over the `network` jobs have. The image
+    /// says afterwards how that ended, and one whose activation failed takes no jobs. Nothing here tries again.
+    pub fn activate(&self, root: &Path, id: &str, key: &Key, network: Network) -> Result<Image> {
+        self.setup().check().map_err(Error::Preparation)?;
+        if !network.is_egress() {
+            return Err(Error::Preparation(
+                "the machines of this worker have no way to Microsoft: job_network is none".into(),
+            ));
+        }
+        let mut image = Image::open(root, &self.image).map_err(Error::Preparation)?;
+        if image.id != id {
+            return Err(Error::Preparation(
+                "the image was replaced after its activation was asked for".into(),
+            ));
+        }
+        if matches!(image.licence, Licence::Activated { .. }) {
+            return Err(Error::Preparation(format!(
+                "Windows image {} is activated already",
+                image.name
+            )));
+        }
+        if let Some(why) = templates::short_of_memory(MEMORY >> 20, templates::available_memory()) {
+            return Err(Error::Preparation(why));
+        }
+        let work = build::claim(root)?;
+        let copied = Command::new("cp")
+            .args(["--sparse=always", "--reflink=auto", "--"])
+            .arg(&image.disk)
+            .arg(work.join(DISK))
+            .status()?;
+        if !copied.success() {
+            return Err(Error::Preparation("the image could not be copied".into()));
+        }
+        fs::set_permissions(work.join(DISK), fs::Permissions::from_mode(0o600))?;
+        // What it stays if this worker ends meanwhile.
+        image.licence = Licence::Refused {
+            reason: "the change of its edition was cut off, and nothing was activated".into(),
+        };
+        image.publish(root)?;
+        let plain = key.key.as_slice();
+        let licence = match self.converted(root, &work, &image, key) {
+            Ok(None) => {
+                image.licence = Licence::Refused {
+                    reason: "its activation was cut off, and may have been used".into(),
+                };
+                image.publish(root)?;
+                self.licensed(root, &work, &image, key, &network)
+                    .unwrap_or_else(|error| Licence::Refused {
+                        reason: reason(&error.to_string(), plain),
+                    })
+            }
+            why => {
+                let why = why.map_or_else(|error| error.to_string(), Option::unwrap_or_default);
+                Licence::Refused {
+                    reason: format!("Nothing was activated. {}", reason(&why, plain)),
+                }
+            }
+        };
+        let activated = matches!(licence, Licence::Activated { .. });
+        image.licence = licence;
+        if activated {
+            return build::put(root, &work, image);
+        }
+        image.publish(root)?;
+        Ok(image)
+    }
+
+    /// Turns the copy into the edition of `key`, without a network, and starts it once more to see what it is. `Some` says why
+    /// it is something else.
+    fn converted(
+        &self,
+        root: &Path,
+        work: &Path,
+        image: &Image,
+        key: &Key,
+    ) -> Result<Option<String>> {
+        let plain = key.key.as_slice();
+        let text =
+            str::from_utf8(plain).map_err(|_| Error::Preparation("the key is no text".into()))?;
+        let given = [
+            ("SENTINEL_EDITION".to_owned(), key.edition.clone()),
+            ("SENTINEL_KEY".to_owned(), text.to_owned()),
+        ];
+        let machine = |script: &str, env: &[(String, String)], limit: Duration| {
+            self.machine(root, work, image, &Network::None, script, env, limit, plain)
+        };
+        let changed = machine(CONVERT_SCRIPT, &given, CONVERT)?;
+        if changed.code != Some(0) {
+            return Ok(Some(String::from_utf8_lossy(&changed.stdout).into_owned()));
+        }
+        let now = machine(STATE_SCRIPT, &[], ACTIVATE)?;
+        Ok(not_converted(
+            &String::from_utf8_lossy(&now.stdout),
+            &key.edition,
+        ))
+    }
+
+    /// Activates the converted copy, once.
+    fn licensed(
+        &self,
+        root: &Path,
+        work: &Path,
+        image: &Image,
+        key: &Key,
+        network: &Network,
+    ) -> Result<Licence> {
+        let plain = key.key.as_slice();
+        let machine =
+            |script: &str| self.machine(root, work, image, network, script, &[], ACTIVATE, plain);
+        let activated = machine(ACTIVATE_SCRIPT)?;
+        let said = String::from_utf8_lossy(&activated.stdout).into_owned();
+        // From what is on the disk now, as jobs will find it.
+        let found = machine(STATE_SCRIPT)?;
+        Ok(match state(&String::from_utf8_lossy(&found.stdout)) {
+            Some(State {
+                licensed: true,
+                minutes: 0,
+                edition,
+                channel,
+            }) if edition.eq_ignore_ascii_case(&key.edition) => {
+                Licence::Activated { edition, channel }
+            }
+            _ => Licence::Refused {
+                reason: reason(&said, plain),
+            },
+        })
+    }
+
+    /// Runs `script` as the system in a machine over the copy, and puts what the machine wrote into it.
+    #[allow(clippy::too_many_arguments)]
+    fn machine(
+        &self,
+        root: &Path,
+        work: &Path,
+        image: &Image,
+        network: &Network,
+        script: &str,
+        env: &[(String, String)],
+        limit: Duration,
+        key: &[u8],
+    ) -> Result<Exit> {
+        let empty = work.join("workspace");
+        fs::create_dir_all(&empty)?;
+        let copy = Image {
+            disk: work.join(DISK),
+            ..image.clone()
+        };
+        let limits = Limits {
+            cpu_millis: CPU_MILLIS,
+            memory_bytes: MEMORY,
+            pids: 0,
+            disk_bytes: image.bytes,
+            lifetime_secs: limit.as_secs(),
+        };
+        let mut setup = self.setup();
+        // Nobody else starts from this disk.
+        setup.snapshots = false;
+        let mut vm = super::boot(
+            root,
+            &setup,
+            &copy,
+            AttemptId::new(),
+            limits,
+            &empty,
+            &[],
+            network.clone(),
+            &false.into(),
+        )?;
+        vm.user = SYSTEM.to_owned();
+        let command = |argv: &[&str], limit: Duration| StepCommand {
+            script: None,
+            argv: argv.iter().map(|&word| word.to_owned()).collect(),
+            env: env.to_vec(),
+            values: Vec::new(),
+            secrets: Vec::new(),
+            secret_files: Vec::new(),
+            workdir: None,
+            timeout_secs: limit.as_secs(),
+        };
+        let exit = vm.exec(
+            &command(
+                &[
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    script,
+                ],
+                limit,
+            ),
+            &[],
+        )?;
+        if exit.timed_out {
+            return Err(Error::Preparation("Windows did not finish in time".into()));
+        }
+        vm.exec(
+            &command(
+                &["shutdown", "/s", "/f", "/t", "0"],
+                Duration::from_secs(60),
+            ),
+            &[],
+        )?;
+        vm.ended(STOP)?;
+        let disk = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&copy.disk)?;
+        let written = qcow2::merge(&vm.disk(), &disk)?;
+        wipe(&disk, &written, key)?;
+        disk.sync_data()?;
+        vm.destroy()?;
+        Ok(exit)
+    }
+}
+
+impl Vm {
+    /// Waits for a machine that shuts itself down.
+    fn ended(&self, limit: Duration) -> Result<()> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let mut child = self
+                .child
+                .lock()
+                .map_err(|_| Error::Runtime("vm child".into()))?;
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            drop(child);
+            if Instant::now() >= deadline {
+                return Err(Error::Preparation("Windows did not shut down".into()));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn disk(&self) -> std::path::PathBuf {
+        self.dir.join(crate::microvm::snapshot::SCRATCH)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &[u8] = b"AAAAA-BBBBB-CCCCC-DDDDD-EEE12";
+
+    #[test]
+    fn windows_is_activated_only_when_it_says_so() {
+        assert_eq!(
+            state("\r\nstate 1 0 ServerDatacenter Volume:MAK\r\n"),
+            Some(State {
+                licensed: true,
+                minutes: 0,
+                edition: "ServerDatacenter".into(),
+                channel: "Volume:MAK".into()
+            })
+        );
+        assert!(!state("state 5 0 ServerDatacenter Retail").unwrap().licensed);
+        for said in [
+            "",
+            "state",
+            "state 1",
+            "state 1 0 ",
+            "state 1 0 ServerDatacenter",
+            "state 1 0 ServerDatacenter ",
+            "state 1 x ServerDatacenter Retail",
+            "1 0 ServerDatacenter Retail",
+        ] {
+            assert_eq!(state(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn only_a_windows_that_became_the_edition_is_let_to_microsoft() {
+        let said = |edition| format!("state 5 0 {edition} Volume:MAK\r\n");
+        assert_eq!(
+            not_converted(&said("ServerDatacenter"), "ServerDatacenter"),
+            None
+        );
+        assert_eq!(
+            not_converted(&said("ServerDatacenterEval"), "ServerDatacenter").unwrap(),
+            "after its restart it is ServerDatacenterEval and not ServerDatacenter"
+        );
+        assert!(not_converted("there are 0 licences", "ServerDatacenter").is_some());
+    }
+
+    /// The words are those of `slmgr.ini` in Windows; how they are put together is `slmgr.vbs`.
+    #[test]
+    fn a_refusal_has_microsoft_s_reason_and_not_the_key() {
+        let said = "Activating Windows(R), ServerDatacenter edition (0-0) ...\r\nError: 0xC004C020 The activation server reported that the Multiple Activation Key has exceeded its limit\r\nstate 5 0 Volume:MAK\r\n";
+        assert_eq!(
+            reason(said, KEY),
+            "Error: 0xC004C020 The activation server reported that the Multiple Activation Key has exceeded its limit"
+        );
+        let said = format!(
+            "Error: 87\n\nThe key {} is wrong\n",
+            str::from_utf8(KEY).unwrap()
+        );
+        assert_eq!(reason(&said, KEY), "Error: 87 The key (key) is wrong");
+        assert_eq!(reason(" \n", KEY), "Windows gave no reason");
+        assert!(reason(&"é".repeat(1000), KEY).len() <= MAX_REASON);
+    }
+
+    #[test]
+    fn no_copy_of_the_key_stays_on_the_disk_where_a_machine_wrote() {
+        let disk = tempfile::tempfile().unwrap();
+        disk.set_len(16 << 20).unwrap();
+        let wide: Vec<u8> = KEY.iter().flat_map(|byte| [*byte, 0]).collect();
+        let edge = 6 << 20;
+        // Across the edges of what was written, across two pieces, and one that was there before.
+        disk.write_all_at(KEY, (1 << 20) - 3).unwrap();
+        disk.write_all_at(&wide, (5 << 20) - 10).unwrap();
+        disk.write_all_at(KEY, edge - 5).unwrap();
+        disk.write_all_at(KEY, 10 << 20).unwrap();
+        disk.write_all_at(b"stays", (1 << 20) + 40).unwrap();
+        let written = 1 << 20..edge;
+        assert_eq!(wipe(&disk, &[written], KEY).unwrap(), 3);
+        let mut all = vec![0; 16 << 20];
+        disk.read_exact_at(&mut all, 0).unwrap();
+        assert_eq!(memchr::memmem::find_iter(&all, KEY).count(), 1);
+        assert_eq!(memchr::memmem::find(&all, &wide), None);
+        assert_eq!(&all[(1 << 20) + 40..][..5], b"stays");
+    }
+}

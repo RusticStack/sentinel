@@ -1,9 +1,9 @@
 //! The product key for the platform's Windows images. It goes in and never comes out: a reader sees its last group.
 
 use sentinel_auth::secret::{wipe, wipe_string};
-use sentinel_core::UnixMillis;
-use sentinel_protocol::error::ErrorCode;
-use sentinel_store::windows_key;
+use sentinel_core::{UnixMillis, WorkerId};
+use sentinel_protocol::{error::ErrorCode, windows::Licence};
+use sentinel_store::{windows_images, windows_key};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -27,14 +27,46 @@ pub(super) fn route(
         ("GET", ["api", "v1", "admin", "windows"]) => show(state, request),
         ("PUT", ["api", "v1", "admin", "windows", "key"]) => set(state, request),
         ("DELETE", ["api", "v1", "admin", "windows", "key"]) => remove(state, request),
+        (
+            "POST",
+            [
+                "api",
+                "v1",
+                "admin",
+                "windows",
+                "images",
+                worker,
+                "activation",
+            ],
+        ) => activate(state, request, worker),
         _ => return None,
     })
 }
 
 fn show(state: &State, request: &Request) -> Route {
     admin::platform(state, request, false)?;
-    let key = state.store.read(windows_key::shown).map_err(store_error)?;
+    let (key, images) = state
+        .store
+        .read(|c| Ok((windows_key::shown(c)?, windows_images::shown(c)?)))
+        .map_err(store_error)?;
     ok(json!({
+        "images": images.into_iter().map(|shown| {
+            let image = shown.image;
+            json!({
+                "worker": shown.worker.to_string(),
+                "worker_name": shown.worker_name,
+                "name": image.name,
+                "licence": licence(&image.licence),
+                "refusal": image.refusal,
+                "failed": image.failed,
+                "said_ms": shown.said.0,
+                "activation": shown.asked.map(|asked| json!({
+                    "by": asked.by,
+                    "asked_ms": asked.at.0,
+                    "given": asked.given,
+                })),
+            })
+        }).collect::<Vec<_>>(),
         "editions": windows_key::EDITIONS,
         "key": key.map(|key| json!({
             "edition": key.edition,
@@ -43,6 +75,33 @@ fn show(state: &State, request: &Request) -> Route {
             "set_ms": key.set.0,
         })),
     }))
+}
+
+fn licence(licence: &Licence) -> serde_json::Value {
+    match licence {
+        Licence::Trial { ends_ms } => json!({ "state": "trial", "ends_ms": ends_ms }),
+        Licence::Activated { edition, channel } => {
+            json!({ "state": "activated", "edition": edition, "channel": channel })
+        }
+        Licence::Refused { reason } => json!({ "state": "refused", "reason": reason }),
+    }
+}
+
+/// Every one may use up an activation of the key, and none is taken back.
+fn activate(state: &State, request: &mut Request, worker: &str) -> Route {
+    let who = admin::platform(state, request, true)?;
+    let worker: WorkerId = worker
+        .parse()
+        .map_err(|_| err(ErrorCode::NotFound, "no such worker"))?;
+    let given = Final::read(request)?;
+    last_step(state, request, &who, given.proof.as_ref(), NAME)?;
+    let (authority, user) = (who.authority(), who.user);
+    state
+        .store
+        .writer()
+        .write(move |tx| windows_images::ask(tx, authority, Some(user), worker, UnixMillis::now()))
+        .map_err(store_error)?;
+    show(state, request)
 }
 
 #[derive(Deserialize)]

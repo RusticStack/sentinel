@@ -19,6 +19,7 @@ use sentinel_protocol::{
         MAX_PREFETCH_REFERENCE_BYTES, Negotiated, Profile,
     },
     summary::MAX_SUMMARY_BYTES,
+    windows::WINDOWS_IMAGES,
 };
 use serde::Serialize;
 
@@ -72,6 +73,8 @@ pub struct Link {
     profile: Option<Profile>,
     availability_sent: u64,
     exposed: Option<bool>,
+    /// What was last said of the Windows image.
+    windows: Option<sentinel_protocol::windows::Image>,
 }
 
 impl std::fmt::Debug for Link {
@@ -163,6 +166,7 @@ pub fn connect(
             profile: None,
             availability_sent: 0,
             exposed: None,
+            windows: None,
         }),
         ServerMessage::Reject(why) => Err(Error::Rejected(why)),
         ServerMessage::Pong { .. }
@@ -193,6 +197,7 @@ pub fn connect(
         | ServerMessage::Handoff { .. }
         | ServerMessage::Cancel { .. }
         | ServerMessage::ContextOutputs { .. }
+        | ServerMessage::ActivateWindows { .. }
         | ServerMessage::ContextUsual { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
@@ -527,6 +532,18 @@ pub trait Executor: Send + Sync {
     /// Whether other people can get root on this machine. It is told before the first offer of a session and again when
     /// it changes.
     fn exposed(&self, _exposed: bool) {}
+    /// The image of this worker's Windows jobs, if it has one.
+    fn windows_image(&self) -> Option<sentinel_protocol::windows::Image> {
+        None
+    }
+    /// The platform's administrator has this image activated. The key is wiped when this is done with it.
+    fn activate_windows(
+        &self,
+        _image: String,
+        _edition: String,
+        _key: sentinel_protocol::secrets::SecretBytes,
+    ) {
+    }
 }
 
 impl Link {
@@ -545,6 +562,19 @@ impl Link {
 
     pub fn set_availability_sent(&mut self, version: u64) {
         self.availability_sent = version;
+    }
+
+    fn state_windows(&mut self, executor: &dyn Executor) -> Result<()> {
+        if self.negotiated.protocol < WINDOWS_IMAGES {
+            return Ok(());
+        }
+        if let Some(image) = executor.windows_image()
+            && self.windows.as_ref() != Some(&image)
+        {
+            self.tx.send(&ClientMessage::WindowsImage(image.clone()))?;
+            self.windows = Some(image);
+        }
+        Ok(())
     }
 
     /// States what changed enough to matter. `asked` for the disk, it states every change of that.
@@ -624,6 +654,7 @@ impl Link {
 
     fn ping(&mut self, executor: &dyn Executor) -> Result<()> {
         self.refresh_profile(executor, false)?;
+        self.state_windows(executor)?;
         self.seq += 1;
         let held: Vec<[u8; 16]> = executor
             .held()
@@ -740,6 +771,14 @@ impl Link {
                 } else {
                     executor.exposed(exposed);
                 }
+                Ok(false)
+            }
+            ServerMessage::ActivateWindows {
+                image,
+                edition,
+                key,
+            } => {
+                executor.activate_windows(image, edition, key);
                 Ok(false)
             }
             ServerMessage::Cancel { attempts } => {
@@ -1120,6 +1159,7 @@ fn handle_bulk_message(
         | ServerMessage::Offer(_)
         | ServerMessage::Prefetch { .. }
         | ServerMessage::Exposed(_)
+        | ServerMessage::ActivateWindows { .. }
         | ServerMessage::Cancel { .. } => return Err(Error::Protocol("control message on bulk")),
     }
     Ok(())

@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_protocol::agent::{Exec, Reply, Stream};
+use sentinel_protocol::agent::{Exec, Reply, SYSTEM, Stream};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -333,17 +333,20 @@ impl Steps {
         root: &Path,
         writer: &Writer,
     ) -> io::Result<()> {
-        if !exec.user.is_empty() {
-            return Err(io::Error::other(
-                "a step on Windows runs as the user of the machine and as no other",
-            ));
-        }
+        let token = match &*exec.user {
+            "" => self.user.token()?,
+            SYSTEM => None,
+            _ => {
+                return Err(io::Error::other(
+                    "a step on Windows runs as the user of the machine and as no other",
+                ));
+            }
+        };
         let (program, arguments) = exec
             .argv
             .split_first()
             .ok_or_else(|| io::Error::other("empty argv"))?;
         let workdir = place(root, &format!("{}{}", exec.root, exec.workdir))?;
-        let token = self.user.token()?;
         if let Some(token) = &token {
             let mut desktop = self.desktop.lock().unwrap_or_else(PoisonError::into_inner);
             if desktop.is_none() {

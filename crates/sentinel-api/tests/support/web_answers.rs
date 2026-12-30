@@ -306,6 +306,22 @@ impl World {
                      VALUES (1, 'ServerDatacenter', x'00', 'EEE12', ?1, ?2)",
                     (dana.as_bytes(), now),
                 )?;
+                tx.execute(
+                    "INSERT INTO windows_images(worker_id, image, said_ms)
+                     SELECT id, ?1, ?2 FROM workers WHERE revoked_ms IS NULL ORDER BY name LIMIT 1",
+                    (
+                        serde_json::json!({
+                            "name": "server",
+                            "id": "sha256:1",
+                            "licence": { "trial": { "ends_ms": now + 90 * 86_400_000 } },
+                            "refusal": null,
+                            "activating": false,
+                            "failed": null,
+                        })
+                        .to_string(),
+                        now,
+                    ),
+                )?;
                 sentinel_store::cleanup::request(
                     tx,
                     &sentinel_store::registration::Authority::HostLocal,

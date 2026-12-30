@@ -53,6 +53,9 @@ pub const PORT: u32 = 1024;
 /// Upper bound of one frame body; `Data` and `Output` chunks stay well below it.
 pub const MAX_FRAME: usize = 1 << 20;
 
+/// The account that runs the agent on Windows.
+pub const SYSTEM: &str = "SYSTEM";
+
 /// Bytes of a data or output chunk.
 pub const CHUNK: usize = 256 << 10;
 
@@ -160,7 +163,8 @@ pub struct Exec {
     pub workdir: String,
     /// The command's root in a microVM: the job image's file system, entered with `chroot`.
     pub root: String,
-    /// The image's `USER` in a microVM (`name`, `uid`, `name:group` or `uid:gid`); empty runs the step as root.
+    /// The image's `USER` in a microVM (`name`, `uid`, `name:group` or `uid:gid`); empty runs the step as root. On
+    /// Windows [`SYSTEM`], for what the worker itself does to an image, or empty for a step.
     pub user: String,
 }
 

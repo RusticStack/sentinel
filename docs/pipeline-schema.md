@@ -100,7 +100,7 @@ pipelines: {}                   # more pipelines in the same file
 
 Only `true`, `false`, `null` and decimal integers have a type in YAML here; `yes`, `on` and `1.0` are text. Anchors, aliases, tags and duplicate keys are errors. A file has at most 256 KiB, 16 levels, 10,000 values and 1,024 steps in all.
 
-A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` is valid, but no worker offers it yet ([Windows](#windows-os-windows)).
+A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` needs a worker that has [a Windows image](#windows-os-windows).
 
 In a microVM a 32-bit program that was built without large-file support cannot look at the files of the image: it says `Value too large for defined data type`. Run such a job with `isolation: container`.
 
@@ -178,7 +178,7 @@ Before and after a step that uses secrets, every process that earlier steps left
 
 ## Windows (`os: windows`)
 
-No worker offers Windows yet, so such a job waits. This is what the file may say:
+A worker takes such a job when its operator has [built a Windows image](windows-jobs.md) there. Where none has, the job waits.
 
 ```yaml
 desktop:

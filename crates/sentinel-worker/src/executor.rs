@@ -777,6 +777,14 @@ impl Watch {
     }
 }
 
+/// How far the activation of the Windows image is that the controller asked for last.
+#[derive(Default)]
+struct Activation {
+    running: bool,
+    /// Why it did not begin.
+    failed: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Executor(Arc<Inner>);
 
@@ -803,6 +811,7 @@ pub struct Inner {
     refusal_noted: Mutex<Option<Instant>>,
     /// When the Windows image was last looked at, and why it takes no jobs.
     windows_seen: Mutex<Option<(Instant, std::result::Result<(), String>)>>,
+    activation: Mutex<Activation>,
     /// What this worker states about runner mode, set once at start (no image: no runners at all).
     runner_policy: std::sync::OnceLock<crate::runner::Policy>,
     /// The runner image is not ready to start from yet: every offer is declined.
@@ -1090,6 +1099,7 @@ impl Executor {
             measured_disk: std::sync::atomic::AtomicBool::new(false),
             refusal_noted: Mutex::new(None),
             windows_seen: Mutex::new(None),
+            activation: Mutex::default(),
             runner_policy: std::sync::OnceLock::new(),
             runner_waits: AtomicBool::new(false),
             notify,
@@ -2849,6 +2859,53 @@ impl LinkExecutor for Executor {
             Some((_, Err(_))) => Capabilities::OS_WINDOWS,
             _ => Capabilities(0),
         }
+    }
+
+    fn windows_image(&self) -> Option<sentinel_protocol::windows::Image> {
+        let windows = self.state().runtime.windows.clone()?;
+        let activation = self.activation.lock().unwrap_or_else(|p| p.into_inner());
+        let mut said = windows.said(&self.root, UnixMillis::now())?;
+        said.activating = activation.running;
+        said.failed.clone_from(&activation.failed);
+        Some(said)
+    }
+
+    fn activate_windows(
+        &self,
+        image: String,
+        edition: String,
+        key: sentinel_protocol::secrets::SecretBytes,
+    ) {
+        let (windows, network) = {
+            let state = self.state();
+            (state.runtime.windows.clone(), state.network.clone())
+        };
+        let Some(windows) = windows else { return };
+        let mut activation = self.activation.lock().unwrap_or_else(|p| p.into_inner());
+        if activation.running {
+            return;
+        }
+        let inner = Arc::clone(&self.0);
+        let key = crate::microvm::windows::Key { edition, key };
+        let spawned = thread::Builder::new()
+            .name("sentinel-windows".into())
+            .spawn(move || {
+                let ended = windows.activate(&inner.root, &image, &key, network);
+                drop(key);
+                let mut activation = inner.activation.lock().unwrap_or_else(|p| p.into_inner());
+                *activation = Activation {
+                    running: false,
+                    failed: ended.err().map(|error| error.to_string()),
+                };
+                // Whether it takes jobs is looked at again now.
+                *inner.windows_seen.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            });
+        *activation = Activation {
+            running: spawned.is_ok(),
+            failed: spawned
+                .err()
+                .map(|error| format!("no thread for it: {error}")),
+        };
     }
 
     fn withhold(&self) -> Capacity {

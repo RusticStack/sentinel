@@ -704,6 +704,75 @@ fn a_windows_key_wants_the_whole_proof_and_never_comes_out_again() {
 }
 
 #[test]
+fn an_image_is_activated_only_after_the_whole_proof_and_asked_for_once() {
+    const KEY: &str = "AAAAA-BBBBB-CCCCC-DDDDD-EEE12";
+    let f = Fixture::new(1);
+    let root = session(&f, "root");
+    let headers = [
+        ("cookie", root.0.as_str()),
+        ("x-sentinel-csrf", root.1.as_str()),
+    ];
+    let image = sentinel_protocol::windows::Image {
+        name: "server".into(),
+        id: "sha256:1".into(),
+        licence: sentinel_protocol::windows::Licence::Refused {
+            reason: "Nothing was activated. Error: 87".into(),
+        },
+        refusal: Some("it was not activated".into()),
+        activating: false,
+        failed: None,
+    };
+    f.store
+        .writer()
+        .write(move |tx| {
+            let worker: [u8; 16] =
+                tx.query_row("SELECT id FROM workers WHERE name = 'builder-1'", [], |r| {
+                    r.get(0)
+                })?;
+            sentinel_store::windows_images::said(
+                tx,
+                sentinel_core::WorkerId::from_bytes(worker).unwrap(),
+                &image,
+                sentinel_core::UnixMillis::now(),
+            )
+        })
+        .unwrap();
+    let shown = || call(&f.base, "GET", "/api/v1/admin/windows", None, &headers).2;
+    let worker = shown()["images"][0]["worker"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/admin/windows/images/{worker}/activation");
+    let ask = |body: Value| {
+        let (status, _, body) = call(&f.base, "POST", &path, Some(&body), &headers);
+        (status, body)
+    };
+    let proof = json!({ "confirm": "windows", "password": PASSWORD });
+    // Without a key there is nothing to activate with.
+    assert_eq!(ask(json!({ "proof": proof })).0, 400);
+    let key = json!({ "edition": "ServerDatacenter", "key": KEY, "proof": proof });
+    let put = call(
+        &f.base,
+        "PUT",
+        "/api/v1/admin/windows/key",
+        Some(&key),
+        &headers,
+    );
+    assert_eq!(put.0, 200, "{}", put.2);
+
+    assert_eq!(ask(json!({})).0, 400);
+    let wrong = json!({ "proof": { "confirm": "windows", "password": "not it at all" } });
+    assert_eq!(ask(wrong).0, 403);
+    assert_eq!(shown()["images"][0]["activation"], Value::Null);
+
+    let (status, body) = ask(json!({ "proof": proof }));
+    assert_eq!(status, 200, "{body}");
+    let image = &body["images"][0];
+    assert_eq!(image["licence"]["state"], "refused");
+    assert_eq!(image["activation"]["given"], false);
+    assert!(image["activation"]["by"].is_string(), "{image}");
+    assert!(!body.to_string().contains("BBBBB"), "{body}");
+    assert_eq!(ask(json!({ "proof": proof })).0, 400);
+}
+
+#[test]
 fn what_cannot_be_taken_back_wants_the_name_and_the_password_whatever_was_proved_before() {
     let f = Fixture::new(1);
     let shorter = json!({ "log_retention_secs": 86_400 });

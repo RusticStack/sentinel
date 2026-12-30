@@ -1,7 +1,7 @@
 //! The product key for the platform's Windows images, from the controller's machine.
 
 use sentinel_core::UnixMillis;
-use sentinel_store::{registration::Authority, windows_key};
+use sentinel_store::{registration::Authority, windows_images, windows_key};
 use serde_json::json;
 
 use super::{Error, Host, fail, note, out};
@@ -23,7 +23,32 @@ pub fn windows(host: &Host, args: &WindowsArgs, now: UnixMillis) -> Result<(), E
                     "set_ms": key.set.0,
                 })
             });
-            out!(host, "{}", json!({ "key": key }));
+            let images = host.store.read(windows_images::shown).map_err(failed)?;
+            let images: Vec<_> = images
+                .into_iter()
+                .map(|shown| {
+                    json!({
+                        "worker": shown.worker.to_string(),
+                        "worker_name": shown.worker_name,
+                        "image": shown.image,
+                        "said_ms": shown.said.0,
+                        "asked_ms": shown.asked.map(|asked| asked.at.0),
+                    })
+                })
+                .collect();
+            out!(host, "{}", json!({ "key": key, "images": images }));
+            Ok(())
+        }
+        WindowsCommand::Activate { worker } => {
+            let worker = *worker;
+            host.store
+                .writer()
+                .write(move |tx| windows_images::ask(tx, Authority::HostLocal, None, worker, now))
+                .map_err(failed)?;
+            note!(
+                host,
+                "asked for; `sentinel admin windows show` says how it went"
+            );
             Ok(())
         }
         WindowsCommand::SetKey { edition } => {

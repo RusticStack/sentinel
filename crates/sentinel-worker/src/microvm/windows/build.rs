@@ -5,7 +5,6 @@
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read},
-    mem::DropGuard,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
@@ -102,26 +101,8 @@ impl Windows {
     pub fn build(&self, root: &Path, order: &Order, say: &mut dyn FnMut(&str)) -> Result<Image> {
         order.check().map_err(unprepared)?;
         self.setup().check().map_err(unprepared)?;
-        let images = dir(root);
-        fs::create_dir_all(images.join(KEPT))?;
-        let lock = fs::File::create(images.join(LOCK))?;
-        if lock.try_lock().is_err() {
-            return Err(unprepared("another image is being built"));
-        }
-        let work = images.join(WORK);
-        // What a build left that was cut off, and its machine with it.
-        clear(&work)?;
-        let free = crate::spool::free_bytes(root);
-        if free.is_some_and(|free| free < ROOM) {
-            return Err(unprepared(format!(
-                "a build needs {} GiB of free space",
-                ROOM >> 30
-            )));
-        }
-        fs::create_dir_all(work.join("s"))?;
-        let work = DropGuard::new(work, |work| {
-            let _ = clear(&work);
-        });
+        let work = claim(root)?;
+        fs::create_dir(work.join("s"))?;
         for (name, text) in FILES {
             fs::write(work.join("s").join(name), text)?;
         }
@@ -156,31 +137,21 @@ impl Windows {
             format!("RUST={}", order.rust.as_deref().unwrap_or_default()),
             format!("MORE={}", u8::from(order.more.is_some())),
         ]);
-        let last = self.run(&work, &images.join(KEPT), &words, say)?;
+        let last = self.run(&work, &dir(root).join(KEPT), &words, say)?;
         let minutes =
             minutes(&last).ok_or_else(|| unprepared(format!("the image was not built: {last}")))?;
 
-        let there = images.join(&order.name);
-        fs::create_dir_all(&there)?;
-        // Without its record the former image is none, whatever happens in between.
-        let _ = fs::remove_file(there.join(META));
-        let disk = there.join(DISK);
-        fs::set_permissions(work.join(DISK), fs::Permissions::from_mode(0o444))?;
-        fs::rename(work.join(DISK), &disk)?;
-        let mut id = [0; 32];
-        fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
         let left = i64::try_from(Duration::from_secs(minutes * 60).as_millis()).unwrap_or(i64::MAX);
         let image = Image {
             name: order.name.clone(),
-            bytes: fs::metadata(&disk)?.len(),
-            disk,
-            id: format!("sha256:{}", blake3::Hash::from_bytes(id).to_hex()),
+            disk: PathBuf::new(),
+            id: String::new(),
+            bytes: 0,
             licence: Licence::Trial {
-                ends: UnixMillis(UnixMillis::now().0.saturating_add(left)),
+                ends_ms: UnixMillis::now().0.saturating_add(left),
             },
         };
-        image.publish(root)?;
-        Ok(image)
+        put(root, &work, image)
     }
 
     /// Runs the scripts within their limits. The last line they said.
@@ -218,6 +189,80 @@ impl Windows {
         }
         Ok(last)
     }
+}
+
+/// What is worked on, for one at a time, and removed when this goes.
+pub(super) struct Work {
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+impl std::ops::Deref for Work {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = clear(&self.path);
+    }
+}
+
+/// The empty directory for a new disk, if nobody else makes one and there is room.
+pub(super) fn claim(root: &Path) -> Result<Work> {
+    let images = dir(root);
+    fs::create_dir_all(images.join(KEPT))?;
+    let lock = fs::File::create(images.join(LOCK))?;
+    if lock.try_lock().is_err() {
+        return Err(unprepared("another image is being made"));
+    }
+    let path = images.join(WORK);
+    // What was cut off, and its machine with it.
+    clear(&path)?;
+    if crate::spool::free_bytes(root).is_some_and(|free| free < ROOM) {
+        return Err(unprepared(format!(
+            "an image needs {} GiB of free space while it is made",
+            ROOM >> 30
+        )));
+    }
+    fs::create_dir(&path)?;
+    Ok(Work { path, _lock: lock })
+}
+
+/// Removes what a worker or a command that was killed left of an image it made.
+pub(super) fn sweep(root: &Path) {
+    let images = dir(root);
+    let free = |lock: &fs::File| lock.try_lock().is_ok();
+    if images.join(WORK).exists()
+        && let Some(_lock) = fs::File::open(images.join(LOCK)).ok().filter(free)
+    {
+        let _ = clear(&images.join(WORK));
+    }
+}
+
+/// Puts the new disk in `work` in the place of the image's own, with an id of its own.
+pub(super) fn put(root: &Path, work: &Path, mut image: Image) -> Result<Image> {
+    let there = dir(root).join(&image.name);
+    fs::create_dir_all(&there)?;
+    let made = work.join(DISK);
+    fs::set_permissions(&made, fs::Permissions::from_mode(0o444))?;
+    let mut id = [0; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
+    image.id = format!("sha256:{}", blake3::Hash::from_bytes(id).to_hex());
+    image.bytes = fs::metadata(&made)?.len();
+    image.disk = there.join(DISK);
+    // Without its record the former image is none, whatever happens in between.
+    if let Err(error) = fs::remove_file(there.join(META))
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    fs::rename(made, &image.disk)?;
+    image.publish(root)?;
+    Ok(image)
 }
 
 /// Ends a build that may still run and removes its directory, part of which belongs to the account's other users.

@@ -374,7 +374,7 @@ fn windows(worker_dir: &Path) -> Windows {
         id: format!("sha256:{}", "5".repeat(64)),
         bytes: fs::metadata(&disk).unwrap().len(),
         licence: Licence::Trial {
-            ends: UnixMillis(UnixMillis::now().0 + 7 * 24 * 3600 * 1000),
+            ends_ms: UnixMillis::now().0 + 7 * 24 * 3600 * 1000,
         },
     }
     .publish(worker_dir)

@@ -162,6 +162,16 @@ fn fill(store: &Store, dir: &std::path::Path) {
             };
             dispatch::report_capacity(tx, worker, capacity)?;
             dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, NOW)?.unwrap();
+            let image = sentinel_protocol::windows::Image {
+                name: "server".into(),
+                id: format!("sha256:{}", "b".repeat(64)),
+                licence: sentinel_protocol::windows::Licence::Trial { ends_ms: NOW.0 },
+                refusal: None,
+                activating: false,
+                failed: None,
+            };
+            crate::windows_images::said(tx, worker, &image, NOW)?;
+            crate::windows_images::ask(tx, local, Some(root), worker, NOW)?;
             let level = Level::Repo(tenant, repo);
             shorter::wait(tx, &local, level, Kind::Logs, Some(86_400_000), NOW)?;
             Ok(())
