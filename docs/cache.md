@@ -95,7 +95,6 @@ The run's page and `sentinel cache show` list each cache of a job: whether it wa
 | `wrong_trust` | It belongs to another of the three groups |
 | `corrupt`, `unsealed` | It was damaged or incomplete, and is replaced |
 | `too_slow` | The controller's copy would not have been there in time, see [above](#on-another-worker) |
-| `busy` | The controller was sending this worker as many other caches as it does at once, until the job had waited long enough |
 | `no_space` | The worker's disk had no room for the controller's copy |
 | `unavailable` | It could not be read, or the connection to the controller broke |
 
