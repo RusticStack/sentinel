@@ -135,7 +135,6 @@ impl Lease {
                 Ok(mut f) => {
                     use std::io::Write;
                     f.write_all(format!("{expires} {owner}").as_bytes())?;
-                    f.sync_data()?;
                     held()
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
