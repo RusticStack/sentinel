@@ -596,6 +596,14 @@ fn executor(
         mirror_bytes = budgets.mirror_bytes,
         image_bytes = budgets.image_bytes
     );
+    if let Some((file, missing)) = crate::host::disk::unreserved(data_dir) {
+        tracing::warn!(
+            event = "disk_not_reserved",
+            file = %file.display(),
+            missing_bytes = missing,
+            "the file with the worker's file system is not fully reserved: if this machine's disk fills up, the file system is damaged; `sudo sentinel-worker upgrade` reserves it"
+        );
+    }
     executor.set_storage_budgets(budgets);
     executor.set_measured_disk(true);
     let private = match &network {

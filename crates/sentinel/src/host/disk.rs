@@ -2,7 +2,13 @@
 //! encrypt what a machine keeps for an organization, which nobody should switch on for the file system the machine
 //! starts from.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+use rustix::fs::{FallocateFlags, fallocate, fstatvfs, major, minor};
 
 use super::{Account, Host, Layout, Result, State, at, must, release, remove, replace, say};
 
@@ -11,6 +17,8 @@ const GIB: u64 = 1 << 30;
 const MOST: u64 = 200;
 /// Less holds no images and caches worth a border.
 const LEAST: u64 = 20;
+/// What the machine keeps when an existing file gets the space it lacks.
+const SPARE: u64 = 2 * GIB;
 
 const UNIT: &str = "[Unit]
 Description=Disk of the Sentinel worker
@@ -142,6 +150,91 @@ fn mounted(
     fs::set_permissions(data, fs::Permissions::from_mode(0o700)).map_err(at("change", data))
 }
 
+/// The file a loop device shows at `data`, whoever mounted it there.
+fn below(data: &Path) -> Option<PathBuf> {
+    let dev = fs::metadata(data).ok()?.dev();
+    if fs::metadata(data.join("..")).ok()?.dev() == dev {
+        return None;
+    }
+    let (major, minor) = (major(dev), minor(dev));
+    let file = format!("/sys/dev/block/{major}:{minor}/loop/backing_file");
+    Some(fs::read_to_string(file).ok()?.trim_end().into())
+}
+
+/// How much of a file the machine can still give to others.
+fn missing(file: &fs::Metadata) -> u64 {
+    file.len().saturating_sub(file.blocks() * 512)
+}
+
+/// The file below `data` and how much of it is not reserved, if that is worth a word: ext4 gives back single blocks
+/// while it is used.
+pub fn unreserved(data: &Path) -> Option<(PathBuf, u64)> {
+    let file = below(data)?;
+    let found = fs::metadata(&file).ok()?;
+    let missing = missing(&found);
+    (missing > found.len() / 100).then_some((file, missing))
+}
+
+/// Reserves what the file below `data` lacks, while it is in use, and says how that went. An upgrade works without it.
+pub fn keep(data: &Path) {
+    let Some(path) = below(data) else {
+        return;
+    };
+    let kept = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|file| {
+            let disk = fstatvfs(&file).map_err(|error| error.to_string())?;
+            reserve(&file, disk.f_bavail * disk.f_frsize)
+        });
+    let path = path.display();
+    match kept {
+        Ok(0) => {}
+        Ok(bytes) => say(
+            "disk",
+            format_args!(
+                "reserved the {} GiB that {path} lacked",
+                bytes.div_ceil(GIB)
+            ),
+        ),
+        Err(why) => say(
+            "disk",
+            format_args!(
+                "{path} is not fully reserved: {why}. If this machine's disk fills up, the worker's file system is damaged. Once that is changed, run `sudo sentinel-worker upgrade` again"
+            ),
+        ),
+    }
+}
+
+/// Fills the holes of `file`, which reads and holds the same as before, and returns how much that was. `free` is what
+/// its file system has left.
+fn reserve(file: &fs::File, free: u64) -> std::result::Result<u64, String> {
+    let found = file.metadata().map_err(|error| error.to_string())?;
+    let (size, lacks) = (found.len(), missing(&found));
+    if lacks == 0 {
+        return Ok(0);
+    }
+    if lacks + SPARE > free {
+        return Err(format!(
+            "it lacks {} GiB, {} GiB have to stay free beside that, and {} GiB are free",
+            lacks.div_ceil(GIB),
+            SPARE / GIB,
+            free / GIB
+        ));
+    }
+    // Whoever writes to the file waits for each step.
+    for at in (0..size).step_by(GIB as usize) {
+        fallocate(file, FallocateFlags::empty(), at, GIB.min(size - at))
+            .map_err(|error| error.to_string())?;
+    }
+    let left = file.metadata().map_or(lacks, |found| missing(&found));
+    if left > size / 100 {
+        return Err("its file system does not reserve space".into());
+    }
+    Ok(lacks)
+}
+
 /// Takes the mount away, not the file. The user manager of the worker's account may still use it, so the file system is
 /// gone only when that has stopped.
 pub fn unmount(layout: &Layout, host: &mut dyn Host, left: &mut Vec<String>) {
@@ -216,6 +309,68 @@ mod tests {
         let format = at("mkfs.ext4 -q -m 0 -E nodiscard,lazy_itable_init=0 ");
         assert!(at("chattr +C ").is_some() && format.is_some());
         assert!(at("chattr") < at("fallocate") && at("fallocate") < format);
+    }
+
+    /// A loop device with direct I/O writes to its file as this does, and punches the same holes.
+    #[test]
+    fn holes_are_filled_while_the_file_is_written_and_it_holds_the_same() {
+        use std::{
+            os::unix::fs::FileExt,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        const BLOCK: usize = 4096;
+        const BLOCKS: u64 = 8192;
+        let file = tempfile::tempfile_in("/var/tmp").unwrap();
+        file.set_len(BLOCKS * BLOCK as u64).unwrap();
+        let free = u64::MAX;
+        assert_eq!(reserve(&file, free), Ok(BLOCKS * BLOCK as u64));
+        assert_eq!(reserve(&file, free), Ok(0));
+        // The first of every four blocks was written before, the second is written meanwhile, the others are holes.
+        let old = [7; BLOCK];
+        for block in (0..BLOCKS).step_by(4) {
+            file.write_all_at(&old, block * BLOCK as u64).unwrap();
+        }
+        let hole = |block: u64| {
+            let flags = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+            fallocate(&file, flags, block * BLOCK as u64, 2 * BLOCK as u64).unwrap();
+        };
+        let done = AtomicBool::new(false);
+        let last = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut round = 0;
+                while round == 0 || !done.load(Ordering::Acquire) {
+                    round = round % 250 + 1;
+                    for block in (1..BLOCKS).step_by(4) {
+                        file.write_all_at(&[round; BLOCK], block * BLOCK as u64)
+                            .unwrap();
+                    }
+                }
+                round
+            });
+            for _ in 0..20 {
+                (2..BLOCKS).step_by(4).for_each(hole);
+                assert!(missing(&file.metadata().unwrap()) > 0);
+                reserve(&file, free).unwrap();
+                assert_eq!(missing(&file.metadata().unwrap()), 0);
+            }
+            done.store(true, Ordering::Release);
+            writer.join().unwrap()
+        });
+        let mut read = [0; BLOCK];
+        for block in 0..BLOCKS {
+            file.read_exact_at(&mut read, block * BLOCK as u64).unwrap();
+            let expected = [7, last, 0, 0][(block % 4) as usize];
+            assert!(read.iter().all(|byte| *byte == expected), "block {block}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_fit_is_left_as_it_is_and_the_figures_are_named() {
+        let file = tempfile::tempfile_in("/var/tmp").unwrap();
+        file.set_len(5 * GIB).unwrap();
+        let why = reserve(&file, 6 * GIB).unwrap_err();
+        assert!(why.contains("lacks 5 GiB") && why.ends_with("6 GiB are free"));
+        assert_eq!(missing(&file.metadata().unwrap()), 5 * GIB);
     }
 
     /// The name of the file is the kernel's (`fs/ext4/sysfs.c`): it is there when ext4 was built with fs-verity.
