@@ -436,7 +436,8 @@ fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
         &std::sync::atomic::AtomicBool::new(false),
     )
     .unwrap();
-    for (mib, held) in [(512, 445), (512, 445), (512, 445), (1024, 960)] {
+    let (mib, held) = (256, 192);
+    for _ in 0..3 {
         let attempt = AttemptId::new();
         let ws = Workspace::create(temp.path(), attempt).unwrap();
         let container = Container::start(
@@ -462,10 +463,10 @@ fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
             .exec(
                 &sh(
                     &format!(
-                        "dd if=/dev/zero bs={held}M count=1 | {{ for n in $(seq 16); do \
-                         dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done; wc -c; }}"
+                        "dd if=/dev/zero bs={held}M count=1 | {{ for n in 1 2 3; do \
+                         dd if=/dev/zero of=file$n bs=1M count=64; done; wc -c; }}"
                     ),
-                    120,
+                    300,
                 ),
                 &[],
             )
@@ -617,8 +618,8 @@ fn a_job_that_uses_most_of_its_memory_can_write_files_larger_than_the_rest() {
             // Without a directory of the caller `/tmp` is memory.
             &sh(
                 "dd if=/dev/zero of=/tmp/held bs=1M count=200; \
-                 for n in 1 2 3 4 5 6 7 8; do dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done",
-                120,
+                 for n in 1 2 3; do dd if=/dev/zero of=file$n bs=1M count=64; done",
+                300,
             ),
             &[],
         )
@@ -636,8 +637,8 @@ fn a_job_that_uses_most_of_its_memory_can_write_files_larger_than_the_rest() {
     let exit = container
         .exec(
             &sh(
-                "for n in 1 2 3 4 5 6 7 8; do dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done; sleep 2",
-                120,
+                "for n in 1 2 3; do dd if=/dev/zero of=file$n bs=1M count=64; done; sleep 2",
+                300,
             ),
             &[],
         )

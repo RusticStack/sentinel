@@ -243,6 +243,30 @@ jobs:
 }
 
 #[test]
+fn a_backup_whose_sync_failed_leaves_no_object_for_the_next_one_to_trust() {
+    let f = fixture();
+    let digest = f.put(b"never reached the disk of the backup");
+    let copy = f
+        .target()
+        .join(sentinel_store::objects::object_relpath(f.tenant, &digest));
+    backup::FAIL_NEXT_SETTLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    backup::create(
+        &f.store,
+        &f.objects,
+        &f.data,
+        &f.target(),
+        "test",
+        backup::Made::BySchedule,
+    )
+    .unwrap_err();
+    assert!(!copy.exists());
+
+    let report = f.backup();
+    assert_eq!((report.objects, report.objects_copied), (1, 1));
+    assert!(copy.exists() && !copy.with_extension("part").exists());
+}
+
+#[test]
 fn an_online_backup_verifies_and_restores_byte_for_byte_with_its_key() {
     let f = fixture();
     let body: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();

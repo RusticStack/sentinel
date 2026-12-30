@@ -1776,6 +1776,50 @@ jobs:
 }
 
 #[test]
+fn a_job_that_never_passed_says_how_long_it_took_lately() {
+    let f = fixture();
+    let capacity = Capacity {
+        cpu_millis: 8_000,
+        memory_bytes: 16 << 30,
+        disk_bytes: 64 << 30,
+    };
+    let w = worker(&f, f.pool, capacity);
+    let yaml = |name: &str| {
+        format!(
+            "schema: 1\non: [push]\njobs:\n  {name}: {{ image: 'alpine:3', steps: [{{ id: s, run: 'false' }}] }}\n"
+        )
+    };
+    let took = |name: &str, now: i64| {
+        run(&f, &yaml(name), at(now));
+        let offer = hold(&f, w, at(now));
+        let (attempt, fence) = (offer.attempt, offer.fence);
+        let known = f
+            .store
+            .read(|c| dispatch::job_context(c, w, attempt))
+            .unwrap()
+            .usual_ms;
+        f.store
+            .writer()
+            .write(move |tx| {
+                let failed = Event::Failed(sentinel_core::FailureClass::CommandFailed);
+                for (event, ms) in [
+                    (Event::StepsStarted, 10),
+                    (Event::FinalizationStarted, 159_000),
+                    (failed, 160_000),
+                ] {
+                    dispatch::report(tx, w, attempt, fence, event, None, at(now + ms), None)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        known
+    };
+    assert_eq!(took("audit", 10_000), None);
+    assert_eq!(took("audit", 1_000_000), Some(160_000));
+    assert_eq!(took("other", 2_000_000), None);
+}
+
+#[test]
 fn a_forced_run_carries_its_fresh_request_into_every_job_context() {
     let f = fixture();
     let w = worker(

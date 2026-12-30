@@ -1,6 +1,8 @@
 //! The spool and the controller log share this record encoding, so acknowledged bytes are written bytes.
 //! Frame: kind u8 | seq u64 | step u32 | stream u8 | len u32 | bytes.
 //! End: kind u8 | last_seq u64 | gaps u32 | (from u64, to u64)*.
+//! With `SUMMED` in its kind, a record is followed by the CRC-32 of all its bytes, u32. Nothing writes that yet: a
+//! release that cannot read it would cut the log there.
 
 use crate::{
     binary::{self, take},
@@ -46,6 +48,9 @@ pub enum Record {
 
 const KIND_FRAME: u8 = 1;
 const KIND_END: u8 = 2;
+/// Two bits, so that one flipped bit makes no kind of another.
+const SUMMED: u8 = 0x60;
+pub const CHECKSUM_BYTES: usize = 4;
 pub const FRAME_HEADER_BYTES: usize = 1 + 8 + 4 + 1 + 4;
 pub const MAX_GAPS: usize = 256;
 
@@ -53,6 +58,8 @@ pub const MAX_GAPS: usize = 256;
 pub enum RecordError {
     Incomplete,
     Invalid,
+    /// It has the form of a record, and other bytes than were written.
+    Damaged,
 }
 
 pub fn encode_frame(
@@ -96,11 +103,12 @@ impl Record {
 
     /// The first record in `bytes`, and its length.
     pub fn decode(bytes: &[u8]) -> Result<(Record, usize), RecordError> {
-        use RecordError::{Incomplete, Invalid};
+        use RecordError::{Damaged, Incomplete, Invalid};
 
         let mut rest = bytes;
         let [kind] = take(&mut rest).ok_or(Incomplete)?;
-        let record = match kind {
+        let summed = kind & SUMMED == SUMMED;
+        let record = match if summed { kind ^ SUMMED } else { kind } {
             KIND_FRAME => {
                 let seq = u64::from_le_bytes(take(&mut rest).ok_or(Incomplete)?);
                 let step = u32::from_le_bytes(take(&mut rest).ok_or(Incomplete)?);
@@ -132,6 +140,13 @@ impl Record {
             }
             _ => return Err(Invalid),
         };
+        if summed {
+            let record = &bytes[..bytes.len() - rest.len()];
+            let sum = u32::from_le_bytes(take(&mut rest).ok_or(Incomplete)?);
+            if crc32fast::hash(record) != sum {
+                return Err(Damaged);
+            }
+        }
         Ok((record, bytes.len() - rest.len()))
     }
 }
@@ -165,7 +180,7 @@ mod tests {
             match Record::decode(head) {
                 Ok((r, used)) => assert!(r == frame && used == n && cut >= n),
                 Err(RecordError::Incomplete) => {}
-                Err(RecordError::Invalid) => panic!("valid prefix reported invalid at {cut}"),
+                Err(e) => panic!("valid prefix reported {e:?} at {cut}"),
             }
         }
         assert_eq!(Record::decode(&[9]), Err(RecordError::Invalid));
@@ -176,5 +191,40 @@ mod tests {
             bytes: vec![0; MAX_LOG_FRAME_BYTES + 1],
         });
         assert_eq!(oversized.encode(&mut Vec::new()), Err(RecordError::Invalid));
+    }
+
+    /// The sums are those of zlib.
+    #[test]
+    fn a_record_with_a_checksum_is_read_and_one_flipped_bit_in_it_is_never_taken() {
+        let frame = Record::Frame(Frame {
+            seq: 1,
+            step: 0,
+            stream: Stream::Stdout,
+            bytes: b"one\n".to_vec(),
+        });
+        let end = Record::End {
+            last_seq: 4,
+            gaps: vec![(3, 3)],
+        };
+        let mut summed_frame = b"\x61\x01\0\0\0\0\0\0\0\0\0\0\0\x01\x04\0\0\0one\n".to_vec();
+        summed_frame.extend_from_slice(&0x2868_8a80_u32.to_le_bytes());
+        let mut summed_end = b"\x62\x04\0\0\0\0\0\0\0\x01\0\0\0".to_vec();
+        summed_end.extend_from_slice(b"\x03\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0");
+        summed_end.extend_from_slice(&0xa9fd_29d1_u32.to_le_bytes());
+        for (record, bytes) in [(frame, summed_frame), (end, summed_end)] {
+            assert_eq!(Record::decode(&bytes), Ok((record, bytes.len())));
+            for cut in 0..bytes.len() {
+                assert_eq!(
+                    Record::decode(&bytes[..cut]),
+                    Err(RecordError::Incomplete),
+                    "{cut}"
+                );
+            }
+            for bit in 0..bytes.len() * 8 {
+                let mut damaged = bytes.clone();
+                damaged[bit / 8] ^= 1 << (bit % 8);
+                Record::decode(&damaged).unwrap_err();
+            }
+        }
     }
 }
