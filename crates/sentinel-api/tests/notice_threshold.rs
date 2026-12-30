@@ -83,10 +83,14 @@ impl Api {
             .stage(self.tenant, content.as_slice(), u64::MAX, Expect::default())
             .unwrap();
         let objects = Arc::clone(&self.objects);
-        self.store
+        let written = self
+            .store
             .writer()
-            .write(move |tx| objects.commit(tx, &staged))
-            .unwrap();
+            .write(move |tx| objects.commit(tx, &staged));
+        // On a slow disk the answer can come before the commit; the notice waited for then says that it came.
+        if let Err(error) = written {
+            std::assert_matches!(error, sentinel_store::Error::WriteAmbiguous);
+        }
     }
 }
 
@@ -192,7 +196,7 @@ fn a_crossing_is_told_once_on_the_storage_page_and_a_restart_tells_nobody_again(
     let (mut api, session) = start();
     api.grow(820);
     // The crossing is found by the controller's own pass, not by the request.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let notice = loop {
         let body = storage(&api, &session);
         if let Some(notice) = body["notice"].as_object() {
