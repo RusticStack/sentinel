@@ -177,7 +177,7 @@ fn build_with_caches(
         network: Network::None,
         runtime: Runtime {
             overlays: *OVERLAYS.get_or_init(|| podman::mounts_overlays(worker_dir).is_ok()),
-            ..isolation::runtime().unwrap_or_default()
+            ..isolation::warm_runtime().unwrap_or_default()
         },
         store: Store::Shared,
     };
@@ -193,6 +193,7 @@ fn build_with_caches(
         &cancel,
     );
     isolation::put_away(job.attempt, &job.store);
+    isolation::settle(worker_dir);
     let text = String::from_utf8_lossy(&printed.0.lock().unwrap()).into_owned();
     // Shown when the test fails: whether a cold build had no cache, or had one that was no use.
     for cache in &job.caches {

@@ -17,6 +17,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read},
+    ops::Range,
     os::fd::AsRawFd,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -29,17 +30,11 @@ use super::{DIR, STAMP_AFTER};
 /// Changes with what a snapshot saves or where it expects to find it. A snapshot is a cache: another format is swept.
 const FORMAT: u64 = 3;
 
-/// About what a snapshot of a guest with this much memory takes: what every guest writes while it boots, and what the
-/// kernel notes about each of its pages.
-fn expected_bytes(mib: u64) -> u64 {
-    (512 + mib / 32) << 20
-}
-
-/// Whether a snapshot of a guest with this much memory leaves the disk with room for a job that asks for no size, and half
+/// Whether a snapshot that takes `bytes` leaves the disk with room for a job that asks for no size, and half
 /// of that again for the images and caches jobs leave behind. A worker without the room for a job is offered none.
-pub(super) fn leaves_room(free: Option<u64>, mib: u64) -> bool {
+pub(super) fn leaves_room(free: Option<u64>, bytes: u64) -> bool {
     free.is_none_or(|free| {
-        crate::executor::job_disk_room(free.saturating_sub(expected_bytes(mib)))
+        crate::executor::job_disk_room(free.saturating_sub(bytes))
             >= sentinel_pipeline::schema::ResourcePolicy::DEFAULT
                 .default
                 .disk_bytes
@@ -163,13 +158,14 @@ fn allocated(path: &Path) -> u64 {
 /// What the marker says of a complete snapshot.
 struct Meta {
     bytes: u64,
-    /// The [`basis`] it was made on.
+    /// Which VMM made it, and the [`basis`] it was made on.
+    vmm: String,
     basis: String,
 }
 
-fn meta_json(bytes: u64, basis: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "format": FORMAT, "bytes": bytes, "basis": basis }))
-        .expect("a JSON value serializes")
+fn meta_json(bytes: u64, vmm: &str, basis: &str) -> Vec<u8> {
+    let meta = serde_json::json!({ "format": FORMAT, "bytes": bytes, "vmm": vmm, "basis": basis });
+    serde_json::to_vec(&meta).expect("a JSON value serializes")
 }
 
 fn read_meta(snapshot: &Path) -> Option<Meta> {
@@ -183,6 +179,7 @@ fn parse_meta(bytes: &[u8]) -> Option<Meta> {
     }
     Some(Meta {
         bytes: value.get("bytes")?.as_u64()?,
+        vmm: value.get("vmm")?.as_str()?.to_owned(),
         basis: value.get("basis")?.as_str()?.to_owned(),
     })
 }
@@ -229,14 +226,20 @@ pub(super) fn staging(root: &Path, name: &str, nonce: &str) -> io::Result<PathBu
 
 /// Completes a staged snapshot: the marker is written after the files are in place, then the directory takes
 /// the snapshot's name. Another build of the same name that finished first wins and this one is removed.
-pub(super) fn publish(root: &Path, name: &str, basis: &str, staged: &Path) -> io::Result<()> {
+pub(super) fn publish(
+    root: &Path,
+    name: &str,
+    vmm: &str,
+    basis: &str,
+    staged: &Path,
+) -> io::Result<()> {
     let bytes: u64 = ["state", "mem", "scratch.ext4"]
         .iter()
         .map(|f| allocated(&staged.join(f)))
         .sum();
     let marker = staged.join("meta.json");
     let tmp = staged.join("meta.json.tmp");
-    fs::write(&tmp, meta_json(bytes, basis))?;
+    fs::write(&tmp, meta_json(bytes, vmm, basis))?;
     fs::rename(&tmp, &marker)?;
     let target = dir(root).join(name);
     match fs::rename(staged, &target) {
@@ -296,14 +299,25 @@ pub(super) fn bytes_by_image(root: &Path) -> HashMap<String, u64> {
     out
 }
 
-/// Removes the snapshots that were made on another basis than this one: no VM will ask for them again. The count removed.
-pub(super) fn keep_only(root: &Path, basis: &str) -> usize {
+/// Removes the snapshots that this VMM made on another basis than this one: no VM will ask for them again. Those of
+/// another VMM stay, as does one whose marker this worker cannot read, for [`sweep`]. The count removed.
+pub(super) fn keep_only(root: &Path, vmm: &str, basis: &str) -> usize {
     let entries = fs::read_dir(dir(root)).into_iter().flatten().flatten();
     entries
         .filter(|entry| entry.file_name().to_str().is_some_and(is_name))
-        .filter(|entry| read_meta(&entry.path()).is_none_or(|meta| meta.basis != basis))
+        .filter(|entry| match read_meta(&entry.path()) {
+            Some(meta) => meta.vmm == vmm && meta.basis != basis,
+            None => says_no_vmm(&entry.path()),
+        })
         .filter(|entry| fs::remove_dir_all(entry.path()).is_ok())
         .count()
+}
+
+/// The first two formats did not say who made a snapshot: only Firecracker did, and the whole memory was in the file.
+fn says_no_vmm(snapshot: &Path) -> bool {
+    let text = fs::read(snapshot.join("meta.json")).unwrap_or_default();
+    serde_json::from_slice::<serde_json::Value>(&text)
+        .is_ok_and(|meta| meta["format"].as_u64().is_some_and(|format| format < 3))
 }
 
 /// Removes what no complete image owns and what is an old, abandoned build: snapshots of images that are gone,
@@ -359,30 +373,33 @@ pub(super) fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
     let len = src.metadata()?.len();
     dst.set_len(len)?;
     let mut buf = vec![0u8; 1 << 20];
+    for data in data_ranges(&src)? {
+        copy_extent(&src, &dst, data.start, data.end, &mut buf)?;
+    }
+    Ok(())
+}
+
+/// Where a file has data; all else in it is holes. What a file system cannot tell apart counts as data.
+pub(super) fn data_ranges(file: &fs::File) -> io::Result<Vec<Range<u64>>> {
+    let len = file.metadata()?.len();
+    let mut ranges = Vec::new();
     let mut at: u64 = 0;
     while at < len {
         // SAFETY: lseek on an open descriptor.
-        let data = unsafe { libc::lseek(src.as_raw_fd(), at as i64, libc::SEEK_DATA) };
+        let data = unsafe { libc::lseek(file.as_raw_fd(), at as i64, libc::SEEK_DATA) };
         if data < 0 {
-            if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
-                break;
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ENXIO) {
+                ranges.push(at..len);
             }
-            // A file system that cannot say where the data starts (no `SEEK_DATA`) is copied whole from here: the
-            // clone still has to hold every byte, it just cannot skip the holes.
-            copy_extent(&src, &dst, at, len, &mut buf)?;
             break;
         }
         // SAFETY: as above.
-        let hole = unsafe { libc::lseek(src.as_raw_fd(), data, libc::SEEK_HOLE) };
-        // A file system that cannot report holes copies the rest of the file as one extent.
-        let end = match hole {
-            hole if hole > data => hole as u64,
-            _ => len,
-        };
-        copy_extent(&src, &dst, data as u64, end, &mut buf)?;
+        let hole = unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) };
+        let end = if hole > data { hole as u64 } else { len };
+        ranges.push(data as u64..end);
         at = end;
     }
-    Ok(())
+    Ok(ranges)
 }
 
 /// Writes `src[from..to]` into `dst` at the same offsets, in bounded reads.
@@ -434,6 +451,7 @@ mod tests {
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
     const BASIS: &str = "0123456789abcdef";
+    const VMM: &str = super::super::saved::VMM;
 
     fn shape() -> Shape {
         Shape {
@@ -471,7 +489,7 @@ mod tests {
         for f in ["state", "mem", "scratch.ext4"] {
             fs::write(staged.join(f), vec![7u8; bytes]).unwrap();
         }
-        publish(root, name, BASIS, &staged).unwrap();
+        publish(root, name, VMM, BASIS, &staged).unwrap();
     }
 
     #[test]
@@ -566,7 +584,7 @@ mod tests {
         for f in ["state", "mem", "scratch.ext4"] {
             fs::write(second.join(f), b"2").unwrap();
         }
-        publish(root.path(), &n, BASIS, &second).unwrap();
+        publish(root.path(), &n, VMM, BASIS, &second).unwrap();
         assert!(!second.exists());
         let kept = open(root.path(), &n).unwrap();
         assert_eq!(fs::read(&kept.mem).unwrap(), vec![7u8; 8]);
@@ -684,10 +702,11 @@ mod tests {
     #[test]
     fn a_snapshot_is_not_built_where_it_would_leave_no_room_for_a_job() {
         const GIB: u64 = 1 << 30;
-        assert!(leaves_room(Some(19 * GIB), 4096));
-        assert!(!leaves_room(Some(17 * GIB), 4096));
-        assert!(!leaves_room(Some(2 * GIB), 4096));
-        assert!(leaves_room(None, 4096));
+        assert!(leaves_room(Some(22 * GIB), 4 * GIB));
+        assert!(!leaves_room(Some(20 * GIB), 4 * GIB));
+        assert!(leaves_room(Some(20 * GIB), GIB));
+        assert!(!leaves_room(Some(2 * GIB), 4 * GIB));
+        assert!(leaves_room(None, 4 * GIB));
     }
 
     #[test]
@@ -701,18 +720,21 @@ mod tests {
     #[test]
     fn a_start_keeps_only_the_snapshots_of_its_own_agent_kernel_and_firecracker() {
         let root = tempfile::tempdir().unwrap();
-        let (own, other, old) = (
+        let (own, other, old, windows) = (
             format!("{KEY}-aaaaaaaaaaaaaaaa"),
             format!("{KEY}-bbbbbbbbbbbbbbbb"),
             format!("{KEY}-cccccccccccccccc"),
+            format!("{KEY}-dddddddddddddddd"),
         );
         plant(root.path(), &own, 4);
         plant(root.path(), &old, 4);
-        let staged = staging(root.path(), &other, "t").unwrap();
-        for f in ["state", "mem", "scratch.ext4"] {
-            fs::write(staged.join(f), b"x").unwrap();
+        for (name, vmm) in [(&other, VMM), (&windows, "another VMM")] {
+            let staged = staging(root.path(), name, "t").unwrap();
+            for f in ["state", "mem", "scratch.ext4"] {
+                fs::write(staged.join(f), b"x").unwrap();
+            }
+            publish(root.path(), name, vmm, "another agent", &staged).unwrap();
         }
-        publish(root.path(), &other, "another agent", &staged).unwrap();
         // As the format before wrote it, which did not say what it was made on.
         fs::write(
             dir(root.path()).join(&old).join("meta.json"),
@@ -720,10 +742,11 @@ mod tests {
         )
         .unwrap();
         let building = staging(root.path(), &own, "x").unwrap();
-        assert_eq!(keep_only(root.path(), BASIS), 2);
+        assert_eq!(keep_only(root.path(), VMM, BASIS), 2);
         assert!(open(root.path(), &own).is_some());
         assert!(!dir(root.path()).join(&other).exists());
         assert!(!dir(root.path()).join(&old).exists());
         assert!(building.exists(), "a build may be running");
+        assert!(open(root.path(), &windows).is_some(), "not Firecracker's");
     }
 }

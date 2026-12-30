@@ -346,7 +346,7 @@ fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_bac
         fs::write(built.join(name), name).unwrap();
     }
 
-    // The first start builds the snapshot, the second restores it, the third boots cold.
+    // The second start restores the snapshot that the first has made, the third boots cold.
     for (turn, snapshots) in [(0, true), (1, true), (2, false)] {
         let own = temp.path().join(format!("attempt-{turn}"));
         let (workspace, upper) = (own.join("workspace"), own.join("upper"));
@@ -376,6 +376,7 @@ fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_bac
         let took = started.elapsed();
         let report = vm.start_report();
         assert_eq!(report.caches_copied, None);
+        assert_eq!(report.mode == microvm::Start::Restored, turn == 1);
         eprintln!(
             "start {:?}: {took:?}, of which the guest {:?}",
             report.mode,
@@ -2192,11 +2193,12 @@ fn a_snapshot_is_as_small_as_what_its_guest_touched_and_the_rest_of_the_memory_w
         let vm = start();
         assert_eq!(vm.start_report().mode, microvm::Start::Restored);
         eprintln!("restored: {:?}", vm.start_report());
-        // Past what the template ever had in its page cache, so in pages that are holes in the file.
+        // `tail` holds all of it, which is more than the template ever touched, so in pages that are holes in the file.
         let ran = vm
             .exec(
                 &sh(
-                    "head -c 1500M /dev/zero > /dev/shm/z; cmp -n 1572864000 /dev/shm/z /dev/zero; echo same",
+                    "p() { yes 0123456789abcde | head -c 1073741824; }; \
+                     [ \"$(p | tail -c 1073741824 | md5sum)\" = \"$(p | md5sum)\" ] && echo same",
                     120,
                 ),
                 &[],

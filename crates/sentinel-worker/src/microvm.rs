@@ -18,6 +18,7 @@
 mod drive;
 mod fcapi;
 pub mod net;
+mod saved;
 mod snapshot;
 mod templates;
 
@@ -432,7 +433,7 @@ pub fn settle_templates(root: &Path) {
 pub fn remove_former(root: &Path, setup: &Setup) -> Result<usize> {
     let own = initramfs(root, setup)?;
     let basis = snapshot::basis(&own, &setup.kernel, &setup.firecracker)?;
-    let mut removed = snapshot::keep_only(root, &basis);
+    let mut removed = snapshot::keep_only(root, saved::VMM, &basis);
     let writing = format!(".{}.", std::process::id());
     for entry in fs::read_dir(root.join(DIR))?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1797,7 +1798,10 @@ impl Plan<'_> {
         let Some(snap) = snapshot::open(self.root, &name) else {
             if let Some(why) = snapshot::recently_failed(&name) {
                 report.fallback = Some(format!("building the snapshot failed lately: {why}"));
-            } else if !snapshot::leaves_room(crate::spool::free_bytes(self.root), self.shape.mib) {
+            } else if !snapshot::leaves_room(
+                crate::spool::free_bytes(self.root),
+                saved::expected_bytes(self.shape.mib),
+            ) {
                 report.fallback = Some("a snapshot would take the disk space jobs need".into());
             } else {
                 *wanted = Some(templates::Template {
@@ -1842,8 +1846,7 @@ impl Plan<'_> {
         let (dir, unit) = (self.dir, self.unit);
         scratch_disk(&dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
         let mut config = vm_config(&self.shape);
-        // Without it Firecracker asks which pages are in memory, and one that was swapped out would be saved as zeroes.
-        config["machine-config"]["track_dirty_pages"] = true.into();
+        saved::track(&mut config);
         self.write_config(dir, &config)?;
         // The template has the tap and the rules a VM of its shape has, but no uplink: it never runs a job.
         let rules = self
@@ -1875,30 +1878,7 @@ impl Plan<'_> {
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
-            let api = dir.join("api.sock");
-            fcapi::call(
-                &api,
-                "PATCH",
-                "/vm",
-                Some(&serde_json::json!({ "state": "Paused" })),
-                CONTROL_TIMEOUT,
-            )?;
-            fcapi::call(
-                &api,
-                "PUT",
-                "/snapshot/create",
-                Some(&serde_json::json!({
-                    // Of a guest that was booted, not restored, this is all there is: the rest of its memory is zero
-                    // and a hole in the file.
-                    "snapshot_type": "Diff",
-                    "snapshot_path": "/state",
-                    "mem_file_path": "/mem",
-                    // What a power cut takes is noted below.
-                    "sync_snapshot_files": false,
-                })),
-                SNAPSHOT_TIMEOUT,
-            )?;
-            Ok(())
+            saved::save(&vmm.child, dir)
         })();
         kill_vmm(&mut vmm.child, unit);
         saved?;
@@ -1912,7 +1892,7 @@ impl Plan<'_> {
             for file in ["state", "mem", "scratch.ext4"] {
                 fs::rename(dir.join(file), staged.join(file))?;
             }
-            snapshot::publish(self.root, name, basis, &staged)?;
+            snapshot::publish(self.root, name, saved::VMM, basis, &staged)?;
             Ok(())
         })();
         if moved.is_err() {
@@ -4131,7 +4111,7 @@ mod tests {
         for file in ["state", "mem", "scratch.ext4"] {
             fs::write(staged.join(file), vec![9u8; bytes]).unwrap();
         }
-        snapshot::publish(root, &name, "0123456789abcdef", &staged).unwrap();
+        snapshot::publish(root, &name, saved::VMM, "0123456789abcdef", &staged).unwrap();
         name
     }
 

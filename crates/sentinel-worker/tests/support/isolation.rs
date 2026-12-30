@@ -70,6 +70,24 @@ pub fn runtime() -> Option<Runtime> {
     })
 }
 
+/// As [`runtime`], where microVMs also start from snapshots: the first of a shape cold, the later ones restored. One is made
+/// beside its job, so a test calls [`settle`] after every job, or waits until no VM is left.
+pub fn warm_runtime() -> Option<Runtime> {
+    let mut runtime = runtime()?;
+    Arc::make_mut(runtime.microvm.as_mut()?).snapshots = true;
+    Some(runtime)
+}
+
+/// Waits for the snapshot that a job had made, so that the next one starts from it.
+pub fn settle(worker_dir: &Path) {
+    if !microvm() {
+        return;
+    }
+    microvm::settle_templates(worker_dir);
+    let made = std::fs::read_dir(worker_dir.join(microvm::DIR).join("snapshots"));
+    assert!(made.unwrap().count() > 0, "the next job would start cold");
+}
+
 /// Puts an executor under this run's isolation.
 pub fn apply(executor: &Executor) {
     if let Some(runtime) = runtime() {
