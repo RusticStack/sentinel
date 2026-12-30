@@ -1143,7 +1143,14 @@ fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_share
     assert_eq!(images(), 2, "a restart of the worker removes nothing");
 
     power_cut();
-    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    let (recovered, _) = sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    let removed = recovered.images_removed;
+    assert!(
+        removed.contains(&"localhost/shares:latest".to_owned())
+            && removed.iter().any(|name| image.starts_with(name.as_str()))
+            && removed.len() == 2,
+        "{removed:?} for {image}"
+    );
     assert_eq!(images(), 0);
     pull_and_run();
 
@@ -1155,6 +1162,91 @@ fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_share
 
     sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
     assert_eq!(images(), 1, "what was pulled since stays");
+}
+
+/// Seen with Podman 5.7: removing a layer whose `link` file is empty removes the directory of all links. A container that
+/// starts at that moment can fail to mount its image, so recovery has to be over before the worker takes a job.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn jobs_start_together_after_a_damaged_image_took_the_links_of_good_ones_with_it() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, run, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let image = store.image(IMAGE).into_owned();
+    let in_store = || {
+        let mut cmd = podman::command();
+        cmd.arg("--root").arg(graph).arg("--runroot").arg(run);
+        cmd
+    };
+    let layers = || {
+        Vec::from_iter(
+            fs::read_dir(graph.join("overlay"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.len() == 64),
+        )
+    };
+    let good = layers();
+    // The pull is on the disk since long ago, and what comes now is not.
+    fs::remove_dir_all(graph.join("sentinel-unwritten")).unwrap();
+    let holder = said(in_store().args(["create", &image, "true"]));
+    said(in_store().args(["commit", "--quiet", &holder, "localhost/new"]));
+    said(in_store().args(["rm", &holder]));
+    for layer in layers().iter().filter(|layer| !good.contains(layer)) {
+        fs::write(graph.join("overlay").join(layer).join("link"), "").unwrap();
+    }
+    fs::create_dir(graph.join("sentinel-unwritten")).unwrap();
+    fs::write(
+        graph.join("sentinel-unwritten/pull"),
+        format!("the-boot-before\n{}", good.join(" ")),
+    )
+    .unwrap();
+
+    sentinel_worker::recovery::recover(temp.path(), WorkerId::new()).unwrap();
+    let mut failed = Vec::new();
+    for round in 0..3 {
+        if round > 0 {
+            fs::remove_dir_all(graph.join("overlay/l")).unwrap();
+        }
+        let together = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            let jobs = Vec::from_iter((0..8).map(|_| {
+                threads.spawn(|| {
+                    let attempt = AttemptId::new();
+                    let ws = Workspace::create(temp.path(), attempt).unwrap();
+                    let limits = Limits {
+                        cpu_millis: 500,
+                        memory_bytes: 64 << 20,
+                        pids: 32,
+                        disk_bytes: 0,
+                        lifetime_secs: 0,
+                    };
+                    together.wait();
+                    let job = Container::start(
+                        temp.path(),
+                        WorkerId::new(),
+                        attempt,
+                        IMAGE,
+                        limits,
+                        ws.path(),
+                        &[],
+                        &store,
+                        podman::Network::None,
+                    )
+                    .map_err(|error| format!("{error:?}"))?;
+                    let ended = job.exec(&sh("echo whole", 60), &[]).unwrap();
+                    assert_eq!(ended.stdout, b"whole\n", "{:?}", ended.code);
+                    job.destroy().unwrap();
+                    Ok::<_, String>(())
+                })
+            }));
+            failed.extend(jobs.into_iter().filter_map(|job| job.join().unwrap().err()));
+        });
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// Seen with Podman 4.9.3 and 5.7: a call without the option unmounts what it does not know.
@@ -1260,6 +1352,26 @@ fn an_image_loaded_by_hand_is_noted_until_it_is_on_the_disk() {
     assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
     assert!(!by_hand(&["load", "--input", "/nothing/here"]));
     assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
+
+    // A pull that ended minutes ago is still noted, by layers it knew. The second load finds everything there, as the jobs before it left it.
+    for loaded in [true, false] {
+        let note = notes.join("pull");
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        if loaded {
+            assert!(by_hand(&["rmi", "--all", "--force"]));
+        }
+        fs::write(&note, format!("{}\n", boot.trim())).unwrap();
+        assert!(by_hand(&["load", "--quiet", "--input", saved]));
+        let text = fs::read_to_string(&note).unwrap();
+        let (_, known) = text.split_once('\n').unwrap();
+        fs::write(&note, format!("the-boot-before\n{known}")).unwrap();
+        sentinel_worker::recovery::recover(temp.path(), WorkerId::new()).unwrap();
+        assert_eq!(
+            podman::stored(&store, graph).unwrap().images.len(),
+            1,
+            "with a new layer: {loaded}"
+        );
+    }
 }
 
 #[test]

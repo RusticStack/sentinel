@@ -117,7 +117,7 @@ sudo sentinel-worker podman images
 sudo sentinel-worker podman load <image.tar
 ```
 
-An image that you load or pull this way is safely on the disk when the command returns.
+An image that you load or pull this way is safely on the disk when the command returns. Images that jobs pulled in the 20 minutes before the machine stopped may be damaged: the worker removes them when it starts again, names them in its log (`unwritten_images_removed`), and pulls them when a job needs them. After such a stop, start the worker before you load an image, or it is removed with them.
 
 It calls Podman as the worker's account and with that option. Do not call `podman` under that account in any other way, and use the account for nothing else: without the option even `podman ps` can take the files from a container that is just starting, whose job then fails.
 
