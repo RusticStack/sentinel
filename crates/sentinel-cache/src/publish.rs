@@ -304,7 +304,16 @@ pub fn commit_profiled_with_budget(
     let (_pin, _lock) = loop {
         let pin = Lease::acquire(&entry, "publish", crate::lease::DEFAULT_TTL)?;
         let Some(lock) = WriteLock::acquire(&entry)? else {
-            return Ok(Published::Skipped(SkipReason::Busy));
+            // Compiler output names what it was built beside, and without that the next job builds all of it again. So
+            // whether the job left this cache as it was is found out also while another job writes to it.
+            let looked = stage(
+                &entry, None, attached, "", now, deadline, cancel, phases, budget_bytes,
+            );
+            return Ok(Published::Skipped(match looked {
+                Ok(Published::Skipped(SkipReason::Unchanged)) => SkipReason::Unchanged,
+                Err(Stop::Canceled) => SkipReason::Canceled,
+                _ => SkipReason::Busy,
+            }));
         };
         if pin.path().is_file() {
             break (pin, lock);
@@ -331,7 +340,7 @@ pub fn commit_profiled_with_budget(
     let staging = writing.join(&generation);
     let out = match stage(
         &entry,
-        &staging,
+        Some(&staging),
         attached,
         &generation,
         now,
@@ -440,10 +449,11 @@ impl Plan<'_> {
     }
 }
 
+/// Without `staging`, which takes the lock of the entry, it only tells whether the job changed anything.
 #[allow(clippy::too_many_arguments)]
 fn stage(
     entry: &Path,
-    staging: &Path,
+    staging: Option<&Path>,
     attached: &Attached,
     generation: &str,
     now: UnixMillis,
@@ -509,7 +519,7 @@ fn stage(
     {
         if attached.finished
             && attached.keeps
-            && let Some(at) = attached.at
+            && let (Some(at), Some(staging)) = (attached.at, staging)
         {
             // Without it the next job only copies again.
             let _ = keep_dated(
@@ -527,6 +537,9 @@ fn stage(
         }
         return Ok(Published::Skipped(SkipReason::Unchanged));
     }
+    let Some(staging) = staging else {
+        return Ok(Published::Skipped(SkipReason::Busy));
+    };
     plan.check(deadline, cancel)?;
     // Which files of a finished job have to be copied shows when each is taken, and the room for one is asked for then.
     if !attached.finished && short_of_space(free_bytes(entry), plan.copy_bytes()) {
