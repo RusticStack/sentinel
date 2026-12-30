@@ -10,15 +10,17 @@
 //! as a tar stream over vsock and the paths the host reads afterwards (artifacts, writable caches) come back
 //! the same way. Sealed caches are on a read-only drive ([`drive`]), each under an overlay of the guest's own.
 //!
-//! A VM starts warm when it can: the first VM of a shape (image, vCPUs, memory, scratch size, network) builds
-//! a snapshot of its booted, idle guest ([`snapshot`]) and every VM of that shape, that one included, is
+//! A VM starts warm when it can: the first VM of a shape (image, vCPUs, memory, scratch size, network) boots cold and has
+//! a snapshot of a booted, idle guest made beside it ([`snapshot`], [`templates`]). The next ones of that shape are
 //! restored from it with a copy-on-write memory mapping and a clone of the snapshot's scratch disk. Anything
 //! that goes wrong with a warm start falls back to a cold boot of the same attempt.
 
 mod drive;
 mod fcapi;
 pub mod net;
+mod saved;
 mod snapshot;
+mod templates;
 
 use std::{
     collections::HashSet,
@@ -105,7 +107,7 @@ const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 const SYSTEMCTL: &str = "systemctl";
 /// How long a launcher has to get its VM into the scope, once somebody waits for it to remove the VM.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Firecracker's `PUT /snapshot/create` writes the guest's whole memory.
+/// Firecracker's `PUT /snapshot/create` writes all memory the guest has written to.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -384,6 +386,8 @@ fn store_key(store: &Store) -> String {
 /// Removes every root file system and snapshot that was made from images of this store.
 pub(crate) fn remove_images_of(root: &Path, store: &Store) {
     let of = store_key(store);
+    // A build holds its image, which would stay.
+    templates::stop(root, |name| name.starts_with(&of));
     for image in guest_images(root) {
         if image.key.starts_with(&of) {
             remove_guest_image(root, &image.key);
@@ -411,6 +415,47 @@ fn pinned_digest(image: &str) -> Result<&str> {
 /// The image's root file system as a read-only ext4 file, built once per (store, pinned digest) and reused.
 pub fn guest_image(root: &Path, image: &str, store: &Store) -> Result<GuestImage> {
     guest_image_canceled(root, image, store, &AtomicBool::new(false))
+}
+
+/// Ends what is being made for later VMs of this worker, before the worker does.
+pub(crate) fn stop_templates(root: &Path) {
+    templates::stop(root, |_| true);
+}
+
+/// Waits until the snapshots that VMs of this worker have asked for are made.
+#[doc(hidden)]
+pub fn settle_templates(root: &Path) {
+    templates::settle(root);
+}
+
+/// Removes what a former agent, kernel or Firecracker left: its snapshots, which nothing will restore, and its
+/// initramfs. The count removed.
+pub fn remove_former(root: &Path, setup: &Setup) -> Result<usize> {
+    let own = initramfs(root, setup)?;
+    let basis = snapshot::basis(&own, &setup.kernel, &setup.firecracker)?;
+    let mut removed = snapshot::keep_only(root, saved::VMM, &basis);
+    let writing = format!(".{}.", std::process::id());
+    for entry in fs::read_dir(root.join(DIR))?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let former = name.starts_with("initramfs-") && entry.path() != own
+            || name.starts_with(".initramfs-") && !name.contains(&writing);
+        removed += usize::from(former && fs::remove_file(entry.path()).is_ok());
+    }
+    Ok(removed)
+}
+
+/// The guest image of `image` if it is there, with a claim on it: as long as that is held, nobody needs the image itself.
+pub(crate) fn held_guest_image(root: &Path, image: &str, store: &Store) -> Option<GuestImage> {
+    let digest = pinned_digest(image).ok()?;
+    let rootfs = images_dir(root).join(format!("{}.ext4", image_key(store, image)));
+    // The claim comes first, as in [`ensure_image`].
+    let lease = ImageLease::take(&rootfs);
+    cached_image(&rootfs, &rootfs.with_extension("json"), digest, &lease)
+}
+
+/// Whether a cached guest image was made from the store that all tenants share.
+pub(crate) fn is_shared(image: &GuestEntry) -> bool {
+    image.key.starts_with(&store_key(&Store::Shared))
 }
 
 /// Whether the guest image of `image` is there, so that nobody needs the image itself.
@@ -1485,11 +1530,10 @@ impl Start {
 pub struct StartReport {
     pub mode: Start,
     /// Monotonic time from the start of the VMM until the guest agent was ready for the workspace (for a restore:
-    /// clone, load, connect and resume; for the VM that builds the snapshot: the build is in it).
+    /// clone, load, connect and resume).
     pub ready_ns: u64,
-    /// This start built the snapshot it was restored from.
-    pub snapshot_built: bool,
-    /// Why a warm start was not used when one was wanted: a snapshot that failed to build or to restore.
+    /// Why a warm start was not used and the next one will not be either, or why it failed. Absent when the snapshot
+    /// just was not there yet.
     pub fallback: Option<String>,
     /// The memory bounds the VM's scope really has, when they are not the worker's.
     pub other_bounds: Option<String>,
@@ -1692,7 +1736,7 @@ impl Plan<'_> {
     /// The cold boot: the pinned kernel, the initramfs, the image and a fresh scratch disk.
     fn cold(&self) -> Result<(Vmm, Client)> {
         scratch_disk(&self.dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
-        self.write_config(self.dir)?;
+        self.write_config(self.dir, &vm_config(&self.shape))?;
         let rules = self.rules()?;
         let mut vmm = self.spawn(
             self.dir,
@@ -1717,18 +1761,22 @@ impl Plan<'_> {
     }
 
     /// The VMM's configuration and CPU template, as files of the VM directory (the chroot).
-    fn write_config(&self, dir: &Path) -> Result<()> {
+    fn write_config(&self, dir: &Path, config: &serde_json::Value) -> Result<()> {
         fs::write(dir.join("cpu.json"), CPU_CONFIG)?;
         fs::write(
             dir.join("vm.json"),
-            serde_json::to_vec_pretty(&vm_config(&self.shape)).map_err(io::Error::other)?,
+            serde_json::to_vec_pretty(config).map_err(io::Error::other)?,
         )?;
         Ok(())
     }
 
-    /// The warm start. `Ok(None)` when no snapshot is usable right now and the VM should boot cold without
-    /// it being a failure (another attempt is building the snapshot, or a build failed lately).
-    fn warm(&self, report: &mut StartReport) -> Result<Option<(Vmm, Client)>> {
+    /// The warm start. `Ok(None)` when there is no snapshot and the VM should boot cold; `wanted` is then the snapshot to
+    /// make for the next one, unless a build of it failed lately or the disk has no room.
+    fn warm(
+        &self,
+        report: &mut StartReport,
+        wanted: &mut Option<templates::Template>,
+    ) -> Result<Option<(Vmm, Client)>> {
         let mut rootfs_id = snapshot::file_identity(&self.guest.rootfs)?;
         if let Some(engine) = self.engine {
             rootfs_id = format!("{rootfs_id}+{}", snapshot::file_identity(&engine.rootfs)?);
@@ -1739,21 +1787,36 @@ impl Plan<'_> {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
+        let basis = snapshot::basis(self.initrd, &self.setup.kernel, &self.setup.firecracker)?;
         let name = snapshot::name(
             image_key,
             &rootfs_id,
-            self.initrd,
-            &self.setup.kernel,
-            &self.setup.firecracker,
+            &basis,
             &self.shape,
             &boot_args(&self.shape),
-        )?;
-        let snap = match snapshot::open(self.root, &name) {
-            Some(snap) => snap,
-            None => match self.ensure_snapshot(&name, report)? {
-                Some(snap) => snap,
-                None => return Ok(None),
-            },
+        );
+        let Some(snap) = snapshot::open(self.root, &name) else {
+            if let Some(why) = snapshot::recently_failed(&name) {
+                report.fallback = Some(format!("building the snapshot failed lately: {why}"));
+            } else if !snapshot::leaves_room(
+                crate::spool::free_bytes(self.root),
+                saved::expected_bytes(self.shape.mib),
+            ) {
+                report.fallback = Some("a snapshot would take the disk space jobs need".into());
+            } else {
+                *wanted = Some(templates::Template {
+                    root: self.root.to_owned(),
+                    setup: self.setup.clone(),
+                    guest: self.guest.clone(),
+                    engine: self.engine.cloned(),
+                    initrd: self.initrd.to_owned(),
+                    limits: self.limits,
+                    shape: self.shape,
+                    name,
+                    basis,
+                });
+            }
+            return Ok(None);
         };
         match self.restore(&snap) {
             Ok(started) => Ok(Some(started)),
@@ -1767,75 +1830,24 @@ impl Plan<'_> {
         }
     }
 
-    /// The snapshot `name`, built now when it does not exist, nobody else is building it and a build of it
-    /// has not failed lately.
-    fn ensure_snapshot(
-        &self,
-        name: &str,
-        report: &mut StartReport,
-    ) -> Result<Option<snapshot::Snapshot>> {
-        if snapshot::recently_failed(name) {
-            report.fallback = Some("building a snapshot of this shape failed lately".into());
-            return Ok(None);
-        }
-        let lock = snapshot::build_lock(name);
-        let outcome = match lock.try_lock() {
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Ok(_held) => self.build_if_missing(name, report),
-            Err(TryLockError::Poisoned(held)) => {
-                let _held = held.into_inner();
-                self.build_if_missing(name, report)
-            }
-        };
-        drop(lock);
-        snapshot::release_build_lock(name);
-        outcome
-    }
-
-    fn build_if_missing(
-        &self,
-        name: &str,
-        report: &mut StartReport,
-    ) -> Result<Option<snapshot::Snapshot>> {
-        if let Some(snap) = snapshot::open(self.root, name) {
-            return Ok(Some(snap));
-        }
-        if !snapshot::leaves_room(crate::spool::free_bytes(self.root), self.shape.mib) {
-            report.fallback = Some("a snapshot would take the disk space jobs need".into());
-            return Ok(None);
-        }
-        match self.build_snapshot(name) {
-            Ok(()) => {
-                report.snapshot_built = true;
-                Ok(snapshot::open(self.root, name))
-            }
-            Err(_) if self.cancel.load(Ordering::Acquire) => Err(canceled_start()),
-            Err(e) => {
-                snapshot::note_failure(name);
-                report.fallback = Some(format!("building the snapshot failed: {e}"));
-                Ok(None)
-            }
-        }
-    }
-
     /// Boots a template VM of the shape in a VM directory of its own (so a crash leaves it to startup
     /// reconciliation like any VM), waits for its agent, pauses it and saves its state, memory and scratch disk.
-    fn build_snapshot(&self, name: &str) -> Result<()> {
-        let builder = AttemptId::new();
-        let dir = vm_dir(self.root, builder);
-        fs::create_dir_all(&dir)?;
-        let unit = unit_name(self.root, builder);
-        let built = self.build_in(&dir, &unit, name, builder);
+    fn build_snapshot(&self, name: &str, basis: &str, builder: AttemptId) -> Result<()> {
+        fs::create_dir_all(self.dir)?;
+        let built = self.build_in(name, basis, builder);
         // The template VM never outlives the build; its directory stays while its scope could still be running.
-        if stop_unit(OsStr::new(SYSTEMCTL), &unit).is_ok() {
-            let _ = fs::remove_dir_all(&dir);
+        if stop_unit(OsStr::new(SYSTEMCTL), self.unit).is_ok() {
+            let _ = fs::remove_dir_all(self.dir);
         }
         built
     }
 
-    fn build_in(&self, dir: &Path, unit: &str, name: &str, builder: AttemptId) -> Result<()> {
+    fn build_in(&self, name: &str, basis: &str, builder: AttemptId) -> Result<()> {
+        let (dir, unit) = (self.dir, self.unit);
         scratch_disk(&dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
-        self.write_config(dir)?;
+        let mut config = vm_config(&self.shape);
+        saved::track(&mut config);
+        self.write_config(dir, &config)?;
         // The template has the tap and the rules a VM of its shape has, but no uplink: it never runs a job.
         let rules = self
             .shape
@@ -1866,37 +1878,21 @@ impl Plan<'_> {
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
-            let api = dir.join("api.sock");
-            fcapi::call(
-                &api,
-                "PATCH",
-                "/vm",
-                Some(&serde_json::json!({ "state": "Paused" })),
-                CONTROL_TIMEOUT,
-            )?;
-            fcapi::call(
-                &api,
-                "PUT",
-                "/snapshot/create",
-                Some(&serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": "/state",
-                    "mem_file_path": "/mem",
-                })),
-                SNAPSHOT_TIMEOUT,
-            )?;
-            Ok(())
+            saved::save(&vmm.child, dir)
         })();
         kill_vmm(&mut vmm.child, unit);
         saved?;
         stop_unit(OsStr::new(SYSTEMCTL), unit)?;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(canceled_start());
+        }
         let staged = snapshot::staging(self.root, name, &builder.to_string())?;
         let _new = unwritten::note(&images_dir(self.root), name)?;
         let moved = (|| -> Result<()> {
             for file in ["state", "mem", "scratch.ext4"] {
                 fs::rename(dir.join(file), staged.join(file))?;
             }
-            snapshot::publish(self.root, name, &staged)?;
+            snapshot::publish(self.root, name, saved::VMM, basis, &staged)?;
             Ok(())
         })();
         if moved.is_err() {
@@ -1956,10 +1952,14 @@ impl Plan<'_> {
         }
     }
 
-    /// Starts the VM from a snapshot where one can be had, else cold.
-    fn launch(&self, report: &mut StartReport) -> Result<(Vmm, Client)> {
-        if self.setup.snapshots && self.shape.mib <= snapshot::MAX_MEMORY_MIB {
-            match self.warm(report) {
+    /// Starts the VM from a snapshot where there is one, else cold, and `wanted` is then the snapshot to make.
+    fn launch(
+        &self,
+        report: &mut StartReport,
+        wanted: &mut Option<templates::Template>,
+    ) -> Result<(Vmm, Client)> {
+        if self.setup.snapshots {
+            match self.warm(report, wanted) {
                 Ok(Some(started)) => {
                     report.mode = Start::Restored;
                     return Ok(started);
@@ -2198,7 +2198,6 @@ impl Vm {
         let mut report = StartReport {
             mode: Start::Cold,
             ready_ns: 0,
-            snapshot_built: false,
             fallback: None,
             other_bounds: None,
             caches_copied: None,
@@ -2218,10 +2217,11 @@ impl Vm {
             let room = plan.limits.disk_bytes;
             Some(drive::lay(links.as_deref()?, &places, room, cancel))
         };
+        let mut wanted = None;
         // Beside the boot, which does not need it yet.
         let (started, laid) = thread::scope(|scope| {
             let laid = scope.spawn(lay);
-            let started = plan.launch(&mut report);
+            let started = plan.launch(&mut report, &mut wanted);
             let failed = |_| Some(Err(io::Error::other("the drive could not be made")));
             (started, laid.join().unwrap_or_else(failed))
         });
@@ -2308,6 +2308,10 @@ impl Vm {
                 false => vm.blamed(e),
             };
             return Err(e);
+        }
+        // Only now, so that this VM's own start does not share the disk and the processors with it.
+        if let Some(template) = wanted {
+            templates::order(template);
         }
         Ok(vm)
     }
@@ -3451,6 +3455,7 @@ fn reconcile_with(systemctl: &OsStr, root: &Path) -> Result<usize> {
         snapshot::remove(root, &new);
         fs::remove_file(note)?;
     }
+    snapshot::remove_unfinished(root);
     let mut leftover = owned(root);
     if root.join(DIR).is_dir() {
         for attempt in listed_units(systemctl, root)? {
@@ -4107,7 +4112,7 @@ mod tests {
         for file in ["state", "mem", "scratch.ext4"] {
             fs::write(staged.join(file), vec![9u8; bytes]).unwrap();
         }
-        snapshot::publish(root, &name, &staged).unwrap();
+        snapshot::publish(root, &name, saved::VMM, "0123456789abcdef", &staged).unwrap();
         name
     }
 
@@ -4170,6 +4175,19 @@ mod tests {
     }
 
     #[test]
+    fn a_start_removes_the_snapshot_a_killed_worker_was_about_to_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let systemctl = FakeSystemctl::new(temp.path(), "inactive", "", 0);
+        let name = plant_snapshot(&root, &"f".repeat(32), "aaaaaaaaaaaaaaaa", 16);
+        let staged = snapshot::staging(&root, &name, "dead").unwrap();
+        fs::write(staged.join("mem"), b"of a private image").unwrap();
+        reconcile_with(systemctl.program.as_os_str(), &root).unwrap();
+        assert!(!staged.exists());
+        assert!(snapshot::open(&root, &name).is_some());
+    }
+
+    #[test]
     fn the_orphan_sweep_takes_old_snapshots_of_missing_images_and_abandoned_builds() {
         let root = tempfile::tempdir().unwrap();
         let image = image_ref(DIGEST);
@@ -4197,6 +4215,59 @@ mod tests {
         let young = plant_snapshot(root.path(), &lost_key, "dddddddddddddddd", 16);
         assert_eq!(sweep_guest_orphans(root.path()), 0);
         assert!(snapshot::open(root.path(), &young).is_some());
+    }
+
+    #[test]
+    fn a_start_removes_what_former_agents_left_and_nothing_of_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = root.path().join(name);
+            fs::write(&path, name).unwrap();
+            path
+        };
+        let setup = Setup {
+            firecracker: file("firecracker"),
+            kernel: file("vmlinux"),
+            agent: file("agent"),
+            snapshots: true,
+        };
+        let own = initramfs(root.path(), &setup).unwrap();
+        let dir = own.parent().unwrap();
+        for name in [
+            "initramfs-0000000000000000.cpio",
+            ".initramfs-0000000000000000.0.1",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let key = "f".repeat(32);
+        let former = plant_snapshot(root.path(), &key, "aaaaaaaaaaaaaaaa", 16);
+        assert_eq!(remove_former(root.path(), &setup).unwrap(), 3);
+        assert!(own.exists());
+        assert!(snapshot::open(root.path(), &former).is_none());
+        assert_eq!(remove_former(root.path(), &setup).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_job_whose_guest_image_is_there_needs_no_image_unless_the_registry_has_to_be_asked() {
+        let root = tempfile::tempdir().unwrap();
+        let image = image_ref(DIGEST);
+        let images = crate::images::Images::with_download(|_, _, _, _, _| panic!("not needed"));
+        let ready =
+            |credential| images.ready_guest(root.path(), &image, credential, &Store::Shared);
+        assert!(ready([0; 32]).is_none());
+        let (rootfs, _) = plant_image(root.path(), &image, DIGEST, 1000);
+        assert!(ready([1; 32]).is_none(), "a tenant's own access is checked");
+        assert!(!images.holds(DIGEST));
+        let held = ready([0; 32]).unwrap();
+        assert_eq!(held.rootfs, rootfs);
+        assert!(images.holds(DIGEST), "it counts as used");
+        let key = image_key(&Store::Shared, &image);
+        assert!(
+            !remove_guest_image(root.path(), &key),
+            "until the VM has it"
+        );
+        drop(held);
+        assert!(remove_guest_image(root.path(), &key));
     }
 
     #[test]

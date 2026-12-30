@@ -90,6 +90,8 @@ pub enum Notice {
     },
     CacheSwept(sentinel_cache::gc::GcStats),
     ImagesReclaimed(usize),
+    /// So many files and snapshots of microVMs, which a former version of the worker made, were removed at the start.
+    FormerRemoved(usize),
     /// What a store holds is not known, so nothing of it goes, however full the disk is.
     ImagesUnread(String),
     CostlyCacheHit {
@@ -1203,6 +1205,7 @@ impl Executor {
             }
             thread::sleep(Duration::from_millis(20));
         };
+        crate::microvm::stop_templates(&self.root);
         // What the last jobs left is still being locked. The next start locks what does not make it.
         self.tenants
             .settle(until.saturating_duration_since(Instant::now()));
@@ -1587,9 +1590,21 @@ impl Inner {
             (inner.notify)(Notice::CachesCopied(why));
         }
         inner.state().leftovers = leftovers;
+        inner.know_images();
         inner.ready.store(true, Ordering::Release);
         (inner.notify)(Notice::Ready { runtime, recovered });
         None
+    }
+
+    /// What cannot be read now is learned again from the jobs that use it.
+    fn know_images(&self) {
+        let shared = podman::Store::Shared;
+        let stored = podman::graph_of(&shared)
+            .and_then(|graph| podman::stored(&shared, &graph))
+            .unwrap_or_default();
+        let mut guests = crate::microvm::guest_images(&self.root);
+        guests.retain(crate::microvm::is_shared);
+        self.images.know(&stored, &guests);
     }
 
     /// The first cache and image sweep. It waits for the settings that come after the start: with the budgets not
@@ -1597,18 +1612,26 @@ impl Inner {
     fn first_sweep(inner: &Arc<Inner>) -> bool {
         let known = inner.runner_policy.get().is_some();
         if known {
-            Inner::sweep_beside(inner);
+            let setup = inner.state().runtime.microvm.clone();
+            Inner::sweep_beside(inner, setup);
         }
         known
     }
 
-    /// A sweep on a thread of its own.
-    fn sweep_beside(inner: &Arc<Inner>) {
+    /// A sweep on a thread of its own. The first one names the setup of the microVMs: what a former one left goes before
+    /// the budget is looked at, or images would have to make room for it.
+    fn sweep_beside(inner: &Arc<Inner>, first: Option<Arc<crate::microvm::Setup>>) {
         let watched = Arc::downgrade(inner);
         let _ = thread::Builder::new()
             .name("sentinel-cache-gc".into())
             .spawn(move || {
                 if let Some(inner) = watched.upgrade() {
+                    if let Some(setup) = first
+                        && let Ok(removed @ 1..) =
+                            crate::microvm::remove_former(&inner.root, &setup)
+                    {
+                        (inner.notify)(Notice::FormerRemoved(removed));
+                    }
                     inner.sweep_caches();
                     inner.sweep_images(inner.image_budget());
                 }
@@ -2825,7 +2848,7 @@ impl LinkExecutor for Executor {
 
     fn disk_room(&self) -> Option<u64> {
         if self.images_due() {
-            Inner::sweep_beside(&self.0);
+            Inner::sweep_beside(&self.0, None);
         }
         if !self
             .measured_disk

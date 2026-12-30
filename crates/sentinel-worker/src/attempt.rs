@@ -1245,15 +1245,22 @@ fn prepare(
         // Looking for the image has to wait as well, and a pull may take as long as it likes.
         drop(podman::turn(&job.store, cancel, &waits)?);
         let started = Instant::now();
-        let pulled = job.images.pull_for_tenant(
-            &image,
-            *job.context.tenant.as_bytes(),
-            credential,
-            &authfile,
-            &job.store,
-            podman::IMAGE_PULL_TIMEOUT,
-            cancel,
-        );
+        // Held until the guest runs, so that it cannot go in between.
+        let guest = matches!(isolation, Isolation::Microvm)
+            .then(|| (job.images).ready_guest(root, &image, credential, &job.store))
+            .flatten();
+        let pulled = match &guest {
+            Some(_) => Ok(true),
+            None => job.images.pull_for_tenant(
+                &image,
+                *job.context.tenant.as_bytes(),
+                credential,
+                &authfile,
+                &job.store,
+                podman::IMAGE_PULL_TIMEOUT,
+                cancel,
+            ),
+        };
         let services_pulled = match &services {
             Some((services, _)) if has_registry_auth => services.pulled(cancel),
             _ => Ok(()),

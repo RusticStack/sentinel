@@ -493,6 +493,9 @@ fn executor(
             Notice::ImagesReclaimed(removed) => {
                 tracing::info!(event = "images_reclaimed", removed);
             }
+            Notice::FormerRemoved(removed) => {
+                tracing::info!(event = "former_snapshots_removed", removed);
+            }
             Notice::ImagesUnread(why) => {
                 tracing::warn!(event = "images_unread", reason = %without_addresses(&why), "how much the images take is not known; none is removed until it is");
             }
@@ -537,7 +540,6 @@ fn executor(
                     lease = %lease,
                     mode = start.mode.as_str(),
                     ready_ns = start.ready_ns,
-                    snapshot_built = start.snapshot_built,
                     fallback = start.fallback.as_deref(),
                 );
             }
@@ -614,11 +616,12 @@ fn executor(
             "runner.sandbox = \"microvm\" but the microVM setup is not ready: this worker declines every runner offer"
         );
     }
+    executor.set_runtime(runtime);
+    // Last of the settings: the first sweep waits for it.
     executor.set_runner_policy(sentinel_worker::runner::Policy {
         image: image.clone(),
         sandbox,
     });
-    executor.set_runtime(runtime);
     if let Some(private) = private {
         tracing::info!(
             event = "job_egress_enabled",

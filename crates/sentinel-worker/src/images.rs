@@ -207,6 +207,23 @@ struct State {
     missing: BTreeSet<Box<str>>,
 }
 
+impl State {
+    fn hold(&mut self, digest: &str) {
+        if self.held.contains(digest) {
+            return;
+        }
+        if self.held.len() >= MAX_HELD
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.held.remove(&oldest);
+        }
+        let digest: Box<str> = digest.into();
+        self.order.push_back(digest.clone());
+        self.held.insert(digest);
+        self.version += 1;
+    }
+}
+
 struct Inner {
     state: Mutex<State>,
     download: Download,
@@ -473,6 +490,44 @@ impl Images {
         held
     }
 
+    /// Learns after a start what the shared store and the disks of guests hold already: `stored` and `guests`. Otherwise
+    /// the images of before would be fetched ahead of jobs once more, and this worker would rank last for the jobs
+    /// that use them.
+    pub fn know(&self, stored: &podman::Stored, guests: &[GuestEntry]) {
+        let now = SystemTime::now();
+        let age = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+        let stored = (stored.images.iter())
+            .flat_map(|image| image.digests.iter().map(|d| (age(image.arrived), d, false)));
+        let guests = guests.iter().map(|g| (age(g.used), &g.digest, true));
+        let mut known: Vec<(Duration, &String, bool)> = stored.chain(guests).collect();
+        known.sort_unstable_by_key(|(age, ..)| std::cmp::Reverse(*age));
+        let mut state = self.state();
+        for (age, digest, used) in known {
+            if used && let Some(at) = Instant::now().checked_sub(age) {
+                let last = state.used.entry(digest.as_str().into()).or_insert(at);
+                *last = (*last).max(at);
+            }
+            state.hold(digest);
+        }
+    }
+
+    /// The guest image of a job's image, when it is there and the job may have it without asking the registry again: then
+    /// the image itself is not needed. It counts as used.
+    pub fn ready_guest(
+        &self,
+        root: &Path,
+        image: &str,
+        credential: [u8; 32],
+        store: &podman::Store,
+    ) -> Option<microvm::GuestImage> {
+        if podman::registry_check_needed(credential == [0; 32], store) {
+            return None;
+        }
+        let guest = microvm::held_guest_image(root, image, store)?;
+        self.record(image, store);
+        Some(guest)
+    }
+
     /// Gets the image of the Docker engine into the shared store, unless a guest can already boot with it.
     pub fn pull_engine(&self, root: &Path, cancel: &Cancel) -> Result<()> {
         let image = microvm::ENGINE_IMAGE;
@@ -578,18 +633,9 @@ impl Images {
             }
             state.used.insert(digest.into(), now);
         }
-        if *store != podman::Store::Shared || state.held.contains(digest) {
-            return;
+        if *store == podman::Store::Shared {
+            state.hold(digest);
         }
-        if state.held.len() >= MAX_HELD
-            && let Some(oldest) = state.order.pop_front()
-        {
-            state.held.remove(&oldest);
-        }
-        let digest: Box<str> = digest.into();
-        state.order.push_back(digest.clone());
-        state.held.insert(digest);
-        state.version += 1;
     }
 
     /// The next image to remove from a Podman store to bring it back under `budget`: the least recently used, where one
@@ -1384,6 +1430,45 @@ mod tests {
         assert_eq!(images.in_flight(), 0);
         assert_eq!(images.held(), vec![DIGEST.to_string()]);
         assert!(!images.holds("sha256:never-pulled"));
+    }
+
+    #[test]
+    fn after_a_start_the_images_of_before_are_known_and_not_fetched_ahead_again() {
+        let images = Images::with_download(|_, _, _, _, _| panic!("it is there"));
+        let digest = |c: char| format!("sha256:{}", String::from(c).repeat(64));
+        let mut python = stored("python", HOUR, &[0]);
+        python.digests = vec![digest('a'), digest('b')];
+        let store = podman::Stored {
+            images: vec![python],
+            layers: vec![10],
+        };
+        let guest = |digest: String, age: Duration| GuestEntry {
+            key: "0".repeat(32),
+            digest,
+            bytes: 1,
+            used: SystemTime::now() - age,
+            in_use: false,
+        };
+        let guests = [guest(DIGEST.into(), Duration::from_secs(60))];
+        let before = images.version();
+        images.know(&store, &guests);
+        assert!(images.version() > before, "the controller is told");
+        for digest in [&digest('a'), &digest('b'), &DIGEST.to_owned()] {
+            assert!(images.holds(digest), "{digest}");
+        }
+        let told = images.held_keys(8);
+        assert_eq!(told.len(), 3);
+        assert_eq!(told[0], [0; 8], "the last used first");
+        let ahead = images.prefetch(IMAGE, Duration::from_secs(1), &cancel());
+        assert!(ahead.is_none(), "{ahead:?}");
+        // The image of a guest that ran a minute ago is not removed either.
+        let mut same = stored("same", HOUR, &[0]);
+        same.digests = vec![DIGEST.into()];
+        let full = podman::Stored {
+            images: vec![same],
+            layers: vec![10],
+        };
+        assert_eq!(images.reclaimable(&full, 0, &HashSet::new(), || None), None);
     }
 
     #[test]
