@@ -639,9 +639,9 @@ fn keep_dated(
     if !current || plan.skipped > 0 || place.exists() {
         return Ok(());
     }
-    let others = || lease::sweep(entry).map_or(true, |found| found.active > pins);
     let full = settled::count_dated(dir) >= MAX_DATED;
-    if full && others() {
+    // Spares the work below. What decides is the look right before the move.
+    if full && lease::sweep(entry).map_or(true, |found| found.active > pins) {
         return Ok(());
     }
     plan.dirs.clone_from(&blob.dirs);
@@ -655,16 +655,9 @@ fn keep_dated(
     if let Some(beside) = place.parent() {
         fs::create_dir_all(beside)?;
     }
-    // A job is shown its copy by the path, so none is moved when one is known to have come during the work above.
-    if full && others() {
-        return Ok(());
-    }
     if full && let Some(old) = settled::oldest_dated(dir) {
         let aside = staging.with_extension("old");
-        fs::rename(&old, &aside)?;
-        // A job that came meanwhile may have been given it. One that comes from here on finds it gone and copies.
-        if others() {
-            fs::rename(&aside, &old)?;
+        if !lease::set_aside(entry, pins, &old, &aside)? {
             return Ok(());
         }
         fs::remove_dir_all(&aside)?;
