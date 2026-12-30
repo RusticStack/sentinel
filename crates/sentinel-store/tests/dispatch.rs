@@ -9,7 +9,7 @@ use sentinel_core::{
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::cache::Trust;
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
-use sentinel_protocol::summary::{AttemptSummary, StepOutcome, StepRecord};
+use sentinel_protocol::summary::{AttemptSummary, SettlePhases, StepOutcome, StepRecord};
 use sentinel_store::{
     Durability, Error, Store,
     artifacts::{self, State},
@@ -2361,6 +2361,10 @@ fn a_verdict_frees_the_cores_and_the_worker_being_done_frees_the_rest() {
     let settlement = sentinel_protocol::summary::Settlement {
         caches: Vec::new(),
         settle_ns: Some(7),
+        phases: SettlePhases {
+            store_ns: Some(5),
+            ..SettlePhases::default()
+        },
     }
     .encode()
     .unwrap();
@@ -2390,6 +2394,7 @@ fn a_verdict_frees_the_cores_and_the_worker_being_done_frees_the_rest() {
         (summary.steps_ns, summary.settle_ns),
         (Some(SUMMARY_STEPS), Some(7))
     );
+    assert_eq!(summary.settle_phases.store_ns, Some(5));
     assert!(place(&s.f, s.worker, s.f.pool, at(1_700)).is_some());
 }
 
