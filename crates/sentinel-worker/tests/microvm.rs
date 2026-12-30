@@ -882,6 +882,52 @@ fn network_pids(root: &std::path::Path, attempt: AttemptId) -> Vec<u32> {
     holder.parse().into_iter().chain(pasta).collect()
 }
 
+/// The device and the place of each mount in `mountinfo`, and whether one of its tags begins with one of `tagged`.
+fn mounts(mountinfo: &str, tagged: &[&str]) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    for line in mountinfo.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let mut tags = words[6..].iter().take_while(|word| **word != "-");
+        let has = tags.any(|tag| tagged.iter().any(|kind| tag.starts_with(kind)));
+        found.push((format!("{} {} {}", words[2], words[3], words[4]), has));
+    }
+    found
+}
+
+/// A disk that somebody unmounts while a VM runs has to be free then. Unmounting takes root, so this looks at whether the
+/// VM's copy of each mount hears of it.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_running_vm_keeps_no_disk_of_the_machine_mounted() {
+    let setup = setup();
+    pull();
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("a/workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let (attempt, vm) = start(&temp.path().join("root"), &setup, &workspace, &[]);
+    let own = fs::read_link("/proc/self/ns/mnt").unwrap();
+    let here = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let here = mounts(&here, &["shared:", "master:"]);
+    let mut seen = 0;
+    for pid in processes_mentioning(&attempt.to_string()) {
+        let Ok(namespace) = fs::read_link(format!("/proc/{pid}/ns/mnt")) else {
+            continue;
+        };
+        if namespace == own {
+            continue;
+        }
+        let there = fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap_or_default();
+        for (place, hears) in mounts(&there, &["master:"]) {
+            if here.contains(&(place.clone(), true)) {
+                assert!(hears, "process {pid} keeps {place}\n{there}");
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0, "no process of the VM has a mount of the machine");
+    vm.destroy().unwrap();
+}
+
 fn pid_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
