@@ -2416,8 +2416,28 @@ fn a_log_that_is_being_flushed_when_its_job_ends_does_not_hold_up_the_next_offer
     let next = half.offers.recv_timeout(deadline).unwrap().0;
     assert!(jobs.contains(&next.job));
 
+    let log_state = || {
+        let (tenant, run, job) = (d.tenant, half.offer.run, half.offer.job);
+        let run = d
+            .store
+            .read(|c| sentinel_store::status::run(c, tenant, run));
+        let jobs = run.unwrap().jobs;
+        jobs.iter().find(|j| j.id == job).unwrap().log_state
+    };
+    assert_eq!(log_state(), Some(dispatch::LogState::Incomplete));
+
     // Only a pipe somebody is writing to has anything in it.
     assert!(!std::fs::read(&pipe).unwrap().is_empty());
+    // It cannot be synced either, so storing the end fails. The worker has no answer and says it again.
+    eventually("the log is complete after all", || {
+        let reporter = half.recorder.reporter.lock().unwrap().clone();
+        let _ = reporter.unwrap().log_end(attempt, 1, &[]);
+        thread::sleep(Duration::from_millis(100));
+        log_state() == Some(dispatch::LogState::Complete)
+    });
+    eventually("the end is acknowledged", || {
+        half.recorder.log_ends.lock().unwrap().contains(&attempt)
+    });
     half.process.stop().unwrap();
 }
 
