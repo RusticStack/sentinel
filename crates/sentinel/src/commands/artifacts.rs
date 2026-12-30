@@ -725,7 +725,7 @@ fn fetch(
             }
         }
         if part_file.hasher.finalize().to_hex().as_str() == digest {
-            return part_file.file.sync_all().map_err(local);
+            return settle(&part_file.file, part).map_err(local);
         }
         // Bytes an earlier run left may belong to other content: fetch everything once more.
         if !resumed {
@@ -736,6 +736,14 @@ fn fetch(
         resumed = false;
         part_file.restart().map_err(local)?;
     }
+}
+
+/// Puts a complete download on the disk. After a failure the next run starts over: it would find the bytes in memory, and
+/// its sync would succeed, because the kernel reports a failed write once.
+fn settle(file: &fs::File, part: &Path) -> std::io::Result<()> {
+    file.sync_all().inspect_err(|_| {
+        let _ = fs::remove_file(part);
+    })
 }
 
 fn resume(part: &mut Part, len: u64, buf: &mut [u8]) -> std::io::Result<bool> {
@@ -870,6 +878,17 @@ pub(super) fn cache(client: &Client, output: Output, attempt: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The null device refuses to be synced.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_that_could_not_be_synced_is_not_continued() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("a.part");
+        fs::write(&part, b"complete").unwrap();
+        settle(&fs::File::open("/dev/null").unwrap(), &part).unwrap_err();
+        assert!(!part.exists());
+    }
 
     #[test]
     fn a_tree_walks_into_regular_files_only_sorted_by_their_manifest_path() {

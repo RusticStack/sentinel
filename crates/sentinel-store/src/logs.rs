@@ -117,6 +117,8 @@ struct Open {
     seg: u32,
     file: Option<File>,
     seg_len: u64,
+    /// How much of the segment a sync has proven to be on the disk.
+    synced_len: u64,
     index: File,
     index_len: u64,
     last_seq: u64,
@@ -356,7 +358,7 @@ impl LogStore {
         }
         let result = f(guard.as_mut().expect("opened above"));
         if matches!(result, Err(Error::Io(_))) {
-            *guard = None;
+            give_up(&mut guard);
         }
         slot.publish(guard.as_ref());
         result
@@ -559,6 +561,7 @@ impl LogStore {
             seg: 0,
             file: None,
             seg_len: 0,
+            synced_len: 0,
             index: OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -580,6 +583,7 @@ impl LogStore {
             dirty: false,
         };
         if w.ended.is_some() {
+            sync_dir(&w.dir)?;
             for (n, compressed) in &segs {
                 if !compressed {
                     self.compressor.enqueue(seg_path(&w.dir, *n, false));
@@ -662,25 +666,15 @@ impl LogStore {
             }
             let complete_len = decoder.complete;
             let path = seg_path(&w.dir, n, false);
+            // A resend of what is kept here is acknowledged as a duplicate, so it has to be on the disk.
+            let file = renew(&path, complete_len)?;
             if ended || top != Some(n) {
                 seal_entry(&w, n, &mut pending);
-                OpenOptions::new()
-                    .write(true)
-                    .open(&path)?
-                    .set_len(complete_len)?;
                 queue.push(path);
             } else {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .read(true)
-                    .truncate(false)
-                    .open(&path)?;
-                file.set_len(complete_len)?;
-                // Unsynced frames from a dropped writer are acked as duplicates on resend; sync survivors before serving.
-                file.sync_data()?;
-                file.seek(SeekFrom::End(0))?;
                 w.seg = n;
                 w.seg_len = complete_len;
+                w.synced_len = complete_len;
                 w.seg_checkpointed = advanced;
                 w.file = Some(file);
             }
@@ -757,7 +751,9 @@ impl LogStore {
         Ok(appended)
     }
 
-    pub fn sync(&self, attempt: AttemptId) -> Result<()> {
+    /// Returns the last sequence of the log as it then is on the disk. Frames beyond it were given up since they were
+    /// appended, and are not to be acknowledged.
+    pub fn sync(&self, attempt: AttemptId) -> Result<u64> {
         let slot = self
             .open
             .lock()
@@ -769,9 +765,9 @@ impl LogStore {
         let Some(w) = guard.as_mut() else {
             return Err(Error::Conflict);
         };
-        let result = sync_dirty(w);
+        let result = sync_dirty(w).map(|()| w.last_seq);
         if result.is_err() {
-            *guard = None;
+            give_up(&mut guard);
             slot.publish(None);
         }
         result
@@ -838,18 +834,11 @@ impl LogStore {
             sync_dir(&w.dir)?;
         }
         let file = w.file.as_mut().expect("opened above");
-        let written = file.write_all(&w.scratch).and_then(|()| {
-            if durable {
-                // Covers every deferred frame written before this one too.
-                file.sync_data()
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(e) = written {
-            // Never acknowledged: truncate back so a later frame never lands behind a torn record.
-            let _ = file.set_len(w.seg_len);
-            return Err(e.into());
+        file.write_all(&w.scratch)?;
+        if durable {
+            // Covers every deferred frame written before this one too.
+            file.sync_data()?;
+            w.synced_len = w.seg_len + record_len;
         }
         w.dirty = !durable;
         let step_changed = frame.step != w.step;
@@ -886,10 +875,8 @@ impl LogStore {
         // lines the log holds through its last one, and a crash between the two must not leave an index claiming
         // a segment whose tail was never written — a reader would trust it, and the worker's resends would read as
         // duplicates nothing can fill.
-        if let Some(file) = w.file.as_ref() {
-            file.sync_data()?;
-        }
-        w.dirty = false;
+        w.dirty = true;
+        sync_dirty(w)?;
         let mut entry = Vec::with_capacity(INDEX_ENTRY_BYTES);
         seal_entry(w, w.seg, &mut entry);
         index_write(w, &entry)?;
@@ -898,6 +885,7 @@ impl LogStore {
         self.compressor.enqueue(seg_path(&w.dir, w.seg, false));
         w.seg += 1;
         w.seg_len = 0;
+        w.synced_len = 0;
         w.since_index = 0;
         w.seg_checkpointed = false;
         Ok(())
@@ -1611,8 +1599,31 @@ fn sync_dirty(w: &mut Open) -> Result<()> {
             file.sync_data()?;
         }
         w.dirty = false;
+        w.synced_len = w.seg_len;
     }
     Ok(())
+}
+
+/// Closes a log that could not be written or synced, without the frames no sync has proven: the kernel reports a failed
+/// write once, and a later sync would succeed although they are not on the disk. The worker sends them again.
+fn give_up(open: &mut Option<Open>) {
+    if let Some(w) = open.take()
+        && let Some(file) = &w.file
+    {
+        let _ = file.set_len(w.synced_len);
+    }
+}
+
+/// Replaces a segment by a copy of its first `len` bytes that is on the disk. A sync of the file itself would prove
+/// nothing: an earlier one may have failed, perhaps in another process.
+fn renew(path: &Path, len: u64) -> Result<File> {
+    let tmp = path.with_extension("tmp");
+    let mut file = File::create(&tmp)?;
+    crate::objects::rewrite(&mut File::open(path)?, &mut file, len)?;
+    file.sync_data()?;
+    fs::rename(&tmp, path)?;
+    sync_dir(path.parent().expect("a segment is in a directory"))?;
+    Ok(file)
 }
 
 /// Syncs the frames first: a hole that is closed on disk while the frame that closed it is not would have the resend

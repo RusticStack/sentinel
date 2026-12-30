@@ -491,8 +491,9 @@ impl Output for LogPipe {
         st.unsynced += 1;
         if st.unsynced >= SYNC_EVERY
             && let Some(spool) = st.spool.as_mut()
-            && spool.sync().is_ok()
         {
+            // A sync that failed is made up for by the next one, which writes the whole spool again: not after every write.
+            let _ = spool.sync();
             st.unsynced = 0;
         }
         self.pump(st);
