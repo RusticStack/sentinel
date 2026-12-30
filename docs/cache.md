@@ -24,6 +24,8 @@ The class says when old content may be used. The part of the key before its last
 | `compiler` | The stem is the same | What a compiler wrote and updates by itself: `GOCACHE`, Cargo's `target` |
 | `dependencies` (default) | The whole key is the same, and so are the image and the paths | An installed set that nobody checks again: `node_modules`, `.venv`, `vendor` |
 
+Nothing that is built from the checkout belongs in a `downloads` cache, see [recipes](recipes.md#toolchains).
+
 So with `downloads` and `compiler`, a changed lock file still finds the last content, and the tool brings it up to date. With `dependencies` it starts empty.
 
 - Put what changes last in the key, once: `cc-normal-${{ hash_files('Cargo.lock') }}`.
@@ -44,7 +46,9 @@ Before the first step the worker puts the cached files in place. Once the job ha
 
 If two jobs store the same cache at the same time, one wins and the other's changes are left out. Any problem with a cache means that the job builds from nothing. It never fails a job, and it never skips a step: tests run even if everything else was cached.
 
-**Files keep their times.** Files that came out of a cache, and sources that did not change, have the times they had when the cache was made. Tools that compare times, such as Cargo, Maven and make, therefore rebuild only what changed. A source that did change is always newer than everything that was restored, by at least a full second for tools that compare no finer; after a job that built at the same time, a job may wait up to 3 seconds for that. A source that the job itself changed counts as new in the next one. Dependencies that a restored compiler output was not built with, because another job filled them first, count as new for that output and are copied once to get their time. The copy stays beside the cache for the jobs after that, needs as much room again and counts towards the size of the caches. There are at most two of them for one cache, and the one not used for longest makes room for a new one.
+**Files keep their times.** Files that came out of a cache, and sources that did not change, have the times they had when the cache was made. Tools that compare times, such as Cargo, Maven and make, therefore rebuild only what changed. A source that did change is always newer than everything that was restored, by at least a full second for tools that compare no finer; after a job that built at the same time, a job may wait up to 3 seconds for that. A source that the job itself changed counts as new in the next one. 
+
+**Jobs that share a cache keep their own version of it.** A job whose compiler output comes back also gets the version of the other caches that this output was built beside, even if other jobs have stored newer ones or the lock file has changed since; what is missing in it, the tool downloads. So what one job adds does not make another build again. Every other job gets the newest version. Versions share the files that are the same in them, and up to 16 are kept beside the newest, the least recently used going first. If a job's own version is gone, it gets the newest: all of it then counts as new for that output, so everything is built once, and it is copied once to get its time. The copy stays beside the cache for the jobs after that, needs as much room again and counts towards the size of the caches. There are at most two of them for one cache, and the one not used for longest makes room for a new one.
 
 **Links are not stored.** Only files and directories are. That breaks a `.venv`, `node_modules/.bin` and pnpm's default layout; [recipes](recipes.md#symlinks-are-not-cached) shows what to do.
 

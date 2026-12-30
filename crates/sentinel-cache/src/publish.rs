@@ -635,8 +635,7 @@ fn keep_dated(
     phases: &mut Phases,
 ) -> Result<(), Stop> {
     let place = settled::dated(dir, at);
-    let current = crate::restore::current(entry).is_ok_and(|(_, current)| current == dir);
-    if !current || plan.skipped > 0 || place.exists() {
+    if !dir.is_dir() || plan.skipped > 0 || place.exists() {
         return Ok(());
     }
     let full = settled::count_dated(dir) >= MAX_DATED;

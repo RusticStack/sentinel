@@ -133,8 +133,13 @@ pub fn restore_remote(
                 compat: &attached.compat,
                 paths: attached.paths(),
             };
-            current(&entry_dir)
-                .map(|(name, dir)| (name, dir.clone(), manifest::lookup(&dir, &want)))
+            current(&entry_dir).map(|(name, dir)| {
+                let hit = manifest::lookup(&dir, &want);
+                match beside_output(env, &entry_dir, &hit, &want) {
+                    Some(own) => own,
+                    None => (name, dir, hit),
+                }
+            })
         }
     };
     lookup_ns += ns(started);
@@ -180,10 +185,60 @@ pub fn restore_remote(
             } else {
                 miss
             };
+            // It would be chosen again for as long as the output beside it stays.
+            if miss == Miss::Corrupt && current(&entry_dir).is_ok_and(|(_, now)| now != gen_dir) {
+                let _ = hide(&gen_dir);
+            }
             attached.outcome = Outcome::Miss(miss);
         }
     }
     attached
+}
+
+/// Has no further job find a generation that is not the current one.
+pub(crate) fn hide(gen_dir: &Path) -> io::Result<()> {
+    match fs::write(gen_dir.join(scope::WITHDRAWN_NAME), b"") {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The generation that every restored compiler output was built beside, when the current one is another. Jobs with
+/// output of their own share an entry and each stores what it added: in the current generation everything would count as
+/// new for the others, and all of their sources with it.
+fn beside_output(
+    env: &Context<'_>,
+    entry: &Path,
+    current: &Outcome,
+    want: &Request<'_>,
+) -> Option<(String, PathBuf, Outcome)> {
+    if want.scope.class == Class::Compiler {
+        return None;
+    }
+    let built: Vec<&Basis> = env
+        .compiled
+        .iter()
+        .filter(|c| c.outcome.is_hit())
+        .map(|c| &c.basis)
+        .collect();
+    let known = |outcome: &Outcome| {
+        matches!(outcome, Outcome::Hit(hit)
+            if built.iter().all(|basis| basis.with(&hit.manifest.files_digest).is_some()))
+    };
+    if built.iter().all(|basis| basis.beside.is_empty()) || known(current) {
+        return None;
+    }
+    let mut names: Vec<String> = fs::read_dir(entry)
+        .ok()?
+        .filter_map(|child| child.ok()?.file_name().into_string().ok())
+        .filter(|name| gen_name_shape(name))
+        .collect();
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    names.into_iter().find_map(|name| {
+        let dir = entry.join(&name);
+        let hit = manifest::lookup(&dir, want);
+        (known(&hit) && !dir.join(scope::WITHDRAWN_NAME).exists()).then_some((name, dir, hit))
+    })
 }
 
 pub(crate) fn current(entry: &Path) -> Result<(String, PathBuf), Miss> {
@@ -1243,6 +1298,214 @@ mod tests {
             &|| false,
         )
         .unwrap()
+    }
+
+    /// Seals compiler output under `name` that was built beside `deps`.
+    #[cfg(unix)]
+    fn output_beside(root: &Path, cs: &Scope, listing: [u8; 32], at: Option<i64>) {
+        let (_, cd) = compiler();
+        let basis = Basis {
+            sources: None,
+            beside: vec![Beside { listing, at }],
+        };
+        let payloads: &[&[(&str, &[u8])]] = &[&[("app", b"built")]];
+        seal(
+            root,
+            &Seal {
+                basis,
+                ..Seal::at(cs, KEY, &cd, payloads)
+            },
+        );
+    }
+
+    /// Another job adds `file` to the newest generation. Returns the one it stores.
+    #[cfg(unix)]
+    fn another_adds(root: &Path, ws: &Path, ds: &Scope, file: &str, at: i64) -> String {
+        fs::create_dir(ws).unwrap();
+        let mut dd = decl(&["/vendor"]);
+        dd.class = ds.class;
+        let mut deps = restore_one(root, ws, &dd, ds.clone());
+        fs::write(deps.targets[0].dir.join(file), file).unwrap();
+        let _ = fs::remove_file(deps.targets[0].dir.join("gone"));
+        deps.finished = true;
+        let stored = crate::publish::commit(
+            root,
+            &deps,
+            Trust::Protected,
+            UnixMillis(at),
+            Instant::now() + Duration::from_secs(60),
+            &|| false,
+        );
+        match stored.unwrap() {
+            Published::Sealed { generation, .. } => generation,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_gets_the_generation_its_output_was_built_beside_and_not_a_newer_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let ((cs, _), ds, dd) = (compiler(), scope(), decl(&["/vendor"]));
+        let (entry, own) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&[("lib", b"lib")]]));
+        let listing = manifest::read_files(&own).unwrap().digest();
+        output_beside(&root, &cs, listing, None);
+        let newer = another_adds(
+            &root,
+            &temp.path().join("other"),
+            &ds,
+            "tool",
+            1_700_000_001_000,
+        );
+
+        let mine = beside_output(&root, &temp.path().join("mine"), &cs, &ds);
+        assert_eq!(entry.join(mine.generation.as_ref().unwrap()), own);
+        assert_eq!((mine.at, mine.stats.files), (None, 1));
+
+        // What is known to be damaged is not found by this way either.
+        mine.withdraw(&root).unwrap();
+        let next = beside_output(&root, &temp.path().join("next"), &cs, &ds);
+        assert_eq!(next.generation.as_ref(), Some(&newer));
+        assert!(next.at.is_some(), "all of it is new for that output");
+        drop((mine, next));
+
+        fs::remove_dir_all(own).unwrap();
+        let next = beside_output(&root, &temp.path().join("gone"), &cs, &ds);
+        assert!(next.generation.as_ref() == Some(&newer) && next.at.is_some());
+    }
+
+    /// A part of the output that was not built again since is older than that time and has to stay so.
+    #[cfg(unix)]
+    #[test]
+    fn a_generation_that_was_new_for_the_output_keeps_that_time_when_others_store_more() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let ((cs, _), ds, dd) = (compiler(), scope(), decl(&["/vendor"]));
+        let (_, own) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&[("lib", b"lib")]]));
+        let listing = manifest::read_files(&own).unwrap().digest();
+        output_beside(&root, &cs, listing, Some(LISTED + 5));
+        another_adds(
+            &root,
+            &temp.path().join("other"),
+            &ds,
+            "tool",
+            1_700_000_001_000,
+        );
+        for (ws, copied) in [("first", 3), ("second", 0)] {
+            let mut mine = beside_output(&root, &temp.path().join(ws), &cs, &ds);
+            assert_eq!(
+                (mine.at, mine.stats.copied_bytes),
+                (Some(LISTED + 5), copied)
+            );
+            let left = put_away(&root, &mut mine);
+            assert_eq!(left, Published::Skipped(SkipReason::Unchanged));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_lock_file_leaves_a_job_its_own_downloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let ((cs, cd), mut ds, mut dd) = (compiler(), scope(), decl(&["/vendor"]));
+        ds.class = Class::Downloads;
+        dd.class = Class::Downloads;
+        let (_, own) = seal(
+            &root,
+            &Seal::at(&ds, "deps-ffff0000", &dd, &[&[("lib", b"lib")]]),
+        );
+        let listing = manifest::read_files(&own).unwrap().digest();
+        output_beside(&root, &cs, listing, None);
+        another_adds(
+            &root,
+            &temp.path().join("other"),
+            &ds,
+            "more",
+            1_700_000_001_000,
+        );
+
+        let ws = temp.path().join("mine");
+        fs::create_dir(&ws).unwrap();
+        let built = [restore_one(&root, &ws, &cd, cs)];
+        let env = Context {
+            compiled: &built,
+            ..env(&root, &ws)
+        };
+        let mine = restore(&env, &dd, Some(KEY.to_owned()), ds, "attempt-1");
+        assert_eq!((mine.at, mine.stats.files), (None, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_output_keeps_its_generation_however_often_another_job_stores() {
+        use crate::gc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let (ds, dd) = (scope(), decl(&["/vendor"]));
+        let lib = [7u8; 1000];
+        let (entry, own) = seal(
+            &root,
+            &Seal::at(&ds, KEY, &dd, &[&[("gone", &lib[..500]), ("lib", &lib)]]),
+        );
+        let own = own.file_name().unwrap().to_str().unwrap().to_owned();
+        let output = |name: &str| {
+            let ws = temp.path().join(format!("output-{name}"));
+            fs::create_dir_all(&ws).unwrap();
+            let (mut cs, cd) = compiler();
+            cs.name = name.to_owned();
+            restore_one(&root, &ws, &cd, cs)
+        };
+        let used = |output: &Attached, generation: &str| {
+            let ws = temp.path().join("used");
+            fs::create_dir_all(&ws).unwrap();
+            let mut deps = restore_one(&root, &ws, &dd, ds.clone());
+            deps.lease = None;
+            gc::note_use(&root, output, &deps, generation).unwrap();
+        };
+        let sweep = |budget| gc::sweep_at(&root, budget, gc::DEFAULT_PASS_WORK, 1_700_000_100_000);
+        let kept = || {
+            let names = fs::read_dir(&entry).unwrap().flatten();
+            names
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| gen_name_shape(name))
+                .collect::<HashSet<_>>()
+        };
+
+        let (seldom, often) = (output("seldom"), output("often"));
+        used(&seldom, &own);
+        let mut stored = Vec::new();
+        for turn in 1..=20 {
+            let ws = temp.path().join(format!("turn-{turn}"));
+            let at = 1_700_000_000_000 + turn * 1000;
+            stored.push(another_adds(&root, &ws, &ds, &format!("f{turn:02}"), at));
+            used(&often, stored.last().unwrap());
+            let stats = sweep(gc::DEFAULT_BUDGET_BYTES);
+            assert!(kept().contains(&own), "turn {turn}");
+            assert!(kept().len() <= 3, "{:?}", kept());
+            assert_eq!(
+                stats.estimated_bytes,
+                1500 + 3 * turn as u64,
+                "each file once"
+            );
+        }
+
+        // More of them than are kept: the one used last stays, and the current one in any case.
+        for n in 0..=gc::MAX_USES {
+            used(&output(&format!("more-{n}")), &stored[19]);
+        }
+        used(&seldom, &own);
+        sweep(gc::DEFAULT_BUDGET_BYTES);
+        assert!(kept().contains(&own));
+        let uses = fs::read_dir(entry.join(scope::USES_NAME)).unwrap().count();
+        assert_eq!(uses, gc::MAX_USES);
+
+        // Of what does not fit, the generations beside the current one go first, and only if that gives room.
+        let stats = sweep(1559);
+        assert_eq!(stats.generations_removed, 1);
+        assert!(!kept().contains(&own) && kept().contains(&stored[19]));
+        assert_eq!(stats.estimated_bytes, 1060);
     }
 
     /// What the job's compiler output was built beside is told by this: without it the next job builds all of it again.

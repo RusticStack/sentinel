@@ -42,6 +42,8 @@ A `downloads` or `compiler` key is a fixed start and a hash at the end. Give bui
 
 Cache a tool's whole home, not a directory in it: Cargo also writes beside `registry`. Put what need not be kept in `/tmp`.
 
+What is built from the checkout does not belong in a `downloads` cache: another job would use it as if it had been downloaded, although it was built from another commit. `mvn install` puts the project's own modules there. Use `verify` or `package`, or remove the project's own group from the repository as the last step: `rm -rf /cache/m2/com/example/shop`.
+
 Java does not look at `HOME`. Without the variables above, Gradle and Maven write to `/root`, whatever `HOME` says.
 
 ## Rust with clippy and rustfmt

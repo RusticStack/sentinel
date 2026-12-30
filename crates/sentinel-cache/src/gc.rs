@@ -1,12 +1,14 @@
 use std::{
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
-use crate::{lease, manifest, scope};
+use crate::{attach::Attached, lease, manifest, scope};
 
 /// The most a derived storage budget reaches, however large the disk.
 pub const MAX_BUDGET_BYTES: u64 = 50 << 30;
@@ -20,6 +22,13 @@ pub const IDLE_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MAX_CURRENT_BYTES: u64 = 256;
 
 const ENTRY_DEPTH: u32 = 2;
+
+/// Compiler outputs that can each keep one generation of an entry beside the current one. Past that, the one that was
+/// not used for longest finds another generation and builds everything once.
+pub const MAX_USES: usize = 16;
+
+/// Entries whose shared files are remembered. Past that all of them are counted again.
+const MAX_COUNTED: usize = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcStats {
@@ -60,6 +69,8 @@ struct Candidate {
     path: PathBuf,
     entry: PathBuf,
     name: String,
+    used_ms: i64,
+    /// What goes with it when the ones used later than it stay.
     bytes: u64,
 }
 
@@ -237,6 +248,33 @@ impl Gc {
             self.writing(entry);
         }
         let (current, used_ms, mut gens) = self.generations(entry);
+        let uses = uses(entry, self.now_ms);
+        for used in &uses {
+            if let Some(candidate) = gens.iter_mut().find(|g| g.name == used.generation) {
+                candidate.used_ms = candidate.used_ms.max(used.at_ms);
+            }
+        }
+        let there = |used: &Use| gens.iter().any(|g| g.name == used.generation);
+        let (wanted, idle): (Vec<_>, Vec<_>) = uses
+            .iter()
+            .enumerate()
+            .partition(|(index, used)| *index < MAX_USES && used.fresh && there(used));
+        let keep = |g: &Candidate| Some(&g.name) == current.as_ref();
+        let others = gens.iter().filter(|g| !keep(g));
+        let spare = others.max_by(|a, b| a.name.cmp(&b.name));
+        let spare = spare.map(|g| g.name.clone());
+        let spared = |g: &Candidate| {
+            Some(&g.name) == spare.as_ref() || wanted.iter().any(|(_, u)| u.generation == g.name)
+        };
+        // They go from the last to the first, so a file that several share goes with the first of them.
+        gens.sort_by(|a, b| {
+            let rank = |g: &Candidate| (!keep(g), !spared(g), -g.used_ms);
+            rank(a).cmp(&rank(b)).then_with(|| b.name.cmp(&a.name))
+        });
+        let shared = self.shared(entry, &gens);
+        for (candidate, shared) in gens.iter_mut().zip(shared) {
+            candidate.bytes = candidate.bytes.saturating_sub(shared);
+        }
         self.stats.generations_seen += gens.len() as u64;
         // Manifest bytes are read from disk: sums saturate rather than wrap or panic on a lying value.
         let seen = gens.iter().fold(0u64, |sum, g| sum.saturating_add(g.bytes));
@@ -270,9 +308,9 @@ impl Gc {
             });
             return;
         }
-        gens.sort_by(|a, b| a.name.cmp(&b.name));
-        let keep = |g: &Candidate| Some(&g.name) == current.as_ref();
-        let spare = gens.iter().rev().find(|g| !keep(g)).map(|g| g.name.clone());
+        for (_, used) in idle {
+            let _ = fs::remove_file(&used.file);
+        }
         let mut kept_bytes = 0u64;
         let mut kept = 0u64;
         for cand in gens {
@@ -284,7 +322,7 @@ impl Gc {
                 kept += 1;
                 continue;
             }
-            if Some(&cand.name) == spare.as_ref() {
+            if spared(&cand) {
                 kept_bytes = kept_bytes.saturating_add(cand.bytes);
                 kept += 1;
                 self.evictable.push(cand);
@@ -300,6 +338,39 @@ impl Gc {
                 generations: kept,
             });
         }
+    }
+
+    /// How much of each generation is in one that stands before it: they are hard links to one file.
+    fn shared(&mut self, entry: &Path, gens: &[Candidate]) -> Vec<u64> {
+        /// A generation never changes, so its files are only looked at again when the entry has others or another
+        /// order. Copies with another time come and go without that, and count whole until then.
+        static COUNTED: Mutex<Option<Counted>> = Mutex::new(None);
+        type Counted = HashMap<PathBuf, (Vec<String>, Vec<u64>)>;
+
+        if gens.len() < 2 {
+            return vec![0; gens.len()];
+        }
+        let names: Vec<String> = gens.iter().map(|g| g.name.clone()).collect();
+        {
+            let counted = COUNTED.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((of, shared)) = counted.as_ref().and_then(|c| c.get(entry))
+                && *of == names
+            {
+                return shared.clone();
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut files = 0;
+        let count = |g: &Candidate| shared_with(&g.path, &mut seen, &mut files);
+        let shared: Vec<u64> = gens.iter().map(count).collect();
+        self.work += files / FILES_PER_WORK;
+        let mut counted = COUNTED.lock().unwrap_or_else(|p| p.into_inner());
+        let counted = counted.get_or_insert_default();
+        if counted.len() >= MAX_COUNTED {
+            counted.clear();
+        }
+        counted.insert(entry.to_owned(), (names, shared.clone()));
+        shared
     }
 
     fn fresh(&self, meta: &fs::Metadata) -> bool {
@@ -379,6 +450,7 @@ impl Gc {
                 path: child.path(),
                 entry: entry.to_path_buf(),
                 name: name.to_owned(),
+                used_ms: generation_ms(name).unwrap_or(0),
                 bytes,
             });
         }
@@ -476,14 +548,16 @@ impl Gc {
     fn enforce_budget(&mut self, budget_bytes: u64, mut total: u64) -> u64 {
         let walked_out = std::mem::replace(&mut self.stats.truncated, false);
         self.max_work = self.work.saturating_add(self.max_work);
-        self.evictable.sort_by(|a, b| a.name.cmp(&b.name));
+        self.evictable
+            .sort_by(|a, b| (a.used_ms, &a.name).cmp(&(b.used_ms, &b.name)));
         let evictable = std::mem::take(&mut self.evictable);
         for cand in evictable {
             if total <= budget_bytes || self.stats.truncated {
                 break;
             }
             let entry = cand.entry.clone();
-            if !self.removable(&entry) {
+            // All that it has is in others that stay.
+            if cand.bytes == 0 || !self.removable(&entry) {
                 continue;
             }
             let bytes = cand.bytes;
@@ -552,6 +626,83 @@ fn read_current(entry: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+/// One look at a file is much less than one unit of a pass's work, which can read a manifest.
+const FILES_PER_WORK: u64 = 32;
+
+/// The bytes of a generation's files that are in `seen` already. Adds the others.
+fn shared_with(generation: &Path, seen: &mut HashSet<u64>, files: &mut u64) -> u64 {
+    cfg_select! {
+        unix => {
+            use std::os::unix::fs::MetadataExt;
+            let mut dirs = vec![generation.to_owned()];
+            let mut shared = 0u64;
+            while let Some(dir) = dirs.pop() {
+                for child in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let Ok(meta) = child.metadata() else { continue };
+                    *files += 1;
+                    if meta.is_dir() {
+                        dirs.push(child.path());
+                    } else if meta.nlink() > 1 && !seen.insert(meta.ino()) {
+                        shared = shared.saturating_add(meta.len());
+                    }
+                }
+            }
+            shared
+        }
+        _ => {
+            let _ = (generation, seen, files);
+            0
+        }
+    }
+}
+
+struct Use {
+    file: PathBuf,
+    generation: String,
+    at_ms: i64,
+    fresh: bool,
+}
+
+/// The latest first.
+fn uses(entry: &Path, now_ms: i64) -> Vec<Use> {
+    let children = fs::read_dir(entry.join(scope::USES_NAME)).into_iter();
+    let mut uses: Vec<Use> = children
+        .flatten()
+        .flatten()
+        .map(|child| {
+            let at_ms = child.metadata().ok().as_ref().and_then(modified_ms);
+            let at_ms = at_ms.unwrap_or(0);
+            Use {
+                generation: fs::read_to_string(child.path()).unwrap_or_default(),
+                file: child.path(),
+                at_ms,
+                fresh: at_ms.saturating_add(IDLE_TTL.as_millis() as i64) > now_ms,
+            }
+        })
+        .collect();
+    uses.sort_by_key(|used| std::cmp::Reverse(used.at_ms));
+    uses
+}
+
+/// Keeps `generation` of `used` for as long as `output`, which was built beside it, is used. One output keeps one
+/// generation, so a job that runs often takes nothing from one that runs seldom.
+pub fn note_use(
+    cache_root: &Path,
+    output: &Attached,
+    used: &Attached,
+    generation: &str,
+) -> std::io::Result<()> {
+    let entry = used.entry_dir(cache_root);
+    let _pin =
+        lease::Lease::acquire(&entry, "use", lease::DEFAULT_TTL).map_err(std::io::Error::other)?;
+    let output = output.entry_dir(cache_root);
+    let name = output.strip_prefix(cache_root).unwrap_or(&output);
+    let name = blake3::hash(name.as_os_str().as_encoded_bytes());
+    let uses = entry.join(scope::USES_NAME);
+    fs::create_dir_all(&uses)?;
+    fs::write(uses.join(name.to_hex().as_str()), generation)
 }
 
 pub(crate) fn touch(entry: &Path) {
