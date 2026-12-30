@@ -367,8 +367,11 @@ fn a_binding_that_vanished_mid_schedule_drops_the_configuration() {
             Ok(())
         })
         .unwrap();
-    due_now(&f);
-    assert!(wait_for(5_000, || config(&f).is_none()));
+    // A poll that began before the binding went sets the next time itself when it ends.
+    assert!(wait_for(5_000, || {
+        due_now(&f);
+        config(&f).is_none()
+    }));
     assert!(deliveries(&f).is_empty());
     drop(poller);
 }
