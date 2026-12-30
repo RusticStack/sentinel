@@ -811,12 +811,14 @@ pub fn run(
             // the sandbox teardown can move what it is reading.
             let mut running = false;
             let mut lost_caches = false;
+            let mut unsound = false;
             let step_failure = publications.settle(
                 declared,
                 &job.spec.pipeline.jobs[job.job_index].spec.steps,
                 verdict.completed(),
             );
             if let Some(sandbox) = &remains.sandbox {
+                unsound = !sandbox.caches_are_sound();
                 let paths: Vec<String> = declared
                     .iter()
                     .filter(|decl| artifacts::due(decl, verdict.completed()))
@@ -887,6 +889,10 @@ pub fn run(
                     "log frames were not acknowledged in time".into(),
                 ),
                 (_, _, Some((class, why))) => Verdict::Failed(class, why),
+                (_, _, None) if unsound => Verdict::Failed(
+                    FailureClass::Runtime,
+                    "a cache changed on the worker while the job read it".into(),
+                ),
                 (_, _, None) if running => Verdict::Failed(
                     FailureClass::Runtime,
                     "the job's processes could not be stopped".into(),
@@ -1424,6 +1430,14 @@ fn prepare(
                 )?;
                 if let Some(bounds) = &vm.start_report().other_bounds {
                     report.other_bounds(bounds);
+                }
+                if let Some(why) = &vm.start_report().caches_copied {
+                    add_note(
+                        &mut summary.detail,
+                        &format!(
+                            "its caches were copied into the microVM, which takes longer: {why}"
+                        ),
+                    );
                 }
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());

@@ -33,6 +33,8 @@ mod touched;
 const JOB_ROOT: &str = "/job";
 /// How long an exited step's pipes may stay open (a background child holding them) before `Exited` is sent.
 const DRAIN: Duration = Duration::from_millis(500);
+/// How long the drive with the caches has to appear. The worker puts it there before it asks.
+const DRIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the Docker engine may take to answer after its start.
 const ENGINE_START: Duration = Duration::from_secs(60);
@@ -302,6 +304,44 @@ fn boot() -> io::Result<()> {
     }
     if engine::wanted() {
         engine::prepare()?;
+    }
+    Ok(())
+}
+
+/// Waits for the drive with the caches to take the place of the empty one and mounts each at its path, see
+/// [`Request::Caches`].
+fn show_caches(sectors: u64, paths: &[String]) -> io::Result<()> {
+    let drive = if engine::wanted() { "vdd" } else { "vdc" };
+    let size = format!("/sys/block/{drive}/size");
+    let until = std::time::Instant::now() + DRIVE_TIMEOUT;
+    while std::fs::read_to_string(&size)?.trim().parse() != Ok(sectors) {
+        if std::time::Instant::now() >= until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let read_only = libc::MS_RDONLY | libc::MS_NOATIME;
+    mount(&format!("/dev/{drive}"), "/caches", "ext4", read_only, "")?;
+    for (index, path) in paths.iter().enumerate() {
+        if !path.starts_with(&format!("{JOB_ROOT}/")) {
+            return Err(io::Error::other(format!("{path} is outside the job root")));
+        }
+        let (lower, own) = (
+            format!("/caches/{index}"),
+            format!("/scratch/caches/{index}"),
+        );
+        let (upper, work) = (format!("{own}/upper"), format!("{own}/work"));
+        std::fs::create_dir_all(&upper)?;
+        std::fs::create_dir(&work)?;
+        // The merged root is this directory, and has to look as the cache's own does.
+        let meta = std::fs::metadata(&lower)?;
+        std::fs::set_permissions(&upper, meta.permissions())?;
+        std::fs::set_times(
+            &upper,
+            std::fs::FileTimes::new().set_modified(meta.modified()?),
+        )?;
+        let layers = format!("lowerdir={lower},upperdir={upper},workdir={work},xino=on");
+        mount("overlay", path, "overlay", 0, &layers)?;
     }
     Ok(())
 }
@@ -662,6 +702,15 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                 tell(&writer, &noted, &root, |before, out| {
                     before.pack_changes(Path::new(&root), out).map(drop)
                 })?;
+            }
+            Request::Caches { sectors, paths } => {
+                let reply = match show_caches(sectors, &paths) {
+                    Ok(()) => Reply::Done,
+                    Err(e) => Reply::Failed {
+                        message: format!("caches: {e}"),
+                    },
+                };
+                send(&writer, &reply)?;
             }
             Request::Put { root } => {
                 let reply = match put(&mut reader, &root) {

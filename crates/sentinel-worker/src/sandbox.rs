@@ -150,6 +150,14 @@ impl Sandbox {
         }
     }
 
+    /// Whether the sealed caches the job was shown are still what they were. A container is shown the files themselves.
+    pub fn caches_are_sound(&self) -> bool {
+        match self {
+            Sandbox::Container(_) => true,
+            Sandbox::Vm(vm) => vm.caches_are_sound(),
+        }
+    }
+
     /// Whether `caches` are still in the sandbox alone after [`Sandbox::sync_out`], so that it has to stay up for
     /// [`Sandbox::bring_caches`].
     pub fn keeps(&self, caches: &Caches) -> bool {

@@ -15,6 +15,7 @@
 //! restored from it with a copy-on-write memory mapping and a clone of the snapshot's scratch disk. Anything
 //! that goes wrong with a warm start falls back to a cold boot of the same attempt.
 
+mod drive;
 mod fcapi;
 pub mod net;
 mod snapshot;
@@ -25,7 +26,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -74,6 +75,9 @@ const JAIL_IMAGE: &str = "/image.ext4";
 pub const ENGINE_IMAGE: &str = "public.ecr.aws/docker/library/docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c";
 const JAIL_ENGINE: &str = "/engine.ext4";
 const JAIL_SCRATCH: &str = "/scratch.ext4";
+/// The drive a guest starts with in the place of the one with its caches, and that one.
+const JAIL_EMPTY: &str = "/empty.vmdk";
+const JAIL_CACHES: &str = "/caches";
 const JAIL_VSOCK: &str = "/vsock.sock";
 const JAIL_CPU_CONFIG: &str = "/cpu.json";
 const JAIL_API: &str = "/api.sock";
@@ -1489,6 +1493,8 @@ pub struct StartReport {
     pub fallback: Option<String>,
     /// The memory bounds the VM's scope really has, when they are not the worker's.
     pub other_bounds: Option<String>,
+    /// Why the caches were copied into the guest instead of shown to it on a drive.
+    pub caches_copied: Option<String>,
 }
 
 /// Connections that a copy into a guest may use. More than this were no faster.
@@ -1529,6 +1535,8 @@ pub struct Vm {
     writable: Vec<Writable>,
     /// What one sync may take from the guest's stream ([`stream_budget`]).
     stream_budget: u64,
+    /// The drive with the caches the guest is shown.
+    drive: Option<drive::Drive>,
     /// Keeps image GC off this VM's root file system until the VM is gone.
     _images: [Option<Arc<ImageLease>>; 2],
     /// Set once the scope is confirmed stopped.
@@ -1571,6 +1579,8 @@ struct Plan<'a> {
     limits: Limits,
     network: Network,
     shape: snapshot::Shape,
+    /// Where the drive with the caches is made, when there is to be one.
+    caches: Option<&'a Path>,
     /// The attempt's VM directory and the scope its VMM runs in.
     dir: &'a Path,
     unit: &'a str,
@@ -1589,17 +1599,20 @@ impl Plan<'_> {
     }
 
     /// Starts the VMM in its scope, in a chroot that is `dir` with the kernel, the initramfs, the guest image and
-    /// (for a restore) the directory `snapshot` bound in; `tap` is the rules of a VM with a tap and whether it
-    /// also gets an uplink.
+    /// (for a restore) the directory `snapshot` bound in, and that of the drive with its `caches`; `tap` is the rules of
+    /// a VM with a tap and whether it also gets an uplink.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &self,
         dir: &Path,
         unit: &str,
         limits: Limits,
         snapshot: Option<&Path>,
+        caches: Option<&Path>,
         tap: Option<(&str, bool)>,
         args: &[OsString],
     ) -> Result<Vmm> {
+        fs::write(dir.join("empty.vmdk"), drive::empty())?;
         net::install(
             dir,
             tap.map(|(rules, _)| rules),
@@ -1634,6 +1647,7 @@ impl Plan<'_> {
                     .map_or(OsStr::new("-"), |engine| engine.rootfs.as_os_str()),
             )
             .arg(snapshot.map_or(OsStr::new("-"), Path::as_os_str))
+            .arg(caches.map_or(OsStr::new("-"), Path::as_os_str))
             .arg(&self.setup.firecracker)
             .args(args)
             .stdin(launching)
@@ -1680,6 +1694,7 @@ impl Plan<'_> {
             self.unit,
             self.limits,
             None,
+            self.caches,
             rules.as_deref().map(|r| (r, true)),
             &[
                 "--api-sock".into(),
@@ -1830,6 +1845,7 @@ impl Plan<'_> {
             unit,
             limits,
             None,
+            None,
             rules.as_deref().map(|r| (r, false)),
             &[
                 "--api-sock".into(),
@@ -1894,6 +1910,7 @@ impl Plan<'_> {
             self.unit,
             self.limits,
             snap.state.parent(),
+            self.caches,
             rules.as_deref().map(|r| (r, true)),
             &["--api-sock".into(), JAIL_API.into()],
         )?;
@@ -1932,6 +1949,29 @@ impl Plan<'_> {
                 Err(e)
             }
         }
+    }
+
+    /// Starts the VM from a snapshot where one can be had, else cold.
+    fn launch(&self, report: &mut StartReport) -> Result<(Vmm, Client)> {
+        if self.setup.snapshots && self.shape.mib <= snapshot::MAX_MEMORY_MIB {
+            match self.warm(report) {
+                Ok(Some(started)) => {
+                    report.mode = Start::Restored;
+                    return Ok(started);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Err(canceled_start());
+                    }
+                    // The same attempt boots cold in the same directory.
+                    report.fallback = Some(format!("restoring the snapshot failed: {e}"));
+                    stop_unit(OsStr::new(SYSTEMCTL), self.unit)?;
+                    clear_dir(self.dir)?;
+                }
+            }
+        }
+        self.cold()
     }
 
     /// Waits for the restored VMM's API socket to accept a connection.
@@ -2115,6 +2155,20 @@ impl Vm {
             return Err(canceled_start());
         }
         let unit = unit_name(root, attempt);
+        // The data of a Docker engine cannot lie on an overlay, and a job with one may keep it in a cache.
+        let (shown, copied): (Vec<&Mount>, Vec<&Mount>) = mounts
+            .iter()
+            .partition(|mount| mount.overlay.is_some() && engine.is_none());
+        // Beside the workspace, because it links to the cached files, and gone with it.
+        let links =
+            (!shown.is_empty()).then(|| crate::workspace::overlays_beside(workspace).join("drive"));
+        if let Some(links) = &links {
+            crate::workspace::remove_tree(links)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(links)?;
+        }
         let plan = Plan {
             root,
             setup,
@@ -2130,6 +2184,7 @@ impl Vm {
                 engine: engine.is_some(),
             },
             network,
+            caches: links.as_deref(),
             dir,
             unit: &unit,
             cancel,
@@ -2141,29 +2196,28 @@ impl Vm {
             snapshot_built: false,
             fallback: None,
             other_bounds: None,
+            caches_copied: None,
         };
-        let mut launched = None;
-        if setup.snapshots && plan.shape.mib <= snapshot::MAX_MEMORY_MIB {
-            match plan.warm(&mut report) {
-                Ok(Some(started)) => {
-                    report.mode = Start::Restored;
-                    launched = Some(started);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(canceled_start());
-                    }
-                    // The same attempt boots cold in the same directory.
-                    report.fallback = Some(format!("restoring the snapshot failed: {e}"));
-                    stop_unit(OsStr::new(SYSTEMCTL), &unit)?;
-                    clear_dir(dir)?;
-                }
+        let lay = || {
+            let trees = shown
+                .iter()
+                .filter_map(|mount| Some(&*mount.overlay.as_ref()?.lower));
+            Some(drive::lay(links.as_deref()?, &trees.collect::<Vec<_>>()))
+        };
+        // Beside the boot, which does not need it yet.
+        let (started, laid) = thread::scope(|scope| {
+            let laid = scope.spawn(lay);
+            let started = plan.launch(&mut report);
+            (started, laid.join().unwrap_or(None))
+        });
+        let (vmm, client) = started?;
+        let (drive, copied) = match laid {
+            Some(Err(e)) => {
+                report.caches_copied = Some(e.to_string());
+                (None, mounts.iter().collect())
             }
-        }
-        let (vmm, client) = match launched {
-            Some(started) => started,
-            None => plan.cold()?,
+            Some(Ok(drive)) => (Some(drive), copied),
+            None => (None, copied),
         };
         report.ready_ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut relief = None;
@@ -2192,6 +2246,7 @@ impl Vm {
             next_id: AtomicU32::new(1),
             writable: Vec::new(),
             stream_budget: stream_budget(limits.disk_bytes.max(1 << 30)),
+            drive,
             _images: [Some(guest.lease), engine.map(|engine| engine.lease)],
             stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -2206,7 +2261,10 @@ impl Vm {
                 &guest_path(WORKSPACE_MOUNT),
                 &[sentinel_cache::attach::PRIVATE_DIR],
             )?;
-            let trees = mounts.iter().map(|mount| {
+            if let Some(drive) = &vm.drive {
+                vm.put_drive(drive, &shown)?;
+            }
+            let trees = copied.iter().map(|mount| {
                 let host = mount.overlay.as_ref().map_or(&mount.host, |o| &o.lower);
                 (guest_path(&mount.container), host.as_path())
             });
@@ -2238,6 +2296,33 @@ impl Vm {
             return Err(e);
         }
         Ok(vm)
+    }
+
+    /// Has the guest find `drive` where the empty one was and mount the caches `shown` from it.
+    fn put_drive(&self, drive: &drive::Drive, shown: &[&Mount]) -> Result<()> {
+        fcapi::call(
+            &self.dir.join("api.sock"),
+            "PATCH",
+            "/drives/caches",
+            Some(&serde_json::json!({
+                "drive_id": "caches",
+                "path_on_host": format!("{JAIL_CACHES}/{}", drive::DESCRIPTOR),
+            })),
+            CONTROL_TIMEOUT,
+        )?;
+        self.client.send(&Request::Caches {
+            sectors: drive.sectors,
+            paths: shown
+                .iter()
+                .map(|mount| guest_path(&mount.container))
+                .collect(),
+        })?;
+        self.client.expect_done("caches")
+    }
+
+    /// Whether what the guest was shown of its caches is still what was sealed.
+    pub fn caches_are_sound(&self) -> bool {
+        self.drive.as_ref().is_none_or(drive::Drive::is_sound)
     }
 
     /// Copies each directory of the host below its guest path. One connection keeps one processor busy at each end, so
@@ -2824,6 +2909,13 @@ fn vm_config(shape: &snapshot::Shape) -> serde_json::Value {
     {
         drives.push(serde_json::json!({
             "drive_id": "engine", "path_on_host": JAIL_ENGINE, "is_root_device": false, "is_read_only": true
+        }));
+    }
+    // The last one, where the agent looks for it.
+    if let Some(drives) = config["drives"].as_array_mut() {
+        drives.push(serde_json::json!({
+            "drive_id": "caches", "path_on_host": JAIL_EMPTY, "is_root_device": false, "is_read_only": true,
+            "image_format": "Vmdk"
         }));
     }
     if shape.net {
@@ -4201,13 +4293,15 @@ mod tests {
         assert!(!machine.contains_key("cpu_template"));
         assert!(!config.to_string().to_ascii_lowercase().contains("kvm"));
         let drives = config["drives"].as_array().unwrap();
-        assert_eq!(drives.len(), 2);
+        assert_eq!(drives.len(), 3);
         assert_eq!(
             drives[0]["is_read_only"], true,
             "the job image is read-only"
         );
         assert_eq!(drives[0]["path_on_host"], "/image.ext4");
         assert_eq!(drives[1]["path_on_host"], "/scratch.ext4");
+        assert_eq!(drives[2]["path_on_host"], "/empty.vmdk");
+        assert_eq!(drives[2]["is_read_only"], true, "sealed caches are");
         assert_eq!(config["machine-config"]["vcpu_count"], 2);
         assert_eq!(config["machine-config"]["mem_size_mib"], 512);
         assert!(
