@@ -91,6 +91,19 @@ pub fn worker(args: &ServiceArgs) -> Result<(), Error> {
     })
 }
 
+/// Builds an image for this worker's Windows jobs, as the worker's account.
+#[cfg(feature = "worker")]
+pub fn windows_image(args: &crate::cli::WindowsImageArgs) -> Result<(), Error> {
+    let config = config::worker(&ServiceArgs {
+        config: Some(args.config.clone()),
+        data_dir: None,
+        check: false,
+        log_format: None,
+        log_level: None,
+    })?;
+    worker::windows_image(&config, args)
+}
+
 /// What both roles are as a process: a log, a supervisor and a data directory, and an end that says how it went.
 fn process(
     role: &'static str,

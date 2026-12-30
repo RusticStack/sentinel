@@ -13,7 +13,11 @@ use sentinel_worker::{
     attempt::Verdict,
     executor::{Executor, Notice},
     host::Selection,
-    microvm::{Setup, net::Guard, windows::Windows},
+    microvm::{
+        Setup,
+        net::Guard,
+        windows::{Order, Windows},
+    },
     podman::Network,
     runner::Sandbox,
 };
@@ -202,6 +206,34 @@ fn windows(config: &WorkerConfig) -> Option<Windows> {
         image: files.image.clone(),
         trial: files.trial,
     })
+}
+
+pub fn windows_image(
+    config: &WorkerConfig,
+    args: &crate::cli::WindowsImageArgs,
+) -> Result<(), Error> {
+    let windows = windows(config).ok_or_else(|| {
+        Error::config("the worker's configuration has no [microvm.windows], which names the files and the image")
+    })?;
+    if !args.accept_microsoft_terms {
+        return Err(Error::config(
+            "this installs Microsoft's software: read its terms, then add --accept-microsoft-terms",
+        ));
+    }
+    let order = Order {
+        name: args.name.clone().unwrap_or_else(|| windows.image.clone()),
+        medium: args.medium.clone(),
+        build_tools: args.build_tools,
+        rust: args.rust.clone(),
+        more: args.script.clone(),
+    };
+    let image = windows
+        .build(&config.common.data_dir, &order, &mut |line| {
+            sentinel::outln!("{line}");
+        })
+        .map_err(|error| Error::runtime(error.to_string()))?;
+    sentinel::outln!("image {} is ready", image.name);
+    Ok(())
 }
 
 /// Detects the machine's virtualization and picks the default executor.

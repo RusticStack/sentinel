@@ -1147,6 +1147,44 @@ pub enum WorkerHostCommand {
     Enroll(EnrollArgs),
     /// Run Podman as the worker does, to look at the containers and images of its jobs
     Podman(PodmanArgs),
+    /// Build the image this worker's Windows jobs start from
+    WindowsImage(WindowsImageArgs),
+}
+
+/// Takes half an hour or more and 70 GiB of the worker's disk. What was fetched is kept for the next build.
+#[derive(Args)]
+pub struct WindowsImageArgs {
+    /// The image, as `[microvm.windows]` names it; one of that name is replaced [default: the one named there]
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// An installation medium of Windows Server 2025 to use instead of Microsoft's evaluation
+    #[arg(long, value_name = "ISO")]
+    pub medium: Option<PathBuf>,
+
+    /// Add Microsoft's Build Tools with the C++ workload
+    #[arg(long)]
+    pub build_tools: bool,
+
+    /// Add this version of Rust, for example 1.101.0
+    #[arg(long, value_name = "VERSION")]
+    pub rust: Option<String>,
+
+    /// Run this PowerShell script as administrator when everything else is in the image
+    #[arg(long, value_name = "FILE")]
+    pub script: Option<PathBuf>,
+
+    /// You have read and accept Microsoft's terms for Windows Server, and for the Build Tools if you add them
+    #[arg(long)]
+    pub accept_microsoft_terms: bool,
+
+    /// The worker's configuration file
+    #[arg(
+        long,
+        value_name = "FILE",
+        default_value = "/etc/sentinel-worker/worker.toml"
+    )]
+    pub config: PathBuf,
 }
 
 #[derive(Args)]

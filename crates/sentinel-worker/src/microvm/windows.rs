@@ -4,6 +4,10 @@
 //! which is written last. A machine is a Cloud Hypervisor one like a Linux guest's, with a disk that holds only what differs
 //! from the image; its snapshots are those of [`snapshot`], one for each shape.
 
+mod build;
+
+pub use build::Order;
+
 use std::{
     ffi::OsStr,
     fs, io,

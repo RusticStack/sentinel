@@ -1,0 +1,274 @@
+//! Builds a Windows image: installs Windows in a virtual machine, adds the agent, a display and what the operator asks for,
+//! and closes it. The scripts in `image/` do that in a file system of their own with a network that does not lead to this
+//! machine; here is what they may use, what is kept between builds and what becomes of the result.
+
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Read},
+    mem::DropGuard,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use sentinel_core::UnixMillis;
+
+use super::{DISK, Image, Licence, META, Windows, dir, is_name};
+use crate::{Error, Result, microvm::stop_unit, podman};
+
+/// Below the images, which have names without a dot in front.
+const WORK: &str = ".build";
+const KEPT: &str = ".kept";
+const LOCK: &str = ".build.lock";
+const UNIT: &str = "sentinel-windows-build";
+/// The machine has 6 GiB; the rest is for preparing the medium.
+const MEMORY: &str = "MemoryMax=9G";
+const CPUS: &str = "CPUQuota=500%";
+const TASKS: &str = "TasksMax=2048";
+/// What a build takes at its largest, with what it keeps.
+const ROOM: u64 = 70 << 30;
+const MAX_SAID: u64 = 16 << 20;
+
+const EVALUATION: &str = "windows-server-2025-evaluation.iso";
+/// Microsoft's own address, and the file as it was when these scripts were written for it.
+const EVALUATION_URL: &str = "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso";
+const EVALUATION_SHA256: &str = "d0ef4502e350e3c6c53c15b1b3020d38a5ded011bf04998e950720ac8579b23d";
+
+const FILES: [(&str, &str); 18] = [
+    ("Containerfile", include_str!("image/Containerfile")),
+    ("bcd.py", include_str!("image/bcd.py")),
+    ("box-in.sh", include_str!("image/box-in.sh")),
+    ("box.sh", include_str!("image/box.sh")),
+    ("build.sh", include_str!("image/build.sh")),
+    ("disk.txt", include_str!("image/disk.txt")),
+    ("display.ps1", include_str!("image/display.ps1")),
+    ("finish.ps1", include_str!("image/finish.ps1")),
+    ("hive.py", include_str!("image/hive.py")),
+    ("pe.cmd", include_str!("image/pe.cmd")),
+    ("rust.ps1", include_str!("image/rust.ps1")),
+    ("rust.py", include_str!("image/rust.py")),
+    ("screen.ps1", include_str!("image/screen.ps1")),
+    ("setup.ps1", include_str!("image/setup.ps1")),
+    ("SetupComplete.cmd", include_str!("image/SetupComplete.cmd")),
+    ("tools.ps1", include_str!("image/tools.ps1")),
+    ("unattend.xml", include_str!("image/unattend.xml")),
+    ("winpeshl.ini", include_str!("image/winpeshl.ini")),
+];
+
+/// What the operator wants in the image.
+#[derive(Clone, Debug, Default)]
+pub struct Order {
+    pub name: String,
+    /// An installation medium of Windows Server 2025 instead of Microsoft's evaluation.
+    pub medium: Option<PathBuf>,
+    pub build_tools: bool,
+    /// The version of Rust.
+    pub rust: Option<String>,
+    /// A script that runs as administrator when everything else is there.
+    pub more: Option<PathBuf>,
+}
+
+impl Order {
+    fn check(&self) -> std::result::Result<(), String> {
+        if !is_name(&self.name) {
+            return Err(format!("{:?} is no name for an image", self.name));
+        }
+        let version = |text: &str| {
+            text.split('.').count() == 3
+                && text
+                    .split('.')
+                    .all(|n| (1..=5).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if self.rust.as_deref().is_some_and(|rust| !version(rust)) {
+            return Err("a version of Rust is like 1.101.0".into());
+        }
+        Ok(())
+    }
+}
+
+fn unprepared(why: impl Into<String>) -> Error {
+    Error::Preparation(why.into())
+}
+
+/// How long the licence lasts, from the last line of a build that worked.
+fn minutes(last: &str) -> Option<u64> {
+    last.strip_prefix("built ")?.parse().ok()
+}
+
+impl Windows {
+    /// Builds an image and puts it in the place of one of its name; `say` gets every line on the way. It takes half an hour
+    /// or more.
+    pub fn build(&self, root: &Path, order: &Order, say: &mut dyn FnMut(&str)) -> Result<Image> {
+        order.check().map_err(unprepared)?;
+        self.setup().check().map_err(unprepared)?;
+        let images = dir(root);
+        fs::create_dir_all(images.join(KEPT))?;
+        let lock = fs::File::create(images.join(LOCK))?;
+        if lock.try_lock().is_err() {
+            return Err(unprepared("another image is being built"));
+        }
+        let work = images.join(WORK);
+        // What a build left that was cut off, and its machine with it.
+        clear(&work)?;
+        let free = crate::spool::free_bytes(root);
+        if free.is_some_and(|free| free < ROOM) {
+            return Err(unprepared(format!(
+                "a build needs {} GiB of free space",
+                ROOM >> 30
+            )));
+        }
+        fs::create_dir_all(work.join("s"))?;
+        let work = DropGuard::new(work, |work| {
+            let _ = clear(&work);
+        });
+        for (name, text) in FILES {
+            fs::write(work.join("s").join(name), text)?;
+        }
+        for (from, name) in [
+            (&self.cloud_hypervisor, "cloud-hypervisor"),
+            (&self.firmware, "CLOUDHV.fd"),
+            (&self.agent, "sentinel-agent.exe"),
+        ] {
+            fs::copy(from, work.join(name))?;
+        }
+        fs::set_permissions(
+            work.join("cloud-hypervisor"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        if let Some(more) = &order.more {
+            fs::copy(more, work.join("more.ps1"))?;
+        }
+        let mut words = vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".to_owned()];
+        match &order.medium {
+            Some(medium) => {
+                fs::copy(medium, work.join("windows.iso"))?;
+                words.push("WINDOWS=/w/windows.iso".into());
+            }
+            None => words.extend([
+                format!("WINDOWS=/kept/{EVALUATION}"),
+                format!("WINDOWS_URL={EVALUATION_URL}"),
+                format!("WINDOWS_SHA256={EVALUATION_SHA256}"),
+            ]),
+        }
+        words.extend([
+            format!("BUILD_TOOLS={}", u8::from(order.build_tools)),
+            format!("RUST={}", order.rust.as_deref().unwrap_or_default()),
+            format!("MORE={}", u8::from(order.more.is_some())),
+        ]);
+        let last = self.run(&work, &images.join(KEPT), &words, say)?;
+        let minutes =
+            minutes(&last).ok_or_else(|| unprepared(format!("the image was not built: {last}")))?;
+
+        let there = images.join(&order.name);
+        fs::create_dir_all(&there)?;
+        // Without its record the former image is none, whatever happens in between.
+        let _ = fs::remove_file(there.join(META));
+        let disk = there.join(DISK);
+        fs::set_permissions(work.join(DISK), fs::Permissions::from_mode(0o444))?;
+        fs::rename(work.join(DISK), &disk)?;
+        let mut id = [0; 32];
+        fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
+        let left = i64::try_from(Duration::from_secs(minutes * 60).as_millis()).unwrap_or(i64::MAX);
+        let image = Image {
+            name: order.name.clone(),
+            bytes: fs::metadata(&disk)?.len(),
+            disk,
+            id: format!("sha256:{}", blake3::Hash::from_bytes(id).to_hex()),
+            licence: Licence::Trial {
+                ends: UnixMillis(UnixMillis::now().0.saturating_add(left)),
+            },
+        };
+        image.publish(root)?;
+        Ok(image)
+    }
+
+    /// Runs the scripts within their limits. The last line they said.
+    fn run(
+        &self,
+        work: &Path,
+        kept: &Path,
+        words: &[String],
+        say: &mut dyn FnMut(&str),
+    ) -> Result<String> {
+        let mut child = crate::microvm::systemd_user("systemd-run")
+            .args(["--scope", "--quiet", "--collect", "--unit", UNIT])
+            .args(["-p", MEMORY, "-p", CPUS, "-p", TASKS, "--", "bash"])
+            .arg(work.join("s/box.sh"))
+            .args([work, kept])
+            .args(words)
+            .args(["bash", "/w/s/build.sh"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut last = String::new();
+        if let Some(said) = child.stdout.take() {
+            for line in BufReader::new(said.take(MAX_SAID)).split(b'\n') {
+                let line = String::from_utf8_lossy_owned(line?);
+                let line = line.trim();
+                if !line.is_empty() {
+                    say(line);
+                    line.clone_into(&mut last);
+                }
+            }
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(unprepared(format!("the image was not built: {last}")));
+        }
+        Ok(last)
+    }
+}
+
+/// Ends a build that may still run and removes its directory, part of which belongs to the account's other users.
+fn clear(work: &Path) -> Result<()> {
+    stop_unit("systemctl".as_ref(), UNIT)?;
+    if !work.exists() {
+        return Ok(());
+    }
+    let removed = podman::command()
+        .args(["--transient-store", "unshare", "rm", "-rf", "--"])
+        .arg(work)
+        .status()?;
+    if !removed.success() || work.exists() {
+        return Err(Error::Io(io::Error::other(format!(
+            "cannot remove {}",
+            work.display()
+        ))));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_order_names_an_image_and_a_version_and_nothing_a_shell_would_read() {
+        let order = |name: &str, rust: Option<&str>| {
+            let rust = rust.map(str::to_owned);
+            Order {
+                name: name.into(),
+                rust,
+                ..Order::default()
+            }
+            .check()
+        };
+        assert!(order("server", None).is_ok());
+        assert!(order("server", Some("1.101.0")).is_ok());
+        for rust in ["", "stable", "1.101", "1.101.0 x", "1.1.$(id)", "1..0"] {
+            assert!(order("server", Some(rust)).is_err(), "{rust}");
+        }
+        for name in ["", ".build", ".kept", "a b", "../a"] {
+            assert!(order(name, None).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_build_that_says_so_worked() {
+        assert_eq!(minutes("built 259200"), Some(259_200));
+        for last in ["", "built", "built -1", "windows-image: FAILED: built 3"] {
+            assert_eq!(minutes(last), None, "{last}");
+        }
+    }
+}

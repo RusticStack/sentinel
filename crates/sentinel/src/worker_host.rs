@@ -12,7 +12,7 @@ mod preflight;
 use std::{ffi::OsString, fs, os::unix::process::CommandExt, path::Path, process::Command};
 
 use crate::{
-    cli::WorkerHostCommand,
+    cli::{WindowsImageArgs, WorkerHostCommand},
     host::{self, Failure, Layout, Product, Result, State, System, release, remove},
 };
 
@@ -51,11 +51,26 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
         let error = podman(&layout, &mut host, &args.args)?.exec();
         return Err(Failure::failed(format!("cannot run setpriv: {error}")));
     }
+    if let WorkerHostCommand::WindowsImage(args) = &command {
+        let own = rustix::process::geteuid().as_raw().to_string();
+        if account(&mut host).is_ok_and(|uid| uid == own) {
+            // The build ends at an interrupt by itself, and what it made until then is still to be removed.
+            let _ = ctrlc::set_handler(|| ());
+            return crate::service::windows_image(args).map_err(|error| Failure {
+                code: error.code,
+                message: error.message,
+            });
+        }
+        let error = windows_image(&layout, &mut host, args)?.exec();
+        return Err(Failure::failed(format!("cannot run setpriv: {error}")));
+    }
     // An upgrade that still has to fetch its release leaves the lock to the installer in that release.
     let fetches = matches!(&command, WorkerHostCommand::Upgrade(args) if args.source.is_none());
     let _lock = host::claim(&layout, &host, !fetches)?;
     match command {
-        WorkerHostCommand::Enroll(_) | WorkerHostCommand::Podman(_) => {
+        WorkerHostCommand::Enroll(_)
+        | WorkerHostCommand::Podman(_)
+        | WorkerHostCommand::WindowsImage(_) => {
             unreachable!("handled above")
         }
         WorkerHostCommand::Install(args) => install::install(&layout, &mut host, &args),
@@ -87,8 +102,8 @@ const BRING: &[&str] = &[
     "build", "commit", "create", "import", "load", "play", "pull", "run",
 ];
 
-/// Without the option, any command of Podman takes the image from under jobs that are just starting.
-fn podman(layout: &Layout, host: &mut dyn host::Host, args: &[OsString]) -> Result<Command> {
+/// The start of a command that root runs as the worker's account.
+fn as_account(layout: &Layout, host: &mut dyn host::Host) -> Result<Command> {
     if !host.is_root() {
         return Err(Failure::refused("run it as root, for example with sudo"));
     }
@@ -97,22 +112,66 @@ fn podman(layout: &Layout, host: &mut dyn host::Host, args: &[OsString]) -> Resu
     command
         .arg(format!("--reuid={ACCOUNT}"))
         .arg(format!("--regid={ACCOUNT}"))
-        .args(["--init-groups", "--"]);
-    // An option may come before the word, and one word too many costs a moment.
-    if args.iter().any(|arg| BRING.iter().any(|word| arg == word)) {
-        let this = std::env::current_exe()
-            .map_err(|error| Failure::failed(format!("cannot find this program: {error}")))?;
-        command.arg(this).args(["worker", "podman"]);
-    } else {
-        command.args(["podman", "--transient-store"]);
-    }
-    command
-        .args(args)
+        .args(["--init-groups", "--"])
         // The operator's directory may be closed to the account.
         .current_dir("/")
         .env("HOME", &layout.data)
         .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
         .env_remove("DBUS_SESSION_BUS_ADDRESS");
+    Ok(command)
+}
+
+fn this_program() -> Result<std::path::PathBuf> {
+    std::env::current_exe()
+        .map_err(|error| Failure::failed(format!("cannot find this program: {error}")))
+}
+
+fn windows_image(
+    layout: &Layout,
+    host: &mut dyn host::Host,
+    args: &WindowsImageArgs,
+) -> Result<Command> {
+    let mut command = as_account(layout, host)?;
+    command
+        .arg(this_program()?)
+        .args(["worker", "windows-image"]);
+    // The account starts in another directory.
+    let whole = |path: &Path| {
+        std::path::absolute(path)
+            .map_err(|error| Failure::refused(format!("{}: {error}", path.display())))
+    };
+    command.arg("--config").arg(whole(&args.config)?);
+    for (option, path) in [("--medium", &args.medium), ("--script", &args.script)] {
+        if let Some(path) = path {
+            command.arg(option).arg(whole(path)?);
+        }
+    }
+    for (option, value) in [("--name", &args.name), ("--rust", &args.rust)] {
+        if let Some(value) = value {
+            command.arg(format!("{option}={value}"));
+        }
+    }
+    for (option, set) in [
+        ("--build-tools", args.build_tools),
+        ("--accept-microsoft-terms", args.accept_microsoft_terms),
+    ] {
+        if set {
+            command.arg(option);
+        }
+    }
+    Ok(command)
+}
+
+/// Without the option, any command of Podman takes the image from under jobs that are just starting.
+fn podman(layout: &Layout, host: &mut dyn host::Host, args: &[OsString]) -> Result<Command> {
+    let mut command = as_account(layout, host)?;
+    // An option may come before the word, and one word too many costs a moment.
+    if args.iter().any(|arg| BRING.iter().any(|word| arg == word)) {
+        command.arg(this_program()?).args(["worker", "podman"]);
+    } else {
+        command.args(["podman", "--transient-store"]);
+    }
+    command.args(args);
     Ok(command)
 }
 
@@ -207,6 +266,45 @@ mod tests {
 
         let mut host = Fake::default().answer("id -u", false, "no such user");
         assert_eq!(podman(&layout, &mut host, &[]).unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn the_account_builds_the_image_that_root_asked_for() {
+        let (_dir, layout) = installed();
+        let words = |args: &[&str]| {
+            let line = ["sentinel", "worker", "windows-image"].iter().chain(args);
+            let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(line).unwrap();
+            let crate::cli::Command::Worker(crate::cli::WorkerRoleArgs {
+                command: Some(WorkerHostCommand::WindowsImage(args)),
+                ..
+            }) = cli.command
+            else {
+                panic!("another command");
+            };
+            args
+        };
+        let asked = words(&[
+            "--name=server",
+            "--medium=here.iso",
+            "--script=/root/more.ps1",
+            "--rust=1.101.0",
+            "--build-tools",
+            "--accept-microsoft-terms",
+        ]);
+        let mut host = Fake::default().answer("id -u", true, "998\n");
+        let command = windows_image(&layout, &mut host, &asked).unwrap();
+        let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+        assert_eq!(args[5..7], ["worker", "windows-image"]);
+        let again = words(&args[7..]);
+        assert_eq!(
+            again.medium.unwrap(),
+            std::env::current_dir().unwrap().join("here.iso")
+        );
+        assert_eq!(again.script, asked.script);
+        assert_eq!(again.name, asked.name);
+        assert_eq!(again.rust, asked.rust);
+        assert_eq!(again.config, asked.config);
+        assert!(again.build_tools && again.accept_microsoft_terms);
     }
 
     #[test]
