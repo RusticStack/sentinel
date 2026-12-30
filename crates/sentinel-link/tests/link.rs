@@ -2173,7 +2173,9 @@ fn a_publication_after_lease_loss_commits_nothing() {
             .unwrap(),
         JobState::Terminal(Outcome::InfraFailed)
     );
-    p.reporter.artifact_end(p.attempt, "dist").unwrap();
+    // As above: the refusal may already have answered the data.
+    let ended = p.reporter.artifact_end(p.attempt, "dist");
+    std::assert_matches!(ended, Ok(()) | Err(sentinel_link::Error::Lost));
     eventually("stale verdict", || {
         verdict_seen(&p.recorder, p.attempt, "dist", session::ArtifactCode::Stale)
     });
