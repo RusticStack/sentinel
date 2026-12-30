@@ -52,13 +52,13 @@ env_file=.env
 # reference and arm64 both bounds, those of the worker there and what the services use add up to less than the memory,
 # because a service that finds none left is ended. How much may wait to be written follows from the memory.
 # `own` is the size of the runs' own file system in GiB, `keep` what has to stay free beside it, `write` the MB a second
-# it takes from the runs, and half as much again from what they start in containers and microVMs (what the worker there may write comes on top), and `watch` the milliseconds that 99 of 100 fsyncs of the machine have to stay below.
+# it takes from the runs, `write_containers` those it takes from what they start in containers and microVMs (what the worker there may write comes on top; kvm compiles nothing, so most of it goes to the microVMs), and `watch` the milliseconds that 99 of 100 fsyncs of the machine have to stay below.
 # On kvm 12 to 23 are the second threads of 0 to 11. Two processors cannot be divided by naming them.
-own= keep= write= watch=
+own= keep= write= write_containers= watch=
 case $host in
-  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 watch=50 own=150 keep=200 write=50 ;;
-  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 watch=50 own=150 keep=200 write=50 ;;
-  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= watch=50 own=25 keep=40 write=15 ;;
+  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 watch=50 own=150 keep=200 write=25 write_containers=50 ;;
+  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 watch=50 own=150 keep=200 write=50 write_containers=25 ;;
+  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= watch=50 own=25 keep=40 write=15 write_containers=7 ;;
   local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' containers='MemoryHigh=20% MemoryMax=25%' runs= ;;
   *) usage ;;
 esac
@@ -127,7 +127,7 @@ READY
   place="-p BindPaths=$tmp:/var/tmp -p BindPaths=$disk/home:\$(getent passwd $user | cut -d: -f6) -p ProtectSystem=strict"
   # Cleared first, because the number of the device can change.
   limit="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) ${write}M\""
-  limit_containers="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) $((write / 2))M\""
+  limit_containers="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) ${write_containers}M\""
 fi
 
 if [ $end = 1 ]; then
