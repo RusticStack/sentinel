@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -188,7 +188,14 @@ impl Compressor {
 struct Slot {
     open: Mutex<Option<Open>>,
     touched: AtomicU64,
+    /// Whether the end of the log is stored, for those who must not wait for the lock: a flush holds it.
+    end: AtomicU8,
 }
+
+/// The log is not open, or was given up in the middle of a write: the file says.
+const END_UNKNOWN: u8 = 0;
+const END_MISSING: u8 = 1;
+const END_STORED: u8 = 2;
 
 pub struct LogStore {
     dir: PathBuf,
@@ -309,6 +316,7 @@ impl LogStore {
         let slot = Arc::new(Slot {
             open: Mutex::new(None),
             touched: AtomicU64::new(now),
+            end: AtomicU8::new(END_UNKNOWN),
         });
         map.insert(attempt, Arc::clone(&slot));
         slot
@@ -330,6 +338,12 @@ impl LogStore {
         if matches!(result, Err(Error::Io(_))) {
             *guard = None;
         }
+        let end = match guard.as_ref() {
+            None => END_UNKNOWN,
+            Some(w) if w.ended.is_none() => END_MISSING,
+            Some(_) => END_STORED,
+        };
+        slot.end.store(end, Ordering::Release);
         result
     }
 
@@ -437,20 +451,18 @@ impl LogStore {
             .join(attempt.to_string())
     }
 
-    /// Takes the writer's lock, so it can wait for a flush: ask before the store's writer transaction, not inside it.
+    /// Waits for no flush. It can read a file: ask before the store's writer transaction, not inside it.
     pub fn has_end(&self, run: RunId, job: JobId, attempt: AttemptId) -> bool {
-        let slot = self
+        let end = self
             .open
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&attempt)
-            .cloned();
-        if let Some(slot) = slot
-            && let Some(w) = slot.open.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
-        {
-            return w.ended.is_some();
+            .map_or(END_UNKNOWN, |slot| slot.end.load(Ordering::Acquire));
+        match end {
+            END_UNKNOWN => end_marker(&self.attempt_dir(run, job, attempt)).is_some(),
+            end => end == END_STORED,
         }
-        end_marker(&self.attempt_dir(run, job, attempt)).is_some()
     }
 
     pub fn forget(&self, attempt: AttemptId) -> bool {

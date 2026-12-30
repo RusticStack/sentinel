@@ -307,7 +307,15 @@ pub fn commit_profiled_with_budget(
             // Compiler output names what it was built beside, and without that the next job builds all of it again. So
             // whether the job left this cache as it was is found out also while another job writes to it.
             let looked = stage(
-                &entry, None, attached, "", now, deadline, cancel, phases, budget_bytes,
+                &entry,
+                None,
+                attached,
+                "",
+                now,
+                deadline,
+                cancel,
+                phases,
+                budget_bytes,
             );
             return Ok(Published::Skipped(match looked {
                 Ok(Published::Skipped(SkipReason::Unchanged)) => SkipReason::Unchanged,
