@@ -783,7 +783,7 @@ impl Watch {
 #[derive(Default)]
 struct Activation {
     running: bool,
-    /// Why it did not begin.
+    /// Why it left the image as it was.
     failed: Option<String>,
 }
 
@@ -2861,6 +2861,15 @@ impl LinkExecutor for Executor {
     /// An image can be built, replaced or run out while the worker runs.
     fn unable(&self) -> Capabilities {
         const LOOK_AGAIN: Duration = Duration::from_secs(30);
+        // Its machines and those of jobs would share the memory, and its end exchanges the disk.
+        if self
+            .activation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .running
+        {
+            return Capabilities::OS_WINDOWS;
+        }
         let mut seen = self.windows_seen.lock().unwrap_or_else(|p| p.into_inner());
         let due = seen
             .as_ref()
@@ -2883,6 +2892,9 @@ impl LinkExecutor for Executor {
         let activation = self.activation.lock().unwrap_or_else(|p| p.into_inner());
         let mut said = windows.said(&self.root, UnixMillis::now())?;
         said.activating = activation.running;
+        if activation.running {
+            said.refusal = Some("it is being activated".into());
+        }
         said.failed.clone_from(&activation.failed);
         Some(said)
     }
@@ -4235,6 +4247,18 @@ mod bookkeeping_tests {
         executor.windows_seen.lock().unwrap().as_mut().unwrap().0 = long_ago;
         assert_eq!(executor.unable(), Capabilities::OS_WINDOWS);
         assert_eq!(refusals(), 1, "the same reason is not told again");
+    }
+
+    #[test]
+    fn an_image_that_is_being_activated_takes_no_jobs_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        *executor.windows_seen.lock().unwrap() = Some((Instant::now(), Ok(())));
+        assert_eq!(executor.unable(), Capabilities(0));
+        executor.activation.lock().unwrap().running = true;
+        assert_eq!(executor.unable(), Capabilities::OS_WINDOWS);
+        executor.activation.lock().unwrap().running = false;
+        assert_eq!(executor.unable(), Capabilities(0));
     }
 
     fn said(executor: &Executor) -> Vec<Word> {

@@ -228,8 +228,20 @@ pub fn windows_image(
         rust: args.rust.clone(),
         more: args.script.clone(),
     };
+    // As for a job: what is on this machine and beside it, and the controller, is out of reach.
+    let guard = Guard {
+        link: config
+            .controller
+            .resolve()
+            .map_err(|error| Error::runtime(format!("the address of the controller: {error}")))?
+            .into(),
+        private: match &config.job_network {
+            Network::Egress(guard) => Arc::clone(&guard.private),
+            Network::None => Arc::default(),
+        },
+    };
     let image = windows
-        .build(&config.common.data_dir, &order, &mut |line| {
+        .build(&config.common.data_dir, &order, &guard, &mut |line| {
             sentinel::outln!("{line}");
         })
         .map_err(|error| Error::runtime(error.to_string()))?;

@@ -325,6 +325,63 @@ fn a_caller_that_says_nothing_does_not_keep_others_out() {
 }
 
 #[test]
+fn a_copy_of_a_machine_waits_for_random_numbers_of_its_own() {
+    assert!(seed_version() > 0);
+    let short = Duration::from_millis(20);
+    assert!(renewed(0, short, || 1).is_err());
+    assert!(renewed(4, short, || 4).is_err());
+    let asked = std::cell::Cell::new(0);
+    let third = || {
+        asked.update(|n| n + 1);
+        if asked.get() < 3 { 4 } else { 5 }
+    };
+    renewed(4, Duration::from_secs(5), third).unwrap();
+    assert_eq!(asked.get(), 3);
+}
+
+/// The script is one of those that build an image. It is tested here because these tests run on Windows.
+#[test]
+fn a_build_runs_only_what_microsoft_signed() {
+    const SCRIPT: &str =
+        include_str!("../../../sentinel-worker/src/microvm/windows/image/tools.ps1");
+    let (_, check) = SCRIPT.split_once("\n$publisher = ").unwrap();
+    let (check, _) = check.split_once("\nfunction Run(").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let programs = std::env::var("ProgramFiles(x86)").unwrap();
+    let signed = Path::new(&programs).join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    let changed = dir.path().join("changed.exe");
+    let mut bytes = fs::read(&signed).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&changed, bytes).unwrap();
+    let windows = std::env::var("SystemRoot").unwrap();
+    let verdict = |program: &Path, before: &str| {
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; $publisher = {check}\n{before}\nAssert-Microsoft '{}'; 'runs'",
+            program.display()
+        );
+        let run = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            // The modules of a newer PowerShell around the tests are not this one's.
+            .env_remove("PSModulePath")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout).trim() == "runs";
+        assert_eq!(run.status.success(), said);
+        (said, String::from_utf8_lossy_owned(run.stderr))
+    };
+    let (runs, why) = verdict(&signed, "");
+    assert!(runs, "{why}");
+    let own = std::env::current_exe().unwrap();
+    // Valid, and of another publisher of the same company.
+    let system = Path::new(&windows).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    for other in [&changed, &own, &system, &dir.path().join("absent.exe")] {
+        assert!(!verdict(other, "").0, "{}", other.display());
+    }
+    assert!(!verdict(&signed, "$roots = @()").0, "a root nobody named");
+}
+
+#[test]
 fn dates_are_the_calendars() {
     let date = |secs: u64| {
         let t = civil(secs * 1_000_000_000 + 5_000_000);

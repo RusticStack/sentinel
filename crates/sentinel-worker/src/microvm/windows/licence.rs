@@ -199,9 +199,37 @@ fn room(disk: &Path) -> io::Result<u64> {
     Ok(fs::metadata(disk)?.blocks() * 512 + WRITTEN)
 }
 
+/// The image after both parts of its activation. Until the second begins nobody has asked Microsoft for anything and all
+/// changes are in the copy, so an end before that, of this worker too, leaves the image what it was.
+fn stages(
+    root: &Path,
+    mut image: Image,
+    key: &Key,
+    converted: impl FnOnce(&Image) -> Result<Option<String>>,
+    licensed: impl FnOnce(&Image) -> Result<Licence>,
+) -> Result<Image> {
+    let plain = key.key.as_slice();
+    if let Some(why) = converted(&image).unwrap_or_else(|error| Some(error.to_string())) {
+        return Err(Error::Preparation(format!(
+            "Nothing was activated. {}",
+            reason(&why, plain)
+        )));
+    }
+    // What it stays if this worker ends meanwhile.
+    image.licence = Licence::Refused {
+        reason: "its activation was cut off, and may have been used".into(),
+    };
+    image.publish(root)?;
+    image.licence = licensed(&image).unwrap_or_else(|error| Licence::Refused {
+        reason: reason(&error.to_string(), plain),
+    });
+    Ok(image)
+}
+
 impl Windows {
     /// Turns the evaluation in the image into the edition of `key` and activates it, over the `network` jobs have. The image
-    /// says afterwards how that ended, and one whose activation failed takes no jobs. Nothing here tries again.
+    /// says afterwards how that ended, and one that Microsoft did not activate takes no jobs. An error means that the image
+    /// is what it was. Nothing here tries again.
     pub fn activate(&self, root: &Path, id: &str, key: &Key, network: Network) -> Result<Image> {
         self.setup().check().map_err(Error::Preparation)?;
         if !network.is_egress() {
@@ -209,7 +237,7 @@ impl Windows {
                 "the machines of this worker have no way to Microsoft: job_network is none".into(),
             ));
         }
-        let mut image = Image::open(root, &self.image).map_err(Error::Preparation)?;
+        let image = Image::open(root, &self.image).map_err(Error::Preparation)?;
         if image.id != id {
             return Err(Error::Preparation(
                 "the image was replaced after its activation was asked for".into(),
@@ -234,37 +262,18 @@ impl Windows {
             return Err(Error::Preparation("the image could not be copied".into()));
         }
         fs::set_permissions(work.join(DISK), fs::Permissions::from_mode(0o600))?;
-        // What it stays if this worker ends meanwhile.
-        image.licence = Licence::Refused {
-            reason: "the change of its edition was cut off, and nothing was activated".into(),
-        };
-        image.publish(root)?;
-        let plain = key.key.as_slice();
-        let licence = match self.converted(root, &work, &image, key) {
-            Ok(None) => {
-                image.licence = Licence::Refused {
-                    reason: "its activation was cut off, and may have been used".into(),
-                };
-                image.publish(root)?;
-                self.licensed(root, &work, &image, key, &network)
-                    .unwrap_or_else(|error| Licence::Refused {
-                        reason: reason(&error.to_string(), plain),
-                    })
-            }
-            why => {
-                let why = why.map_or_else(|error| error.to_string(), Option::unwrap_or_default);
-                Licence::Refused {
-                    reason: format!("Nothing was activated. {}", reason(&why, plain)),
-                }
-            }
-        };
-        let activated = matches!(licence, Licence::Activated { .. });
-        image.licence = licence;
-        if activated {
-            return build::put(root, &work, image);
+        let ended = stages(
+            root,
+            image,
+            key,
+            |image| self.converted(root, &work, image, key),
+            |image| self.licensed(root, &work, image, key, &network),
+        )?;
+        if matches!(ended.licence, Licence::Activated { .. }) {
+            return build::put(root, &work, ended);
         }
-        image.publish(root)?;
-        Ok(image)
+        ended.publish(root)?;
+        Ok(ended)
     }
 
     /// Turns the copy into the edition of `key`, without a network, and starts it once more to see what it is and to remove
@@ -557,6 +566,83 @@ mod tests {
             .map(|group| str::from_utf8(group).unwrap())
             .collect();
         groups.join("-")
+    }
+
+    /// An image that is an evaluation, as it is on the disk.
+    fn trial(root: &Path) -> Image {
+        let disk = super::super::dir(root).join("server").join(DISK);
+        fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        fs::write(&disk, [1; 4096]).unwrap();
+        let image = Image {
+            name: "server".into(),
+            disk,
+            id: format!("sha256:{}", "a".repeat(64)),
+            bytes: 4096,
+            licence: Licence::Trial { ends_ms: 7 },
+        };
+        image.publish(root).unwrap();
+        image
+    }
+
+    fn key() -> Key {
+        Key {
+            edition: "ServerDatacenter".into(),
+            key: SecretBytes::new(KEY.to_vec()),
+        }
+    }
+
+    #[test]
+    fn an_activation_that_ended_before_microsoft_was_asked_leaves_the_evaluation() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let image = trial(root);
+        // What is on the disk is what a worker finds that was killed at that moment.
+        let now = || Image::open(root, "server").unwrap().licence;
+        let failures: [fn() -> Result<Option<String>>; 2] = [
+            || {
+                Ok(Some(
+                    "Error: 1605\n\nThe specified product key is not valid for the target edition."
+                        .into(),
+                ))
+            },
+            || Err(Error::Preparation("Windows did not finish in time".into())),
+        ];
+        for failure in failures {
+            let ended = stages(
+                root,
+                image.clone(),
+                &key(),
+                |_| {
+                    assert_eq!(now(), image.licence, "while the edition is changed");
+                    failure()
+                },
+                |_| panic!("Microsoft was asked"),
+            );
+            assert_eq!(now(), image.licence);
+            let why = ended.unwrap_err().to_string();
+            assert!(why.contains("Nothing was activated. "), "{why}");
+            assert!(why.contains("1605") || why.contains("in time"), "{why}");
+            assert!(!why.contains(char::is_control), "{why}");
+        }
+    }
+
+    #[test]
+    fn an_image_is_no_evaluation_any_more_once_microsoft_may_have_been_asked() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let refused = |licence: &Licence| matches!(licence, Licence::Refused { .. });
+        let ended = stages(
+            root,
+            trial(root),
+            &key(),
+            |_| Ok(None),
+            |_| {
+                let now = Image::open(root, "server").unwrap().licence;
+                assert!(refused(&now), "{now:?}");
+                Err(Error::Preparation("Windows did not shut down".into()))
+            },
+        );
+        assert!(refused(&ended.unwrap().licence));
     }
 
     #[test]

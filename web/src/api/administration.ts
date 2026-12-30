@@ -578,7 +578,7 @@ export interface WindowsImage {
   licence: WindowsLicence;
   /** Why it takes no jobs. */
   refusal: string | null;
-  /** Why the last activation did not begin. */
+  /** Why the last activation left the image as it was. */
   failed: string | null;
   said_ms: number;
   /** One that has not ended. */

@@ -42,7 +42,7 @@ function Image({ image, held, now }: { image: WindowsImage; held: Windows["key"]
           {image.name} on {image.worker_name}: {licenceWords(licence, now)}
         </p>
         <p className="text-xs break-words text-muted-foreground">{image.refusal ? `Takes no jobs: ${image.refusal}` : "Takes jobs."}</p>
-        {image.failed ? <p className="text-xs break-words text-muted-foreground">The last activation did not begin: {image.failed}</p> : null}
+        {image.failed ? <p className="text-xs break-words text-muted-foreground">The last activation left the image as it was: {image.failed}</p> : null}
         {activation ? (
           <p className="text-xs text-muted-foreground">
             {activation.given ? "Being activated" : "Waits for the worker to be activated"}, asked for <Ago ms={activation.asked_ms} />
@@ -67,7 +67,7 @@ function Image({ image, held, now }: { image: WindowsImage; held: Windows["key"]
           }}
           onClose={() => setAsking(false)}
         >
-          The worker turns the image into {editionName(held.edition)} with the key that ends in {held.ends_in}. That takes up to an hour, happens once and is not tried again by itself. Until it has worked, the image takes no jobs. The activation is this image's alone: an image you build later needs another.
+          The worker turns the image into {editionName(held.edition)} with the key that ends in {held.ends_in}. That takes up to an hour, happens once and is not tried again by itself. The image takes no jobs meanwhile, and none afterwards if Microsoft refuses. The activation is this image's alone: an image you build later needs another.
         </Final>
       ) : null}
     </li>

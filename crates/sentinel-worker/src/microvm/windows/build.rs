@@ -14,13 +14,19 @@ use std::{
 use sentinel_core::UnixMillis;
 
 use super::{DISK, Image, Licence, META, Windows, dir, is_name};
-use crate::{Error, Result, microvm::stop_unit, podman};
+use crate::{
+    Error, Result,
+    microvm::{net, stop_unit},
+    podman,
+};
 
 /// Below the images, which have names without a dot in front.
 const WORK: &str = ".build";
 const KEPT: &str = ".kept";
 const LOCK: &str = ".build.lock";
 const UNIT: &str = "sentinel-windows-build";
+/// The rules of the network, for `build.sh`.
+const RULES: &str = "network.nft";
 /// The machine has 6 GiB; the rest is for preparing the medium.
 const MEMORY: &str = "MemoryMax=9G";
 const CPUS: &str = "CPUQuota=500%";
@@ -99,8 +105,14 @@ fn minutes(last: &str) -> Option<u64> {
 
 impl Windows {
     /// Builds an image and puts it in the place of one of its name; `say` gets every line on the way. It takes half an hour
-    /// or more.
-    pub fn build(&self, root: &Path, order: &Order, say: &mut dyn FnMut(&str)) -> Result<Image> {
+    /// or more. Its network is refused what those of jobs are, with what `guard` says.
+    pub fn build(
+        &self,
+        root: &Path,
+        order: &Order,
+        guard: &net::Guard,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<Image> {
         order.check().map_err(unprepared)?;
         self.setup().check().map_err(unprepared)?;
         let work = claim(root, ROOM)?;
@@ -108,6 +120,8 @@ impl Windows {
         for (name, text) in FILES {
             fs::write(work.join("s").join(name), text)?;
         }
+        let rules = net::build_rules(&net::host_addresses()?, guard);
+        fs::write(work.join(RULES), rules)?;
         for (from, name) in [
             (&self.cloud_hypervisor, "cloud-hypervisor"),
             (&self.firmware, "CLOUDHV.fd"),
@@ -318,6 +332,51 @@ mod tests {
         assert_eq!(minutes("built 259200"), Some(259_200));
         for last in ["", "built", "built -1", "windows-image: FAILED: built 3"] {
             assert_eq!(minutes(last), None, "{last}");
+        }
+    }
+
+    /// The rules themselves are tested where they are made.
+    #[test]
+    fn a_build_has_the_refusals_of_jobs_before_it_fetches_anything_and_none_of_its_own() {
+        let script = FILES.iter().find(|(n, _)| *n == "build.sh").unwrap().1;
+        assert!(!script.contains("chain forward"), "a second list");
+        let (before, load) = script.split_once("rules=$(cat ").unwrap();
+        assert!(!before.contains("\nfetch ") && !before.contains("then fetch "));
+        assert!(load.starts_with(&format!("{RULES})\n")), "{load}");
+        let (load, _) = load.split_once("\n\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(RULES), "table ip6 x {}\n").unwrap();
+        // Real nft exits with 0 for `-f - </dev/null` too, and with 1 for `list` of a table that is not there.
+        for (loaded, listed, goes_on) in [(0, 0, true), (0, 1, false), (1, 0, false)] {
+            let script = format!(
+                "set -euo pipefail\nfail() {{ exit 1; }}\nnft() {{ if [ \"$1\" = list ]; then return {listed}; fi; cat >/dev/null; return {loaded}; }}\nrules=$(cat {load}\n"
+            );
+            let run = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(run.status.success(), goes_on, "{loaded} {listed}");
+        }
+    }
+
+    /// Whatever runs of Microsoft's installer runs as administrator in the image of every job.
+    #[test]
+    fn the_build_tools_are_run_by_nothing_that_does_not_look_at_their_signature() {
+        let script = FILES.iter().find(|(n, _)| *n == "tools.ps1").unwrap().1;
+        assert_eq!(script.matches("Start-Process").count(), 1);
+        let (_, run) = script.split_once("function Run(").unwrap();
+        let (_, first) = run.split_once("{\n").unwrap();
+        assert!(
+            first
+                .trim_start()
+                .starts_with("Assert-Microsoft $program\n")
+        );
+        for line in script.lines().filter(|l| l.contains("vs_BuildTools.exe")) {
+            assert!(
+                line.contains("Run ") || line.starts_with("Remove-Item "),
+                "{line}"
+            );
         }
     }
 

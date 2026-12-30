@@ -12,6 +12,12 @@ say() { echo "windows-image: $*"; }
 fail() { say "FAILED: $*"; exit 1; }
 trap 'say "FAILED in line $LINENO"' ERR
 
+# What jobs are refused, from here on: the addresses of this machine and what is beside it. nft succeeds with no rules when it
+# may not read them; it loads all or nothing, so the last table stands for the rest.
+rules=$(cat network.nft)
+printf '%s\n' "$rules" | nft -f - || fail "nft refused the rules of the network"
+nft list table ip6 sentinel_vm6 >/dev/null || fail "nft did not read the rules of the network"
+
 # One that stands still for a minute is begun again.
 got() { curl -sSfL --connect-timeout 30 --speed-limit 10000 --speed-time 60 --retry 5 --retry-all-errors "$@"; }
 fetch() { # NAME SHA256 URL
@@ -75,16 +81,6 @@ rm -rf iso virtio boot.wim med add
 ip tuntap add dev vmtap mode tap
 ip addr add 10.211.0.1/30 dev vmtap
 ip link set vmtap up
-nft -f - <<'RULES'
-table ip build {
-  chain input { type filter hook input priority filter; ct state established,related accept; iifname "vmtap" drop; }
-  chain forward {
-    type filter hook forward priority filter;
-    iifname "vmtap" ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } drop;
-  }
-  chain postrouting { type nat hook postrouting priority srcnat; oifname != "vmtap" masquerade; }
-}
-RULES
 machine=
 end() { # SECONDS: the machine shuts itself down
   local since=$SECONDS
