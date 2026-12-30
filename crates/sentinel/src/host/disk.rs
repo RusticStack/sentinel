@@ -98,12 +98,16 @@ fn mounted(
     let (path, dir) = (file.display().to_string(), data.display().to_string());
     state.set(layout, State::DISK, "1")?;
     replace(&file, b"", 0o600)?;
+    // btrfs writes changed data elsewhere, for which a full disk has no room whatever the file has reserved. It takes
+    // this only while the file is empty, and other file systems, which do not need it, refuse it.
+    host.run(&["chattr", "+C", &path]);
     // All of it now: a machine whose disk fills up later would damage the file system in the file.
     must(
         host,
         &["fallocate", "--length", &format!("{size}GiB"), &path],
     )?;
-    // Unless told, it gives back at once what was just reserved.
+    // Unless told, it gives back at once what was just reserved, or leaves zeroing the inode tables to the kernel, for
+    // which a loop device punches holes into its file.
     let format = |features| {
         [
             "mkfs.ext4",
@@ -111,7 +115,7 @@ fn mounted(
             "-m",
             "0",
             "-E",
-            "nodiscard",
+            "nodiscard,lazy_itable_init=0",
             "-O",
             features,
             &path,
@@ -194,6 +198,26 @@ mod tests {
         assert!(image(&layout).exists());
     }
 
+    /// chattr(1) wants an empty file for `C`. The kernel's `loop.c` punches a hole for the zeros that
+    /// `ext4_init_inode_table` asks for.
+    #[test]
+    fn what_is_reserved_for_it_stays_reserved() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let layout = Layout::under(dir.path(), &PRODUCT);
+        for path in [&layout.units, &layout.prefix, layout.data.parent().unwrap()] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let ids = Account { uid: 998, gid: 998 };
+        let mut host = Fake::default().answer("chattr", false, "Operation not supported\n");
+        make(&layout, &mut host, &mut State::default(), ids, Some(1))
+            .map_err(|f| f.message)
+            .unwrap();
+        let at = |start: &str| host.ran.iter().position(|line| line.starts_with(start));
+        let format = at("mkfs.ext4 -q -m 0 -E nodiscard,lazy_itable_init=0 ");
+        assert!(at("chattr +C ").is_some() && format.is_some());
+        assert!(at("chattr") < at("fallocate") && at("fallocate") < format);
+    }
+
     /// The name of the file is the kernel's (`fs/ext4/sysfs.c`): it is there when ext4 was built with fs-verity.
     #[test]
     fn verity_is_left_out_where_the_kernel_or_the_tools_do_not_know_it() {
@@ -203,8 +227,8 @@ mod tests {
             fs::create_dir_all(path).unwrap();
         }
         let ids = Account { uid: 998, gid: 998 };
-        let with = "mkfs.ext4 -q -m 0 -E nodiscard -O encrypt,verity ";
-        let without = "mkfs.ext4 -q -m 0 -E nodiscard -O encrypt /";
+        let with = "mkfs.ext4 -q -m 0 -E nodiscard,lazy_itable_init=0 -O encrypt,verity ";
+        let without = "mkfs.ext4 -q -m 0 -E nodiscard,lazy_itable_init=0 -O encrypt /";
         let made = |mut host: Fake| {
             make(&layout, &mut host, &mut State::default(), ids, Some(1))
                 .map_err(|f| f.message)
