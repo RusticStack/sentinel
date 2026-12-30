@@ -68,6 +68,8 @@ if [ "$which" != podman ]; then
   if [ "$which" = cloud-hypervisor ]; then
     monitor=$which
     export SENTINEL_CLOUD_HYPERVISOR=$assets/$monitor
+    # Its guests get copies of the caches, so there is no drive to look for.
+    left_out="$left_out or test(=a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_back)"
   fi
   for need in /dev/kvm "$assets/$monitor" "${kernels[-1]}"; do
     [ -e "$need" ] || { echo "microVM tests need $need" >&2; exit 1; }

@@ -2258,7 +2258,7 @@ fn a_snapshot_is_as_small_as_what_its_guest_touched_and_the_rest_of_the_memory_w
         };
         let start = || start_with(root.path(), &setup, workspace.path(), &[], limits).1;
         start().destroy().unwrap();
-        let mem = snapshots(root.path()).remove(0).join("mem");
+        let mem = snapshots(root.path()).remove(0).join(saved(&setup).1);
         let meta = fs::metadata(&mem).unwrap();
         let held = meta.blocks() * 512;
         eprintln!("{gib} GiB: {} MiB of {}", held >> 20, meta.len() >> 20);
