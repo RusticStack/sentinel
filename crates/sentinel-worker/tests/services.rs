@@ -24,7 +24,7 @@ use sentinel_worker::{
     attempt::{self, Job, Output, Report, Verdict},
     images::{Images, prepare_anonymous_authfile},
     podman::{self, Container, Limits, Network, Store},
-    recovery,
+    recovery, sandbox,
     services::{self, Services, Setting, Wanted},
 };
 
@@ -584,8 +584,26 @@ fn comes_up(
     let started = Services::start(setting, wanted).unwrap();
     meanwhile(worker);
     let ready = started.ready(&AtomicBool::new(false));
-    started.destroy().unwrap();
+    remove(started, root, attempt, store);
+    assert_eq!(podman::pods_in(worker, store).unwrap(), [""; 0]);
     ready
+}
+
+/// As the worker does it: Podman that is disturbed can fail to remove a pod, and is asked again.
+fn remove(services: Services, root: &Path, attempt: AttemptId, store: &Store) {
+    let Err(mut error) = services.destroy() else {
+        return;
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        eprintln!("the pod is still there: {error}");
+        assert!(Instant::now() < until, "{error}");
+        std::thread::sleep(Duration::from_secs(1));
+        match sandbox::remove(root, attempt, store, true) {
+            Ok(()) => return,
+            Err(again) => error = again,
+        }
+    }
 }
 
 /// Podman says of a limit that the machine refuses what it says of a command without the permission to be executed.
