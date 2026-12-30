@@ -2215,13 +2215,15 @@ impl Vm {
                 let name = format!("workspace/{}", in_workspace(&mount.container)?);
                 places.push((name, &mount.overlay.as_ref()?.lower));
             }
-            Some(drive::lay(links.as_deref()?, &places))
+            let room = plan.limits.disk_bytes;
+            Some(drive::lay(links.as_deref()?, &places, room, cancel))
         };
         // Beside the boot, which does not need it yet.
         let (started, laid) = thread::scope(|scope| {
             let laid = scope.spawn(lay);
             let started = plan.launch(&mut report);
-            (started, laid.join().unwrap_or(None))
+            let failed = |_| Some(Err(io::Error::other("the drive could not be made")));
+            (started, laid.join().unwrap_or_else(failed))
         });
         let (vmm, client) = started?;
         let (drive, copied) = match laid {
@@ -2705,6 +2707,24 @@ impl Vm {
     /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone. Stops at the
     /// first that does not come whole before `until`.
     pub fn bring_caches(
+        &self,
+        workspace: &Path,
+        caches: &[Caches],
+        cancel: &AtomicBool,
+        until: Instant,
+    ) -> Brought {
+        let brought = self.bring_each(workspace, caches, cancel, until);
+        // A file that only got another name or owner is still read from the drive now, after the job was judged.
+        match self.caches_are_sound() {
+            true => brought,
+            false => Brought {
+                whole: 0,
+                stopped: Some(NotCopied::Changed),
+            },
+        }
+    }
+
+    fn bring_each(
         &self,
         workspace: &Path,
         caches: &[Caches],

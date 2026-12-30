@@ -13,6 +13,7 @@ use std::{
     io::Write,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub(super) const DESCRIPTOR: &str = "caches.vmdk";
@@ -171,7 +172,7 @@ fn close(out: &mut Vec<u8>, last: usize) {
 pub(super) type Place<'a> = (String, &'a Path);
 
 /// What the trees hold, each at its place.
-fn read(trees: &[Place<'_>]) -> io::Result<Vec<Node>> {
+fn read(trees: &[Place<'_>], cancel: &AtomicBool) -> io::Result<Vec<Node>> {
     let number = |at: usize| if at == 0 { ROOT } else { FIRST - 1 + at as u32 };
     let node = |kind, meta: Option<&fs::Metadata>| Node {
         kind,
@@ -212,6 +213,7 @@ fn read(trees: &[Place<'_>]) -> io::Result<Vec<Node>> {
         unread.push((above, tree.to_path_buf()));
     }
     while let Some((at, path)) = unread.pop() {
+        go_on(cancel)?;
         let mut found = fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
         // Cargo takes the first of the newest files for the one to remember, so the order is the same for every job.
         found.sort_by_key(fs::DirEntry::file_name);
@@ -371,16 +373,41 @@ impl Drive {
     }
 }
 
-/// Lays out in the empty directory `dir` a drive with sealed trees, none of which may be inside another.
-pub(super) fn lay(dir: &Path, trees: &[Place<'_>]) -> io::Result<Drive> {
+fn go_on(cancel: &AtomicBool) -> io::Result<()> {
+    match cancel.load(Ordering::Acquire) {
+        true => Err(io::Error::other("canceled")),
+        false => Ok(()),
+    }
+}
+
+/// Lays out in the empty directory `dir` a drive with sealed trees, none of which may be inside another. The files that are
+/// written into the listing may take `room` bytes: they are the only ones that are there twice. After an error nothing is
+/// left in `dir`.
+pub(super) fn lay(
+    dir: &Path,
+    trees: &[Place<'_>],
+    room: u64,
+    cancel: &AtomicBool,
+) -> io::Result<Drive> {
     let extents = may_open()
         .saturating_sub(OTHER_FILES)
         .min(MAX_EXTENTS as u64);
-    lay_with(dir, trees, extents as usize)
+    lay_with(dir, trees, extents as usize, room, cancel).inspect_err(|_| {
+        // The guest gets a copy now, and the disk may be what was too small.
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    })
 }
 
-fn lay_with(dir: &Path, trees: &[Place<'_>], extents: usize) -> io::Result<Drive> {
-    let mut nodes = read(trees)?;
+fn lay_with(
+    dir: &Path,
+    trees: &[Place<'_>],
+    extents: usize,
+    room: u64,
+    cancel: &AtomicBool,
+) -> io::Result<Drive> {
+    let mut nodes = read(trees, cancel)?;
     let mut contents = Vec::with_capacity(nodes.len());
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
     for (at, node) in nodes.iter_mut().enumerate() {
@@ -403,6 +430,11 @@ fn lay_with(dir: &Path, trees: &[Place<'_>], extents: usize) -> io::Result<Drive
     let (written, linked) = files.split_at(within);
 
     let blocks = |list: &[usize]| list.iter().map(|at| nodes[*at].blocks()).sum::<u64>();
+    if blocks(written) > room / BLOCK {
+        return Err(io::Error::other(
+            "the caches have more files than a drive can take",
+        ));
+    }
     let maps = nodes.iter().map(Node::maps).sum::<u64>();
     let head = blocks(&dirs) + maps + blocks(written);
     let rest = head + blocks(linked);
@@ -457,6 +489,7 @@ fn lay_with(dir: &Path, trees: &[Place<'_>], extents: usize) -> io::Result<Drive
     }
     let changed = || io::Error::other("a sealed cache changed");
     for at in written {
+        go_on(cancel)?;
         let node = &nodes[*at];
         let Kind::File { path } = &node.kind else {
             continue;
@@ -478,6 +511,7 @@ fn lay_with(dir: &Path, trees: &[Place<'_>], extents: usize) -> io::Result<Drive
     let mut text = descriptor();
     text += &format!("RDONLY {} FLAT \"{LISTING}\" 0\n", head * per);
     for (name, at) in linked.iter().enumerate() {
+        go_on(cancel)?;
         let node = &nodes[*at];
         if let Kind::File { path } = &node.kind {
             fs::hard_link(path, dir.join(name.to_string()))?;
@@ -510,8 +544,9 @@ pub(super) fn empty() -> String {
 mod tests {
     use std::{
         fs::{FileTimes, Permissions},
+        io::Read,
         os::unix::fs::{FileExt, PermissionsExt},
-        process::Command,
+        process::{Command, Stdio},
         time::{Duration, UNIX_EPOCH},
     };
 
@@ -526,9 +561,18 @@ mod tests {
             let words: Vec<&str> = line.split(' ').collect();
             let bytes = words[1].parse::<u64>().unwrap() * SECTOR;
             if words[2] == "FLAT" {
-                let extent = fs::read(dir.join(words[3].trim_matches('"'))).unwrap();
-                assert!(extent.len() as u64 <= bytes);
-                out.write_all_at(&extent, at).unwrap();
+                let extent = fs::File::open(dir.join(words[3].trim_matches('"'))).unwrap();
+                let size = extent.metadata().unwrap().len();
+                assert!(size <= bytes);
+                let mut part = vec![0; 1 << 20];
+                for from in (0..size).step_by(part.len()) {
+                    let part = &mut part[..(size - from).min(1 << 20) as usize];
+                    extent.read_exact_at(part, from).unwrap();
+                    // Holes stay holes, or the test writes gigabytes.
+                    if part.iter().any(|byte| *byte != 0) {
+                        out.write_all_at(part, at + from).unwrap();
+                    }
+                }
             }
             at += bytes;
         }
@@ -546,9 +590,11 @@ mod tests {
     fn other_programs_read_a_drive_as_the_trees_it_was_made_of() {
         let temp = tempfile::tempdir().unwrap();
         let (one, two) = (temp.path().join("one"), temp.path().join("two"));
+        let three = temp.path().join("three");
         let at = |ns: u64| UNIX_EPOCH + Duration::from_nanos(ns);
         fs::create_dir_all(one.join("deep/er/empty")).unwrap();
         fs::create_dir_all(&two).unwrap();
+        fs::create_dir_all(&three).unwrap();
         for (name, size) in [("deep/a", 0), ("deep/er/b", 1), ("c", 4096), ("d", 9000)] {
             let body: Vec<u8> = (0..size).map(|n| n as u8 | 1).collect();
             fs::write(one.join(name), body).unwrap();
@@ -563,26 +609,29 @@ mod tests {
             .unwrap();
         }
         // More runs of blocks than an inode names. It takes no space.
-        let large = fs::File::create(one.join("large")).unwrap();
+        let large = fs::File::create(three.join("large")).unwrap();
         large.set_len(700 << 20).unwrap();
         large.write_all_at(b"end", (700 << 20) - 3).unwrap();
-        for (name, time) in [
-            ("d", 1_700_000_000_123_456_789),
-            ("large", 5_000_000_000_000_000_001),
+        for (path, time) in [
+            (one.join("d"), 1_700_000_000_123_456_789),
+            (three.join("large"), 5_000_000_000_000_000_001),
         ] {
-            let file = fs::File::options()
-                .write(true)
-                .open(one.join(name))
-                .unwrap();
+            let file = fs::File::options().write(true).open(path).unwrap();
             file.set_times(FileTimes::new().set_modified(at(time)))
                 .unwrap();
         }
 
-        let places = [("in/one".to_owned(), &*one), ("in/a/two".to_owned(), &*two)];
+        let places = [
+            ("in/one".to_owned(), &*one),
+            ("in/a/two".to_owned(), &*two),
+            ("in/three".to_owned(), &*three),
+        ];
         for extents in [MAX_EXTENTS, 2, 0] {
             let dir = temp.path().join(format!("drive-{extents}"));
             fs::create_dir(&dir).unwrap();
-            let drive = lay_with(&dir, &places, extents).unwrap();
+            // The large one would be written in full.
+            let places = &places[..if extents == 0 { 2 } else { 3 }];
+            let drive = lay_with(&dir, places, extents, u64::MAX, &AtomicBool::new(false)).unwrap();
             assert!(drive.linked.len() <= extents && drive.is_sound());
             let image_path = temp.path().join("image");
             assert_eq!(image(&dir, &image_path), drive.sectors * SECTOR);
@@ -609,7 +658,7 @@ mod tests {
                 "debugfs",
                 &["-R", &format!("rdump /in/one {}", back.display()), image],
             );
-            for name in ["deep/a", "deep/er/b", "c", "d", "large"] {
+            for name in ["deep/a", "deep/er/b", "c", "d"] {
                 let same = fs::read(one.join(name)).unwrap()
                     == fs::read(back.join("one").join(name)).unwrap();
                 assert!(same, "{extents}: {name}");
@@ -625,12 +674,6 @@ mod tests {
                 stat.contains(&format!("mtime: 0x6553f100:{:08x}", 123_456_789_u32 << 2)),
                 "{stat}"
             );
-            let late = run("debugfs", &["-R", "stat /in/one/large", image]);
-            let word = 5_000_000_000_u64 as u32;
-            assert!(
-                late.contains(&format!("mtime: 0x{word:08x}:{:08x}", 1 << 2 | 1)),
-                "{late}"
-            );
             let last = run(
                 "debugfs",
                 &[
@@ -641,6 +684,30 @@ mod tests {
             );
             assert!(last.starts_with('x'), "{last}");
             fs::remove_dir_all(&back).unwrap();
+            if extents == 0 {
+                continue;
+            }
+            let mut cat = Command::new("debugfs")
+                .args(["-R", "cat /in/three/large", image])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let (mut size, mut told) = (0, Vec::new());
+            let mut part = vec![0; 1 << 20];
+            let mut out = cat.stdout.take().unwrap();
+            while let read @ 1.. = out.read(&mut part).unwrap() {
+                size += read;
+                told.extend(part[..read].iter().filter(|byte| **byte != 0));
+            }
+            cat.wait().unwrap();
+            assert_eq!((size, &*told), (700 << 20, &b"end"[..]), "{extents}");
+            let late = run("debugfs", &["-R", "stat /in/three/large", image]);
+            let word = 5_000_000_000_u64 as u32;
+            assert!(
+                late.contains(&format!("mtime: 0x{word:08x}:{:08x}", 1 << 2 | 1)),
+                "{late}"
+            );
         }
     }
 
@@ -652,10 +719,11 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(tree.join("a"), "whole").unwrap();
         let one = |place: &str| (place.to_owned(), &*tree);
+        let go = AtomicBool::new(false);
         for inside in [["a", "a/b"], ["a/b", "a"], ["a", "a"]] {
-            assert!(lay(&dir, &inside.map(one)).is_err(), "{inside:?}");
+            assert!(lay(&dir, &inside.map(one), 0, &go).is_err(), "{inside:?}");
         }
-        let drive = lay(&dir, &[one("0")]).unwrap();
+        let drive = lay(&dir, &[one("0")], 0, &go).unwrap();
         // It stays readable for the guest when the cache is cleared away.
         fs::rename(tree.join("a"), tree.join("b")).unwrap();
         fs::remove_file(tree.join("b")).unwrap();
@@ -667,5 +735,36 @@ mod tests {
             .set_len(2)
             .unwrap();
         assert!(!drive.is_sound());
+    }
+
+    #[test]
+    fn what_a_drive_holds_twice_is_bounded_and_a_drive_that_cannot_be_made_leaves_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (tree, dir) = (temp.path().join("tree"), temp.path().join("drive"));
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(&dir).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(tree.join(name), [1; 5000]).unwrap();
+        }
+        let places = [("0".to_owned(), &*tree)];
+        let go = AtomicBool::new(false);
+        let laid = |extents, room| {
+            let made = lay_with(&dir, &places, extents, room, &go).is_ok();
+            for entry in fs::read_dir(&dir).unwrap() {
+                fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+            made
+        };
+        assert!(laid(3, 0));
+        assert!(!laid(1, 4 * BLOCK - 1));
+        assert!(laid(1, 4 * BLOCK));
+
+        // A file that cannot be linked shows only after the listing was written.
+        fs::write(dir.join("2"), "in the way").unwrap();
+        assert!(lay(&dir, &places, 0, &go).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(lay(&dir, &places, 0, &AtomicBool::new(true)).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(fs::read(tree.join("a")).unwrap(), [1; 5000]);
     }
 }

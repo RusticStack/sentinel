@@ -474,6 +474,13 @@ fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_bac
         }
         names.sort();
         assert_eq!(names, left);
+        if turn == 2 {
+            // Its size is the same, so only the time tells.
+            fs::write(built.join("stamp"), "STAMP").unwrap();
+            assert!(!vm.caches_are_sound());
+            let came = vm.bring_caches(&workspace, &caches, &AtomicBool::new(false), until);
+            assert_eq!((came.whole, came.stopped), (0, Some(NotCopied::Changed)));
+        }
         vm.destroy().unwrap();
         // The next job is shown what this one was.
         assert_eq!(fs::read(sealed.join("edited")).unwrap(), b"sealed");

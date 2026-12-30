@@ -124,6 +124,18 @@ impl Attached {
             .entry_dir(cache_root, entry_key(self.scope.class, &self.key))
     }
 
+    /// Has no other job find the generation this one was given, once its files are known to have changed. Jobs that have it
+    /// keep it. Another that takes its place this instant may be lost with it, which costs a cache and nothing else.
+    pub fn withdraw(&self, cache_root: &std::path::Path) -> std::io::Result<()> {
+        let entry = self.entry_dir(cache_root);
+        match crate::restore::current(&entry) {
+            Ok((name, _)) if self.generation.as_ref() == Some(&name) => {
+                std::fs::remove_file(entry.join(crate::scope::CURRENT_NAME))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// What the restore paid before the job could start: waiting for the entry plus the clone.
     pub fn restore_ns(&self) -> u64 {
         self.stats

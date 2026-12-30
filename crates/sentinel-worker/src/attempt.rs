@@ -818,7 +818,6 @@ pub fn run(
                 verdict.completed(),
             );
             if let Some(sandbox) = &remains.sandbox {
-                unsound = !sandbox.caches_are_sound();
                 let paths: Vec<String> = declared
                     .iter()
                     .filter(|decl| artifacts::due(decl, verdict.completed()))
@@ -837,6 +836,11 @@ pub fn run(
                             &format!("copying results out of the microVM: {e}"),
                         );
                     }
+                }
+                // After the copy, which reads the caches too.
+                unsound = !sandbox.caches_are_sound();
+                if unsound {
+                    withdraw(job, &job.cache_root(root));
                 }
                 // From here nothing of the job runs: what is published is what its last step left, and a verdict
                 // never overtakes a process that could still act for the job. A VM that has caches to hand over is
@@ -2619,6 +2623,15 @@ fn smallest_first(job: &Job, verdict: &Verdict) -> Vec<usize> {
     order
 }
 
+/// Has no other job get what this one was given: which of its caches changed is not known, and within a boot nobody reads
+/// them against their digests again.
+fn withdraw(job: &Job, cache_root: &Path) {
+    for attached in &job.caches {
+        // One that stays because the disk refuses is found out again by the next job that is shown it.
+        let _ = attached.withdraw(cache_root);
+    }
+}
+
 /// How what a job left is put away.
 struct PutAway<'a> {
     report: &'a dyn Report,
@@ -2653,6 +2666,9 @@ fn bring_caches(
     let _ = sandbox.halt();
     phases.halt_ns = ns(started);
     if let Some(why) = brought.stopped {
+        if why == NotCopied::Changed {
+            withdraw(job, cache_root);
+        }
         let left = order.get(brought.whole..).unwrap_or_default();
         leave_behind(job, left, why, cache_root, away.report);
     }

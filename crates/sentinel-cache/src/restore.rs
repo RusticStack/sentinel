@@ -856,6 +856,34 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawn_generation_is_found_by_no_other_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));
+        fs::create_dir(&ws).unwrap();
+        let (s, d) = (scope(), decl(&["vendor"]));
+        let files: &[(&str, &[u8])] = &[("b", b"bb")];
+        seal(&root, &Seal::at(&s, KEY, &d, &[files]));
+        let first = restore_one(&root, &ws, &d, s.clone());
+        let payload = s
+            .entry_dir(&root, attach::entry_key(Class::Dependencies, KEY))
+            .join(first.generation.as_ref().unwrap())
+            .join("payload/0/b");
+        // The size is the same, and the payload was read in this boot.
+        fs::write(&payload, b"cc").unwrap();
+        hit(&restore_one(&root, &ws, &d, s.clone()));
+
+        first.withdraw(&root).unwrap();
+        assert_eq!(miss(&restore_one(&root, &ws, &d, s.clone())), Miss::Absent);
+        assert!(payload.exists(), "a job may still be reading it");
+
+        seal(&root, &Seal::at(&s, KEY, &d, &[files]));
+        let mut earlier = first;
+        earlier.generation = Some(scope::gen_name(1_600_000_000_000, 1));
+        earlier.withdraw(&root).unwrap();
+        hit(&restore_one(&root, &ws, &d, s));
+    }
+
+    #[test]
     fn a_files_blob_that_lies_about_its_digest_is_corrupt() {
         let temp = tempfile::tempdir().unwrap();
         let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));

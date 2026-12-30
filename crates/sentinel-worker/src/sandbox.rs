@@ -50,6 +50,8 @@ pub enum NotCopied {
     Garbled,
     /// The machine, or the agent in it, is gone.
     Lost,
+    /// A sealed cache that the job was shown is not what it was.
+    Changed,
     /// One before it did not come.
     Behind,
 }
@@ -65,6 +67,7 @@ impl NotCopied {
             Self::Unread(_) => "unreadable",
             Self::Refused(..) => "not_copied",
             Self::Garbled | Self::Lost => "vm_lost",
+            Self::Changed => "cache_changed",
             Self::Behind => "behind_another",
         }
     }
@@ -80,6 +83,7 @@ impl std::fmt::Display for NotCopied {
             Self::TooLarge => return f.write_str("it is larger than the job's disk"),
             Self::Garbled => return f.write_str("what the microVM sent cannot be read"),
             Self::Lost => return f.write_str("the microVM stopped answering"),
+            Self::Changed => return f.write_str("a cache changed on the worker"),
             Self::Behind => return f.write_str("another cache before it failed"),
             Self::Unread(number) => {
                 f.write_str("the microVM could not read it")?;
