@@ -3,7 +3,7 @@ use std::{
     fs::{self, TryLockError},
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -96,6 +96,21 @@ fn make_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Shared while a lease appears, alone from the look at the leases to the move in [`set_aside`]. One worker process has a
+/// cache directory to itself, so a lock within it is enough.
+static APPEARING: RwLock<()> = RwLock::new(());
+
+/// Moves `from`, which lies in the entry or is the entry, to `to` unless somebody besides the `own` leases holds the
+/// entry. A job chooses what it is shown after it has its lease, and is shown it by its path: it either holds this off or
+/// finds the directory gone when it chooses.
+pub(crate) fn set_aside(entry: &Path, own: usize, from: &Path, to: &Path) -> std::io::Result<bool> {
+    let _none_appears = APPEARING.write().unwrap_or_else(|p| p.into_inner());
+    if !sweep(entry).is_ok_and(|found| found.active <= own) {
+        return Ok(false);
+    }
+    fs::rename(from, to).map(|()| true)
+}
+
 pub struct Lease {
     file: PathBuf,
     owner: String,
@@ -112,11 +127,15 @@ impl Lease {
         for attempt in 0..DIR_RACE_TURNS {
             let id = format!("l{}-{:08x}", unix_ms(), rand_u32().wrapping_add(attempt));
             let file = dir.join(id);
-            match fs::File::create_new(&file) {
+            let created = {
+                let _appears = APPEARING.read().unwrap_or_else(|p| p.into_inner());
+                fs::File::create_new(&file)
+            };
+            match created {
                 Ok(mut f) => {
                     use std::io::Write;
+                    // Not synced: no reader outlives the machine's crash, and the job would wait for the disk.
                     f.write_all(format!("{expires} {owner}").as_bytes())?;
-                    f.sync_data()?;
                     held()
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -345,6 +364,11 @@ pub(crate) fn rand_u32() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        time::Instant,
+    };
+
     use super::*;
 
     #[test]
@@ -363,6 +387,45 @@ mod tests {
         lease.release().unwrap();
         assert!(!file.exists());
         assert_eq!(sweep(entry).unwrap(), Leases::default());
+    }
+
+    #[test]
+    fn what_a_job_found_under_its_lease_is_not_moved_while_it_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (entry, shown, aside) = (dir.path(), dir.path().join("shown"), dir.path().join("old"));
+        fs::create_dir(&shown).unwrap();
+        let (found, moved) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let end = Instant::now() + Duration::from_secs(20);
+        let going = || {
+            let seen = found.load(Relaxed) > 300 && moved.load(Relaxed) > 300;
+            !seen && Instant::now() < end
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while going() {
+                        let lease = Lease::acquire(entry, "attempt-1", DEFAULT_TTL).unwrap();
+                        if shown.exists() {
+                            found.fetch_add(1, Relaxed);
+                            for _ in 0..200 {
+                                assert!(shown.exists());
+                            }
+                        }
+                        drop(lease);
+                        std::thread::sleep(Duration::from_micros(300));
+                    }
+                });
+            }
+            scope.spawn(|| {
+                while going() {
+                    if set_aside(entry, 0, &shown, &aside).unwrap() {
+                        moved.fetch_add(1, Relaxed);
+                        fs::rename(&aside, &shown).unwrap();
+                    }
+                }
+            });
+        });
+        assert!(found.into_inner() > 0 && moved.into_inner() > 0);
     }
 
     #[test]

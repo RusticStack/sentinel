@@ -114,7 +114,10 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
     for store in podman::Store::all(root) {
         done.containers_removed += podman::retire_database(worker, &store)?;
         let mut names = podman::pods_in(worker, &store)?;
-        names.extend(podman::names_in(worker, &store)?);
+        let containers = podman::names_in(worker, &store)?;
+        // Podman forgets a pod's with the pod.
+        podman::end_unfinished_in(&names, &containers, &store)?;
+        names.extend(containers);
         for name in names {
             match podman::remove_named_within(&name, &store, podman::PATIENT_REMOVE_TIMEOUT) {
                 Ok(()) => done.containers_removed += 1,

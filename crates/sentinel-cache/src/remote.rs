@@ -31,8 +31,10 @@ const STREAM_MAGIC: &[u8; 12] = b"snc.cache.b1";
 const STREAM_FORMAT: u8 = 1;
 const STREAM_HEAD: usize = 40;
 const BLOCK_BYTES: usize = 256 << 10;
-/// What a job waits for copies of its caches when nothing says more.
+/// What a job waits for copies of its caches at least, unless its timeout is short.
 pub const BUDGET_MIN: Duration = Duration::from_secs(5);
+/// Of a job that never ran. Doing the work again mostly takes longer than the wait.
+pub const BUDGET_UNKNOWN: Duration = Duration::from_secs(15);
 pub const BUDGET_MAX: Duration = Duration::from_secs(60);
 pub const MAX_BUNDLE_BYTES: u64 = 64 << 30;
 pub const MAX_CHUNK_BYTES: usize = 1 << 20;
@@ -311,7 +313,7 @@ impl Policy<'_> {
     /// What the caches save the job is not known, so a tenth of its usual time stands for it.
     pub fn budget(job_timeout: Duration, usual: Option<Duration>) -> Duration {
         usual
-            .map_or(BUDGET_MIN, |usual| {
+            .map_or(BUDGET_UNKNOWN, |usual| {
                 (usual / 10).clamp(BUDGET_MIN, BUDGET_MAX)
             })
             .min(job_timeout / 4)
@@ -333,8 +335,6 @@ pub(crate) struct Hydrated {
     pub generation: String,
     pub lease: Lease,
 }
-
-const TRANSFER_MISS: Miss = Miss::Unavailable;
 
 pub(crate) fn hydrate(
     env: &Context<'_>,
@@ -399,13 +399,16 @@ pub(crate) fn hydrate(
             drop_stage();
             return Hydro::Nothing;
         }
-        Err(Refusal::Denied) | Err(Refusal::Busy) => {
+        Err(refusal @ (Refusal::Denied | Refusal::Busy)) => {
             let empty = sink.offset == 0;
             drop(sink);
             if empty {
                 drop_stage();
             }
-            return Hydro::Nothing;
+            return match refusal {
+                Refusal::Busy => Hydro::Refused(Miss::TooSlow),
+                _ => Hydro::Nothing,
+            };
         }
         Err(_) => {
             return match halt {
@@ -419,7 +422,9 @@ pub(crate) fn hydrate(
                     drop_stage();
                     Hydro::Refused(miss)
                 }
-                Some(Halt::Budget | Halt::Io) | None => Hydro::Refused(TRANSFER_MISS),
+                Some(Halt::Budget) => Hydro::Refused(Miss::TooSlow),
+                None if Instant::now() >= deadline => Hydro::Refused(Miss::TooSlow),
+                Some(Halt::Io) | None => Hydro::Refused(Miss::Unavailable),
             };
         }
     }
@@ -432,8 +437,11 @@ pub(crate) fn hydrate(
         return Hydro::Refused(Miss::Corrupt);
     };
 
-    if Instant::now() >= deadline || policy.cancel.load(Ordering::Acquire) {
-        return Hydro::Refused(TRANSFER_MISS);
+    if policy.cancel.load(Ordering::Acquire) {
+        return Hydro::Refused(Miss::Unavailable);
+    }
+    if Instant::now() >= deadline {
+        return Hydro::Refused(Miss::TooSlow);
     }
     attached.stats.reflink = env.backend == crate::clone::Backend::Reflink;
     // Every byte was checked against its digest as it arrived.
@@ -452,10 +460,7 @@ pub(crate) fn hydrate(
     };
     attached.stats.first_touch_ns = restore::first_touch(&blob, &attached.targets);
     let generation = scope::gen_name(layout.manifest.sealed_ms as i64, lease::rand_u32());
-    let installed = [scope::MANIFEST_NAME, scope::FILES_NAME]
-        .iter()
-        .try_for_each(|name| fs::File::open(stage.join(name))?.sync_data())
-        .and_then(|()| crate::settled::date(&stage, &blob))
+    let installed = crate::settled::date(&stage, &blob)
         .and_then(|()| publish::install(&entry, &stage, &generation));
     attached.basis = blob.basis;
     if installed.is_err() {
@@ -948,7 +953,7 @@ impl Sink for Stager<'_> {
         let install = if self.copies { grant.total } else { 0 };
         let written = (grant.total - grant.offset).saturating_add(install);
         if publish::short_of_space(publish::free_bytes(&self.dir), written) {
-            self.halt = Some(Halt::Refused(Miss::Unavailable));
+            self.halt = Some(Halt::Refused(Miss::NoSpace));
             return Err(Refusal::TooLarge);
         }
         if grant.offset > self.offset {

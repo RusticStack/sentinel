@@ -716,10 +716,29 @@ impl Objects {
             if !d.starts_with(&self.root) || !known.insert(d.to_path_buf()) {
                 break;
             }
-            sync_dir(d)?;
+            if let Err(e) = sync_dir(d) {
+                self.doubt(&mut known, dir);
+                return Err(e);
+            }
             at = d.parent();
         }
         Ok(())
+    }
+
+    /// After a failed sync: nothing up to the root counts as durable until it was synced again.
+    fn doubt(&self, known: &mut HashSet<PathBuf>, dir: &Path) {
+        for d in dir.ancestors().take_while(|d| d.starts_with(&self.root)) {
+            known.remove(d);
+        }
+    }
+
+    /// Syncs the directory an object was just moved to. The object is found there from now on, so after a failure the
+    /// next one to look for it syncs the directory first.
+    fn sync_placed(&self, dir: &Path) -> Result<()> {
+        sync_dir(dir).inspect_err(|_| {
+            let mut known = self.durable_dirs.lock().unwrap_or_else(|p| p.into_inner());
+            self.doubt(&mut known, dir);
+        })
     }
 
     pub fn stage(
@@ -814,7 +833,7 @@ impl Objects {
             file.sync_data()?;
             drop(file);
             fs::rename(tmp, &path)?;
-            sync_dir(dir)?;
+            self.sync_placed(dir)?;
         }
         Ok(staged)
     }
@@ -1794,7 +1813,7 @@ impl Objects {
                 return Err(Error::Corrupt("upload file"));
             }
             fs::rename(&path, &object)?;
-            sync_dir(dir)?;
+            self.sync_placed(dir)?;
         }
         Ok(Touch::Ready(SealPlan {
             tenant,
@@ -2603,6 +2622,20 @@ fn older_than_grace(path: &Path) -> bool {
         .ok()
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
         .is_some_and(|age| (age.as_millis() as i64) < cutoff)
+}
+
+/// Writes the first `len` bytes of `from` to `to` again. Not `io::copy`: on some file systems that shares the blocks of
+/// the source, and the caller writes anew because those may never have reached the disk.
+pub(crate) fn rewrite(from: &mut File, to: &mut File, len: u64) -> std::io::Result<()> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut left = len;
+    while left > 0 {
+        let want = left.min(CHUNK as u64) as usize;
+        from.read_exact(&mut buf[..want])?;
+        to.write_all(&buf[..want])?;
+        left -= want as u64;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

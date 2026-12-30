@@ -25,7 +25,8 @@ use sentinel_protocol::{
     negotiate::Arch,
     step_summary,
     summary::{
-        AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, Settlement, StepOutcome, StepRecord,
+        AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, SettlePhases, Settlement, StepOutcome,
+        StepRecord,
     },
 };
 
@@ -555,6 +556,9 @@ pub trait Report: Send + Sync {
     }
     /// A job's sandbox has other memory bounds than this worker gave it.
     fn other_bounds(&self, _found: &str) {}
+    /// A microVM booted although a snapshot was wanted, and `why` there was none to use. `shape` tells what its guest was
+    /// made of.
+    fn cold_start(&self, _attempt: AttemptId, _shape: String, _why: &str) {}
     /// The worker's measured restore and rebuild costs; without one the fixed default rule applies.
     fn cost_book(&self) -> Option<&sentinel_cache::CostBook> {
         None
@@ -810,6 +814,7 @@ pub fn run(
             // the sandbox teardown can move what it is reading.
             let mut running = false;
             let mut lost_caches = false;
+            let mut unsound = false;
             let step_failure = publications.settle(
                 declared,
                 &job.spec.pipeline.jobs[job.job_index].spec.steps,
@@ -834,6 +839,11 @@ pub fn run(
                             &format!("copying results out of the microVM: {e}"),
                         );
                     }
+                }
+                // After the copy, which reads the caches too.
+                unsound = !sandbox.caches_are_sound();
+                if unsound {
+                    withdraw(job, &job.cache_root(root));
                 }
                 // From here nothing of the job runs: what is published is what its last step left, and a verdict
                 // never overtakes a process that could still act for the job. A VM that has caches to hand over is
@@ -886,6 +896,10 @@ pub fn run(
                     "log frames were not acknowledged in time".into(),
                 ),
                 (_, _, Some((class, why))) => Verdict::Failed(class, why),
+                (_, _, None) if unsound => Verdict::Failed(
+                    FailureClass::Runtime,
+                    "a cache changed on the worker while the job read it".into(),
+                ),
                 (_, _, None) if running => Verdict::Failed(
                     FailureClass::Runtime,
                     "the job's processes could not be stopped".into(),
@@ -948,9 +962,10 @@ pub fn run(
     });
     report.verdict(job.attempt, job.fence, event, encoded.ok());
     let started = Instant::now();
-    let sealed = settle(root, job, &verdict, report, remains, cancel);
+    let (sealed, phases) = settle(root, job, &verdict, report, remains, cancel);
     drop(sealing);
     summary.settle_ns = ns(started);
+    summary.settle_phases = phases;
     summary.caches = cache_figures(job, &costly);
     if !summary.caches.is_empty() {
         report.cache_records(job.attempt, &summary.caches);
@@ -961,6 +976,7 @@ pub fn run(
         Settlement {
             caches: summary.caches.clone(),
             settle_ns: summary.settle_ns,
+            phases,
         },
     );
     offer_caches(root, job, &sealed, remote.as_deref(), cancel);
@@ -1027,6 +1043,13 @@ fn prepare(
     let timeout_secs = compiled.spec.timeout_secs;
     let isolation = job.runtime.for_job(&compiled.spec.runs_on)?;
     let docker = compiled.spec.docker;
+    let engine = docker.then_some(microvm::ENGINE_IMAGE);
+    let _named = job.images.name(
+        &[Some(image.as_str()), engine]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+    );
     let workspace = Workspace::create(job.home(root), job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
         None
@@ -1225,15 +1248,22 @@ fn prepare(
         // Looking for the image has to wait as well, and a pull may take as long as it likes.
         drop(podman::turn(&job.store, cancel, &waits)?);
         let started = Instant::now();
-        let pulled = job.images.pull_for_tenant(
-            &image,
-            *job.context.tenant.as_bytes(),
-            credential,
-            &authfile,
-            &job.store,
-            podman::IMAGE_PULL_TIMEOUT,
-            cancel,
-        );
+        // Held until the guest runs, so that it cannot go in between.
+        let guest = matches!(isolation, Isolation::Microvm)
+            .then(|| (job.images).ready_guest(root, &image, credential, &job.store))
+            .flatten();
+        let pulled = match &guest {
+            Some(_) => Ok(true),
+            None => job.images.pull_for_tenant(
+                &image,
+                *job.context.tenant.as_bytes(),
+                credential,
+                &authfile,
+                &job.store,
+                podman::IMAGE_PULL_TIMEOUT,
+                cancel,
+            ),
+        };
         let services_pulled = match &services {
             Some((services, _)) if has_registry_auth => services.pulled(cancel),
             _ => Ok(()),
@@ -1395,7 +1425,7 @@ fn prepare(
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
                 })?;
-                if docker {
+                if engine.is_some() {
                     job.images.pull_engine(root, cancel)?;
                 }
                 let vm = microvm::Vm::start_canceled(
@@ -1404,7 +1434,7 @@ fn prepare(
                     job.worker,
                     job.attempt,
                     &image,
-                    docker.then_some(microvm::ENGINE_IMAGE),
+                    engine,
                     limits,
                     workspace.path(),
                     &mounts,
@@ -1414,6 +1444,25 @@ fn prepare(
                 )?;
                 if let Some(bounds) = &vm.start_report().other_bounds {
                     report.other_bounds(bounds);
+                }
+                if let Some(why) = &vm.start_report().fallback {
+                    let shape = format!(
+                        "{image} {} {} {} {} {}",
+                        limits.cpu_millis,
+                        limits.memory_bytes,
+                        limits.disk_bytes,
+                        job.network.is_egress(),
+                        engine.is_some()
+                    );
+                    report.cold_start(job.attempt, shape, why);
+                }
+                if let Some(why) = &vm.start_report().caches_copied {
+                    add_note(
+                        &mut summary.detail,
+                        &format!(
+                            "its caches were copied into the microVM, which takes longer: {why}"
+                        ),
+                    );
                 }
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
@@ -1568,7 +1617,11 @@ fn restore_caches(
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
     let cache_root = job.cache_root(root);
-    let overlay = overlays.then(|| crate::workspace::overlays_beside(workspace));
+    // A guest mounts what it is shown itself. A Docker engine could not keep its data there.
+    let views = job.spec.pipeline.jobs.get(job.job_index).is_some_and(|j| {
+        !j.spec.docker && matches!(job.runtime.for_job(&j.spec.runs_on), Ok(Isolation::Microvm))
+    });
+    let overlay = (overlays || views).then(|| crate::workspace::overlays_beside(workspace));
     let env = sentinel_cache::restore::Context {
         cache_root: &cache_root,
         workspace,
@@ -1576,6 +1629,7 @@ fn restore_caches(
         backend: sentinel_cache::clone::detect(&cache_root),
         compiled: &[],
         overlay: overlay.as_deref(),
+        views,
     };
     let tenant = job.context.tenant;
     let platform = sentinel_cache::Platform {
@@ -1653,7 +1707,7 @@ fn restore_caches(
     job.caches
         .iter()
         .flat_map(|a| a.targets.iter())
-        .filter(|t| t.mount)
+        .filter(|t| t.mount || t.overlay.is_some())
         .map(|t| podman::Mount {
             host: t.dir.clone(),
             container: t.container.clone(),
@@ -2590,6 +2644,15 @@ fn smallest_first(job: &Job, verdict: &Verdict) -> Vec<usize> {
     order
 }
 
+/// Has no other job get what this one was given: which of its caches changed is not known, and within a boot nobody reads
+/// them against their digests again.
+fn withdraw(job: &Job, cache_root: &Path) {
+    for attached in &job.caches {
+        // One that stays because the disk refuses is found out again by the next job that is shown it.
+        let _ = attached.withdraw(cache_root);
+    }
+}
+
 /// How what a job left is put away.
 struct PutAway<'a> {
     report: &'a dyn Report,
@@ -2607,6 +2670,7 @@ fn bring_caches(
     workspace: &Path,
     cache_root: &Path,
     away: &PutAway,
+    phases: &mut SettlePhases,
 ) -> bool {
     let order = smallest_first(job, verdict);
     let mut wanted: Vec<Caches> = order
@@ -2615,10 +2679,17 @@ fn bring_caches(
         .collect();
     let result = job.reuse_seal.as_deref();
     wanted.extend(result.filter(|result| stores(verdict, result)).map(trees));
+    let started = Instant::now();
     let brought = sandbox.bring_caches(workspace, &wanted, away.cancel, away.until);
+    phases.copy_out_ns = ns(started);
+    let started = Instant::now();
     // The copy was all it was up for. A failure is reported when the sandbox is removed.
     let _ = sandbox.halt();
+    phases.halt_ns = ns(started);
     if let Some(why) = brought.stopped {
+        if why == NotCopied::Changed {
+            withdraw(job, cache_root);
+        }
         let left = order.get(brought.whole..).unwrap_or_default();
         leave_behind(job, left, why, cache_root, away.report);
     }
@@ -2866,7 +2937,7 @@ fn settle(
     report: &dyn Report,
     remains: Remains,
     cancel: &Cancel,
-) -> Vec<SealedCache> {
+) -> (Vec<SealedCache>, SettlePhases) {
     let Remains {
         workspace,
         sandbox,
@@ -2876,6 +2947,7 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
+    let mut phases = SettlePhases::default();
     let cache_root = job.cache_root(root);
     let until = Instant::now() + sentinel_cache::publish::PUT_AWAY_TIMEOUT;
     // The controller has given the job's cores to others with the verdict.
@@ -2883,11 +2955,12 @@ fn settle(
     if let Some(sandbox) = sandbox.as_ref().filter(|_| keeps_caches) {
         sandbox.yield_cpu();
     }
-    if let Some(services) = &services
-        && (!job.caches.is_empty() || job.reuse_seal.is_some())
-    {
+    let stores = !job.caches.is_empty() || job.reuse_seal.is_some();
+    if let Some(services) = services.as_ref().filter(|_| stores) {
         // Nobody uses them any more, and storing can take long. A failure is reported when they are removed.
+        let started = Instant::now();
         let _ = services.halt();
+        phases.services_ns = ns(started);
     }
     let away = PutAway {
         report,
@@ -2899,20 +2972,31 @@ fn settle(
     let sources = sources
         .filter(|_| (synced || keeps_caches) && cache_worthy(verdict, Class::Compiler))
         .and_then(|mut checkout| {
+            let started = Instant::now();
             let told = sandbox
                 .as_ref()
                 .filter(|_| keeps_caches)
                 .and_then(|sandbox| sandbox.touched_sources(&mut |name| checkout.touched(name)));
-            match told {
+            let sources = match told {
                 None => Some(checkout.finish(workspace.path())),
                 Some(told) => told.is_ok().then(|| checkout.into_sources()),
-            }
+            };
+            phases.sources_ns = ns(started);
+            sources
         });
     // What did not come out of a guest is marked, and left out below.
     let (synced, result_synced) = match &sandbox {
         Some(sandbox) if keeps_caches => {
             let workspace = workspace.path();
-            let result = bring_caches(job, verdict, sandbox, workspace, &cache_root, &away);
+            let result = bring_caches(
+                job,
+                verdict,
+                sandbox,
+                workspace,
+                &cache_root,
+                &away,
+                &mut phases,
+            );
             (true, result)
         }
         _ => (synced, synced),
@@ -2920,9 +3004,10 @@ fn settle(
     // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
     // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
     // reads it.
+    let storing = Instant::now();
     let sealed = if synced {
-        // A job can hand an open file to a service, which still runs.
-        let finished = services.is_none();
+        // A job can hand an open file to a service, which still runs. What came out of a guest is the worker's alone.
+        let finished = services.is_none() || keeps_caches;
         publish_caches(root, job, verdict, sources, finished, &away)
     } else {
         Vec::new()
@@ -2934,9 +3019,14 @@ fn settle(
     } else {
         job.reuse_seal = None;
     }
+    phases.store_ns = ns(storing).filter(|_| stores);
+    let started = Instant::now();
     remove_sandbox(report, job.attempt, &job.store, sandbox, services);
+    phases.remove_sandbox_ns = ns(started);
+    let started = Instant::now();
     discard_workspace(report, job.attempt, workspace);
-    sealed
+    phases.remove_workspace_ns = ns(started);
+    (sealed, phases)
 }
 
 /// The job's container is in the pod of its services and goes with it.
@@ -3513,6 +3603,50 @@ mod tests {
         );
         assert!(Workspace::leftovers(&root).unwrap().is_empty());
         assert!(!secret_root(&root).join(attempt.to_string()).exists());
+    }
+
+    #[test]
+    fn the_image_of_an_attempt_stays_as_long_as_it_is_being_prepared() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worker");
+        fs::create_dir_all(&root).unwrap();
+        let mut job = job(spec());
+        let stored = crate::podman::Stored {
+            images: vec![crate::podman::StoredImage {
+                id: "i".into(),
+                containers: 0,
+                digests: vec![job.digest.clone()],
+                arrived: SystemTime::now() - crate::images::IMAGE_KEEP * 2,
+                layers: vec![0],
+            }],
+            layers: vec![1],
+        };
+        let images = job.images.clone();
+        let next = move || images.reclaimable(&stored, 0, &Default::default(), || None);
+        assert_eq!(next().as_deref(), Some("i"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Cancel::default();
+        job.prepare_hold = Some(Arc::new({
+            let (next, seen, cancel) = (next.clone(), Arc::clone(&seen), Arc::clone(&cancel));
+            move |_| {
+                seen.lock().unwrap().push(next());
+                // Before the pull, which counts as a use.
+                cancel.store(true, Ordering::Release);
+                false
+            }
+        }));
+        let _ = prepare(
+            &root,
+            &mut job,
+            &Notes::default(),
+            &NoOutput,
+            &cancel,
+            &mut AttemptSummary::default(),
+            None,
+            &Cell::new(""),
+        );
+        assert_eq!(*seen.lock().unwrap(), [None]);
+        assert_eq!(next().as_deref(), Some("i"));
     }
 
     #[test]

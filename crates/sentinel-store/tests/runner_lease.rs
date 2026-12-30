@@ -462,6 +462,168 @@ fn runners_leave_room_for_an_organization_that_holds_no_more_than_theirs() {
 }
 
 #[test]
+fn jobs_leave_the_room_kept_for_an_older_runner() {
+    let f = fixture();
+    let other = RepoId::new();
+    write(&f, |tx| {
+        sentinel_store::jobs::insert_repo(tx, f.tenant, other, "other", NOW)
+    });
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    let runner = |minutes| {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, &[], at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    let job = |minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .map(|offer| offer.attempt)
+    };
+    pipeline_job(&f, f.tenant, other, 4, NOW);
+    assert!(job(0).is_some(), "it holds 4 of 6 cores");
+    queued(&f, 1);
+    for _ in 0..6 {
+        pipeline_job(&f, f.tenant, other, 1, at(NOW.0 + 1));
+    }
+    assert!(!runner(1));
+    assert!(job(1).is_some(), "the runner has not waited for 3 minutes");
+    assert!(!runner(4));
+    assert!(job(4).is_none(), "the last core is part of its room");
+    assert!(!runner(5));
+    assert!(job(5).is_some(), "between two spells nothing is kept");
+}
+
+#[test]
+fn jobs_leave_no_room_for_a_runner_that_came_later_or_cannot_start() {
+    let f = fixture();
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    let small = worker(&f, 2_000, 64 << 30, &[CLASS]);
+    let runner = |w, minutes, skip: &[RepoId]| {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, skip, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    let job = |w, minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    pipeline_job(&f, f.tenant, f.repo, 4, NOW);
+    assert!(job(w, 0));
+    pipeline_job(&f, f.tenant, f.repo, 1, NOW);
+    job_at(&f, f.repo, 1, JobState::Queued, None, at(NOW.0 + 1));
+    assert!(!runner(w, 4, &[]));
+    assert!(job(w, 4), "the job is older");
+    pipeline_job(&f, f.tenant, f.repo, 1, at(NOW.0 + 2));
+    assert!(!runner(small, 4, &[]));
+    assert!(job(small, 4), "it is larger than the machine");
+    pipeline_job(&f, f.tenant, f.repo, 1, at(NOW.0 + 2));
+    assert!(!runner(w, 4, &[f.repo]));
+    assert!(job(w, 4), "its registration fails");
+}
+
+#[test]
+fn an_organization_that_holds_less_leaves_no_room_for_the_runner_of_another() {
+    let f = fixture();
+    let (tenant, repo) = (TenantId::new(), RepoId::new());
+    let user = Principal::new(UserId::new(), Permissions::ALL, None, None);
+    write(&f, |tx| {
+        provisioning::insert_human(tx, user.user, "second", true, NOW)?;
+        auth::create_namespace(
+            tx,
+            user,
+            tenant,
+            Namespace::parse("umbrella").unwrap(),
+            NamespaceKind::Organization,
+            NOW,
+        )?;
+        auth::create_repo(tx, user, tenant, repo, "app", NOW)?;
+        tenancy::grant_pool(tx, Authority::HostLocal, f.pool, tenant, NOW)
+    });
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    let job = |minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    pipeline_job(&f, f.tenant, f.repo, 4, NOW);
+    assert!(job(0));
+    queued(&f, 1);
+    for _ in 0..2 {
+        pipeline_job(&f, tenant, repo, 1, at(NOW.0 + 1));
+    }
+    let waits = write(&f, |tx| {
+        runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+    });
+    assert!(waits.is_none());
+    assert!(
+        job(4),
+        "the runner's organization holds 4 cores, this one none"
+    );
+}
+
+#[test]
+fn an_organization_with_many_waiting_runners_does_not_hide_the_one_of_another() {
+    let f = fixture();
+    let (tenant, repo) = (TenantId::new(), RepoId::new());
+    let user = Principal::new(UserId::new(), Permissions::ALL, None, None);
+    write(&f, |tx| {
+        provisioning::insert_human(tx, user.user, "second", true, NOW)?;
+        auth::create_namespace(
+            tx,
+            user,
+            tenant,
+            Namespace::parse("umbrella").unwrap(),
+            NamespaceKind::Organization,
+            NOW,
+        )?;
+        auth::create_repo(tx, user, tenant, repo, "app", NOW)?;
+        tenancy::grant_pool(tx, Authority::HostLocal, f.pool, tenant, NOW)?;
+        tx.execute("UPDATE tenants SET runner_mode = 1", [])?;
+        Ok(())
+    });
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    pipeline_job(&f, f.tenant, f.repo, 4, NOW);
+    let starts = |minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    assert!(starts(0));
+    for id in 1..=12 {
+        let many = RepoId::new();
+        write(&f, |tx| {
+            sentinel_store::jobs::insert_repo(tx, f.tenant, many, &format!("r{id}"), NOW)
+        });
+        job(&f, many, id, JobState::Queued, None);
+    }
+    write(&f, |tx| {
+        let class = RunnerClass::parse(CLASS).unwrap();
+        let seen = Observed {
+            job: 99,
+            run: 1_099,
+            class,
+            state: JobState::Queued,
+            runner: None,
+            conclusion: None,
+        };
+        runner::observe(tx, tenant, repo, &seen, at(NOW.0 + 1))
+    });
+    pipeline_job(&f, tenant, repo, 1, at(NOW.0 + 2));
+    let waits = write(&f, |tx| {
+        runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+    });
+    assert!(waits.is_none());
+    assert!(!starts(4), "its organization's own runner is older");
+}
+
+#[test]
 fn a_repository_that_runs_only_at_github_counts_as_one_that_needs_a_place() {
     let f = fixture();
     let owned = PoolId::new();

@@ -82,9 +82,10 @@ fn eventually(what: &str, mut predicate: impl FnMut() -> bool) {
     }
 }
 
-/// As [`eventually`], with the state a job was left in when the wait gives up.
+/// As [`eventually`], with the state a job was left in when the wait gives up. One of them writes a GiB, to a disk that other
+/// tests write to.
 fn eventually_job(what: &str, mut predicate: impl FnMut() -> bool, detail: impl Fn() -> String) {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while !predicate() {
         assert!(
             Instant::now() < deadline,
@@ -784,7 +785,7 @@ jobs:
             .cpu_millis
             == 4_000
     });
-    assert!(executor.state_is_idle());
+    eventually("the worker is idle", || executor.state_is_idle());
     assert_eq!(sandboxes(worker_id, &worker_dir), 0);
     assert!(Workspace::leftovers(&worker_dir).unwrap().is_empty());
     assert!(
@@ -960,13 +961,14 @@ jobs:
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
+    // Counted after the state is written, which is what was waited for above.
+    eventually("the given up attempt is counted", || {
         controller
             .stats()
             .abandoned
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    });
     assert!(executor2.state_is_idle());
     handle2.stop();
     link2.join().unwrap().unwrap();

@@ -36,7 +36,7 @@ const CAPABILITIES: Capabilities = Capabilities::REQUIRED.union(Capabilities::OS
 
 fn executor(dir: &Path, worker: WorkerId) -> Executor {
     let executor = Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap();
-    isolation::apply(&executor);
+    executor.set_runtime(isolation::warm_runtime().unwrap());
     executor
 }
 
@@ -171,6 +171,8 @@ fn loop_devices(needle: &str) -> usize {
 
 /// Waits until nothing of a job is left on the machine, and the controller knows it.
 fn cleared(live: &Live, executor: &Executor) {
+    // The guest whose snapshot is being made is no job's, and a slow disk takes its time.
+    microvm::settle_templates(&live.worker_dir);
     eventually("the attempt is put away", MINUTE, || {
         executor.state_is_idle()
             && microvm::owned(&live.worker_dir).is_empty()

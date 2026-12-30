@@ -24,7 +24,7 @@ use sentinel_worker::{
     attempt::{self, Job, Output, Report, Verdict},
     images::{Images, prepare_anonymous_authfile},
     podman::{self, Container, Limits, Network, Store},
-    recovery,
+    recovery, sandbox,
     services::{self, Services, Setting, Wanted},
 };
 
@@ -584,8 +584,26 @@ fn comes_up(
     let started = Services::start(setting, wanted).unwrap();
     meanwhile(worker);
     let ready = started.ready(&AtomicBool::new(false));
-    started.destroy().unwrap();
+    remove(started, root, attempt, store);
+    assert_eq!(podman::pods_in(worker, store).unwrap(), [""; 0]);
     ready
+}
+
+/// As the worker does it: Podman that is disturbed can fail to remove a pod, and is asked again.
+fn remove(services: Services, root: &Path, attempt: AttemptId, store: &Store) {
+    let Err(mut error) = services.destroy() else {
+        return;
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        eprintln!("the pod is still there: {error}");
+        assert!(Instant::now() < until, "{error}");
+        std::thread::sleep(Duration::from_secs(1));
+        match sandbox::remove(root, attempt, store, true) {
+            Ok(()) => return,
+            Err(again) => error = again,
+        }
+    }
 }
 
 /// Podman says of a limit that the machine refuses what it says of a command without the permission to be executed.
@@ -797,7 +815,14 @@ fn our_agent_holds_a_pod_until_it_is_told_to_end() {
     let root = temp.path();
     let agent = sentinel_worker::step_agent::program();
     let conf = root.join("containers.conf");
-    fs::write(&conf, format!("[containers]\ninit_path = {agent:?}\n")).unwrap();
+    // The suite may have named a cgroup manager in the file that this one replaces.
+    let given = std::env::var_os("CONTAINERS_CONF_OVERRIDE")
+        .map_or_default(|given| fs::read_to_string(given).unwrap());
+    fs::write(
+        &conf,
+        format!("{given}\n[containers]\ninit_path = {agent:?}\n"),
+    )
+    .unwrap();
     // SAFETY: nextest gives this test a process, and no other thread of it runs yet.
     unsafe { std::env::set_var("CONTAINERS_CONF_OVERRIDE", &conf) };
     // A new store: Podman makes the image of the first process once for each.
@@ -825,11 +850,18 @@ fn our_agent_holds_a_pod_until_it_is_told_to_end() {
         fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.ends_with(b"\0-P\0"))
             && fs::read(format!("/proc/{pid}/exe")).is_ok_and(|program| program == ours)
     };
-    let pid = fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
-        .find(|pid| holds(pid))
-        .expect("another program holds the pod");
+    // The runtime answers when it lets the first process go, which only then becomes our program.
+    let until = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        let mut all = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok());
+        if let Some(pid) = all.find(|pid| holds(pid)) {
+            break pid;
+        }
+        assert!(Instant::now() < until, "another program holds the pod");
+        std::thread::sleep(Duration::from_millis(20));
+    };
     // SAFETY: a plain signal to a process of this test's pod.
     unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) };
     let until = Instant::now() + Duration::from_secs(10);

@@ -57,7 +57,7 @@ env_file=.env
 own= keep= write= write_containers= watch=
 case $host in
   kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 watch=50 own=150 keep=200 write=25 write_containers=50 ;;
-  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 watch=50 own=150 keep=200 write=50 write_containers=25 ;;
+  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 watch=50 own=150 keep=200 write=30 write_containers=15 ;;
   arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= watch=50 own=25 keep=40 write=15 write_containers=7 ;;
   local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' containers='MemoryHigh=20% MemoryMax=25%' runs= ;;
   *) usage ;;
@@ -102,7 +102,13 @@ if ! mountpoint -q "$disk"; then
     [ $((free - size)) -ge "$keep" ] || { echo "nothing was started: ${free} GiB are free, and beside the $size for the tests $keep have to stay" >&2; exit 1; }
     (umask 077; fallocate -l "${size}G" "$disk.img.new")
     # The file reads as zeros, so the journal is not written. To discard would give the reserved space back.
-    mkfs.ext4 -q -m 0 -E nodiscard,lazy_journal_init=1 "$disk.img.new"
+    # A kernel mounts a file system read-only when it does not know verity, and ext4 lists what it knows once it is loaded.
+    modprobe -q ext4 || true
+    features=
+    [ ! -e /sys/fs/ext4/features/encryption ] || features=encrypt
+    [ ! -e /sys/fs/ext4/features/verity ] || features=${features:+$features,}verity
+    format=(mkfs.ext4 -q -m 0 -E nodiscard,lazy_journal_init=1)
+    { [ -n "$features" ] && "${format[@]}" -O "$features" "$disk.img.new"; } || "${format[@]}" "$disk.img.new"
     mv "$disk.img.new" "$disk.img"
   fi
   mkdir -p "$disk"

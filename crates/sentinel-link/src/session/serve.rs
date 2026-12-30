@@ -5,16 +5,13 @@ use std::{
     mem::DropGuard,
     net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicUsize},
     thread,
     time::{Duration, Instant},
 };
 
 use sentinel_auth::secret::Digest;
-use sentinel_cache::remote::{Chunk, End, Need, Pace, Refusal, Refused, Serving, Upload};
+use sentinel_cache::remote::{Need, Pace, Refusal, Refused, Upload};
 use sentinel_core::{AttemptId, Event, Fence, RunnerLeaseId, UnixMillis, WorkerId};
 use sentinel_protocol::{
     limits::{
@@ -32,13 +29,13 @@ use sentinel_protocol::{
 use super::{
     HEARTBEAT_DEADLINE, HEARTBEAT_INTERVAL,
     copies::Copies,
-    handoff::{Flow, HandoffPlan, Handoffs},
+    fetches::Fetches,
+    handoff::{HandoffPlan, Handoffs},
     inbox::{Arrival, Entry, Inbox, Taken},
     messages::{
-        ArtifactCode, Capacity, ClientMessage, JobContext, MAX_CACHE_CHUNK_BYTES, Offer, Offered,
-        Rejection, SPEC_CHUNK_BYTES, ServerMessage, TransportStats,
+        ArtifactCode, Capacity, ClientMessage, JobContext, Offer, Offered, Rejection,
+        SPEC_CHUNK_BYTES, ServerMessage, TransportStats,
     },
-    remote::FETCH_WINDOW,
     transport::{Receiver, Sender, configure, handshake, is_busy, linger, split},
 };
 use crate::{Error, Result, identity::fingerprint_of, tls};
@@ -170,7 +167,8 @@ pub trait SessionHandler: Send + Sync {
         summary: Option<Vec<u8>>,
     );
     fn log(&self, worker: WorkerId, attempt: AttemptId, frame: Frame) -> LogVerdict;
-    fn log_sync(&self, _worker: WorkerId, _attempt: AttemptId) -> bool {
+    /// Whether every frame up to `through` is on the disk.
+    fn log_sync(&self, _worker: WorkerId, _attempt: AttemptId, _through: u64) -> bool {
         true
     }
     fn log_end(
@@ -556,7 +554,7 @@ fn flush_log_acks(
 ) -> Result<()> {
     *frames = 0;
     for (attempt, through) in unsynced.drain(..) {
-        if !handler.log_sync(worker, attempt) {
+        if !handler.log_sync(worker, attempt, through) {
             return Err(Error::Internal("log store"));
         }
         tx.send(&ServerMessage::LogAck {
@@ -635,13 +633,7 @@ fn serve_connection(
     };
     let mut handoffs = Handoffs::new(tx.clone());
     let mut copies = Copies::new(tx.clone(), handler.cache_pace());
-    let transfers = Arc::new(AtomicUsize::new(0));
-    let serving: Arc<Mutex<HashMap<AttemptId, Arc<Flow>>>> = Arc::default();
-    let _ended = DropGuard::new(Arc::clone(&serving), |serving| {
-        for flow in serving.lock().unwrap_or_else(|p| p.into_inner()).values() {
-            flow.grant(0);
-        }
-    });
+    let mut fetches = Fetches::new(tx.clone());
     let mut unsynced: Vec<(AttemptId, u64)> = Vec::new();
     let mut unsynced_frames = 0usize;
     loop {
@@ -998,48 +990,10 @@ fn serve_connection(
                 }));
             }
             ClientMessage::CacheNeed(need) => {
-                let attempt = need.attempt;
+                let id = attempt_id(need.attempt)?;
                 match handler.cache_need(worker, &need) {
-                    None => send_cache_refused(tx, attempt, Refusal::Denied)?,
-                    Some(source) => {
-                        if transfers.load(Ordering::Acquire) >= MAX_CACHE_TRANSFERS {
-                            send_cache_refused(tx, attempt, Refusal::Busy)?;
-                        } else {
-                            let id = attempt_id(attempt)?;
-                            let flow = Arc::new(Flow::new(if source.credited {
-                                FETCH_WINDOW
-                            } else {
-                                u32::MAX
-                            }));
-                            serving
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(id, Arc::clone(&flow));
-                            transfers.fetch_add(1, Ordering::AcqRel);
-                            let sender = tx.clone();
-                            let counter = Arc::clone(&transfers);
-                            let registry = Arc::clone(&serving);
-                            let spawned = thread::Builder::new()
-                                .name("sentinel-cache-serve".into())
-                                .spawn(move || {
-                                    let _permit = TransferPermit(counter);
-                                    let _ = serve_cache_need(&source.root, &need, &sender, &flow);
-                                    let mut live =
-                                        registry.lock().unwrap_or_else(|p| p.into_inner());
-                                    if live.get(&id).is_some_and(|f| Arc::ptr_eq(f, &flow)) {
-                                        live.remove(&id);
-                                    }
-                                });
-                            if spawned.is_err() {
-                                transfers.fetch_sub(1, Ordering::AcqRel);
-                                serving
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .remove(&id);
-                                send_cache_refused(tx, attempt, Refusal::Store)?;
-                            }
-                        }
-                    }
+                    None => send_cache_refused(tx, need.attempt, Refusal::Denied)?,
+                    Some(source) => fetches.start(id, need, source)?,
                 }
             }
             ClientMessage::HandoffNeed {
@@ -1089,16 +1043,12 @@ fn serve_connection(
                 let Some(id) = well_formed_attempt(&attempt) else {
                     continue;
                 };
-                if let Some(flow) = serving.lock().unwrap_or_else(|p| p.into_inner()).get(&id) {
-                    flow.grant(0);
-                }
+                fetches.cancel(id)?;
                 copies.cancel(id)?;
             }
             ClientMessage::CacheTaken { attempt, frames } => {
-                if let Some(id) = well_formed_attempt(&attempt)
-                    && let Some(flow) = serving.lock().unwrap_or_else(|p| p.into_inner()).get(&id)
-                {
-                    flow.grant(frames);
+                if let Some(id) = well_formed_attempt(&attempt) {
+                    fetches.credit(id, frames);
                 }
             }
             ClientMessage::Bye => return Ok(()),
@@ -1120,59 +1070,6 @@ pub(super) fn send_cache_refused(sender: &Sender, attempt: [u8; 16], code: Refus
         attempt,
         code: code.code(),
     }))
-}
-
-struct TransferPermit(Arc<AtomicUsize>);
-
-impl Drop for TransferPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn serve_cache_need(
-    root: &std::path::Path,
-    need: &Need,
-    sender: &Sender,
-    flow: &Flow,
-) -> Result<()> {
-    let mut serving = match Serving::open(root, need) {
-        Ok(serving) => serving,
-        Err(code) => return send_cache_refused(sender, need.attempt, code),
-    };
-    let plan = serving.plan();
-    let digest = plan.digest;
-    sender.send(&ServerMessage::CacheGrant(plan))?;
-    let mut message = ServerMessage::CacheChunk(Chunk {
-        attempt: need.attempt,
-        offset: 0,
-        bytes: Vec::with_capacity(MAX_CACHE_CHUNK_BYTES),
-        prefix: [0; 32],
-    });
-    loop {
-        let ServerMessage::CacheChunk(chunk) = &mut message else {
-            return send_cache_refused(sender, need.attempt, Refusal::Store);
-        };
-        match serving.next_chunk_into(chunk) {
-            Ok(true) => {
-                if chunk.bytes.len() > MAX_CACHE_CHUNK_BYTES {
-                    return send_cache_refused(sender, need.attempt, Refusal::TooLarge);
-                }
-                // Cancelled, or the worker made no room for too long.
-                if !flow.take() {
-                    return send_cache_refused(sender, need.attempt, Refusal::Aborted);
-                }
-                sender.send(&message)?;
-            }
-            Ok(false) => {
-                return sender.send(&ServerMessage::CacheEnd(End {
-                    attempt: need.attempt,
-                    digest,
-                }));
-            }
-            Err(code) => return send_cache_refused(sender, need.attempt, code),
-        }
-    }
 }
 
 pub(super) fn ids(raw: &[[u8; 16]]) -> Result<Vec<AttemptId>> {
@@ -1241,73 +1138,12 @@ pub fn listen(addr: SocketAddr) -> Result<TcpListener> {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
+    use std::{assert_matches, sync::atomic::Ordering};
 
     use sentinel_protocol::limits::MAX_CONTROL_MESSAGE_BYTES;
 
     use super::*;
-    use crate::session::tests::{Raw, encoded, everyone, tls_pair, worker_hello};
-
-    #[test]
-    fn a_worker_that_takes_nothing_is_sent_no_more_of_a_cache_than_its_window() {
-        let store = tempfile::tempdir().unwrap();
-        let content = vec![7u8; 8 << 20];
-        let attempt = AttemptId::new();
-        let upload = Upload {
-            attempt: *attempt.as_bytes(),
-            tenant: *sentinel_core::TenantId::new().as_bytes(),
-            repo: *sentinel_core::RepoId::new().as_bytes(),
-            class: 0,
-            trust: 0,
-            os: sentinel_cache::remote::OS_LINUX,
-            arch: sentinel_cache::remote::ARCH_X86_64,
-            toolchain: [0; 32],
-            name: "deps".into(),
-            key: "key".into(),
-            total: content.len() as u64,
-        };
-        let mut receiving =
-            sentinel_cache::remote::Receiving::begin(store.path(), &upload, 1 << 40).unwrap();
-        for (index, piece) in content.chunks(MAX_CACHE_CHUNK_BYTES).enumerate() {
-            let offset = (index * MAX_CACHE_CHUNK_BYTES) as u64;
-            receiving.push(offset, piece).unwrap();
-        }
-        receiving.end(*blake3::hash(&content).as_bytes()).unwrap();
-        let need = Need {
-            attempt: upload.attempt,
-            tenant: upload.tenant,
-            repo: upload.repo,
-            class: 0,
-            trust: 0,
-            os: upload.os,
-            arch: upload.arch,
-            toolchain: upload.toolchain,
-            name: upload.name.clone(),
-            key: upload.key.clone(),
-            offset: 0,
-            have: *blake3::hash(b"").as_bytes(),
-        };
-        let (sender, mut peer) = tls_pair();
-        let flow = Flow::new(FETCH_WINDOW);
-        thread::scope(|scope| {
-            let serving = scope.spawn(|| serve_cache_need(store.path(), &need, &sender, &flow));
-            let ServerMessage::CacheGrant(_) = peer.recv(Duration::from_secs(10)).unwrap() else {
-                panic!("no grant");
-            };
-            let mut chunks = 0;
-            while let Ok(ServerMessage::CacheChunk(_)) = peer.recv(Duration::from_millis(500)) {
-                chunks += 1;
-            }
-            assert_eq!(chunks, FETCH_WINDOW);
-            flow.grant(0);
-            serving.join().unwrap().unwrap();
-        });
-        let ServerMessage::CacheRefused(refused) = peer.recv(Duration::from_secs(10)).unwrap()
-        else {
-            panic!("the transfer went on");
-        };
-        assert_eq!(refused.code, Refusal::Aborted.code());
-    }
+    use crate::session::tests::{Raw, encoded, everyone, worker_hello};
 
     #[derive(Default)]
     struct Counted {

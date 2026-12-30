@@ -44,6 +44,9 @@ const CHUNK: usize = 1 << 20;
 /// Object rows read from the snapshot before their files are copied, so a large tenant's rows are never all in memory.
 const OBJECT_BATCH: usize = 4_096;
 const COPY_WORKERS: usize = 4;
+/// How many copied objects, or bytes of them, wait for one sync and then for their names. A backup that is cut short
+/// loses this much of its progress.
+const PLACED_AT_ONCE: (usize, u64) = (4 * OBJECT_BATCH, 4 << 30);
 
 fn io(context: &str, error: std::io::Error) -> Error {
     Error::Io(std::io::Error::new(
@@ -127,26 +130,28 @@ fn copy_file_into(
     copy_into(open_named(src)?, dst, root, dirty, true)
 }
 
-fn copy_file_into_bulk(
-    src: &Path,
-    dst: &Path,
-    root: &Path,
-    dirty: &mut BTreeSet<PathBuf>,
-) -> Result<(Digest, u64)> {
-    copy_into(
-        open_named(src)?,
-        dst,
-        root,
-        dirty,
-        !cfg!(target_os = "linux"),
-    )
-}
-
 fn open_named(path: &Path) -> Result<File> {
     File::open(path).map_err(|e| io(&path.display().to_string(), e))
 }
 
 fn copy_into(
+    input: File,
+    dst: &Path,
+    root: &Path,
+    dirty: &mut BTreeSet<PathBuf>,
+    sync_file: bool,
+) -> Result<(Digest, u64)> {
+    let copied = write_part(input, dst, root, dirty, sync_file)?;
+    fs::rename(part_of(dst), dst)?;
+    Ok(copied)
+}
+
+/// Where a copy is until it takes its name.
+fn part_of(dst: &Path) -> PathBuf {
+    dst.with_extension("part")
+}
+
+fn write_part(
     mut input: File,
     dst: &Path,
     root: &Path,
@@ -157,12 +162,11 @@ fn copy_into(
         private_dir_all(parent)?;
         note_dirs(dirty, parent, root);
     }
-    let tmp = dst.with_extension("part");
     let mut out = private_file()
         .create(true)
         .truncate(true)
         .write(true)
-        .open(&tmp)?;
+        .open(part_of(dst))?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     let mut len = 0u64;
@@ -178,8 +182,6 @@ fn copy_into(
     if sync_file {
         out.sync_data()?;
     }
-    drop(out);
-    fs::rename(&tmp, dst)?;
     Ok((Digest::from_bytes(*hasher.finalize().as_bytes()), len))
 }
 
@@ -490,11 +492,12 @@ fn create_unless(
         copies.absorb(in_parallel(rows, |row, copies| {
             back_up_object(row, data_dir, target, copies)
         })?);
+        if copies.unplaced.len() >= PLACED_AT_ONCE.0 || copies.unplaced_bytes >= PLACED_AT_ONCE.1 {
+            place(&mut copies, target, &bulk)?;
+        }
         Ok(())
     })?;
-    if copies.copied > 0 {
-        bulk.settle()?;
-    }
+    place(&mut copies, target, &bulk)?;
     copies.lost.sort();
     copies.corrupt.sort();
     report.objects = copies.objects;
@@ -792,10 +795,34 @@ impl BulkSync {
     }
 
     fn settle(&self) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        if FAIL_NEXT_SETTLE.swap(false, Ordering::Relaxed) {
+            return Err(Error::Io(std::io::Error::other("the test's disk failed")));
+        }
         #[cfg(target_os = "linux")]
         rustix::fs::syncfs(&self.dir).map_err(|e| io("syncfs of the copied objects", e.into()))?;
         Ok(())
     }
+}
+
+/// Makes the next sync of copied objects fail as on a disk with an error: `syncfs` is called without the C library, so a
+/// test cannot take its place. Built only with the `test-support` feature.
+#[cfg(feature = "test-support")]
+pub static FAIL_NEXT_SETTLE: AtomicBool = AtomicBool::new(false);
+
+/// Gives the copied objects their names once they are on the disk. A name vouches for the object to every later backup,
+/// which reads it from memory: after a failed sync that would not show that the disk lacks it.
+fn place(copies: &mut Copies, target: &Path, bulk: &BulkSync) -> Result<()> {
+    if copies.unplaced.is_empty() {
+        return Ok(());
+    }
+    bulk.settle()?;
+    for (tenant, digest) in copies.unplaced.drain(..) {
+        let dst = target.join(object_relpath(tenant, &digest));
+        fs::rename(part_of(&dst), dst)?;
+    }
+    copies.unplaced_bytes = 0;
+    Ok(())
 }
 
 /// What copying objects came to, for one worker and then for all of them.
@@ -808,6 +835,9 @@ struct Copies {
     corrupt: Vec<String>,
     lost: Vec<String>,
     dirty: BTreeSet<PathBuf>,
+    /// Copied by a backup, and still under the name of [`part_of`].
+    unplaced: Vec<(TenantId, Digest)>,
+    unplaced_bytes: u64,
 }
 
 impl Copies {
@@ -820,6 +850,8 @@ impl Copies {
             self.corrupt.append(&mut one.corrupt);
             self.lost.append(&mut one.lost);
             self.dirty.append(&mut one.dirty);
+            self.unplaced.append(&mut one.unplaced);
+            self.unplaced_bytes += one.unplaced_bytes;
         }
     }
 }
@@ -875,12 +907,19 @@ fn back_up_object(row: &ObjectRow, data_dir: &Path, target: &Path, out: &mut Cop
         }
         out.recopied += 1;
     }
-    match copy_file_into_bulk(&data_dir.join(&row.rel), &dst, target, &mut out.dirty) {
+    let copied = open_named(&data_dir.join(&row.rel)).and_then(|input| {
+        let sync_file = !cfg!(target_os = "linux");
+        write_part(input, &dst, target, &mut out.dirty, sync_file)
+    });
+    match copied {
         Ok((got, len)) if got == row.digest && len == row.len => {
             out.copied += 1;
             out.bytes_copied += len;
+            out.unplaced.push((row.tenant, row.digest));
+            out.unplaced_bytes += len;
         }
         Ok(_) => {
+            let _ = fs::remove_file(part_of(&dst));
             let _ = fs::remove_file(&dst);
             out.corrupt.push(row.rel.display().to_string());
         }

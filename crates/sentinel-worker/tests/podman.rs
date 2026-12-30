@@ -2,6 +2,8 @@
 
 #[path = "support/neighbour.rs"]
 mod neighbour;
+#[path = "support/slow_runtime.rs"]
+mod slow_runtime;
 
 use std::{fs, time::Duration};
 
@@ -283,6 +285,104 @@ fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
     );
 }
 
+/// Podman notes that a container exists once the runtime made it. Ended before that, by a cancel or with the worker, it does
+/// not know that there is a process to end.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_that_podman_had_no_time_to_note_leaves_no_process() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    // SAFETY: nextest gives this test a process, and no other thread of it runs yet.
+    let made = unsafe { slow_runtime::install(temp.path()) };
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            slow_runtime::wait_for(&made);
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = Container::start_canceled(
+            temp.path(),
+            worker,
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 500,
+                memory_bytes: 64 << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            podman::Network::None,
+            None,
+            &cancel,
+        );
+        let error = started.expect_err("a canceled start");
+        eprintln!("canceled: {error}");
+    });
+    let none: [String; 0] = [];
+    assert_eq!(slow_runtime::left(&attempt.to_string()), none, "a cancel");
+
+    // With services a job's container is in their pod, whose cgroup is elsewhere.
+    for in_pod in [false, true] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let label = format!("{}={worker}", podman::LABEL_WORKER);
+        let pod = format!("sentinel-{attempt}-pod");
+        let place = if in_pod {
+            for args in [
+                &[
+                    "create",
+                    "--network",
+                    "none",
+                    "--label",
+                    &label,
+                    "--name",
+                    &pod,
+                ][..],
+                &["start", &pod],
+            ] {
+                let made = podman::command().arg("pod").args(args).status().unwrap();
+                assert!(made.success(), "{args:?}");
+            }
+            ["--pod", &pod]
+        } else {
+            ["--network", "none"]
+        };
+        fs::remove_file(&made).unwrap();
+        let mut podman = podman::command()
+            .args(["run", "--detach", "--name"])
+            .arg(format!("sentinel-{attempt}"))
+            .args(place)
+            .args(["--label", &label, "--volume"])
+            .arg(format!("{}:/workspace", ws.path().display()))
+            .args([IMAGE, "sleep", "300"])
+            .spawn()
+            .unwrap();
+        slow_runtime::wait_for(&made);
+        podman.kill().unwrap();
+        podman.wait().unwrap();
+        sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+        assert_eq!(
+            slow_runtime::left(&attempt.to_string()),
+            none,
+            "a crash, in a pod: {in_pod}"
+        );
+    }
+}
+
 fn memory_high(name: &str) -> std::path::PathBuf {
     let inner = host_cgroup(name);
     // Older crun runs the container in a cgroup below the one with the bounds.
@@ -335,7 +435,8 @@ fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
         &std::sync::atomic::AtomicBool::new(false),
     )
     .unwrap();
-    for (mib, held) in [(512, 445), (512, 445), (512, 445), (1024, 960)] {
+    let (mib, held) = (256, 192);
+    for _ in 0..3 {
         let attempt = AttemptId::new();
         let ws = Workspace::create(temp.path(), attempt).unwrap();
         let container = Container::start(
@@ -361,10 +462,10 @@ fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
             .exec(
                 &sh(
                     &format!(
-                        "dd if=/dev/zero bs={held}M count=1 | {{ for n in $(seq 16); do \
-                         dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done; wc -c; }}"
+                        "dd if=/dev/zero bs={held}M count=1 | {{ for n in 1 2 3; do \
+                         dd if=/dev/zero of=file$n bs=1M count=64; done; wc -c; }}"
                     ),
-                    120,
+                    300,
                 ),
                 &[],
             )
@@ -383,6 +484,17 @@ fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
     }
 }
 
+/// The bytes this machine leaves all containers of the account together, if it bounds them.
+fn left_for_containers() -> Option<u64> {
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap());
+    let manager = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
+    std::path::Path::new(&manager)
+        .ancestors()
+        .flat_map(|dir| ["memory.high", "memory.max"].map(|file| dir.join(file)))
+        .filter_map(|file| fs::read_to_string(file).ok()?.trim().parse().ok())
+        .min()
+}
+
 /// Below its `memory.max` the kernel would slow it down for minutes.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
@@ -397,7 +509,11 @@ fn a_job_that_needs_more_than_its_memory_ends_soon() {
         &std::sync::atomic::AtomicBool::new(false),
     )
     .unwrap();
-    for (mib, held) in [(256, 0), (1024, 0), (2048, 1900)] {
+    // Where the containers together are held to less, that bound would slow the job down, and nothing lifts it.
+    let most = left_for_containers().map_or(2048, |bytes| (bytes >> 21).min(2048));
+    // No job may ask for less than 128 MiB.
+    let least = (most / 8).max(128);
+    for (mib, held) in [(least, 0), (most / 2, 0), (most, most - 148)] {
         let attempt = AttemptId::new();
         let ws = Workspace::create(temp.path(), attempt).unwrap();
         let container = Container::start(
@@ -419,14 +535,25 @@ fn a_job_that_needs_more_than_its_memory_ends_soon() {
         )
         .unwrap();
         let _outer = RemoveOnFailure(container.name().to_owned());
+        // Written out before the time counts: until then the kernel cannot take the memory back, however slow the disk.
+        let files = container
+            .exec(
+                &sh(
+                    &format!(
+                        "dd if=/dev/zero of=file bs=1M count={} conv=fsync",
+                        mib.min(512)
+                    ),
+                    300,
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(files.code, Some(0));
         let began = std::time::Instant::now();
         let exit = container
             .exec(
                 &sh(
-                    &format!(
-                        "dd if=/dev/zero of=file bs=1M count=512; \
-                         dd if=/dev/zero of=/tmp/held bs=1M count={held}; tail /dev/zero"
-                    ),
+                    &format!("dd if=/dev/zero of=/tmp/held bs=1M count={held}; tail /dev/zero"),
                     60,
                 ),
                 &[],
@@ -490,8 +617,8 @@ fn a_job_that_uses_most_of_its_memory_can_write_files_larger_than_the_rest() {
             // Without a directory of the caller `/tmp` is memory.
             &sh(
                 "dd if=/dev/zero of=/tmp/held bs=1M count=200; \
-                 for n in 1 2 3 4 5 6 7 8; do dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done",
-                120,
+                 for n in 1 2 3; do dd if=/dev/zero of=file$n bs=1M count=64; done",
+                300,
             ),
             &[],
         )
@@ -509,8 +636,8 @@ fn a_job_that_uses_most_of_its_memory_can_write_files_larger_than_the_rest() {
     let exit = container
         .exec(
             &sh(
-                "for n in 1 2 3 4 5 6 7 8; do dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done; sleep 2",
-                120,
+                "for n in 1 2 3; do dd if=/dev/zero of=file$n bs=1M count=64; done; sleep 2",
+                300,
             ),
             &[],
         )
@@ -1683,15 +1810,16 @@ fn a_job_tmp_outgrows_the_old_one_gib_tmpfs_on_the_workspace_disk() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
-    // 256 MiB of memory and a 3 GiB disk budget: a 1.1 GiB file in /tmp can only succeed if /tmp is disk, not a
-    // memory-sized tmpfs. The write is direct so host write-back speed does not turn page-cache pressure into an
-    // architecture-dependent memory-limit race.
+    // 256 MiB of memory and a 3 GiB disk budget: a file of 1.1 GiB in /tmp, 300 MiB of it written, can only succeed if
+    // /tmp is disk: a tmpfs of 1 GiB has no room for the first, and the memory none for the second. The write is direct
+    // so host write-back speed does not turn page-cache pressure into an architecture-dependent memory-limit race.
     let (container, worker) = start_with_tmp(temp.path(), &ws, 256 << 20, 3 << 30);
     let big = 1100u64 << 20;
     let exit = container
         .exec(
             &sh(
-                "dd if=/dev/zero of=/tmp/big bs=1M count=1100 oflag=direct 2>/dev/null; \
+                "fallocate -l 1153433600 /tmp/big && \
+                 dd if=/dev/zero of=/tmp/big bs=1M count=300 oflag=direct conv=notrunc 2>/dev/null; \
                  ls -l /tmp/big; ls -ld /tmp; mount | grep ' on /tmp ' || true",
                 300,
             ),

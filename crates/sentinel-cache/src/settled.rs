@@ -1,6 +1,8 @@
-//! Payload bytes are never synced: a cache that a power loss damages only has to be noticed. Every generation names
-//! the boot its payload was written or last verified in. Within that boot the page cache is what was written; after
-//! it, the payload is read against its digests once before it is served.
+//! Nothing of a generation is synced, not its listing either: a cache that a power loss damages only has to be noticed, and
+//! a sync, however small the file, waits for the data of everybody on the file system. Every generation names the boot its
+//! payload was written or last verified in. Within that boot the page cache is what was written; after it, the payload is
+//! read against its digests once before it is served. The manifest holds the digest of the listing that has them, and one
+//! that is not whole does not decode.
 //!
 //! The payload carries the times its listing records, on files and directories, so that a job can be shown the sealed
 //! tree itself. Generations share a payload file by hard link only while its time is the same in both.

@@ -205,6 +205,42 @@ fn a_damaged_tail_is_cut_and_the_log_goes_on() {
     }
 }
 
+/// The records carry the checksums of zlib, as a later release writes them.
+#[test]
+fn a_segment_with_checksums_goes_on_and_a_damaged_line_in_it_is_stored_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let sound = [
+        &b"\x61\x01\0\0\0\0\0\0\0\0\0\0\0\x01\x04\0\0\0one\n\x80\x8a\x68\x28"[..],
+        b"\x61\x02\0\0\0\0\0\0\0\0\0\0\0\x01\x04\0\0\0two\n\x88\xa8\x76\x3d",
+    ]
+    .concat();
+    let mut damaged = sound.clone();
+    damaged[45] ^= 1;
+    for (bytes, resent) in [
+        (sound, Appended::Duplicate { through: 2 }),
+        (damaged, Appended::Stored { through: 2 }),
+    ] {
+        let attempt = AttemptId::new();
+        let logs = LogStore::open(temp.path().join("logs")).unwrap();
+        let dir = logs.attempt_dir(run(), job(), attempt);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seg-000000"), bytes).unwrap();
+        let append = |seq, text| {
+            logs.append(run(), job(), attempt, &frame(seq, text))
+                .unwrap()
+        };
+        assert_eq!(append(2, "two\n"), resent);
+        assert_eq!(append(3, "three\n"), Appended::Stored { through: 3 });
+        logs.finish(run(), job(), attempt, 3, &[]).unwrap();
+        let tail = read_dir(&dir, 0, 10, None).unwrap();
+        assert_eq!(
+            tail.frames,
+            [frame(1, "one\n"), frame(2, "two\n"), frame(3, "three\n")]
+        );
+        assert!(tail.gaps.is_empty() && tail.complete);
+    }
+}
+
 /// Damage in front of acknowledged frames takes them with it: the worker resends what it still holds, and the
 /// rest is declared.
 #[test]
