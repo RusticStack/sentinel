@@ -8,7 +8,7 @@
 use std::{
     fs, io,
     ops::Range,
-    os::unix::fs::{FileExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::Path,
     process::Command,
     thread,
@@ -33,6 +33,8 @@ const CONVERT: Duration = Duration::from_secs(1800);
 const ACTIVATE: Duration = Duration::from_secs(600);
 const STOP: Duration = Duration::from_secs(600);
 const MAX_REASON: usize = 400;
+/// What the machines write beside the copy, and what the copy grows by.
+const WRITTEN: u64 = 20 << 30;
 
 /// The key is in the environment of this one process. DISM takes it only as an argument, and writes that to its log.
 const CONVERT_SCRIPT: &str = include_str!("image/convert.ps1");
@@ -141,6 +143,11 @@ fn wipe(disk: &fs::File, written: &[Range<u64>], key: &[u8]) -> io::Result<usize
     Ok(found)
 }
 
+/// The free space an activation needs. The disk is sparse, and so is its copy.
+fn room(disk: &Path) -> io::Result<u64> {
+    Ok(fs::metadata(disk)?.blocks() * 512 + WRITTEN)
+}
+
 impl Windows {
     /// Turns the evaluation in the image into the edition of `key` and activates it, over the `network` jobs have. The image
     /// says afterwards how that ended, and one whose activation failed takes no jobs. Nothing here tries again.
@@ -166,7 +173,7 @@ impl Windows {
         if let Some(why) = templates::short_of_memory(MEMORY >> 20, templates::available_memory()) {
             return Err(Error::Preparation(why));
         }
-        let work = build::claim(root)?;
+        let work = build::claim(root, room(&image.disk)?)?;
         let copied = Command::new("cp")
             .args(["--sparse=always", "--reflink=auto", "--"])
             .arg(&image.disk)
@@ -387,6 +394,18 @@ mod tests {
     use super::*;
 
     const KEY: &[u8] = b"AAAAA-BBBBB-CCCCC-DDDDD-EEE12";
+
+    #[test]
+    fn an_activation_asks_for_room_for_what_the_disk_holds_and_not_for_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join(DISK);
+        fs::write(&disk, vec![1; 1 << 20]).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&disk).unwrap();
+        file.set_len(60 << 30).unwrap();
+        file.sync_all().unwrap();
+        let more = room(&disk).unwrap() - WRITTEN;
+        assert!((1 << 20..2 << 20).contains(&more), "{more}");
+    }
 
     #[test]
     fn windows_is_activated_only_when_it_says_so() {

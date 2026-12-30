@@ -102,7 +102,7 @@ impl Windows {
     pub fn build(&self, root: &Path, order: &Order, say: &mut dyn FnMut(&str)) -> Result<Image> {
         order.check().map_err(unprepared)?;
         self.setup().check().map_err(unprepared)?;
-        let work = claim(root)?;
+        let work = claim(root, ROOM)?;
         fs::create_dir(work.join("s"))?;
         for (name, text) in FILES {
             fs::write(work.join("s").join(name), text)?;
@@ -214,8 +214,8 @@ impl Drop for Work {
     }
 }
 
-/// The empty directory for a new disk, if nobody else makes one and there is room.
-pub(super) fn claim(root: &Path) -> Result<Work> {
+/// The empty directory for a new disk, if nobody else makes one and there are `room` bytes.
+pub(super) fn claim(root: &Path, room: u64) -> Result<Work> {
     let images = dir(root);
     fs::create_dir_all(images.join(KEPT))?;
     let lock = fs::File::create(images.join(LOCK))?;
@@ -225,10 +225,10 @@ pub(super) fn claim(root: &Path) -> Result<Work> {
     let path = images.join(WORK);
     // What was cut off, and its machine with it.
     clear(&path)?;
-    if crate::spool::free_bytes(root).is_some_and(|free| free < ROOM) {
+    if crate::spool::free_bytes(root).is_some_and(|free| free < room) {
         return Err(unprepared(format!(
-            "an image needs {} GiB of free space while it is made",
-            ROOM >> 30
+            "this needs {} GiB of free space while it runs",
+            room.div_ceil(1 << 30)
         )));
     }
     fs::create_dir(&path)?;
