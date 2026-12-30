@@ -760,6 +760,40 @@ fn a_webhook_that_no_attempt_brought_here_is_asked_for_once_and_the_others_are_n
 }
 
 #[test]
+fn only_a_webhook_that_starts_work_is_asked_for() {
+    let f = fixture();
+    let events = [
+        "installation",
+        "installation_repositories",
+        "repository",
+        "organization",
+        "member",
+        "check_run",
+        "check_suite",
+        "push",
+        "pull_request",
+        "merge_group",
+        "workflow_job",
+    ];
+    let mut list: Vec<_> = events
+        .iter()
+        .zip(1..)
+        .map(|(event, id)| {
+            let mut one = attempt(id, event, 60 * MINUTE, false, 504);
+            one["event"] = (*event).into();
+            one
+        })
+        .collect();
+    list.reverse();
+    f.stub.data.lock().unwrap().attempts = vec![list];
+    let (lane, _) = looking(&f);
+    until_stub(&f, "several looks", || requests_with(&f, LISTS).len() > 3);
+    drop(lane);
+    let path = |id: u64| format!("{ASKS}{id}/attempts");
+    assert_eq!(requests_with(&f, ASKS), [8, 9, 10, 11].map(path));
+}
+
+#[test]
 fn how_often_a_webhook_was_tried_is_known_from_the_list_after_a_restart() {
     let f = fixture();
     let failed = |id, guid, age| attempt(id, guid, age * MINUTE, id % 10 > 0, 504);

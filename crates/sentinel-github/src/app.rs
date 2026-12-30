@@ -41,6 +41,16 @@ impl Delivery {
     pub fn arrived(&self) -> bool {
         (200..400).contains(&self.status_code)
     }
+
+    /// Whether only this webhook starts or ends the work it is about. What the others tell, such as installations and
+    /// members, is read from GitHub anyway, and an old "removed" after a newer "added" would take access away. A person
+    /// who wanted a check run again has long found another way.
+    pub fn starts_work(&self) -> bool {
+        matches!(
+            self.event.as_deref(),
+            Some("push" | "pull_request" | "merge_group" | "workflow_job")
+        )
+    }
 }
 
 /// The public facts GitHub reports about the App itself.

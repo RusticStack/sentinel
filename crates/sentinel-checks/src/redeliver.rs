@@ -1,4 +1,4 @@
-//! Webhooks that did not get here are asked for again: GitHub never does that by itself.
+//! Webhooks that start work and did not get here are asked for again: GitHub never does that by itself.
 //!
 //! GitHub's own list is the only record. It has every attempt of the last three days, so a controller that starts reads
 //! back through all of it and knows what is missing and how often it was tried. After that a look reads only what is new.
@@ -171,7 +171,10 @@ impl Look {
                 }
             };
             let reached = list.last().is_some_and(|last| last.delivered_ms < floor);
-            for one in list.into_iter().filter(|one| one.delivered_ms >= floor) {
+            for one in list
+                .into_iter()
+                .filter(|one| one.delivered_ms >= floor && one.starts_work())
+            {
                 self.take(one, &mut reading.arrived);
             }
             reading.cursor = next;

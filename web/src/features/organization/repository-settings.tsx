@@ -355,7 +355,10 @@ async function NotArrived({ slug, name }: { slug: string; name: string }) {
             </>
           ) : null}
           {last.status || last.status_code ? `It got: ${[last.status, last.status_code].filter(Boolean).join(", ")}. ` : null}
-          Sentinel asks GitHub to send it again, at most five times. You can do that too{of ? <> in the settings of the App {of.name} on GitHub, under Advanced</> : null}.
+          {["push", "pull_request", "merge_group", "workflow_job"].includes(last.event ?? "")
+            ? "Sentinel asks GitHub to send it again, at most five times. You can do that too"
+            : "You can have it sent again"}
+          {of ? <> in the settings of the App {of.name} on GitHub, under Advanced</> : null}.
         </p>
       </div>
     </div>
