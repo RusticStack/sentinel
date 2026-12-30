@@ -165,17 +165,15 @@ struct SecretDirectory {
 }
 
 impl SecretDirectory {
-    fn create(root: &Path, attempt: AttemptId) -> Result<Self> {
+    fn create(root: &Path, attempt: AttemptId, tenant: &[u8; 16]) -> Result<Self> {
         let base = secret_root(root);
-        if let Some(runtime) = base.parent() {
-            create_private_dir(runtime, true)?;
-        }
-        create_private_dir(&base, true)?;
+        create_delivery_root(&base)?;
         let attempt_dir = base.join(attempt.to_string());
         create_private_dir(&attempt_dir, false)?;
         let files_dir = attempt_dir.join("files");
         let env_dir = attempt_dir.join("env");
         let result = (|| {
+            crate::selinux::keep_to_tenant(&attempt_dir, tenant)?;
             create_mounted_dir(&files_dir)?;
             create_mounted_dir(&env_dir)?;
             Ok(())
@@ -280,6 +278,15 @@ fn declares_outputs(compiled: &CompiledJob, reads_dependencies: bool) -> bool {
             .any(|step| !step.outputs.is_empty())
 }
 
+/// `base` in the private runtime of the worker, for files that containers read.
+pub(crate) fn create_delivery_root(base: &Path) -> Result<()> {
+    if let Some(runtime) = base.parent() {
+        create_private_dir(runtime, true)?;
+    }
+    create_private_dir(base, true)?;
+    crate::selinux::open_to_containers([base])
+}
+
 pub(crate) fn create_private_dir(path: &Path, allow_existing: bool) -> Result<()> {
     // Created owner-only in one step, so a secret directory never shows the umask's mode.
     let mut builder = fs::DirBuilder::new();
@@ -312,6 +319,32 @@ pub(crate) fn create_mounted_dir(path: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// A directory of an attempt that something before may have made already.
+fn ensure_mounted_dir(path: &Path) -> Result<()> {
+    match create_mounted_dir(path) {
+        Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    }
+}
+
+/// Where SELinux is on, keeps the files of an attempt from other organizations. The directories beside the workspace are
+/// made here for it: what is in one before it has its label would not have it.
+fn keep_to_tenant(workspace: &Path, tenant: &[u8; 16]) -> Result<()> {
+    if !crate::selinux::on() {
+        return Ok(());
+    }
+    crate::selinux::keep_to_tenant(workspace, tenant)?;
+    for beside in [
+        crate::workspace::tmp_beside(workspace),
+        crate::workspace::outputs_beside(workspace),
+        crate::workspace::overlays_beside(workspace),
+    ] {
+        create_mounted_dir(&beside)?;
+        crate::selinux::keep_to_tenant(&beside, tenant)?;
     }
     Ok(())
 }
@@ -1050,11 +1083,16 @@ fn prepare(
             .flatten()
             .collect::<Vec<_>>(),
     );
+    let tenant = *job.context.tenant.as_bytes();
     let workspace = Workspace::create(job.home(root), job.attempt)?;
+    if let Err(error) = keep_to_tenant(workspace.path(), &tenant) {
+        discard_workspace(report, job.attempt, workspace);
+        return Err(error);
+    }
     let secret_directory = if job.secret_bundle.is_empty() {
         None
     } else {
-        match SecretDirectory::create(root, job.attempt) {
+        match SecretDirectory::create(root, job.attempt, &tenant) {
             Ok(directory) => Some(directory),
             Err(error) => {
                 discard_workspace(report, job.attempt, workspace);
@@ -1118,7 +1156,7 @@ fn prepare(
                 credential,
                 hosts: hosts.clone(),
                 system: podman::system_mounts(root, &job.network)?,
-                logs: crate::step_files::service_logs(root, job.attempt)?,
+                logs: crate::step_files::service_logs(root, job.attempt, &tenant)?,
             };
             services = Some((Services::start(setting, wanted)?, hosts));
         }
@@ -1414,6 +1452,7 @@ fn prepare(
                     &store,
                     job.network.clone(),
                     pod,
+                    job.context.tenant.as_bytes(),
                     cancel,
                 )?;
                 if let Some(bounds) = &container.other_bounds {
@@ -1659,6 +1698,11 @@ fn restore_caches(
         )
         .ok()?
         .named_by(&job.context.storage);
+        if crate::selinux::on() {
+            let dir = scope.dir(&cache_root);
+            crate::private_dir_all(&dir).ok()?;
+            crate::selinux::keep_to_tenant(&dir, tenant.as_bytes()).ok()?;
+        }
         let key = decl
             .key
             .render(&context, sentinel_cache::attach::MAX_KEY_BYTES)
@@ -3246,7 +3290,7 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         let attempt = AttemptId::new();
         let attempt_dir = secret_root(&root).join(attempt.to_string());
-        let directory = SecretDirectory::create(&root, attempt).unwrap();
+        let directory = SecretDirectory::create(&root, attempt, &[0; 16]).unwrap();
         let bundle = DeliveryBundle {
             values: vec![
                 DeliveryValue::new(b"a-token-value".to_vec()),
@@ -3305,7 +3349,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("worker");
         fs::create_dir_all(&root).unwrap();
-        let directory = SecretDirectory::create(&root, AttemptId::new()).unwrap();
+        let directory = SecretDirectory::create(&root, AttemptId::new(), &[0; 16]).unwrap();
         let tricky = "it's $HOME `id` \"q\" \\n x  é\nexport INJECTED='1'\r\n\n";
         let big = "b".repeat(sentinel_protocol::secrets::MAX_SECRET_BYTES);
         let bundle = DeliveryBundle {

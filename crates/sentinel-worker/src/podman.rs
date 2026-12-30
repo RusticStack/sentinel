@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     fs::File,
-    io::{self, Read as _, Seek as _, Write as _},
+    io::{self, Read as _, Write as _},
     mem::DropGuard,
     os::{
         fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
@@ -1397,38 +1397,62 @@ impl Network {
         let pid = pid.ok_or_else(|| failed(&"the container's first process is not known"))?;
         let host = net::host_addresses().map_err(|e| failed(&e))?;
         let rules = net::Policy::new(&host, guard).container_rules();
-        let nft = nft_in(pid, rules.as_bytes()).map_err(|e| failed(&e))?;
-        let loaded = process::run_canceled(nft, deadline(CONTAINER_START_TIMEOUT), "nft", cancel)
-            .map_err(|e| match e {
-            Error::Io(ref e) if e.kind() == io::ErrorKind::NotFound => {
-                failed(&"nft is not installed on the worker")
-            }
-            e => e,
-        })?;
+        let nft = nft_in(pid).map_err(|e| failed(&e))?;
+        let (loaded, whole) =
+            run_with_input(nft, rules.as_bytes(), cancel).map_err(|e| match e {
+                Error::Io(ref e) if e.kind() == io::ErrorKind::NotFound => {
+                    failed(&"nft is not installed on the worker")
+                }
+                Error::Io(ref e) => failed(e),
+                e => e,
+            })?;
         if !loaded.success() {
             return Err(failed(&net::complaint(&loaded.stderr)));
+        }
+        if !whole {
+            return Err(failed(&"nft did not read them"));
         }
         Ok(())
     }
 }
 
-/// `nft` with `rules` in the network namespace of `pid`. It joins the user namespace that owns the network by itself:
-/// `podman unshare` would do, and takes several times as long as nft.
-fn nft_in(pid: i32, rules: &[u8]) -> io::Result<Command> {
+/// Runs a short command with `input` as its standard input, and says whether that was read to its end. SELinux starts a
+/// program with `/dev/null` in place of a descriptor that its domain may not read, and nft succeeds with no rules. Its domain
+/// may read a pipe of whoever started it, but no file in memory.
+fn run_with_input(
+    mut command: Command,
+    input: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> Result<(process::Output, bool)> {
+    const STDIN: libc::c_int = 0;
+    let (reader, mut writer) = io::pipe()?;
+    // All of it has to fit, because nobody reads yet. The kernel gives an account up to 1 MiB, many thousands of addresses.
+    let size = libc::c_int::try_from(input.len()).map_err(io::Error::other)?;
+    // SAFETY: a plain call on a descriptor that is open here; the result is checked.
+    if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, size) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    writer.write_all(input)?;
+    drop(writer);
+    let rest = reader.try_clone()?;
+    // SAFETY: only an async-signal-safe call between fork and exec. The closure owns the descriptor.
+    unsafe {
+        command.pre_exec(move || match libc::dup2(reader.as_raw_fd(), STDIN) {
+            0.. => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        });
+    }
+    let output = process::run_canceled(command, deadline(CONTAINER_START_TIMEOUT), "nft", cancel)?;
+    let whole = rustix::io::ioctl_fionread(&rest).map_err(io::Error::from)? == 0;
+    Ok((output, whole))
+}
+
+/// `nft`, for rules on its standard input, in the network namespace of `pid`. It joins the user namespace that owns the
+/// network by itself: `podman unshare` would do, and takes several times as long as nft.
+fn nft_in(pid: i32) -> io::Result<Command> {
     /// From linux/nsfs.h: the user namespace that owns a namespace.
     const NS_GET_USERNS: libc::Ioctl = 0xb701;
-    const STDIN: libc::c_int = 0;
 
-    // Unbounded, unlike a pipe: a host can have any number of addresses.
-    // SAFETY: a plain call with a C string literal; the result is checked.
-    let fd = unsafe { libc::memfd_create(c"egress.nft".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just made and nothing else owns it.
-    let mut script = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    script.write_all(rules)?;
-    script.rewind()?;
     let network = File::open(format!("/proc/{pid}/ns/net"))?;
     let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     // Where distributions keep it, and an account's PATH often does not lead.
@@ -1436,7 +1460,7 @@ fn nft_in(pid: i32, rules: &[u8]) -> io::Result<Command> {
     let mut nft = Command::new("nft");
     nft.args(["-f", "-"]).env_clear().env("PATH", path);
     // SAFETY: only async-signal-safe calls between fork and exec, in a child that has one thread, as joining a user
-    // namespace demands. Both files live in the closure, so they are open until the command is dropped.
+    // namespace demands. The file lives in the closure, so it is open until the command is dropped.
     unsafe {
         nft.pre_exec(move || {
             let check = |rc: libc::c_int| match rc {
@@ -1452,7 +1476,6 @@ fn nft_in(pid: i32, rules: &[u8]) -> io::Result<Command> {
             if libc::syscall(libc::SYS_setresuid, 0, 0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            check(libc::dup2(script.as_raw_fd(), STDIN))?;
             Ok(())
         });
     }
@@ -1536,6 +1559,7 @@ fn fixed_file(root: &Path, name: &str, container: &str, text: &str) -> Result<Mo
         std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
         std::fs::rename(&new, &path)?;
     }
+    crate::selinux::open_to_containers([path.as_path()])?;
     Ok(Mount {
         host: path,
         container: container.to_owned(),
@@ -1893,6 +1917,7 @@ impl Container {
             store,
             network,
             None,
+            &[0; 16],
             &std::sync::atomic::AtomicBool::new(false),
         )
     }
@@ -1911,12 +1936,13 @@ impl Container {
         store: &Store,
         network: Network,
         pod: Option<&str>,
+        tenant: &[u8; 16],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Container> {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Preparation("container create canceled".into()));
         }
-        let steps = StepFiles::create(root, attempt)?;
+        let steps = StepFiles::create(root, attempt, tenant)?;
         let name = format!("{NAME_PREFIX}{attempt}");
         let system = system_mounts(root, &network)?;
         let mut cmd = podman_in(store);
@@ -1974,6 +2000,7 @@ impl Container {
                 "{WORKSPACE_MOUNT}/{private}:ro,size=4k,mode=0555,notmpcopyup"
             ));
         }
+        cmd.args(crate::selinux::container_arguments(tenant));
         cmd.args(limits.file_size_argument());
         for mount in mounts.iter().chain(&system).chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {
@@ -2703,6 +2730,20 @@ fn cgroup_named_for(id: &str, text: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_was_kept_from_its_input_is_noticed() {
+        let run = |program: &str, input: &[u8]| {
+            let (output, whole) = run_with_input(Command::new(program), input, None).unwrap();
+            assert!(output.success());
+            (output.stdout.clone(), whole)
+        };
+        // More than a pipe holds unasked, and less than a page.
+        let long = b"x".repeat(300_000);
+        assert!(run("cat", &long).1);
+        assert_eq!(run("cat", b"rules\n"), (b"rules\n".to_vec(), true));
+        assert!(!run("true", b"rules\n").1);
+    }
 
     /// As Podman 5.7 has them with runc: under systemd alone and in a pod, and where it manages the cgroups itself.
     #[test]

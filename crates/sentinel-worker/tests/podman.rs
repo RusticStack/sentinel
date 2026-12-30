@@ -327,6 +327,7 @@ fn a_container_that_podman_had_no_time_to_note_leaves_no_process() {
             &podman::Store::Shared,
             podman::Network::None,
             None,
+            &[0; 16],
             &cancel,
         );
         let error = started.expect_err("a canceled start");
@@ -702,7 +703,7 @@ fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
         .exec(
             &sh(
                 // Several share the memory: one that held all of it would score as high as the first process.
-                "sleep 1; echo 1000 > /proc/1/oom_score_adj; echo 0 > /proc/self/oom_score_adj; for i in 1 2 3 4; do head -c 1000000000 /dev/zero | tail > /dev/null & done; wait",
+                "sleep 1; echo 1000 > /proc/1/oom_score_adj; echo 0 2>/dev/null > /proc/self/oom_score_adj || true; for i in 1 2 3 4; do head -c 1000000000 /dev/zero | tail > /dev/null & done; wait",
                 30,
             ),
             &[],

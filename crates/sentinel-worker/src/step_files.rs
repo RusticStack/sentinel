@@ -13,7 +13,10 @@ use sentinel_core::AttemptId;
 
 use crate::{
     Result,
-    attempt::{create_mounted_dir, create_mounted_file, create_private_dir, wipe_file},
+    attempt::{
+        create_delivery_root, create_mounted_dir, create_mounted_file, create_private_dir,
+        wipe_file,
+    },
     podman::Mount,
 };
 
@@ -24,21 +27,24 @@ pub fn root(data_dir: &Path) -> PathBuf {
 }
 
 /// The directory of an attempt's files, or with `beside` one next to it, made for it alone.
-fn private_dir(data_dir: &Path, attempt: AttemptId, beside: &str) -> Result<PathBuf> {
+fn private_dir(
+    data_dir: &Path,
+    attempt: AttemptId,
+    tenant: &[u8; 16],
+    beside: &str,
+) -> Result<PathBuf> {
     let base = root(data_dir);
-    if let Some(runtime) = base.parent() {
-        create_private_dir(runtime, true)?;
-    }
-    create_private_dir(&base, true)?;
+    create_delivery_root(&base)?;
     let private = base.join(format!("{attempt}{beside}"));
     create_private_dir(&private, false)?;
+    crate::selinux::keep_to_tenant(&private, tenant)?;
     Ok(private)
 }
 
 /// Where the services of an attempt write their logs: Podman waits until the end of one is on the disk before it
 /// removes the container.
-pub fn service_logs(data_dir: &Path, attempt: AttemptId) -> Result<PathBuf> {
-    private_dir(data_dir, attempt, "-services")
+pub fn service_logs(data_dir: &Path, attempt: AttemptId, tenant: &[u8; 16]) -> Result<PathBuf> {
+    private_dir(data_dir, attempt, tenant, "-services")
 }
 
 #[derive(Debug)]
@@ -50,8 +56,8 @@ pub struct StepFiles {
 }
 
 impl StepFiles {
-    pub fn create(data_dir: &Path, attempt: AttemptId) -> Result<StepFiles> {
-        let private = private_dir(data_dir, attempt, "")?;
+    pub fn create(data_dir: &Path, attempt: AttemptId, tenant: &[u8; 16]) -> Result<StepFiles> {
+        let private = private_dir(data_dir, attempt, tenant, "")?;
         let files = StepFiles {
             mounted: private.join("step"),
             private,
@@ -109,7 +115,7 @@ mod tests {
     #[test]
     fn a_steps_files_go_with_it_and_the_directory_with_the_container() {
         let temp = tempfile::tempdir().unwrap();
-        let files = StepFiles::create(temp.path(), AttemptId::new()).unwrap();
+        let files = StepFiles::create(temp.path(), AttemptId::new(), &[0; 16]).unwrap();
         let (argv, staged) = files
             .stage(&["sh", "-e", "-c", "make"].map(str::to_owned))
             .unwrap();

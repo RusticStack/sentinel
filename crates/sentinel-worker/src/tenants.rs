@@ -344,6 +344,7 @@ impl Tenants {
                 fscrypt::set_policy(&File::open(dir)?, key)?;
             }
         }
+        crate::selinux::open_to_containers([dir]).map_err(|e| io::Error::other(e.to_string()))?;
         for part in [
             sentinel_cache::CACHE_DIR,
             MIRRORS_DIR,

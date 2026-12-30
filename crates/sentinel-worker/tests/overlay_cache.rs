@@ -352,6 +352,13 @@ fn a_hostile_job_changes_nothing_but_the_content_of_its_own_next_generation() {
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: `c` is NUL-terminated and `names` is writable for the length given.
         let len = unsafe { libc::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
-        assert_eq!(len, 0, "{} carries attributes", path.display());
+        let names = &names[..usize::try_from(len).unwrap()];
+        // The machine's own label, which no job sets.
+        assert!(
+            matches!(names, b"" | b"security.selinux\0"),
+            "{} carries attributes: {}",
+            path.display(),
+            String::from_utf8_lossy(names)
+        );
     }
 }

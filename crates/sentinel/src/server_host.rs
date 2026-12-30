@@ -136,11 +136,20 @@ impl Site {
 
     /// The host of the public address, without a port.
     fn name(&self) -> &str {
+        self.authority().0
+    }
+
+    /// Where browsers reach it.
+    fn port(&self) -> u16 {
+        self.authority().1
+    }
+
+    fn authority(&self) -> (&str, u16) {
         let authority = self.url.split_once("://").map_or_default(|(_, rest)| rest);
-        match authority.rsplit_once(':') {
-            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-            _ => authority,
-        }
+        authority
+            .rsplit_once(':')
+            .and_then(|(name, port)| Some((name, port.parse().ok()?)))
+            .unwrap_or((authority, 443))
     }
 }
 
@@ -182,12 +191,24 @@ fn check(
             packages: vec![Packager::CADDY],
         });
     }
+    let caddy_runs = args.caddy && host.run(&["systemctl", "is-active", "--quiet", "caddy"]).ok;
+    if args.caddy
+        && !caddy_runs
+        && layout.root.join("sys/fs/selinux/enforce").is_file()
+        && !packages::has(layout, "semanage")
+        && let Some(package) = packages::of(layout).and_then(|p| p.semanage)
+    {
+        lacks.push(Lack {
+            name: "semanage, without which SELinux does not let Caddy start",
+            packages: vec![package],
+        });
+    }
     let mut ports = vec![
         (API, "for the controller's API"),
         (WEB, "for the web interface"),
         (site.listen, "for workers; name another one with --listen"),
     ];
-    if args.caddy && !host.run(&["systemctl", "is-active", "--quiet", "caddy"]).ok {
+    if args.caddy && !caddy_runs {
         let any = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
         ports.push((any(80), "for Caddy"));
         ports.push((any(443), "for Caddy"));

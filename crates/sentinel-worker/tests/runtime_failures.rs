@@ -151,6 +151,7 @@ fn a_canceled_attempt_never_starts_a_container() {
         &podman::Store::Shared,
         sentinel_worker::podman::Network::None,
         None,
+        &[0; 16],
         &AtomicBool::new(true),
     );
     assert!(outcome.is_err());
@@ -188,6 +189,7 @@ fn canceling_container_start_removes_the_created_container() {
             &podman::Store::Shared,
             sentinel_worker::podman::Network::None,
             None,
+            &[0; 16],
             &canceled,
         )
         .is_err()
