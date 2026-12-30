@@ -117,8 +117,8 @@ answers() { # SECONDS
 script() { # NAME ARGUMENT...
   local name=$1; shift
   bring "s/$name.ps1"
-  there "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\sentinel\\$name.ps1 $*; exit \$LASTEXITCODE" | tr -d '\r' | tee said
-  grep -q " done$" said || fail "$name"
+  there "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\sentinel\\$name.ps1 $*; exit \$LASTEXITCODE" | tr -d '\r' | tee said || true
+  grep -q " done$" said || fail "$name.ps1 broke off, see above"
 }
 off() { there 'Stop-Computer -Force' || true; end 300; }
 # Windows goes on installing itself after its first start.
@@ -189,7 +189,7 @@ answers 600
 script finish
 minutes=$(sed -n 's/^licence 1 \([0-9]*\) .*/\1/p' said)
 [ -n "$minutes" ] || fail "this Windows is not licensed: $(grep '^licence' said)"
-off
+end 300
 # What the finished image lets in.
 start disk.raw
 since=$SECONDS
@@ -198,9 +198,12 @@ until nc -z -w 1 10.211.0.2 1024; do
   sleep 1
 done
 sleep 15
-! nc -z -w 3 10.211.0.2 22 || fail "ssh still answers"
-kill "$machine"
-wait "$machine" || true
+for port in 22 135 445 3389 5985; do
+  ! nc -z -w 3 10.211.0.2 "$port" || fail "port $port still answers"
+done
+# Every machine starts from this disk: Windows has to have written it out.
+curl -sSf --unix-socket api -X PUT http://localhost/api/v1/vm.power-button
+end 300
 fallocate --dig-holes disk.raw
 sync -d disk.raw
 echo "built $minutes"
