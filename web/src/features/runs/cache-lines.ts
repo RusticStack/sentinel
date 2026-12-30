@@ -22,6 +22,7 @@ const UNSTORED: Record<string, string> = {
   unreadable: "the microVM could not read all of it",
   not_copied: "the worker could not make one of its files",
   vm_lost: "the microVM stopped answering while it was copied",
+  cache_changed: "a cache the job was given changed on the worker",
   behind_another: "another cache of the job, copied before it, failed",
   failed: "the worker's log says why",
 };

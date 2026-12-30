@@ -373,8 +373,8 @@ pub fn interface() -> serde_json::Value {
 /// restore, the snapshot's directory at `/snap`; the VM's own files (scratch disk, sockets, configuration) are
 /// the directory itself. Every path a snapshot saves is therefore the same in every VM and independent of where
 /// the worker's data directory is.
-/// Arguments: the VM directory, the kernel, the initramfs, the guest image, the Docker engine's image and the
-/// snapshot directory (each or `-`),
+/// Arguments: the VM directory, the kernel, the initramfs, the guest image, the Docker engine's image, the
+/// snapshot directory and that of the drive with the caches (each or `-`),
 /// then the VMM binary and its arguments.
 const NETNS_SCRIPT: &str = r#"#!/bin/sh
 set -eu
@@ -384,7 +384,8 @@ initrd=$3
 image=$4
 engine=$5
 snap=$6
-shift 6
+caches=$7
+shift 7
 PATH="$PATH:/usr/sbin:/sbin"
 if [ -f "$dir/egress.nft" ]; then
 	echo "$$" > "$dir/netns.pid.tmp"
@@ -435,6 +436,14 @@ if [ "$snap" != "-" ]; then
 	mount --bind "$snap" "$dir/snap"
 	mount -o remount,bind,ro "$dir/snap" 2>/dev/null || true
 fi
+if [ "$caches" != "-" ]; then
+	mkdir "$dir/caches"
+	mount --bind "$caches" "$dir/caches"
+	# What is linked there is the sealed cache itself, which later jobs get, so there is no going on without this.
+	mount -o remount,bind,ro "$dir/caches"
+	# The VMM holds every cached file open.
+	ulimit -n "$(ulimit -Hn)"
+fi
 code=0
 chroot "$dir" /firecracker "$@" || code=$?
 # How the VMM ended, and whether the kernel killed something in this scope for memory: the scope is gone with this shell.
@@ -448,6 +457,8 @@ exit "$code"
 /// has an uplink attaches `pasta` to the new network namespace once its first process has said its pid.
 /// Everything it starts is in the scope, so stopping the scope ends the VMM and `pasta` together.
 ///
+/// What the machine unmounts goes from the VM's copy of the mounts too (`slave`), or every running VM would keep the disk.
+///
 /// Its input is locked while the VM is on its way into the scope; it lets go first, before anything it starts could
 /// keep the lock.
 const LAUNCH_SCRIPT: &str = r#"#!/bin/sh
@@ -455,9 +466,9 @@ exec </dev/null
 dir=$1
 shift
 if [ ! -f "$dir/uplink" ]; then
-	exec podman --transient-store unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
+	exec podman --transient-store unshare unshare --mount --propagation slave --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
 fi
-podman --transient-store unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
+podman --transient-store unshare unshare --mount --propagation slave --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
 inner=$!
 until [ -s "$dir/netns.pid" ]; do
 	if ! kill -0 "$inner" 2>/dev/null; then

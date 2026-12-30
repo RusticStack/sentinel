@@ -91,6 +91,7 @@ impl Bench {
             backend: Backend::Copy,
             compiled: &[],
             overlay: overlay.then_some(&scratch),
+            views: false,
         };
         let at = restore::restore(&env, &decl, Some(KEY.into()), self.scope.clone(), "attempt");
         assert_eq!(

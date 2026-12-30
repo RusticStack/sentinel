@@ -188,8 +188,27 @@ impl Compressor {
 struct Slot {
     open: Mutex<Option<Open>>,
     touched: AtomicU64,
-    /// Whether the end of the log is stored, for those who must not wait for the lock: a flush holds it.
+    /// Whether the end of the log is stored, and then the last sequence, for those who must not wait for the lock:
+    /// a flush holds it. The sequence is stored first and says nothing while the end is unknown.
     end: AtomicU8,
+    last_seq: AtomicU64,
+}
+
+impl Slot {
+    fn publish(&self, open: Option<&Open>) {
+        let end = match open {
+            None => END_UNKNOWN,
+            Some(w) => {
+                self.last_seq.store(w.last_seq, Ordering::Release);
+                if w.ended.is_some() {
+                    END_STORED
+                } else {
+                    END_MISSING
+                }
+            }
+        };
+        self.end.store(end, Ordering::Release);
+    }
 }
 
 /// The log is not open, or was given up in the middle of a write: the file says.
@@ -317,6 +336,7 @@ impl LogStore {
             open: Mutex::new(None),
             touched: AtomicU64::new(now),
             end: AtomicU8::new(END_UNKNOWN),
+            last_seq: AtomicU64::new(0),
         });
         map.insert(attempt, Arc::clone(&slot));
         slot
@@ -338,12 +358,7 @@ impl LogStore {
         if matches!(result, Err(Error::Io(_))) {
             *guard = None;
         }
-        let end = match guard.as_ref() {
-            None => END_UNKNOWN,
-            Some(w) if w.ended.is_none() => END_MISSING,
-            Some(_) => END_STORED,
-        };
-        slot.end.store(end, Ordering::Release);
+        slot.publish(guard.as_ref());
         result
     }
 
@@ -757,6 +772,7 @@ impl LogStore {
         let result = sync_dirty(w);
         if result.is_err() {
             *guard = None;
+            slot.publish(None);
         }
         result
     }
@@ -1035,15 +1051,15 @@ impl LogStore {
         seek_time(&self.attempt_dir(run, job, attempt), at)
     }
 
+    /// How far an open log is, and whether it has ended. Waits for no flush: one thread asks this for every event
+    /// stream. A frame that is being written may be in the files before it counts here.
     pub fn frontier(&self, attempt: AttemptId) -> Option<(u64, bool)> {
-        let slot = self
-            .open
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&attempt)
-            .cloned()?;
-        let guard = slot.open.lock().unwrap_or_else(|p| p.into_inner());
-        guard.as_ref().map(|w| (w.last_seq, w.ended.is_some()))
+        let map = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = map.get(&attempt)?;
+        match slot.end.load(Ordering::Acquire) {
+            END_UNKNOWN => None,
+            end => Some((slot.last_seq.load(Ordering::Acquire), end == END_STORED)),
+        }
     }
 
     pub fn last_seq(&self, run: RunId, job: JobId, attempt: AttemptId) -> Result<Option<u64>> {

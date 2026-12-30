@@ -26,7 +26,7 @@ use std::{
 use super::{DIR, STAMP_AFTER};
 
 /// Changes with what a snapshot saves or where it expects to find it. A snapshot is a cache: another format is swept.
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 /// A guest with more memory than this boots cold: its memory file would be written whole at every build.
 pub(super) const MAX_MEMORY_MIB: u64 = 8192;
 /// Whether a snapshot of a guest with this much memory leaves the disk with room for a job that asks for no size, and half

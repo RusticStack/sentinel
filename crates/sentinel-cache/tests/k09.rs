@@ -100,6 +100,7 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         backend: clone::detect(root),
         compiled: &[],
         overlay: None,
+        views: false,
     }
 }
 

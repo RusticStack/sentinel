@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 /// The word on the guest's kernel command line that says its third drive has a Docker engine, which the agent starts.
 pub const ENGINE_ARG: &str = "sentinel.engine";
@@ -131,6 +131,14 @@ pub enum Request {
     /// over the noted tree would have (`archive::unpack_layer`). `Failed` when nothing was noted.
     Changes {
         root: String,
+    },
+    /// Shows the caches on the guest's last drive, which has `sectors` once the worker has put it in place: its directory
+    /// `i` at `paths[i]`, an absolute guest path, below what the job writes there, and with `workspace` its directory
+    /// `workspace` below the workspace, before anything is put there. Answers `Done` or `Failed`.
+    Caches {
+        sectors: u64,
+        paths: Vec<String>,
+        workspace: bool,
     },
 }
 
