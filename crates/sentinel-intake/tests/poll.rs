@@ -203,8 +203,10 @@ fn due_now(f: &Fixture) {
         .unwrap();
 }
 
-fn wait_for(deadline_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_millis(deadline_ms);
+/// Longer than the interval of [`configure`]: a poll that is on its way while `due_now` is written puts its own next time
+/// over it.
+fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         if cond() {
             return true;
@@ -250,11 +252,11 @@ fn an_observed_push_becomes_a_delivery_and_dispatches_a_run() {
     )
     .unwrap();
     configure(&f, &[MAIN]);
-    assert!(wait_for(5_000, || config(&f).is_some_and(|c| c.baselined)));
+    assert!(wait_for(|| config(&f).is_some_and(|c| c.baselined)));
     assert!(deliveries(&f).is_empty());
     lister.set(vec![tip(MAIN, &"b".repeat(40))]);
     due_now(&f);
-    assert!(wait_for(5_000, || !deliveries(&f).is_empty()));
+    assert!(wait_for(|| !deliveries(&f).is_empty()));
     let d = &deliveries(&f)[0];
     assert_eq!(d.provider, "poll");
     assert!(d.external_id.starts_with("poll:"));
@@ -286,7 +288,7 @@ fn an_observed_push_becomes_a_delivery_and_dispatches_a_run() {
         },
         |_| {},
     );
-    assert!(wait_for(5_000, || {
+    assert!(wait_for(|| {
         deliveries(&f)
             .first()
             .is_some_and(|d| d.state == intake::State::Dispatched && d.run.is_some())
@@ -313,14 +315,14 @@ fn remote_failures_back_the_schedule_off_and_revocation_retires_it() {
     )
     .unwrap();
     configure(&f, &[MAIN]);
-    assert!(wait_for(5_000, || {
+    assert!(wait_for(|| {
         config(&f).is_some_and(|c| c.failures > 0 && c.last_error.is_some())
     }));
     let first = config(&f).unwrap();
     assert!(first.next_poll_ms > 0);
     lister.set(vec![tip(MAIN, &"a".repeat(40))]);
     due_now(&f);
-    assert!(wait_for(5_000, || {
+    assert!(wait_for(|| {
         config(&f).is_some_and(|c| c.failures == 0 && c.baselined)
     }));
     let repo = f.repo;
@@ -368,7 +370,7 @@ fn a_binding_that_vanished_mid_schedule_drops_the_configuration() {
         })
         .unwrap();
     due_now(&f);
-    assert!(wait_for(5_000, || config(&f).is_none()));
+    assert!(wait_for(|| config(&f).is_none()));
     assert!(deliveries(&f).is_empty());
     drop(poller);
 }
@@ -397,22 +399,22 @@ fn polling_learns_the_default_branch_once_a_day_and_at_once_when_it_is_renamed()
             .read(|c| sentinel_store::forge_repos::default_branch(c, f.repo))
             .unwrap()
     };
-    assert!(wait_for(5_000, || named().as_deref() == Some("main")));
+    assert!(wait_for(|| named().as_deref() == Some("main")));
 
     // Another branch is no news of the default one.
     lister.set(vec![tip(MAIN, &oid), tip("refs/heads/beside", &oid)]);
     due_now(&f);
-    assert!(wait_for(5_000, || deliveries(&f).len() == 1));
+    assert!(wait_for(|| deliveries(&f).len() == 1));
     assert_eq!(lister.head.lock().unwrap().1, 1);
 
     lister.head.lock().unwrap().0 = Some("trunk".into());
     lister.set(vec![tip("refs/heads/trunk", &oid)]);
     due_now(&f);
-    assert!(wait_for(5_000, || named().as_deref() == Some("trunk")));
+    assert!(wait_for(|| named().as_deref() == Some("trunk")));
 
     // Its HEAD is no branch any more: nobody knows, and the old name is not kept.
     lister.head.lock().unwrap().0 = None;
     lister.set(vec![tip(MAIN, &oid)]);
     due_now(&f);
-    assert!(wait_for(5_000, || named().is_none()));
+    assert!(wait_for(|| named().is_none()));
 }
