@@ -1015,12 +1015,12 @@ services:
         if w.run("[ -e /sys/fs/selinux/enforce ]")[0] != 0:
             return
         cache = "    cache:\n      - {name: labels, class: downloads, key: labels, paths: [/cache/labels]}\n    steps:"
-        command = "cat /proc/self/attr/current && ls /cache/labels && cat /cache/labels/* /dev/null && date +%s >/cache/labels/$(date +%s) && echo of the job >mine && sleep SECONDS"
+        command = "cat /proc/self/attr/current && echo && for label in $(ls /cache/labels); do cat /cache/labels/$label || exit 1; done && date +%s >/cache/labels/$(date +%s) && echo of the job >mine && sleep SECONDS"
         run = lambda seconds: self.push(self.pipeline("container", "", command.replace("SECONDS", str(seconds))).replace("    steps:", cache), "labels")
         first, second = (self.wait(run(1)) for _ in range(2))
         level = re.findall(r"container_t:(s0:c\d+,c\d+)", self.log(first) + self.log(second))
         self.show("jobs of one organization have the same categories and read each other's cache",
-                  first["state"] == second["state"] == "passed" and len(level) == 2 and level[0] == level[1], f"{self.ended(first)}; {self.ended(second)}")
+                  first["state"] == second["state"] == "passed" and len(level) == 2 and level[0] == level[1] and re.search(r"\b\d{10}\b", self.log(second)) is not None, f"{self.ended(first)}; {self.ended(second)}")
         running = run(60)
         self.wait(running, ("running",))
         data = "/var/lib/sentinel-worker"
