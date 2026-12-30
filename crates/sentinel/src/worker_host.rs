@@ -51,11 +51,17 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
         let error = podman(&layout, &mut host, &args.args)?.exec();
         return Err(Failure::failed(format!("cannot run setpriv: {error}")));
     }
+    // Without the lock: an upgrade holds it while the service starts, which runs this.
+    if matches!(command, WorkerHostCommand::BoundWrites) {
+        return bound_writes(&layout, &mut host);
+    }
     // An upgrade that still has to fetch its release leaves the lock to the installer in that release.
     let fetches = matches!(&command, WorkerHostCommand::Upgrade(args) if args.source.is_none());
     let _lock = host::claim(&layout, &host, !fetches)?;
     match command {
-        WorkerHostCommand::Enroll(_) | WorkerHostCommand::Podman(_) => {
+        WorkerHostCommand::Enroll(_)
+        | WorkerHostCommand::Podman(_)
+        | WorkerHostCommand::BoundWrites => {
             unreachable!("handled above")
         }
         WorkerHostCommand::Install(args) => install::install(&layout, &mut host, &args),
@@ -80,6 +86,25 @@ fn account(host: &mut dyn host::Host) -> Result<String> {
         return Err(Failure::refused("no worker is installed on this machine"));
     }
     Ok(uid.out.trim().to_owned())
+}
+
+fn bound_writes(layout: &Layout, host: &mut dyn host::Host) -> Result<()> {
+    if !host.is_root() {
+        return Err(Failure::refused("run it as root, for example with sudo"));
+    }
+    let uid = host::ids(host, ACCOUNT)?.uid;
+    let Some(waiting) = host::disk::Waiting::at(&layout.data, uid) else {
+        host::say("writes", "not bounded: the worker has no file system of its own");
+        return Ok(());
+    };
+    match waiting.bound()? {
+        Some(bytes) => host::say(
+            "writes",
+            format_args!("at most {} MB wait for the limited disk", bytes / 1_000_000),
+        ),
+        None => host::say("writes", "not limited, so nothing bounds what waits for them"),
+    }
+    Ok(())
 }
 
 /// What can bring an image. This program then runs once more as the account, to see it onto the disk.

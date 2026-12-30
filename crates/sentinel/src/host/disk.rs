@@ -29,6 +29,8 @@ RemainAfterExit=yes
 ExecStart=mount -t ext4 -o loop,noatime @IMAGE@ @DATA@
 # Without it the machine holds every page twice. Not every disk below can do it.
 ExecStartPost=-/bin/sh -c 'losetup --direct-io=on \"$$(findmnt -nro SOURCE @DATA@)\"'
+# The number of the device may go to a file of somebody else.
+ExecStop=-/bin/sh -c 'cd /sys/class/bdi/$$(mountpoint -d @DATA@) && echo 0 >strict_limit && echo 0 >min_ratio && echo 100 >max_ratio'
 ExecStop=/bin/sh -c 'umount @DATA@ || umount -l @DATA@'
 [Install]
 RequiredBy=sentinel-worker.service
@@ -235,12 +237,129 @@ fn reserve(file: &fs::File, free: u64) -> std::result::Result<u64, String> {
     Ok(lacks)
 }
 
+/// How many seconds of writing at the limit may wait in memory. Of that, each cgroup may hold what is its part of the
+/// machine's memory, so what waits in truth is far less.
+const WAITING: u64 = 50;
+
+/// What the kernel lets wait for the disk of a worker whose writes are limited.
+///
+/// A limit on writes holds back what was written, and an fsync of anybody on that disk waits behind it without a way to
+/// end it. Without a bound of its own the disk may take most of the machine's unwritten data, which is minutes at a
+/// usual limit, and a machine with `kernel.hung_task_panic=1` restarts after two.
+pub struct Waiting {
+    /// `/sys/class/bdi` of the disk.
+    knobs: PathBuf,
+    /// What `io.max` allows, in bytes a second.
+    limit: Option<u64>,
+    root: PathBuf,
+}
+
+impl Waiting {
+    /// None where `data` is not a file system in a file: the bound of another disk holds for the whole machine.
+    pub fn at(data: &Path, uid: u32) -> Option<Self> {
+        below(data)?;
+        let dev = fs::metadata(data).ok()?.dev();
+        let device = format!("{}:{}", major(dev), minor(dev));
+        Some(Self::of(Path::new("/"), &device, uid))
+    }
+
+    fn of(root: &Path, device: &str, uid: u32) -> Self {
+        let group = root.join("sys/fs/cgroup/user.slice");
+        let limit = [group.join(format!("user-{uid}.slice")), group]
+            .iter()
+            .filter_map(|group| fs::read_to_string(group.join("io.max")).ok())
+            .filter_map(|text| written(&text, device))
+            .min();
+        Self {
+            knobs: root.join("sys/class/bdi").join(device),
+            limit,
+            root: root.to_owned(),
+        }
+    }
+
+    fn set(&self, knob: &str, value: u64) -> Result<()> {
+        let path = self.knobs.join(knob);
+        fs::write(&path, value.to_string()).map_err(at("write", &path))
+    }
+
+    /// Takes the bound away. The device keeps it otherwise, also when it shows another file.
+    pub fn lift(&self) -> Result<()> {
+        self.set("strict_limit", 0)?;
+        self.set("min_ratio", 0)?;
+        self.set("max_ratio", 100)
+    }
+
+    /// Sets the bound that goes with the limit, or none where there is no limit. Gives the bytes.
+    pub fn bound(&self) -> Result<Option<u64>> {
+        self.lift()?;
+        let Some(limit) = self.limit else {
+            return Ok(None);
+        };
+        let path = self.knobs.join("max_bytes");
+        let all = fs::read_to_string(&path).map_err(at("read", &path))?;
+        let all: u64 = all.trim().parse().unwrap_or(0);
+        // The other disks of the machine keep half of what it lets wait.
+        let bytes = limit.saturating_mul(WAITING).min(all / 2);
+        self.set("max_bytes", bytes)?;
+        // A cgroup that has not written yet would get nothing without it, and on Linux 6.8 its first writes stand still.
+        self.set("min_bytes", bytes)?;
+        self.set("strict_limit", 1)?;
+        Ok(Some(bytes))
+    }
+
+    /// What a person has to settle.
+    pub fn faults(&self) -> Vec<String> {
+        if self.limit.is_none() {
+            return Vec::new();
+        }
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+        let kernel = self.root.join("proc/sys/kernel");
+        let panic = read(kernel.join("hung_task_panic"));
+        let panics = !matches!(panic.trim(), "" | "0");
+        let after = read(kernel.join("hung_task_timeout_secs"));
+        let after = after.trim();
+        let mut faults = Vec::new();
+        if read(self.knobs.join("strict_limit")).trim() != "1" {
+            let mut fault = "writes are limited and what may wait for them is not, so an fsync can take minutes; `sudo sentinel-worker bound-writes` sets it".to_owned();
+            if panics {
+                fault.push_str(&format!(
+                    ". This machine restarts when one takes {after} s (kernel.hung_task_panic is 1)"
+                ));
+            }
+            faults.push(fault);
+        }
+        if panics {
+            faults.push(format!(
+                "writes are limited and kernel.hung_task_panic is 1: what a job in a container writes with direct I/O waits without a bound, and this machine restarts when an fsync behind it takes {after} s. Take the limit away, or set kernel.hung_task_panic to 0, or let only code you trust run in containers here"
+            ));
+        }
+        faults
+    }
+}
+
+/// The bytes a second that a cgroup's `io.max` lets `device` write.
+fn written(io_max: &str, device: &str) -> Option<u64> {
+    io_max
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(of, _)| *of == device)?
+        .1
+        .split(' ')
+        .find_map(|word| word.strip_prefix("wbps="))?
+        .parse()
+        .ok()
+}
+
 /// Takes the mount away, not the file. The user manager of the worker's account may still use it, so the file system is
 /// gone only when that has stopped.
 pub fn unmount(layout: &Layout, host: &mut dyn Host, left: &mut Vec<String>) {
     let service = service(layout);
     let unit = layout.unit(&service);
     if unit.symlink_metadata().is_ok() {
+        if let Some(waiting) = Waiting::at(&layout.data, 0) {
+            // A kernel without these settings has nothing to take back.
+            let _ = waiting.lift();
+        }
         host.run(&["systemctl", "disable", "--now", &service]);
         remove::gone(&unit, left);
         host.run(&["systemctl", "daemon-reload"]);
@@ -250,8 +369,58 @@ pub fn unmount(layout: &Layout, host: &mut dyn Host, left: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::{host::testing::Fake, worker_host::PRODUCT};
+
+    #[test]
+    fn what_waits_for_a_limited_disk_is_bounded_and_the_bound_goes_with_the_limit() {
+        const DEVICE: &str = "7:3";
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let knob = |name: &str| {
+            fs::read_to_string(dir.path().join("sys/class/bdi/7:3").join(name)).unwrap()
+        };
+        let waiting = || Waiting::of(dir.path(), DEVICE, 998);
+        let slice = "sys/fs/cgroup/user.slice/user-998.slice/io.max";
+        // As Linux 7.0 writes it.
+        let line = |device, wbps| format!("{device} rbps=max wbps={wbps} riops=max wiops=max\n");
+        for name in ["strict_limit", "min_ratio", "max_ratio", "min_bytes"] {
+            write(&format!("sys/class/bdi/7:3/{name}"), "0\n");
+        }
+        write("sys/class/bdi/7:3/max_bytes", "24000000000\n");
+        write("proc/sys/kernel/hung_task_panic", "0\n");
+        write("proc/sys/kernel/hung_task_timeout_secs", "120\n");
+
+        write(slice, &line("7:33", "1000000"));
+        assert_eq!(waiting().bound().map_err(|f| f.message), Ok(None));
+        assert!(knob("strict_limit") == "0" && waiting().faults().is_empty());
+
+        write(slice, &(line("7:33", "1000000") + &line(DEVICE, "100000000")));
+        assert_matches!(&waiting().faults()[..], [one] if one.contains("bound-writes"));
+        write("proc/sys/kernel/hung_task_panic", "1\n");
+        let faults = waiting().faults();
+        assert!(faults.len() == 2 && faults[0].contains("restarts when one takes 120 s"));
+
+        assert_eq!(waiting().bound().map_err(|f| f.message), Ok(Some(5_000_000_000)));
+        assert_eq!(
+            ["max_bytes", "min_bytes", "strict_limit"].map(knob),
+            ["5000000000", "5000000000", "1"]
+        );
+        assert_matches!(&waiting().faults()[..], [one] if one.contains("direct I/O"));
+
+        write("sys/class/bdi/7:3/max_bytes", "6000000000\n");
+        assert_eq!(waiting().bound().map_err(|f| f.message), Ok(Some(3_000_000_000)));
+
+        write(slice, "");
+        assert_eq!(waiting().bound().map_err(|f| f.message), Ok(None));
+        assert_eq!(["strict_limit", "min_ratio", "max_ratio"].map(knob), ["0", "0", "100"]);
+    }
 
     #[test]
     fn it_takes_half_of_what_is_free_unless_told() {

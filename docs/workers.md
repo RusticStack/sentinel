@@ -222,6 +222,10 @@ sudo systemctl start sentinel-worker
 
 This ends running jobs. It works only if `losetup -l` shows 1 under `DIO` for `/var/lib/sentinel-worker.img`, which the installer switches on where the disk can do it: otherwise the machine's memory takes the data first and writes it out without a limit.
 
+What jobs have written and the limit holds back waits in memory, and every `fsync` on the worker's disk waits behind it. So each start of the worker also bounds how much may wait: 50 seconds of writing at the limit, at most half of what the machine lets wait for all its disks, and of that each job its part by its memory. Jobs then notice the limit while they write instead of afterwards. If you change the limit while the worker runs, set the bound again with `sudo sentinel-worker bound-writes`. It needs Linux 6.2; `sentinel worker --check` and the worker's journal (`writes_not_bounded`) say when it is missing.
+
+The bound does not cover direct I/O (`O_DIRECT`) of jobs in containers: a job that means to can queue more than the limit writes in minutes. A microVM's writes are all covered. This matters most where `kernel.hung_task_panic` is 1: such a machine restarts when a process waits longer than `kernel.hung_task_timeout_secs`, 120 s by default, and an `fsync` behind that queue does. The worker names it as a fault too. There, set the first to 0, or set no limit on writes, or let only code you trust run in containers.
+
 To find the number, start with 25 and double it. At each step let a job write for two minutes, because the disk of a rented machine takes a short burst much faster than what it takes for long, and look at the slowest of 100 commits beside it:
 
 ```sh

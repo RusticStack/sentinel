@@ -1114,6 +1114,8 @@ pub enum WorkerHostCommand {
     Rollback,
     /// Remove the worker's service, files and account from this machine
     Uninstall(UninstallArgs),
+    /// Bound what may wait in memory for the worker's disk where its writes are limited; each start of the service does this
+    BoundWrites,
     /// Enroll without installing a service, for a worker that runs in a container
     Enroll(EnrollArgs),
     /// Run Podman as the worker does, to look at the containers and images of its jobs
