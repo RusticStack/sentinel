@@ -1636,6 +1636,9 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
             size, blocks = map(int, w.ok(f"sudo stat -c '%s %b' {data}.img").split())
             return size - blocks * 512
 
+        # The unit's command that turns discards off begins with "-", because a worker has to start also where the kernel
+        # does not take the setting. So systemd reports the service as started when the command failed, too: only the
+        # setting of the device and the space of the file tell.
         before = lacks()
         said = w.run(f"cat {queue}/discard_max_bytes; sudo fstrim --verbose {data}; sudo fstrim --all --verbose; sudo systemctl start fstrim.service; systemctl show fstrim.service -p Result")[1]
         self.show("an fstrim leaves the worker's disk what it has", said.startswith("0") and before == lacks() < 20 << 20, f"{before} bytes are missing before and {lacks()} after; {said}")
