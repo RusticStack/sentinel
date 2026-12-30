@@ -1261,6 +1261,7 @@ dependencies = [
  "sentinel-auth",
  "sentinel-cache",
  "sentinel-core",
+ "sentinel-link",
  "sentinel-pipeline",
  "sentinel-protocol",
  "sentinel-store",

@@ -126,7 +126,7 @@ impl SessionHandler for Scripted {
             script.remove(0)
         }
     }
-    fn log_sync(&self, _: WorkerId, _: AttemptId) -> bool {
+    fn log_sync(&self, _: WorkerId, _: AttemptId, _: u64) -> bool {
         self.syncs.fetch_add(1, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(self.sync_ms.load(Ordering::SeqCst)));
         !self.sync_fails.load(Ordering::SeqCst)

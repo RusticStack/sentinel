@@ -317,6 +317,9 @@ pub struct Spool {
     acked_offset: Option<u64>,
     declared_synced: u64,
     dirs_synced: bool,
+    /// A sync of the file failed, or may have before a restart. The kernel reports that once: only a new file can be
+    /// proven to be on the disk.
+    doubtful: bool,
     end: Option<(u64, Vec<(u64, u64)>)>,
     scratch: Vec<u8>,
 }
@@ -403,6 +406,7 @@ impl Spool {
             acked_offset: None,
             declared_synced: declared,
             dirs_synced: false,
+            doubtful: at > 0,
             end,
             scratch: Vec::new(),
         };
@@ -611,12 +615,54 @@ impl Spool {
 
     pub fn sync(&mut self) -> Result<()> {
         self.persist_declared()?;
-        self.frames.sync_data()?;
+        self.doubtful = self.doubtful || self.frames.sync_data().is_err();
+        if self.doubtful {
+            self.renew()?;
+        }
         if !self.dirs_synced {
             sync_dir(&self.dir)?;
             self.sync_parents()?;
         }
         Ok(())
+    }
+
+    /// Writes the frames again, to a file that takes the place of this one once it is on the disk.
+    fn renew(&mut self) -> Result<()> {
+        let tmp = self.dir.join("frames.tmp");
+        let written = (|| {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tmp)?;
+            self.frames.seek(SeekFrom::Start(0))?;
+            // Not `io::copy`: on some file systems that shares the blocks that may never have reached the disk.
+            let mut buf = vec![0u8; 128 << 10];
+            let mut left = self.len;
+            while left > 0 {
+                let want = left.min(buf.len() as u64) as usize;
+                self.frames.read_exact(&mut buf[..want])?;
+                file.write_all(&buf[..want])?;
+                left -= want as u64;
+            }
+            file.sync_data()?;
+            fs::rename(&tmp, self.dir.join("frames"))?;
+            Ok::<_, std::io::Error>(file)
+        })();
+        match written {
+            Ok(file) => {
+                self.frames = file;
+                self.doubtful = false;
+                self.dirs_synced = false;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                self.frames.seek(SeekFrom::End(0))?;
+                Err(e.into())
+            }
+        }
     }
 
     pub fn acknowledged(&mut self, seq: u64) -> Result<()> {
