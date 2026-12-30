@@ -65,6 +65,13 @@ if [ "$which" != podman ]; then
   for need in /dev/kvm "$assets/firecracker" "${kernels[-1]}"; do
     [ -e "$need" ] || { echo "microVM tests need $need" >&2; exit 1; }
   done
+  # A test here writes up to 40 MB/s for snapshots, guest disks and caches. Where on-host.sh limits what the account
+  # writes, more of them at once wait for the disk until their own deadlines pass, which says nothing about the worker.
+  limit=$(grep -oE 'wbps=[0-9]+' "/sys/fs/cgroup/user.slice/user-$(id -u).slice/io.max" 2>/dev/null | cut -d= -f2 | sort -n | head -n 1)
+  if [ -n "$limit" ] && [ -z "${NEXTEST_TEST_THREADS:-}" ]; then
+    export NEXTEST_TEST_THREADS=$((limit < 50000000 ? 1 : limit / 25000000))
+    echo "the account may write $((limit / 1000000)) MB/s: $NEXTEST_TEST_THREADS tests at once"
+  fi
   SENTINEL_MICROVM_TESTS=1 SENTINEL_FIRECRACKER=$assets/firecracker SENTINEL_GUEST_KERNEL=${kernels[-1]} \
     "${suite[@]}" -E "($only_guests or binary(end_to_end) or binary(devices) or binary(exposed) or binary(file_modes) or binary(handoff) or binary(k09) or binary(step_results) or binary(slice) or binary(reuse_run) or binary(warm_build) or binary(secret_isolation)) and not ($left_out or $only_podman)" "$@" || failed=1
 fi
