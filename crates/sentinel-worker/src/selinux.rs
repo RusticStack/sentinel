@@ -13,15 +13,14 @@ const LABEL: &str = "security.selinux";
 /// The type that container-selinux lets a container read, write and execute.
 const TYPE: &str = "container_file_t";
 
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| Path::new("/sys/fs/selinux/enforce").exists())
 }
 
-/// Podman gives each container categories of its own, and what a job writes carries them: the next job could not read
-/// the cache. With those of its organization a job reads what an earlier one left, and what the worker made, which has
-/// none. Out of its container it would still reach neither what a job of another organization wrote nor its processes; what
-/// the worker made for that one, such as a checkout or a stored cache, has no category to keep it out.
+/// Podman gives each container categories of its own, with which no job could read what [`keep_to_tenant`] keeps for its
+/// organization. With those of its organization it reads that and what has none, and out of its container it would still
+/// reach neither the files of a job of another organization nor its processes.
 pub(crate) fn container_arguments(tenant: &[u8; 16]) -> impl Iterator<Item = String> {
     on().then(|| {
         [
@@ -75,22 +74,35 @@ pub(crate) fn open_to_containers<'a>(dirs: impl IntoIterator<Item = &'a Path>) -
         return Ok(());
     }
     for dir in dirs {
-        label(dir).map_err(|error| {
-            Error::Preparation(format!(
-                "SELinux keeps containers from {}: it cannot be labeled {TYPE}: {error}",
-                dir.display()
-            ))
-        })?;
+        label(dir, "s0")?;
     }
     Ok(())
 }
 
-fn label(dir: &Path) -> io::Result<()> {
+/// Keeps what is made in `dir` from now on, by a job or by the worker, from the containers of other organizations. A new
+/// file takes the categories of its directory: those of the process that makes it do not count.
+pub(crate) fn keep_to_tenant(dir: &Path, tenant: &[u8; 16]) -> Result<()> {
+    if on() {
+        label(dir, &level(tenant))?;
+    }
+    Ok(())
+}
+
+fn label(dir: &Path, level: &str) -> Result<()> {
+    set_label(dir, level).map_err(|error| {
+        Error::Preparation(format!(
+            "SELinux: {} cannot be labeled {TYPE}:{level}: {error}",
+            dir.display()
+        ))
+    })
+}
+
+fn set_label(dir: &Path, level: &str) -> io::Result<()> {
     let mut held = [0u8; 4096];
     let length = rustix::fs::lgetxattr(dir, LABEL, &mut held[..])?;
     let context = std::str::from_utf8(&held[..length])
         .ok()
-        .and_then(|context| for_containers(context.trim_end_matches('\0')))
+        .and_then(|context| for_containers(context.trim_end_matches('\0'), level))
         .ok_or_else(|| io::Error::other("its label is not one of SELinux"))?;
     if held[..length].trim_suffix(b"\0") == context.as_bytes() {
         return Ok(());
@@ -104,12 +116,12 @@ fn label(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The context `user:role:type:level` with the type of container files and no categories.
-fn for_containers(context: &str) -> Option<String> {
+/// The context `user:role:type:level` with the type of container files and this level.
+fn for_containers(context: &str, level: &str) -> Option<String> {
     let mut fields = context.splitn(4, ':');
     let (user, role) = (fields.next()?, fields.next()?);
     let (_type, _level) = (fields.next()?, fields.next()?);
-    Some(format!("{user}:{role}:{TYPE}:s0"))
+    Some(format!("{user}:{role}:{TYPE}:{level}"))
 }
 
 #[cfg(test)]
@@ -133,16 +145,16 @@ mod tests {
     }
 
     #[test]
-    fn a_label_keeps_its_user_and_role_and_loses_its_categories() {
+    fn a_label_keeps_its_user_and_role_and_gets_the_level() {
         // As `ls -Zd` shows the worker's data directory on Fedora 45, and a file that a container made.
         assert_eq!(
-            for_containers("system_u:object_r:var_lib_t:s0").as_deref(),
-            Some("system_u:object_r:container_file_t:s0")
+            for_containers("system_u:object_r:var_lib_t:s0", "s0:c1,c2").as_deref(),
+            Some("system_u:object_r:container_file_t:s0:c1,c2")
         );
         assert_eq!(
-            for_containers("unconfined_u:object_r:user_tmp_t:s0:c12,c345").as_deref(),
+            for_containers("unconfined_u:object_r:user_tmp_t:s0:c12,c345", "s0").as_deref(),
             Some("unconfined_u:object_r:container_file_t:s0")
         );
-        assert_eq!(for_containers("unlabeled"), None);
+        assert_eq!(for_containers("unlabeled", "s0"), None);
     }
 }

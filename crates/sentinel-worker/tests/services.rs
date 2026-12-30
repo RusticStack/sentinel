@@ -551,7 +551,7 @@ fn setting(
         credential: [0; 32],
         hosts: services::hosts_mount(workspace, wanted).unwrap(),
         system: podman::system_mounts(root, &Network::None).unwrap(),
-        logs: sentinel_worker::step_files::service_logs(root, attempt).unwrap(),
+        logs: sentinel_worker::step_files::service_logs(root, attempt, &[0; 16]).unwrap(),
     }
 }
 

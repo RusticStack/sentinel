@@ -1915,7 +1915,7 @@ impl Container {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Preparation("container create canceled".into()));
         }
-        let steps = StepFiles::create(root, attempt)?;
+        let steps = StepFiles::create(root, attempt, tenant)?;
         let name = format!("{NAME_PREFIX}{attempt}");
         let system = system_mounts(root, &network)?;
         let mut cmd = podman_in(store);

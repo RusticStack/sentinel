@@ -1034,9 +1034,11 @@ services:
             return w.run(f"""cd / && as="sudo -H -u sentinel-worker XDG_RUNTIME_DIR=/run/user/$(id -u sentinel-worker) podman --transient-store"
 $as run --rm --pull never --network none --security-opt label=level:{categories} --volume {data}:/d:ro $($as images --quiet | head -n 1) cat /d{path}""")[0] == 0
 
-        labels = w.ok(f"sudo ls -dZ {data}/workspaces {data}{Path(mine).parent} {data}{mine}; rpm -q container-selinux selinux-policy; findmnt -no OPTIONS {data}")
+        stored = w.ok(f"sudo find {data} -path '*/cache/*/payload/*' -type f | grep .").splitlines()[0].removeprefix(data)
+        labels = w.ok(f"sudo ls -dZ {data}/workspaces {data}{Path(mine).parent} {data}{mine} {data}{stored} /run/user/*/sentinel-*/step-delivery/*; rpm -q container-selinux selinux-policy; findmnt -no OPTIONS {data}")
         other = "s0:c1,c2" if level[0] != "s0:c1,c2" else "s0:c1,c3"
-        self.show("a container of the same organization reads the job's file, one of another does not", reads(level[0], mine) and not reads(other, mine), labels)
+        self.show("a container of the same organization reads the job's files and its cache, one of another does not",
+                  all(reads(level[0], path) and not reads(other, path) for path in (mine, stored)), labels)
         self.show("no container reads the worker's own files", not any(reads(level[0], path) for path in ("/worker.key", "/registry-auth/anonymous.json")),
                   w.ok(f"sudo ls -lZ {data} {data}/registry-auth"))
         self.wait(running)

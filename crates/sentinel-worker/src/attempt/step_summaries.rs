@@ -4,7 +4,6 @@
 use std::{
     ffi::CString,
     fs::{self, File, Permissions},
-    io,
     os::unix::fs::PermissionsExt,
     path::Path,
 };
@@ -17,7 +16,7 @@ use sentinel_protocol::{
     summary::{StepOutcome, StepRecord},
 };
 
-use super::{Output, create_mounted_dir, output_exchange};
+use super::{Output, create_mounted_dir, ensure_mounted_dir, output_exchange};
 use crate::{
     Error, Result, artifacts,
     outputs::{Contents, Unread, Violation},
@@ -38,7 +37,7 @@ pub(super) struct SummaryDirectory(File);
 impl SummaryDirectory {
     pub(super) fn create(workspace: &Path) -> Result<(Self, Mount)> {
         let base = outputs_beside(workspace);
-        ensure_dir(&base)?;
+        ensure_mounted_dir(&base)?;
         let path = base.join("summary");
         create_mounted_dir(&path)?;
         // A step may run as the image's own user, who owns nothing here.
@@ -51,14 +50,6 @@ impl SummaryDirectory {
             overlay: None,
         };
         Ok((Self(held), mount))
-    }
-}
-
-/// The directory of an attempt's exchanges, which declared outputs may have made already.
-fn ensure_dir(base: &Path) -> Result<()> {
-    match create_mounted_dir(base) {
-        Err(Error::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        made => made,
     }
 }
 
@@ -156,7 +147,7 @@ pub(super) fn publish(
     attempt: AttemptId,
 ) -> Result<artifacts::Outcome> {
     let base = outputs_beside(workspace);
-    ensure_dir(&base)?;
+    ensure_mounted_dir(&base)?;
     let kept = base.join("kept");
     create_mounted_dir(&kept)?;
     for Written { entry, text } in written {
