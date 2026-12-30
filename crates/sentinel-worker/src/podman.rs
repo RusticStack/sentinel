@@ -320,9 +320,9 @@ pub(crate) fn remove_store(store: &Store) -> Result<()> {
         return Err(Error::Preparation("the shared image store stays".into()));
     };
     let dir = graph.parent().unwrap_or(graph);
-    // Its layers belong to the ids of the user namespace.
-    let removed = remove_in_namespace(dir);
-    remove_in_namespace(run).and(removed)
+    // First, because nothing leads to it once the store is gone. Both belong to the ids of the user namespace.
+    let removed = remove_in_namespace(run);
+    remove_in_namespace(dir).and(removed)
 }
 
 /// Moves a tenant's store to a directory that does not exist yet, from which it is only removed. Whoever pulls into its

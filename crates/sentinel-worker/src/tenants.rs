@@ -55,6 +55,24 @@ const IN_USE: &str = "a root file system or snapshot made from a private image i
 /// How long what could not be removed is tried again before anybody is told: Podman refuses now and then under load.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// Why something could not be removed. The rest of the message can name files of a tenant's image, and the journal keeps
+/// what it is told.
+fn cause(error: &crate::Error) -> String {
+    const KNOWN: [&str; 8] = [
+        "Directory not empty",
+        "Device or resource busy",
+        "Permission denied",
+        "Operation not permitted",
+        "Read-only file system",
+        "No space left on device",
+        "Input/output error",
+        "timed out",
+    ];
+    let text = error.to_string();
+    let known = KNOWN.into_iter().find(|cause| text.contains(cause));
+    known.unwrap_or("the removal failed").into()
+}
+
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -364,7 +382,7 @@ impl Tenants {
     }
 
     fn remove_gone(&self, gone: &Path) {
-        let removed = podman::remove_moved(gone).map_err(|e| e.to_string());
+        let removed = podman::remove_moved(gone).map_err(|e| cause(&e));
         held(&self.state).tried(Left::Gone(name_of(gone)), removed);
     }
 
@@ -387,7 +405,7 @@ impl Tenants {
             return (Some(gone), done);
         }
         if let Err(e) = podman::remove_store(store) {
-            done = Err(e.to_string());
+            done = Err(cause(&e));
         }
         (None, done)
     }
@@ -721,7 +739,7 @@ pub fn recover(root: &Path) -> crate::Result<()> {
             // What is still open is tried again by every sweep.
             lock(&dir, key);
         } else {
-            workspace::remove_tree(&dir)?;
+            podman::remove_moved(&dir)?;
         }
     }
     let mut marked = home.exists();
@@ -942,6 +960,31 @@ mod tests {
         drop(place);
         tenants.again();
         assert!(!holds(temp.path(), "layer of the next job") && !run.exists());
+    }
+
+    #[test]
+    fn why_images_stay_names_none_of_their_files() {
+        let error = crate::Error::Runtime(
+            "podman unshare rm: rm: cannot remove '/w/tenants/gone-0/graph/overlay/a/diff/app/plan-b': Directory not empty".into(),
+        );
+        assert_eq!(cause(&error), "Directory not empty");
+        assert_eq!(
+            cause(&crate::Error::Runtime("/w/tenants/gone-0/plan-b".into())),
+            "the removal failed"
+        );
+    }
+
+    #[test]
+    fn a_start_removes_images_that_were_put_aside_with_what_was_mounted_of_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let gone = temp.path().join(TENANTS_DIR).join("gone-0");
+        let podman::Store::Private { graph, run, .. } = podman::Store::found(&gone) else {
+            panic!("a private store");
+        };
+        fs::create_dir_all(&graph).unwrap();
+        fs::create_dir_all(run.join("overlay-layers")).unwrap();
+        recover(temp.path()).unwrap();
+        assert!(!gone.exists() && !run.exists());
     }
 
     #[test]

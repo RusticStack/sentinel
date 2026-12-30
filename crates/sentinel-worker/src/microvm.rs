@@ -412,6 +412,12 @@ pub(crate) fn remove_images_of(root: &Path, store: &Store) -> bool {
     for key in keys {
         remove_guest_image(root, &key);
     }
+    // A build that was killed leaves its file under a name of its own, which no job is given.
+    for name in left().unwrap_or_default() {
+        if !name.ends_with(".ext4") {
+            let _ = fs::remove_file(images_dir(root).join(name));
+        }
+    }
     left().is_ok_and(|names| names.is_empty())
 }
 
@@ -3517,8 +3523,10 @@ mod tests {
         fs::create_dir_all(images_dir(root.path())).unwrap();
         fs::write(file(&one), "").unwrap();
         fs::write(file(&other), "").unwrap();
+        let half = file(&one).with_extension("ext4.7.1");
+        fs::write(&half, "").unwrap();
         assert!(remove_images_of(root.path(), &one));
-        assert!(!file(&one).exists() && file(&other).exists());
+        assert!(!file(&one).exists() && !half.exists() && file(&other).exists());
         // What cannot be removed is not said to be gone.
         fs::create_dir(file(&one)).unwrap();
         assert!(!remove_images_of(root.path(), &one));
