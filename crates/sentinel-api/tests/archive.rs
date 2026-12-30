@@ -1262,7 +1262,8 @@ fn serve_four_gib() -> ! {
     let p = publish(&d, "four-gib", &bodies, 7 * DAY_MS);
     drop(blobs);
     assert_eq!(p.payload_len, 4 << 30);
-    println!("READY {} {} {} {}", d.base, d.token, p.run, p.artifact);
+    // On a line of its own: with one test thread the harness has begun one with the name of the test.
+    println!("\nREADY {} {} {} {}", d.base, d.token, p.run, p.artifact);
     std::io::stdout().flush().unwrap();
     loop {
         std::thread::sleep(Duration::from_millis(200));
