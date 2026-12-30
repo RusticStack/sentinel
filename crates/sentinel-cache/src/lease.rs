@@ -134,8 +134,8 @@ impl Lease {
             match created {
                 Ok(mut f) => {
                     use std::io::Write;
+                    // Not synced: no reader outlives the machine's crash, and the job would wait for the disk.
                     f.write_all(format!("{expires} {owner}").as_bytes())?;
-                    f.sync_data()?;
                     held()
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
