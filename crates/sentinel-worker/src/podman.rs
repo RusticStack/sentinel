@@ -808,14 +808,32 @@ fn layers_in(graph: &Path) -> String {
 /// image, so it is on the disk when this returns, although the disk then writes everybody's data first.
 pub fn run_by_hand(store: &Store, args: &[std::ffi::OsString]) -> Result<std::process::ExitStatus> {
     let graph = graph_of(store)?;
-    let before = layers_in(&graph);
-    let note = unwritten::note(&graph, &before)?;
+    let lists = || [LAYERS, IMAGES].map(|list| read_list(&graph.join(list)).ok());
+    let before = lists();
+    let note = unwritten::note(&graph, &layers_in(&graph))?;
     let status = podman_in(store).args(args).status()?;
-    if layers_in(&graph) != before {
+    // What a job pulled just now is not on the disk either, and then these two change nothing.
+    let brings = args.iter().any(|arg| arg == "load" || arg == "pull");
+    if brings || lists() != before {
+        // Read before the sync: a layer that is listed later may have files that are not written.
+        let layers = whole_layers_in(&graph);
         rustix::fs::syncfs(std::fs::File::open(&graph)?).map_err(std::io::Error::from)?;
+        unwritten::now_written(&graph, &layers)?;
     }
     note.written()?;
     Ok(status)
+}
+
+/// The layers in `graph` that no pull still unpacks: Podman lists one before its files, and marks it until they are there.
+fn whole_layers_in(graph: &Path) -> String {
+    let layers = listed(graph, LAYERS).unwrap_or_default();
+    Vec::from_iter(
+        layers
+            .iter()
+            .filter(|layer| layer.pointer("/flags/incomplete").is_none())
+            .filter_map(|layer| text(layer, "id")),
+    )
+    .join(" ")
 }
 
 /// The stores in which a pod was made. Podman 4 builds an image of its own for the first one.
@@ -844,6 +862,7 @@ pub(crate) fn next_pod_is_first(store: &Store) {
 }
 
 const LAYERS: &str = "overlay-layers/layers.json";
+const IMAGES: &str = "overlay-images/images.json";
 
 /// One of the lists containers/storage keeps in a graph root.
 fn listed(graph: &Path, list: &str) -> Result<Vec<serde_json::Value>> {
@@ -855,12 +874,12 @@ fn text<'a>(entry: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 }
 
 /// Removes the layers that were new when the machine crashed, and every image that has one: Podman lists them, and some
-/// of their files are empty. A pull would take them for good ones.
-pub(crate) fn remove_damaged_images(store: &Store) -> Result<()> {
+/// of their files are empty. A pull would take them for good ones. Returns what the images were called.
+pub(crate) fn remove_damaged_images(store: &Store) -> Result<Vec<String>> {
     let graph = graph_of(store)?;
     let notes = unwritten::damaged(&graph)?;
     if notes.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let layers = listed(&graph, LAYERS)?;
     let mut new = HashSet::new();
@@ -890,13 +909,21 @@ pub(crate) fn remove_damaged_images(store: &Store) -> Result<()> {
                     .any(|id| new.contains(id))
             })
     };
-    let images = listed(&graph, "overlay-images/images.json")?;
-    let damaged = Vec::from_iter(
-        images
-            .iter()
-            .filter(|i| is_damaged(i))
-            .filter_map(|i| text(i, "id")),
-    );
+    let images = listed(&graph, IMAGES)?;
+    let mut called = Vec::new();
+    let mut damaged = Vec::new();
+    for image in images.iter().filter(|image| is_damaged(image)) {
+        let Some(id) = text(image, "id") else {
+            continue;
+        };
+        damaged.push(id);
+        let names = image.get("names").and_then(|names| names.as_array());
+        let names = Vec::from_iter(names.into_iter().flatten().filter_map(|name| name.as_str()));
+        if names.is_empty() {
+            called.push(id.to_owned());
+        }
+        called.extend(names.into_iter().map(str::to_owned));
+    }
     if !damaged.is_empty() {
         // The worker's own containers are gone by now, and `--force` would remove those of others.
         let containers = listed(&graph, "overlay-containers/containers.json")?;
@@ -925,7 +952,7 @@ pub(crate) fn remove_damaged_images(store: &Store) -> Result<()> {
     for (note, _) in notes {
         std::fs::remove_file(note)?;
     }
-    Ok(())
+    Ok(called)
 }
 
 /// Takes layers without an image off Podman's list, for [`remove_lost_layers`]: what a pull that never ended left. No
