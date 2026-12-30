@@ -86,7 +86,6 @@ impl Supervisor {
     }
 
     /// The status line of the service manager while the role starts.
-    #[cfg(feature = "server")]
     pub fn status(&self, what: &str) {
         self.notifier.send(&format!("STATUS={what}"));
     }
@@ -111,9 +110,20 @@ impl Supervisor {
     /// Waits until the process has to stop, and says so to the service manager.
     pub fn wait(&self) -> Reason {
         // The senders live as long as the process, so there is always an event to come.
-        let reason = match self.events.recv() {
-            Ok(Event::Ended(thread)) => Reason::Lost(thread),
-            Ok(Event::Signal) | Err(_) => Reason::Asked,
+        self.stopping(self.events.recv().unwrap_or(Event::Signal))
+    }
+
+    /// The same, for a start that waits for something: nothing when the process may go on after `limit`.
+    #[cfg(feature = "worker")]
+    pub fn wait_at_most(&self, limit: Duration) -> Option<Reason> {
+        let event = self.events.recv_timeout(limit).ok()?;
+        Some(self.stopping(event))
+    }
+
+    fn stopping(&self, event: Event) -> Reason {
+        let reason = match event {
+            Event::Ended(thread) => Reason::Lost(thread),
+            Event::Signal => Reason::Asked,
         };
         self.notifier.send("STOPPING=1\nSTATUS=stopping");
         match &reason {
