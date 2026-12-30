@@ -238,6 +238,12 @@ impl Github {
                     error = %error,
                     "GitHub does not say which webhooks arrived; it is asked again later"
                 ),
+                Reconciled::Cut { app, pages } => tracing::warn!(
+                    event = "github_webhooks_cut",
+                    app,
+                    pages,
+                    "GitHub's list of webhooks is too long to be read whole; older ones that did not arrive stay lost"
+                ),
             },
         );
         let members = sentinel_checks::Members::start(

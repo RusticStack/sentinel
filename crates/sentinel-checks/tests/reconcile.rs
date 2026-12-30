@@ -729,7 +729,7 @@ fn a_webhook_that_no_attempt_brought_here_is_asked_for_once_and_the_others_are_n
             attempt(6, "arrived-since", 30 * MINUTE, false, 504),
             // Nothing answered: outside of what GitHub's own filter calls a failure.
             attempt(5, "unanswered", 40 * MINUTE, false, 0),
-            attempt(4, "too-old", 73 * 60 * MINUTE, false, 504),
+            attempt(4, "too-old", 25 * 60 * MINUTE, false, 504),
         ],
     ];
     let (lane, told) = looking(&f);
@@ -757,6 +757,53 @@ fn a_webhook_that_no_attempt_brought_here_is_asked_for_once_and_the_others_are_n
     assert_eq!(delivery.repository, Some(GITHUB_REPO));
     assert_eq!(delivery.status.as_deref(), Some("timed out"));
     assert!((40 * MINUTE..42 * MINUTE).contains(&age_ms) && accepted);
+}
+
+/// An attempt that was asked for says nothing about the age of what it brings.
+#[test]
+fn a_webhook_first_sent_more_than_a_day_ago_is_not_asked_for() {
+    let f = fixture();
+    f.stub.data.lock().unwrap().attempts = vec![vec![
+        attempt(9, "old", 60 * MINUTE, true, 504),
+        attempt(8, "young", 60 * MINUTE, true, 504),
+        attempt(7, "young", 23 * 60 * MINUTE, false, 504),
+        attempt(6, "old", 25 * 60 * MINUTE, false, 504),
+    ]];
+    let (lane, _) = looking(&f);
+    until_stub(&f, "several looks", || requests_with(&f, LISTS).len() > 3);
+    drop(lane);
+    assert_eq!(requests_with(&f, ASKS), [format!("{ASKS}8/attempts")]);
+}
+
+#[test]
+fn a_list_without_an_end_is_cut_and_what_was_read_of_it_is_asked_for() {
+    let f = fixture();
+    let mut pages = vec![vec![attempt(1_000, "lost", 60 * MINUTE, false, 504)]];
+    pages.extend((1..60).map(|n| {
+        vec![attempt(
+            1_000 - n,
+            &format!("arrived-{n}"),
+            61 * MINUTE,
+            false,
+            200,
+        )]
+    }));
+    f.stub.data.lock().unwrap().attempts = pages;
+    let (lane, told) = looking(&f);
+    until_stub(&f, "the lost one to be asked for", || {
+        !requests_with(&f, ASKS).is_empty()
+    });
+    drop(lane);
+    let requests = f.stub.requests();
+    let asked = requests.iter().position(|r| r.starts_with(ASKS)).unwrap();
+    let before = requests[..asked].iter().filter(|r| r.starts_with(LISTS));
+    assert_eq!(before.count(), 50);
+    let told = told.lock().unwrap();
+    assert!(
+        told.iter()
+            .any(|notice| matches!(notice, Notice::Cut { pages: 50, .. })),
+        "{told:?}"
+    );
 }
 
 #[test]
@@ -804,7 +851,7 @@ fn how_often_a_webhook_was_tried_is_known_from_the_list_after_a_restart() {
         failed(20, "tried-once-more", 60),
     ];
     // One attempt and five that were asked for.
-    list.extend((0..6).map(|n| failed(35 - n, "given-up", 24 * 60 + n as i64)));
+    list.extend((0..6).map(|n| failed(35 - n, "given-up", 20 * 60 + n as i64)));
     f.stub.data.lock().unwrap().attempts = vec![list];
     let (lane, _) = looking(&f);
     until_stub(&f, "several looks", || requests_with(&f, LISTS).len() > 3);

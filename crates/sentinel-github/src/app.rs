@@ -42,6 +42,11 @@ impl Delivery {
         (200..400).contains(&self.status_code)
     }
 
+    /// When the webhook was first sent, if this is the attempt that tells.
+    pub fn first_ms(&self) -> Option<i64> {
+        (!self.again).then_some(self.delivered_ms)
+    }
+
     /// Whether only this webhook starts or ends the work it is about. What the others tell, such as installations and
     /// members, is read from GitHub anyway, and an old "removed" after a newer "added" would take access away. A person
     /// who wanted a check run again has long found another way.

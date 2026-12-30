@@ -1,7 +1,7 @@
 //! Webhooks that start work and did not get here are asked for again: GitHub never does that by itself.
 //!
 //! GitHub's own list is the only record. It has every attempt of the last three days, so a controller that starts reads
-//! back through all of it and knows what is missing and how often it was tried. After that a look reads only what is new.
+//! back in it and knows what is missing and how often it was tried. After that a look reads only what is new.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,8 +19,9 @@ use sentinel_store::lane::{Stop, backoff};
 use crate::reconcile::Notice;
 
 const MINUTE_MS: i64 = 60_000;
-/// "You can redeliver webhook deliveries that occurred in the past 3 days."
-const KEPT_MS: i64 = 3 * 24 * 60 * MINUTE_MS;
+/// What was first sent longer ago is not asked for: a release from days before must not start by itself. GitHub itself
+/// would send again what is up to three days old.
+const MAX_AGE_MS: i64 = 24 * 60 * MINUTE_MS;
 /// Read twice, because an attempt has the time it began and is listed when it has ended, by GitHub's clock.
 const OVERLAP_MS: i64 = 10 * MINUTE_MS;
 /// The pause after the first attempt, the second and so on. After as many attempts and one more nothing is asked again.
@@ -34,6 +35,8 @@ const PAUSES_MS: [i64; 5] = [
 /// Pages and requests of one turn, after which the lane does its other work.
 const PAGES: usize = 5;
 const ASKED: usize = 20;
+/// Pages of one way back, each with a hundred attempts. A list that goes on is cut there.
+const MAX_PAGES: usize = 50;
 /// What fits in memory of one App. The newest are kept.
 const MAX_MISSING: usize = 5_000;
 const MAX_DELAY: Duration = Duration::from_secs(60 * 60);
@@ -116,6 +119,7 @@ struct Look {
 /// A way back through the list that takes more than one turn.
 struct Reading {
     began_ms: i64,
+    pages: usize,
     cursor: Option<String>,
     /// What an attempt that was asked for brought here: the ones before it failed and come later in the list.
     arrived: HashSet<String>,
@@ -123,6 +127,8 @@ struct Reading {
 
 struct Missing {
     newest: Delivery,
+    /// When it was first sent. Without that it may be of any age, and is not asked for.
+    sent_ms: Option<i64>,
     attempts: Vec<u64>,
     /// Attempts there were, with those that were asked for and are not listed yet.
     tries: usize,
@@ -144,18 +150,25 @@ impl Look {
     fn turn(&mut self, app: &App, stop: &Stop, notice: &dyn Fn(&Notice)) -> Result<bool, Error> {
         let now = UnixMillis::now().0;
         self.missing
-            .retain(|_, one| one.newest.delivered_ms > now - KEPT_MS);
-        if !self.read(app, now, stop)? {
+            .retain(|_, one| one.sent_ms.unwrap_or(one.newest.delivered_ms) > now - MAX_AGE_MS);
+        if !self.read(app, now, stop, notice)? {
             return Ok(false);
         }
         self.ask(app, now, stop, notice)
     }
 
     /// Reads on in the list. Whether it is read as far back as it has to be.
-    fn read(&mut self, app: &App, now: i64, stop: &Stop) -> Result<bool, Error> {
-        let floor = (self.since_ms - OVERLAP_MS).max(now - KEPT_MS);
+    fn read(
+        &mut self,
+        app: &App,
+        now: i64,
+        stop: &Stop,
+        notice: &dyn Fn(&Notice),
+    ) -> Result<bool, Error> {
+        let floor = (self.since_ms - OVERLAP_MS).max(now - MAX_AGE_MS);
         let mut reading = self.reading.take().unwrap_or_else(|| Reading {
             began_ms: now,
+            pages: 0,
             cursor: None,
             arrived: HashSet::new(),
         });
@@ -178,7 +191,15 @@ impl Look {
                 self.take(one, &mut reading.arrived);
             }
             reading.cursor = next;
-            if reached || reading.cursor.is_none() {
+            reading.pages += 1;
+            let ended = reached || reading.cursor.is_none();
+            if !ended && reading.pages >= MAX_PAGES {
+                notice(&Notice::Cut {
+                    app: app.id(),
+                    pages: reading.pages,
+                });
+            }
+            if ended || reading.pages >= MAX_PAGES {
                 self.since_ms = reading.began_ms;
                 return Ok(true);
             }
@@ -205,6 +226,7 @@ impl Look {
             known.attempts.push(one.id);
             known.tries = known.tries.max(known.attempts.len());
             known.last_ms = known.last_ms.max(one.delivered_ms);
+            known.sent_ms = known.sent_ms.or(one.first_ms());
             if one.delivered_ms > known.newest.delivered_ms {
                 known.newest = one;
             }
@@ -213,6 +235,7 @@ impl Look {
                 attempts: vec![one.id],
                 tries: 1,
                 last_ms: one.delivered_ms,
+                sent_ms: one.first_ms(),
                 newest: one,
             };
             self.missing.insert(known.newest.guid.clone(), known);
@@ -232,7 +255,7 @@ impl Look {
             .values_mut()
             .filter(|one| {
                 let pause = PAUSES_MS.get(one.tries - 1);
-                pause.is_some_and(|pause| now - one.last_ms >= *pause)
+                one.sent_ms.is_some() && pause.is_some_and(|pause| now - one.last_ms >= *pause)
             })
             .collect();
         due.sort_by_key(|one| one.attempts.iter().min().copied());

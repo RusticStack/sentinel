@@ -60,6 +60,8 @@ pub enum Notice {
     },
     /// GitHub did not say which webhooks arrived. Told once until it does again.
     Unlisted { app: u64, error: String },
+    /// The list of webhooks was longer than what is read of it, so older ones that are missing are not known.
+    Cut { app: u64, pages: usize },
 }
 
 pub struct Reconcile {
