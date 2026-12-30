@@ -3298,28 +3298,6 @@ fn no_heartbeat_renews_what_a_committed_transaction_has_ended() {
 }
 
 #[test]
-fn an_attempt_is_over_only_for_the_worker_and_the_fence_that_held_it() {
-    let f = fixture();
-    let (w, other) = (worker(&f, f.pool, ROOMY), worker(&f, f.pool, ROOMY));
-    run(&f, ONE_JOB, at(2_000));
-    let offer = hold(&f, w, at(2_100));
-    let (attempt, fence) = (offer.attempt, offer.fence);
-    let over = |worker, fence| {
-        f.store
-            .read(|c| dispatch::over(c, worker, attempt, fence))
-            .unwrap()
-    };
-    assert!(!over(w, fence));
-    f.store
-        .writer()
-        .write(move |tx| dispatch::decline(tx, w, attempt, fence, at(2_200)))
-        .unwrap();
-    assert!(over(w, fence));
-    assert!(!over(other, fence));
-    assert!(!over(w, sentinel_core::Fence(fence.0 + 1)));
-}
-
-#[test]
 fn what_a_stopping_worker_gives_back_before_the_first_step_starts_elsewhere_at_once() {
     let f = fixture();
     let (stopping, other) = (worker(&f, f.pool, ROOMY), worker(&f, f.pool, ROOMY));

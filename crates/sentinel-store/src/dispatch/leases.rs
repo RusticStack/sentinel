@@ -58,6 +58,8 @@ struct Known {
     not_before: i64,
     /// Counts the commits that changed what is held.
     generation: u64,
+    /// See [`Leases::take_ended`].
+    ended: Vec<(WorkerId, AttemptId)>,
 }
 
 pub struct Leases(Mutex<Known>);
@@ -129,6 +131,7 @@ impl Leases {
             machines,
             not_before: i64::MIN,
             generation: 0,
+            ended: Vec::new(),
         })))
     }
 
@@ -305,6 +308,7 @@ impl Leases {
                     } else {
                         Stage::Settling
                     };
+                    known.ended.push((worker, attempt));
                     let machine = known.machines.get_mut(&worker);
                     if let Some(lease) = machine.and_then(|m| m.leases.get_mut(&attempt)) {
                         lease.stage = stage;
@@ -317,6 +321,13 @@ impl Leases {
                 }
             }
         }
+    }
+
+    /// The attempts that a commit has ended since the last call, whoever asked for it and whether or not they heard that
+    /// it was written. One whose worker still had to put things away comes again when that is done. No attempt begins but
+    /// through the dispatcher, which takes them in every pass, so what was running bounds the list.
+    pub fn take_ended(&self) -> Vec<(WorkerId, AttemptId)> {
+        std::mem::take(&mut lock(&self.0).ended)
     }
 
     /// Writes what every lease has left to its row.
@@ -513,6 +524,7 @@ mod tests {
             machines: HashMap::new(),
             not_before: i64::MIN,
             generation: 0,
+            ended: Vec::new(),
         }))
     }
 
@@ -583,6 +595,22 @@ mod tests {
         leases.apply([Note::Gone(worker, one)].into_iter());
         leases.renew(worker, &[], 30 + LEASE, at(30)).unwrap();
         assert_eq!(lock(&leases.0).machines.len(), 0);
+    }
+
+    #[test]
+    fn an_end_is_handed_on_once_it_is_committed_and_only_once() {
+        let (leases, worker, attempt) = (empty(), WorkerId::new(), AttemptId::new());
+        let mut conn = Connection::open_in_memory().unwrap();
+        let noted = Noted::install(&conn).unwrap();
+        for committed in [false, true] {
+            let tx = conn.transaction().unwrap();
+            note_end(&tx, worker, attempt, true).unwrap();
+            assert_eq!(leases.take_ended(), []);
+            drop(tx);
+            noted.settle(committed, &leases);
+        }
+        assert_eq!(leases.take_ended(), [(worker, attempt)]);
+        assert_eq!(leases.take_ended(), []);
     }
 
     #[test]

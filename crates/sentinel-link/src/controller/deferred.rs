@@ -236,7 +236,7 @@ impl Inner {
                     self.failed(false, "worker_message", &error);
                     kept
                 }
-                Received::Stale => return self.stale(&message, false),
+                Received::Stale => return self.stale(&message),
             };
             // A controller that stops drops it: the worker keeps it until the next one confirms it.
             if kept
@@ -264,7 +264,6 @@ impl Inner {
                 })?;
                 self.stats.lapsed.fetch_add(1, Ordering::Relaxed);
                 self.stats.handed_back.fetch_add(1, Ordering::Relaxed);
-                self.released(worker, attempt);
                 self.wake();
             }
             Deferred::Report { event, summary } => {
@@ -294,7 +293,6 @@ impl Inner {
                 self.stats.reports.fetch_add(1, Ordering::Relaxed);
                 // A job that runs again is back in the queue.
                 if state.is_terminal() || state == sentinel_core::JobState::Queued {
-                    self.released(worker, attempt);
                     self.wake();
                 }
             }
@@ -311,7 +309,6 @@ impl Inner {
                     Ok(())
                 })?;
                 self.stats.reports.fetch_add(1, Ordering::Relaxed);
-                self.released(worker, attempt);
                 // For the jobs that waited for this one, and for its cores; memory and disk come with `Settled`.
                 self.wake();
             }
@@ -330,22 +327,9 @@ impl Inner {
         Ok(())
     }
 
-    fn stale(&self, m: &DeferredMessage, retried: bool) {
-        let judges = matches!(m.what, Deferred::Report { .. } | Deferred::Verdict { .. });
-        if judges {
+    fn stale(&self, m: &DeferredMessage) {
+        if matches!(m.what, Deferred::Report { .. } | Deferred::Verdict { .. }) {
             self.stats.stale_reports.fetch_add(1, Ordering::Relaxed);
-        }
-        // The first try may have been written although nobody heard of it, and then nothing has let go of the attempt yet.
-        // Only its own worker may bring that about, and only once it has ended.
-        if retried
-            && (judges || matches!(m.what, Deferred::Decline))
-            && self
-                .store
-                .read(|c| dispatch::over(c, m.worker, m.attempt, m.fence))
-                .unwrap_or(false)
-        {
-            self.released(m.worker, m.attempt);
-            self.wake();
         }
     }
 
@@ -369,7 +353,7 @@ impl Inner {
                 Retried::Aged => {
                     self.stats.deferred_dropped.fetch_add(1, Ordering::Relaxed);
                 }
-                Retried::Stale => self.stale(message, true),
+                Retried::Stale => self.stale(message),
                 Retried::Transient(e) => self.failed(false, "worker_message", e),
             },
         );

@@ -108,14 +108,17 @@ impl Inner {
         }
     }
 
-    pub(super) fn released(&self, worker: WorkerId, attempt: AttemptId) {
-        self.logs.forget(attempt);
-        self.cancel_publication(attempt);
-        if let Some(peer) = self.peer(worker) {
-            peer.logging
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&attempt);
+    /// Lets go of what is kept in memory and staged for attempts that have ended.
+    pub(super) fn ended_pass(&self) {
+        for (worker, attempt) in self.store.leases().take_ended() {
+            self.logs.forget(attempt);
+            self.cancel_publication(attempt);
+            if let Some(peer) = self.peer(worker) {
+                peer.logging
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&attempt);
+            }
         }
     }
 }
@@ -285,7 +288,6 @@ impl SessionHandler for Inner {
         });
         if settled.is_ok() {
             self.stats.abandoned.fetch_add(1, Ordering::Relaxed);
-            self.released(worker, attempt);
             self.wake();
         } else {
             self.stats.stale_reports.fetch_add(1, Ordering::Relaxed);

@@ -2292,9 +2292,8 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
     process.stop().unwrap();
 }
 
-/// The writer gives no answer in time, writes the decline all the same, and finds nothing to do when it is told again.
-#[test]
-fn a_decline_that_was_written_unheard_lets_go_of_what_the_attempt_had_begun() {
+/// The writer gives no answer in time to whoever asks for the end of an attempt, and writes it all the same.
+fn an_end_written_unheard(ask: impl FnOnce(&Deployment, &session::Reporter, WorkerId, &Offer)) {
     let d = deployment();
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
@@ -2328,18 +2327,40 @@ fn a_decline_that_was_written_unheard_lets_go_of_what_the_attempt_had_begun() {
     let store = Arc::clone(&d.store);
     let (begun, begins) = std::sync::mpsc::channel();
     let stalled = thread::spawn(move || {
-        // Longer than anyone waits for the writer.
+        // Longer than anyone waits for the writer, and over before the dispatcher tries again.
         let _ = store.writer().raw(move |_| {
             let _ = begun.send(());
-            thread::sleep(Duration::from_secs(12));
+            thread::sleep(Duration::from_secs(11));
             Ok(())
         });
     });
     begins.recv().unwrap();
-    reporter.decline(attempt, offer.fence).unwrap();
+    ask(&d, &reporter, id, &offer);
     stalled.join().unwrap();
     eventually("the staged bytes are gone", || staged_bytes(&d) == 0);
     process.stop().unwrap();
+}
+
+#[test]
+fn a_decline_that_was_written_unheard_lets_go_of_what_the_attempt_had_begun() {
+    an_end_written_unheard(|_, reporter, _, offer| {
+        reporter.decline(offer.attempt, offer.fence).unwrap();
+    });
+}
+
+#[test]
+fn an_abandon_that_was_written_unheard_lets_go_of_what_the_attempt_had_begun() {
+    an_end_written_unheard(|_, reporter, _, offer| {
+        reporter.abandon(offer.attempt, offer.fence).unwrap();
+    });
+}
+
+#[test]
+fn a_lease_that_ran_out_unheard_lets_go_of_what_the_attempt_had_begun() {
+    an_end_written_unheard(|d, _, id, offer| {
+        d.store.leases().cut(id, offer.attempt, UnixMillis(0));
+        d.controller().wake();
+    });
 }
 
 /// Bytes under the objects store's staging directory: what an in-flight publication has written but not committed.
