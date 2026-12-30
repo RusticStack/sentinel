@@ -109,9 +109,9 @@ fn work() {
 
 fn build(template: Template, vm: AttemptId, cancel: &AtomicBool) -> Result<()> {
     let root = &template.root;
-    // The jobs have been promised the memory of this machine, so a guest beside them takes only what lies idle.
+    let disk = crate::spool::free_bytes(root);
     if snapshot::open(root, &template.name).is_some()
-        || available_memory().is_some_and(|free| free < template.shape.mib << 20)
+        || !has_room(template.shape.mib, available_memory(), disk)
     {
         return Ok(());
     }
@@ -158,6 +158,13 @@ pub(super) fn settle(root: &Path) {
     }));
 }
 
+/// Whether a guest with this much memory can be made beside the jobs. They have been promised the memory of this machine,
+/// so it takes only what lies idle. The disk was looked at when the snapshot was asked for, but others were made since.
+fn has_room(mib: u64, memory: Option<u64>, disk: Option<u64>) -> bool {
+    memory.is_none_or(|free| free >= mib << 20)
+        && snapshot::leaves_room(disk, saved::expected_bytes(mib))
+}
+
 fn available_memory() -> Option<u64> {
     let info = fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
@@ -172,6 +179,15 @@ mod tests {
     #[test]
     fn the_memory_that_lies_idle_is_read() {
         assert!(available_memory().unwrap() > 1 << 20);
+    }
+
+    #[test]
+    fn a_snapshot_that_waited_is_made_only_where_memory_and_disk_still_have_room() {
+        const GIB: u64 = 1 << 30;
+        assert!(has_room(4096, Some(4 * GIB), Some(100 * GIB)));
+        assert!(has_room(4096, None, None));
+        assert!(!has_room(4096, Some(4 * GIB - 1), Some(100 * GIB)));
+        assert!(!has_room(4096, Some(4 * GIB), Some(GIB)));
     }
 
     /// A template whose VM cannot start: the kernel is not there.
@@ -220,9 +236,9 @@ mod tests {
 
     #[test]
     fn a_build_that_fails_says_why_and_gives_its_image_back() {
-        // A file where the directories go, so that no build gets as far as a VM.
+        // Below a file, so that no build gets as far as a VM, and the room on the disk of this machine is not asked for.
         let file = tempfile::NamedTempFile::new().unwrap();
-        let root = file.path();
+        let root = &file.path().join("data");
         let names: Vec<String> = (0..3)
             .map(|n| format!("{}-{:016x}", "ab".repeat(16), n))
             .collect();

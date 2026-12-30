@@ -224,6 +224,15 @@ pub(super) fn staging(root: &Path, name: &str, nonce: &str) -> io::Result<PathBu
     Ok(path)
 }
 
+/// Removes every snapshot under construction, whatever its age: nothing builds one while the worker starts.
+pub(super) fn remove_unfinished(root: &Path) {
+    for entry in fs::read_dir(dir(root)).into_iter().flatten().flatten() {
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Completes a staged snapshot: the marker is written after the files are in place, then the directory takes
 /// the snapshot's name. Another build of the same name that finished first wins and this one is removed.
 pub(super) fn publish(

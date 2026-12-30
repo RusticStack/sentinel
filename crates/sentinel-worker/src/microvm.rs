@@ -3455,6 +3455,7 @@ fn reconcile_with(systemctl: &OsStr, root: &Path) -> Result<usize> {
         snapshot::remove(root, &new);
         fs::remove_file(note)?;
     }
+    snapshot::remove_unfinished(root);
     let mut leftover = owned(root);
     if root.join(DIR).is_dir() {
         for attempt in listed_units(systemctl, root)? {
@@ -4171,6 +4172,19 @@ mod tests {
         }
         assert_eq!(start(), (1, [false, false, true]));
         assert!(unwritten::damaged(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_start_removes_the_snapshot_a_killed_worker_was_about_to_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let systemctl = FakeSystemctl::new(temp.path(), "inactive", "", 0);
+        let name = plant_snapshot(&root, &"f".repeat(32), "aaaaaaaaaaaaaaaa", 16);
+        let staged = snapshot::staging(&root, &name, "dead").unwrap();
+        fs::write(staged.join("mem"), b"of a private image").unwrap();
+        reconcile_with(systemctl.program.as_os_str(), &root).unwrap();
+        assert!(!staged.exists());
+        assert!(snapshot::open(&root, &name).is_some());
     }
 
     #[test]
