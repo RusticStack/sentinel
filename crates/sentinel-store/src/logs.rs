@@ -1935,7 +1935,7 @@ impl Decoder {
                     self.complete += used as u64;
                     return Ok(Some(record));
                 }
-                Err(RecordError::Invalid) => {
+                Err(RecordError::Invalid | RecordError::Damaged) => {
                     return if self.plain && self.rest_is_zero()? {
                         Ok(None)
                     } else {
