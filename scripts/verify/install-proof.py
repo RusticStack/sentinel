@@ -1139,8 +1139,9 @@ services:
             state = self.stored()
             same = all(state[key] == first[key] for key in ("layers", "links", "containers", "image_layers"))
             # An image that was just pulled goes with all its layers, and the next jobs run only if they get a whole one.
-            none = not any(state[key] for key in ("layers", "links", "containers"))
-            self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or none), f"{facts}; with the jobs {busy}; after the start {state}")
+            # One that the disk had before that stays.
+            older = not state["containers"] and state["layers"] == state["links"] < first["layers"]
+            self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or older), f"{facts}; with the jobs {busy}; after the start {state}")
         ran = self.wait(self.push(pinned("echo it ran"), "after the last round"))
         self.show("a job after that", ran["state"] == "passed", self.ended(ran))
 
@@ -1447,7 +1448,7 @@ for group, most in seen.items():
         if "microvm" not in self.kinds():
             return
         w.ok("cat >full.py", self.FULL)
-        _, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", Path("/repo/docs/workers.md").read_text().split("## Beside other services")[1].split("\n## ")[0], re.S | re.M)
+        *_, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", Path("/repo/docs/workers.md").read_text().split("## Beside other services")[1].split("\n## ")[0], re.S | re.M)
         w.ok("set -e\n" + disk.replace("200G", "160G"))
         # The limit is one of the disk below, and the loop device writes past the page cache.
         w.ok("sudo losetup --direct-io=on $(findmnt -no SOURCE /var/lib/sentinel-worker); losetup --list --output NAME,DIO")
@@ -1630,7 +1631,8 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         for m in (self.server, self.worker):
             text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
             (self.record / f"{m.name}.journal").write_text(text)
-            loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -v setup_required | tail -30; "
+            loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -vE 'setup_required|cache_costly_hit' | tail -30; "
+                         # The caches of these jobs save no work, and the worker is right to say so.
                          "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30; "
                          # Intended until somebody has set the controller up, and not after that.
                          f"sudo journalctl -b --no-pager -o short-iso --since @{self.set_up} -u 'sentinel*' | grep setup_required")[1]
@@ -1774,6 +1776,24 @@ print(json.dumps(seen))
         self.show("a worker that is restarted without that cuts its jobs off, and none of them is green", all(run["state"] == "infra_failed" for run in cut), "; ".join(self.ended(run) for run in cut))
         ran = self.quick()
         self.show("a job after the restart", ran["state"] == "passed", self.ended(ran))
+
+        # The way back to last week's build, and forward again. A changed schema makes it say first what would be lost.
+        new = self.release()
+        code, text = s.run("sudo sentinel server rollback")
+        self.show("the way back to last week's build says what it would lose", (code, self.release()) in ((2, new), (0, old)), f"exit {code}: {text}")
+        if code == 2:
+            text = s.ok("sudo sentinel server rollback --discard-changes")
+        self.show("last week's build is back with the data of before", self.release() == old and self.intact(kept), f"{text}; {new} -> {self.release()}, schema {self.schema()}")
+        self.retry(self.connected, 120)
+        ran = self.quick()
+        self.show("this week's worker runs a job for last week's controller", ran["state"] == "passed", self.ended(ran))
+        text = w.ok("sudo sentinel-worker rollback")
+        ran = self.quick()
+        self.show("a job after the way back of both", ran["state"] == "passed", f"{text}; {self.ended(ran)}")
+        code, text = s.run("sudo sentinel-*/bin/sentinel server upgrade")
+        text += w.ok("sudo sentinel-worker upgrade", timeout=900)
+        ran = self.quick()
+        self.show("forward again after the way back", code in (0, 2) and self.release() == new and ran["state"] == "passed", f"exit {code}: {text}; {self.ended(ran)}")
 
     def upgrade(self):
         s = self.server
