@@ -65,6 +65,11 @@ pub enum Notice {
     MirrorsUnavailable(String),
     /// The machine gives jobs other memory bounds than this worker set. Said once.
     OtherBounds(String),
+    /// A microVM booted although a snapshot was wanted, and why. Said once an hour for guests of the same kind.
+    ColdStart {
+        attempt: AttemptId,
+        why: String,
+    },
     /// Podman's whole error, mirrors and proxies included. What the job is told leaves those out.
     PullFailed(String),
     /// What this machine may not keep any more is gone. It took no job until then.
@@ -830,6 +835,8 @@ pub struct Inner {
     overlays: std::sync::atomic::AtomicBool,
     /// It was said that the caches of organizations are copied.
     copies: std::sync::atomic::AtomicBool,
+    /// The kinds of guest whose cold start was told, and when.
+    cold_starts: Mutex<HashMap<String, Instant>>,
 }
 
 /// How often a publication that waits for a new session looks whether its attempt still counts.
@@ -840,6 +847,8 @@ const RESUME_PAUSE: Duration = Duration::from_millis(250);
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
 
+const COLD_START_EVERY: Duration = Duration::from_secs(3600);
+const MAX_COLD_STARTS: usize = 256;
 const RUNNER_IMAGE_RETRY: Duration = Duration::from_secs(60);
 
 /// The first and the longest wait between two tries to get the worker ready.
@@ -1098,6 +1107,7 @@ impl Executor {
             seals: Seals::default(),
             overlays: std::sync::atomic::AtomicBool::new(false),
             copies: std::sync::atomic::AtomicBool::new(false),
+            cold_starts: Mutex::default(),
         })))
     }
 
@@ -2445,6 +2455,16 @@ impl Inner {
     }
 }
 
+/// Whether the cold start of such a guest is told now. With more kinds than the list holds, the new ones stay untold.
+fn cold_start_is_due(told: &mut HashMap<String, Instant>, shape: String, now: Instant) -> bool {
+    told.retain(|_, at| now.duration_since(*at) < COLD_START_EVERY);
+    let due = told.len() < MAX_COLD_STARTS && !told.contains_key(&shape);
+    if due {
+        told.insert(shape, now);
+    }
+    due
+}
+
 impl Report for Inner {
     fn event(&self, attempt: AttemptId, fence: Fence, event: Event) {
         self.send(attempt, fence, event, None);
@@ -2464,6 +2484,15 @@ impl Report for Inner {
     fn other_bounds(&self, found: &str) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| (self.notify)(Notice::OtherBounds(found.to_owned())));
+    }
+    fn cold_start(&self, attempt: AttemptId, shape: String, why: &str) {
+        let mut told = self.cold_starts.lock().unwrap_or_else(|p| p.into_inner());
+        let due = cold_start_is_due(&mut told, shape, Instant::now());
+        drop(told);
+        if due {
+            let why = why.to_owned();
+            (self.notify)(Notice::ColdStart { attempt, why });
+        }
     }
     fn cache_note(&self, attempt: AttemptId, note: CacheNote) {
         (self.notify)(Notice::CachePublished { attempt, note });
@@ -3378,6 +3407,22 @@ mod tests {
     use super::live::{DIGEST, IMAGE, Live, eventually, require_podman};
     use super::*;
     use sentinel_core::{FailureClass, JobState, Outcome};
+
+    #[test]
+    fn a_cold_start_is_told_once_an_hour_for_each_kind_of_guest() {
+        let (mut told, now) = (HashMap::new(), Instant::now());
+        let mut due =
+            |shape: &str, after: Duration| cold_start_is_due(&mut told, shape.into(), now + after);
+        assert!(due("small", Duration::ZERO));
+        assert!(!due("small", COLD_START_EVERY - Duration::from_secs(1)));
+        assert!(due("large", Duration::from_secs(1)));
+        assert!(due("small", COLD_START_EVERY));
+        assert!(!due("small", COLD_START_EVERY * 2 - Duration::from_secs(1)));
+        for n in 0..MAX_COLD_STARTS * 2 {
+            due(&n.to_string(), COLD_START_EVERY);
+        }
+        assert!(told.len() <= MAX_COLD_STARTS);
+    }
 
     fn record(outcome: &str) -> sentinel_protocol::summary::CacheRecord {
         sentinel_protocol::summary::CacheRecord {

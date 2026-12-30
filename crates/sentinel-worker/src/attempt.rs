@@ -556,6 +556,9 @@ pub trait Report: Send + Sync {
     }
     /// A job's sandbox has other memory bounds than this worker gave it.
     fn other_bounds(&self, _found: &str) {}
+    /// A microVM booted although a snapshot was wanted, and `why` there was none to use. `shape` tells what its guest was
+    /// made of.
+    fn cold_start(&self, _attempt: AttemptId, _shape: String, _why: &str) {}
     /// The worker's measured restore and rebuild costs; without one the fixed default rule applies.
     fn cost_book(&self) -> Option<&sentinel_cache::CostBook> {
         None
@@ -1441,6 +1444,17 @@ fn prepare(
                 )?;
                 if let Some(bounds) = &vm.start_report().other_bounds {
                     report.other_bounds(bounds);
+                }
+                if let Some(why) = &vm.start_report().fallback {
+                    let shape = format!(
+                        "{image} {} {} {} {} {}",
+                        limits.cpu_millis,
+                        limits.memory_bytes,
+                        limits.disk_bytes,
+                        job.network.is_egress(),
+                        engine.is_some()
+                    );
+                    report.cold_start(job.attempt, shape, why);
                 }
                 if let Some(why) = &vm.start_report().caches_copied {
                     add_note(
