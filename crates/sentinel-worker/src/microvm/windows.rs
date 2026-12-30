@@ -13,7 +13,8 @@ pub use sentinel_protocol::windows::Licence;
 
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::Duration,
@@ -142,8 +143,12 @@ impl Image {
             "bytes": self.bytes,
             "licence": self.licence,
         });
-        fs::write(&staged, text.to_string())?;
-        fs::rename(staged, meta)
+        let mut file = fs::File::create(&staged)?;
+        file.write_all(text.to_string().as_bytes())?;
+        file.sync_all()?;
+        fs::rename(staged, meta)?;
+        // An activation is paid for: neither its beginning nor its end may be forgotten with the power.
+        self.disk.parent().map_or(Ok(()), crate::sync_dir)
     }
 
     /// Why the image takes no jobs at `now`, if it does not. Neither a passed nor a failed job may come from a Windows that

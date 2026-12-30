@@ -2,8 +2,8 @@
 //!
 //! It happens on a copy of the image's disk, in machines like those of jobs, so that Windows finds the same hardware later.
 //! What they wrote is put into the copy after each. The edition is changed in machines without a network, and only when
-//! Windows names the new one after a restart and the key is found nowhere is there a machine with a way to Microsoft: what
-//! goes wrong before costs no activation. The evaluation is replaced only by a Windows that says it is activated.
+//! Windows names the new one after a restart and the key is found nowhere is there a machine with a way to Microsoft, the
+//! only one: what goes wrong before costs no activation. The evaluation is replaced only by a Windows that says it is activated.
 //!
 //! Windows keeps the key for itself in its licence store and does not need the other copies to activate. The disks the
 //! machines wrote into are overwritten before they are deleted, whoever deletes them (`SCRUB`).
@@ -111,14 +111,43 @@ fn reason(said: &str, key: &[u8]) -> String {
         .unwrap_or(0);
     let mut text = lines[from.min(lines.len())..].join(" ");
     text.retain(|c| !c.is_control());
-    if let Ok(key) = str::from_utf8(key) {
-        text = text.replace(key, "(key)");
-    }
+    text = without(&text, key);
     text.truncate(text.floor_char_boundary(MAX_REASON));
     if text.is_empty() {
         text = "Windows gave no reason".into();
     }
     text
+}
+
+/// `text` without `key`, in either case, with or without its dashes and also where a line ended within it.
+fn without(text: &str, key: &[u8]) -> String {
+    let loose = |byte: &u8| matches!(byte, b'-' | b' ');
+    let ends = |from: usize| {
+        let mut rest = text.as_bytes()[from..].iter().enumerate();
+        let mut end = None;
+        for letter in key.iter().filter(|byte| !loose(byte)) {
+            let (at, byte) = rest.by_ref().find(|(at, byte)| *at == 0 || !loose(byte))?;
+            if !byte.eq_ignore_ascii_case(letter) {
+                return None;
+            }
+            end = Some(from + at + 1);
+        }
+        end
+    };
+    let mut kept = String::with_capacity(text.len());
+    let mut after = 0;
+    for (at, letter) in text.char_indices() {
+        if at < after {
+            continue;
+        }
+        if let Some(end) = ends(at) {
+            kept.push_str("(key)");
+            after = end;
+        } else {
+            kept.push(letter);
+        }
+    }
+    kept
 }
 
 /// How a product key is written with 24 letters and digits, whose places are its digits.
@@ -225,6 +254,73 @@ fn stages(
     Ok(image)
 }
 
+type Env = [(String, String)];
+
+fn given(key: &Key) -> Result<[(String, String); 2]> {
+    let text = str::from_utf8(key.key.as_slice())
+        .map_err(|_| Error::Preparation("the key is no text".into()))?;
+    Ok([
+        ("SENTINEL_KEY".to_owned(), text.to_owned()),
+        ("SENTINEL_EDITION".to_owned(), key.edition.clone()),
+    ])
+}
+
+/// Turns the copy into the edition of `key`, in machines without a network, removes the key and looks after another start at
+/// what it is and that the key did not come back. `Some` says why it may not be activated.
+fn converted(
+    key: &Key,
+    mut machine: impl FnMut(&str, &Env, Duration) -> Result<Exit>,
+) -> Result<Option<String>> {
+    let given = given(key)?;
+    let mut said = String::new();
+    // The last is what the activated copy has to pass too: whatever fails there without Microsoft fails here first.
+    for (script, env, limit) in [
+        (CONVERT_SCRIPT, &given[..], CONVERT),
+        (CLEAR_SCRIPT, &given[..1], ACTIVATE),
+        (STATE_SCRIPT, &[], ACTIVATE),
+    ] {
+        let ended = machine(script, env, limit)?;
+        said = String::from_utf8_lossy(&ended.stdout).into_owned();
+        if ended.code != Some(0) {
+            return Ok(Some(said));
+        }
+    }
+    Ok(not_converted(&said, &key.edition))
+}
+
+/// Activates the converted copy, once: `machine` is told whether it gets to Microsoft. How that ended is what Windows says
+/// after another start. Looking again costs nothing, giving up an activated copy costs the activation.
+fn licensed(
+    key: &Key,
+    mut machine: impl FnMut(&str, &Env, bool) -> Result<Exit>,
+) -> Result<Licence> {
+    let plain = key.key.as_slice();
+    let activated = machine(ACTIVATE_SCRIPT, &[], true)?;
+    let mut found = machine(STATE_SCRIPT, &[], false);
+    if !matches!(&found, Ok(exit) if exit.code == Some(0)) {
+        let _ = machine(CLEAR_SCRIPT, &given(key)?[..1], false);
+        found = machine(STATE_SCRIPT, &[], false);
+    }
+    let found = found?;
+    let now = String::from_utf8_lossy(&found.stdout);
+    if found.code != Some(0) {
+        return Ok(Licence::Refused {
+            reason: reason(&now, plain),
+        });
+    }
+    Ok(match state(&now) {
+        Some(State {
+            licensed: true,
+            minutes: 0,
+            edition,
+            channel,
+        }) if edition.eq_ignore_ascii_case(&key.edition) => Licence::Activated { edition, channel },
+        _ => Licence::Refused {
+            reason: reason(&String::from_utf8_lossy(&activated.stdout), plain),
+        },
+    })
+}
+
 impl Windows {
     /// Turns the evaluation in the image into the edition of `key` and activates it, over the `network` jobs have. The image
     /// says afterwards how that ended, and one that Microsoft did not activate takes no jobs. An error means that the image
@@ -251,93 +347,35 @@ impl Windows {
         if let Some(why) = templates::short_of_memory(MEMORY >> 20, templates::available_memory()) {
             return Err(Error::Preparation(why));
         }
+        let plain = key.key.as_slice();
         let work = build::claim(root, room(&image.disk)?)?;
         clone_file(&image.disk, &work.join(DISK))?;
         let ended = stages(
             root,
             image,
             key,
-            |image| self.converted(root, &work, image, key),
-            |image| self.licensed(root, &work, image, key, &network),
+            |image| {
+                converted(key, |script, env, limit| {
+                    let none = &Network::None;
+                    self.machine(root, &work, image, none, script, env, limit, plain)
+                })
+            },
+            |image| {
+                licensed(key, |script, env, at_microsoft| {
+                    let way = if at_microsoft {
+                        &network
+                    } else {
+                        &Network::None
+                    };
+                    self.machine(root, &work, image, way, script, env, ACTIVATE, plain)
+                })
+            },
         )?;
         if matches!(ended.licence, Licence::Activated { .. }) {
             return build::put(root, &work, ended);
         }
         ended.publish(root)?;
         Ok(ended)
-    }
-
-    /// Turns the copy into the edition of `key`, without a network, and starts it once more to see what it is and to remove
-    /// the key. `Some` says why it may not be activated.
-    fn converted(
-        &self,
-        root: &Path,
-        work: &Path,
-        image: &Image,
-        key: &Key,
-    ) -> Result<Option<String>> {
-        let plain = key.key.as_slice();
-        let text =
-            str::from_utf8(plain).map_err(|_| Error::Preparation("the key is no text".into()))?;
-        let given = [
-            ("SENTINEL_EDITION".to_owned(), key.edition.clone()),
-            ("SENTINEL_KEY".to_owned(), text.to_owned()),
-        ];
-        let machine = |script: &str, env: &[(String, String)], limit: Duration| {
-            self.machine(root, work, image, &Network::None, script, env, limit, plain)
-        };
-        let changed = machine(CONVERT_SCRIPT, &given, CONVERT)?;
-        if changed.code != Some(0) {
-            return Ok(Some(String::from_utf8_lossy(&changed.stdout).into_owned()));
-        }
-        let now = machine(CLEAR_SCRIPT, &given[1..], ACTIVATE)?;
-        let said = String::from_utf8_lossy(&now.stdout);
-        Ok(match now.code {
-            Some(0) => not_converted(&said, &key.edition),
-            _ => Some(said.into_owned()),
-        })
-    }
-
-    /// Activates the converted copy, once.
-    fn licensed(
-        &self,
-        root: &Path,
-        work: &Path,
-        image: &Image,
-        key: &Key,
-        network: &Network,
-    ) -> Result<Licence> {
-        let plain = key.key.as_slice();
-        let machine =
-            |script: &str| self.machine(root, work, image, network, script, &[], ACTIVATE, plain);
-        let activated = machine(ACTIVATE_SCRIPT)?;
-        let said = String::from_utf8_lossy(&activated.stdout).into_owned();
-        if activated.code != Some(0) {
-            return Ok(Licence::Refused {
-                reason: reason(&said, plain),
-            });
-        }
-        // From what is on the disk now, as jobs will find it.
-        let found = machine(STATE_SCRIPT)?;
-        let now = String::from_utf8_lossy(&found.stdout);
-        if found.code != Some(0) {
-            return Ok(Licence::Refused {
-                reason: reason(&now, plain),
-            });
-        }
-        Ok(match state(&now) {
-            Some(State {
-                licensed: true,
-                minutes: 0,
-                edition,
-                channel,
-            }) if edition.eq_ignore_ascii_case(&key.edition) => {
-                Licence::Activated { edition, channel }
-            }
-            _ => Licence::Refused {
-                reason: reason(&said, plain),
-            },
-        })
     }
 
     /// Runs `script` as the system in a machine over the copy, and puts what the machine wrote into it.
@@ -633,6 +671,85 @@ mod tests {
             },
         );
         assert!(refused(&ended.unwrap().licence));
+    }
+
+    fn exit(code: i32, said: &str) -> Exit {
+        Exit {
+            code: Some(code),
+            signal: None,
+            timed_out: false,
+            stdout: said.into(),
+            stderr: Vec::new(),
+        }
+    }
+
+    const LICENSED: &str = "state 1 0 ServerDatacenter Volume:MAK";
+
+    #[test]
+    fn a_reason_names_the_key_in_none_of_the_ways_it_is_written() {
+        let whole = str::from_utf8(KEY).unwrap();
+        let bare = whole.replace('-', "");
+        let spaced: String = whole.chars().flat_map(|c| [c, '\0']).collect();
+        let (one, two) = whole.split_at(8);
+        for written in [
+            whole.to_owned(),
+            whole.to_ascii_lowercase(),
+            bare,
+            spaced,
+            format!("{one}\r\n  {two}"),
+        ] {
+            let said = reason(&format!("Error: é {written}. Refused {written}"), KEY);
+            assert_eq!(said, "Error: é (key). Refused (key)");
+        }
+        let part = &whole[..whole.len() - 1];
+        assert_eq!(
+            reason(&format!("Error: {part}"), KEY),
+            format!("Error: {part}")
+        );
+    }
+
+    #[test]
+    fn a_key_that_comes_back_with_a_start_is_found_before_microsoft_is_asked() {
+        let mut scripts = Vec::new();
+        let why = converted(&key(), |script, _, _| {
+            scripts.push(script.to_owned());
+            Ok(match scripts.len() {
+                1 => exit(0, ""),
+                2 => exit(0, "state 5 0 ServerDatacenter Volume:MAK"),
+                _ => exit(1, "Error: a product key is still in HKLM"),
+            })
+        });
+        assert!(why.unwrap().unwrap().contains("still in HKLM"));
+        assert_eq!(scripts, [CONVERT_SCRIPT, CLEAR_SCRIPT, STATE_SCRIPT]);
+    }
+
+    /// Neither a script that ended badly nor a machine that did not start may throw an activated copy away.
+    #[test]
+    fn an_activation_that_worked_is_kept_and_only_one_machine_gets_to_microsoft() {
+        let failures: [fn() -> Result<Exit>; 2] = [
+            || Ok(exit(1, "Error: a product key is still in HKLM")),
+            || Err(Error::Preparation("Windows did not shut down".into())),
+        ];
+        for failure in failures {
+            let (mut looks, mut ways) = (0, Vec::new());
+            let ended = licensed(&key(), |script, _, at_microsoft| {
+                ways.push(at_microsoft);
+                if script == STATE_SCRIPT {
+                    looks += 1;
+                    if looks == 1 {
+                        return failure();
+                    }
+                }
+                Ok(exit(i32::from(script == ACTIVATE_SCRIPT), LICENSED))
+            });
+            assert!(matches!(ended.unwrap(), Licence::Activated { .. }));
+            assert_eq!(ways, [true, false, false, false]);
+        }
+        let lost = licensed(&key(), |script, _, _| {
+            let code = i32::from(script == STATE_SCRIPT);
+            Ok(exit(code, "Error: a product key is still in HKLM"))
+        });
+        assert!(matches!(lost.unwrap(), Licence::Refused { reason } if reason.contains("HKLM")));
     }
 
     #[test]
