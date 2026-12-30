@@ -89,25 +89,24 @@ pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
 pub fn run(config: &WorkerConfig, supervisor: &Supervisor) -> Result<(), Error> {
     sentinel_protocol::source::set_manual_destinations(config.manual_destinations.clone());
     let data_dir = &config.common.data_dir;
-    // Before anything in it is read, and until this process has ended.
-    let _alone = match alone(data_dir, supervisor, HANDOVER_LIMIT)? {
-        Ok(lock) => lock,
-        Err(reason) => return reason.outcome(),
-    };
+    // Before anything in it is read.
+    if let Some(reason) = alone(data_dir, supervisor, HANDOVER_LIMIT)? {
+        return reason.outcome();
+    }
     let running = start(config)?;
     supervisor.started();
     let reason = supervisor.wait();
     stop(running, reason)
 }
 
-/// Makes this process the only worker in the data directory: two would take each other's jobs for leftovers and remove
-/// them. The lock is on the directory itself, so there is no file that a cleaning could take away, and containers that
-/// share a volume see it too. Instead of the lock there is a reason when the process has to stop while it waits.
+/// Makes this process the only worker in the data directory until it has ended: two would take each other's jobs for
+/// leftovers and remove them. The lock is on the directory itself, so there is no file that a cleaning could take away,
+/// and containers that share a volume see it too. The answer is why the process has to stop, when that comes first.
 fn alone(
     data_dir: &Path,
     supervisor: &Supervisor,
     limit: Duration,
-) -> Result<Result<fs::File, Reason>, Error> {
+) -> Result<Option<Reason>, Error> {
     let failed = |error: std::io::Error| {
         Error::runtime(format!("cannot lock {}: {error}", data_dir.display()))
     };
@@ -116,7 +115,12 @@ fn alone(
     let mut told = false;
     loop {
         match lock.try_lock() {
-            Ok(()) => return Ok(Ok(lock)),
+            Ok(()) => {
+                // What does not stop in time goes on in here after `run` has returned, so only the end of the process
+                // gives the directory up.
+                std::mem::forget(lock);
+                return Ok(None);
+            }
             Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
             Err(fs::TryLockError::WouldBlock) => {}
         }
@@ -136,7 +140,7 @@ fn alone(
             );
         }
         if let Some(reason) = supervisor.wait_at_most(Duration::from_millis(100)) {
-            return Ok(Err(reason));
+            return Ok(Some(reason));
         }
     }
 }
@@ -921,23 +925,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_data_directory_that_stays_taken_is_refused() {
+    fn a_data_directory_is_taken_until_the_process_ends_and_refused_meanwhile() {
         let dir = tempfile::tempdir().unwrap();
         let supervisor = Supervisor::install("worker", Instant::now())
             .unwrap_or_else(|error| panic!("{}", error.message));
-        let take = || {
-            alone(dir.path(), &supervisor, Duration::from_millis(150))
-                .map(|lock| lock.expect("nobody asked it to stop"))
-        };
+        let take = || alone(dir.path(), &supervisor, Duration::from_millis(150));
         let first = take().unwrap_or_else(|error| panic!("{}", error.message));
-        let refused = take().expect_err("another one has it");
+        assert_eq!(first, None);
+        let refused = take().expect_err("it is taken");
         assert_eq!(refused.code, 1);
         assert!(
             refused.message.contains("another worker process runs in"),
             "{}",
             refused.message
         );
-        drop(first);
-        assert!(take().is_ok());
     }
 }
