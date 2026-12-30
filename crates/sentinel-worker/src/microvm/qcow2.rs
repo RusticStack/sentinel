@@ -79,70 +79,135 @@ fn header(bytes: u64, below: &str, kind: Below) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Writes what the overlay `path` holds into `below`, the raw disk under it. The parts of the disk that were written.
-pub(super) fn merge(path: &Path, below: &fs::File) -> io::Result<Vec<Range<u64>>> {
-    let unread =
-        |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("overlay: {what}"));
-    let file = fs::File::open(path)?;
-    let mut header = [0; HEADER_BYTES as usize];
-    file.read_exact_at(&mut header, 0)?;
-    let long =
-        |at: usize| u64::from_be_bytes(*header[at..].first_chunk().expect("inside the header"));
-    let word =
-        |at: usize| u32::from_be_bytes(*header[at..].first_chunk().expect("inside the header"));
-    if header[..4] != *b"QFI\xfb" || word(4) != 3 || word(20) != CLUSTER_BITS || word(32) != 0 {
-        return Err(unread("another format"));
-    }
-    // A feature that has to be known, one of which says that its monitor did not close it.
-    if long(72) != 0 {
-        return Err(unread("it was not closed"));
-    }
-    let bytes = long(24);
-    if bytes == 0 || bytes > MAX_BYTES || bytes != below.metadata()?.len() {
-        return Err(unread("it has another size than the disk below it"));
-    }
-    let table = |at: u64| -> io::Result<Vec<u8>> {
-        let mut table = vec![0; CLUSTER as usize];
-        file.read_exact_at(&mut table, at)?;
-        Ok(table)
-    };
-    let mut written: Vec<Range<u64>> = Vec::new();
-    let mut data = vec![0; CLUSTER as usize];
-    let first = table(long(40))?;
-    let first = first.as_chunks::<8>().0;
-    for (index, entry) in first
-        .iter()
-        .take(bytes.div_ceil(L1_REACH) as usize)
-        .enumerate()
-    {
-        let at = u64::from_be_bytes(*entry) & OFFSET;
-        if at == 0 {
-            continue;
+/// What a machine that has ended wrote into its disk.
+pub(super) struct Overlay {
+    file: fs::File,
+    bytes: u64,
+    /// The clusters it holds, by their places on the disk, and where they lie in the file. One that reads as zeros lies
+    /// nowhere.
+    clusters: Vec<(u64, Option<u64>)>,
+}
+
+impl Overlay {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let mut header = [0; HEADER_BYTES as usize];
+        file.read_exact_at(&mut header, 0)?;
+        let long =
+            |at: usize| u64::from_be_bytes(*header[at..].first_chunk().expect("inside the header"));
+        let word =
+            |at: usize| u32::from_be_bytes(*header[at..].first_chunk().expect("inside the header"));
+        if header[..4] != *b"QFI\xfb" || word(4) != 3 || word(20) != CLUSTER_BITS || word(32) != 0 {
+            return Err(unread("another format"));
         }
-        for (cluster, entry) in table(at)?.as_chunks::<8>().0.iter().enumerate() {
-            let entry = u64::from_be_bytes(*entry);
-            let to = index as u64 * L1_REACH + cluster as u64 * CLUSTER;
-            if entry & COMPRESSED != 0 {
-                return Err(unread("a compressed cluster"));
-            }
-            let zero = entry & ZERO != 0;
-            if (entry & OFFSET == 0 && !zero) || to >= bytes {
+        // A feature that has to be known, one of which says that its monitor did not close it.
+        if long(72) != 0 {
+            return Err(unread("it was not closed"));
+        }
+        let bytes = long(24);
+        if bytes == 0 || bytes > MAX_BYTES {
+            return Err(unread("a size it cannot have"));
+        }
+        let table = |at: u64| -> io::Result<Vec<u8>> {
+            let mut table = vec![0; CLUSTER as usize];
+            file.read_exact_at(&mut table, at)?;
+            Ok(table)
+        };
+        let mut clusters = Vec::new();
+        let first = table(long(40))?;
+        let first = first.as_chunks::<8>().0;
+        for (index, entry) in first
+            .iter()
+            .take(bytes.div_ceil(L1_REACH) as usize)
+            .enumerate()
+        {
+            let at = u64::from_be_bytes(*entry) & OFFSET;
+            if at == 0 {
                 continue;
             }
-            if zero {
-                data.fill(0);
-            } else {
-                file.read_exact_at(&mut data, entry & OFFSET)?;
+            for (cluster, entry) in table(at)?.as_chunks::<8>().0.iter().enumerate() {
+                let entry = u64::from_be_bytes(*entry);
+                let to = index as u64 * L1_REACH + cluster as u64 * CLUSTER;
+                if entry & COMPRESSED != 0 {
+                    return Err(unread("a compressed cluster"));
+                }
+                let zero = entry & ZERO != 0;
+                if (entry & OFFSET == 0 && !zero) || to >= bytes {
+                    continue;
+                }
+                clusters.push((to, (!zero).then_some(entry & OFFSET)));
             }
-            let end = bytes.min(to + CLUSTER);
-            below.write_all_at(&data[..(end - to) as usize], to)?;
+        }
+        Ok(Self {
+            file,
+            bytes,
+            clusters,
+        })
+    }
+
+    /// The parts of the disk that it holds.
+    pub(super) fn written(&self) -> Vec<Range<u64>> {
+        let mut written: Vec<Range<u64>> = Vec::new();
+        for &(to, _) in &self.clusters {
+            let end = self.bytes.min(to + CLUSTER);
             match written.last_mut() {
                 Some(last) if last.end == to => last.end = end,
                 _ => written.push(to..end),
             }
         }
+        written
     }
-    Ok(written)
+
+    /// The pieces of `range` of the disk that lie in the file, and where.
+    fn pieces(&self, range: Range<u64>) -> impl Iterator<Item = (Range<u64>, u64)> {
+        let from = self
+            .clusters
+            .partition_point(|(to, _)| to + CLUSTER <= range.start);
+        self.clusters[from..]
+            .iter()
+            .take_while(move |(to, _)| *to < range.end)
+            .filter_map(move |&(to, at)| {
+                let piece = range.start.max(to)..range.end.min(to + CLUSTER);
+                Some((piece.clone(), at? + piece.start - to))
+            })
+    }
+
+    /// Reads from `at` on the disk. What it does not hold reads as zeros.
+    pub(super) fn read(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        into.fill(0);
+        for (piece, from) in self.pieces(at..at + into.len() as u64) {
+            let part = (piece.start - at) as usize..(piece.end - at) as usize;
+            self.file.read_exact_at(&mut into[part], from)?;
+        }
+        Ok(())
+    }
+
+    /// Makes `range` of the disk zeros where it holds it.
+    pub(super) fn blank(&self, range: Range<u64>) -> io::Result<()> {
+        for (piece, from) in self.pieces(range) {
+            self.file
+                .write_all_at(&vec![0; (piece.end - piece.start) as usize], from)?;
+        }
+        Ok(())
+    }
+
+    /// Writes what it holds into `below`, the raw disk under it.
+    pub(super) fn merge(&self, below: &fs::File) -> io::Result<()> {
+        if self.bytes != below.metadata()?.len() {
+            return Err(unread("it has another size than the disk below it"));
+        }
+        let mut data = vec![0; CLUSTER as usize];
+        for &(to, _) in &self.clusters {
+            let data = &mut data[..(self.bytes.min(to + CLUSTER) - to) as usize];
+            self.read(data, to)?;
+            below.write_all_at(data, to)?;
+        }
+        Ok(())
+    }
+}
+
+fn unread(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("overlay: {what}"))
 }
 
 #[cfg(test)]
@@ -218,24 +283,33 @@ mod tests {
             .write(true)
             .open(&raw)
             .unwrap();
-        let written = merge(&path, &below).unwrap();
-        assert_eq!(written, [CLUSTER..3 * CLUSTER, bytes - 512..bytes]);
+        let overlay = Overlay::open(&path).unwrap();
+        assert_eq!(
+            overlay.written(),
+            [CLUSTER..3 * CLUSTER, bytes - 512..bytes]
+        );
+        let mut across = [9; 1024];
+        overlay.read(&mut across, 2 * CLUSTER - 512).unwrap();
+        assert_eq!((across[511], across[512]), (1, 0));
+        overlay.blank(CLUSTER - 100..CLUSTER + 512).unwrap();
+        overlay.merge(&below).unwrap();
         let read = |at: u64| {
             let mut found = [0; 512];
             below.read_exact_at(&mut found, at).unwrap();
             found
         };
         assert_eq!(read(0), [7; 512]);
-        assert_eq!(read(CLUSTER), [1; 512]);
+        assert_eq!(read(CLUSTER), [0; 512]);
+        assert_eq!(read(CLUSTER + 512), [1; 512]);
         assert_eq!(read(2 * CLUSTER - 512), [1; 512]);
         assert_eq!(read(2 * CLUSTER), [0; 512]);
         assert_eq!(read(bytes - 512), [2; 512]);
 
         entry(4 * CLUSTER + 24, COMPRESSED | 512);
-        assert!(merge(&path, &below).is_err());
+        assert!(Overlay::open(&path).is_err());
         entry(4 * CLUSTER + 24, 0);
         // The first feature that has to be known: its monitor did not close it.
         entry(72, 1);
-        assert!(merge(&path, &below).is_err());
+        assert!(Overlay::open(&path).is_err());
     }
 }

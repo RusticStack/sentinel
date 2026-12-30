@@ -2,13 +2,15 @@
 //!
 //! It happens on a copy of the image's disk, in machines like those of jobs, so that Windows finds the same hardware later.
 //! What they wrote is put into the copy after each. The edition is changed in machines without a network, and only when
-//! Windows names the new one after a restart is there a machine with a way to Microsoft: what goes wrong before costs no
-//! activation. The evaluation is replaced only by a Windows that says it is activated.
+//! Windows names the new one after a restart and the key is found nowhere is there a machine with a way to Microsoft: what
+//! goes wrong before costs no activation. The evaluation is replaced only by a Windows that says it is activated.
+//!
+//! Windows keeps the key for itself in its licence store and does not need the other copies to activate. The disks the
+//! machines wrote into are overwritten before they are deleted, whoever deletes them (`SCRUB`).
 
 use std::{
     fs, io,
-    ops::Range,
-    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     process::Command,
     thread,
@@ -22,7 +24,7 @@ use sentinel_protocol::{agent::SYSTEM, secrets::SecretBytes};
 use super::{DISK, Image, Licence, Windows, build};
 use crate::{
     Error, Result,
-    microvm::{Network, Vm, qcow2, templates},
+    microvm::{Network, SCRUB, Vm, qcow2::Overlay, templates},
     podman::{Exit, Limits},
 };
 
@@ -38,8 +40,19 @@ const WRITTEN: u64 = 20 << 30;
 
 /// The key is in the environment of this one process. DISM takes it only as an argument, and writes that to its log.
 const CONVERT_SCRIPT: &str = include_str!("image/convert.ps1");
-const ACTIVATE_SCRIPT: &str = include_str!("image/activate.ps1");
-const STATE_SCRIPT: &str = include_str!("image/state.ps1");
+const CLEAR_SCRIPT: &str = concat!(
+    include_str!("image/key.ps1"),
+    include_str!("image/clear.ps1"),
+    include_str!("image/state.ps1")
+);
+const ACTIVATE_SCRIPT: &str = concat!(
+    include_str!("image/key.ps1"),
+    include_str!("image/activate.ps1")
+);
+const STATE_SCRIPT: &str = concat!(
+    include_str!("image/key.ps1"),
+    include_str!("image/state.ps1")
+);
 
 /// What the administrator entered. The key is wiped when this goes.
 pub struct Key {
@@ -109,35 +122,73 @@ fn reason(said: &str, key: &[u8]) -> String {
     text
 }
 
-/// Overwrites every copy of `key` that lies in the `written` parts of the disk, in the two ways Windows writes text: in
-/// files that are gone, a log or the swap file. How many there were.
-fn wipe(disk: &fs::File, written: &[Range<u64>], key: &[u8]) -> io::Result<usize> {
+/// How a product key is written with 24 letters and digits, whose places are its digits.
+const LETTERS: &[u8; 24] = b"BCDFGHJKMPQRTVWXY2346789";
+
+/// The 15 bytes in which Windows codes `key` in `DigitalProductId`: a number of 25 digits. An N is no digit: its place
+/// becomes the first one, and a bit says so.
+fn coded(key: &[u8]) -> Option<[u8; 15]> {
+    let mut letters: Vec<u8> = key.iter().copied().filter(|byte| *byte != b'-').collect();
+    let n = letters.iter().position(|byte| *byte == b'N');
+    if let Some(place) = n {
+        letters.remove(place);
+        letters.insert(0, *LETTERS.get(place)?);
+    }
+    if letters.len() != 25 {
+        return None;
+    }
+    let number = letters.iter().try_fold(0_u128, |number, letter| {
+        let digit = LETTERS.iter().position(|known| known == letter)?;
+        Some(number * 24 + digit as u128)
+    })?;
+    let mut bytes = *number.to_le_bytes().first_chunk()?;
+    if n.is_some() {
+        bytes[14] |= 8;
+    }
+    Some(bytes)
+}
+
+/// The ways in which Windows writes `key` down: as text in its two encodings, with and without the dashes, and coded.
+fn forms(key: &[u8]) -> Vec<Vec<u8>> {
+    let bare: Vec<u8> = key.iter().copied().filter(|byte| *byte != b'-').collect();
+    let mut forms = Vec::new();
+    for text in [key, &bare] {
+        forms.push(text.iter().flat_map(|byte| [*byte, 0]).collect());
+        forms.push(text.to_vec());
+    }
+    forms.extend(coded(key).map(|coded| coded.to_vec()));
+    forms.retain(|form| !form.is_empty());
+    forms
+}
+
+/// Overwrites every copy of `key` in what a machine wrote: in files that are gone, a log, the registry or the swap file.
+/// How many there were.
+fn wipe(disk: &Overlay, key: &[u8]) -> io::Result<usize> {
     const PIECE: u64 = 4 << 20;
-    let wide: Vec<u8> = key.iter().flat_map(|byte| [*byte, 0]).collect();
-    let longest = wide.len() as u64;
-    let end = disk.metadata()?.len();
+    let forms = forms(key);
+    let longest = forms.iter().map(Vec::len).max().unwrap_or(0) as u64;
     let mut buffer = vec![0; (PIECE + 2 * longest) as usize];
     let mut found = 0;
-    for range in written {
+    for range in disk.written() {
         let mut at = range.start;
         while at < range.end {
-            // A copy can begin before the part that was written, or end after it.
+            // A copy can lie across two pieces.
             let from = at.saturating_sub(longest);
-            let to = end.min(at + PIECE.min(range.end - at) + longest);
+            let to = range.end.min(at + PIECE) + longest;
             let piece = &mut buffer[..(to - from) as usize];
-            disk.read_exact_at(piece, from)?;
-            for needle in [key, &wide] {
+            disk.read(piece, from)?;
+            for form in &forms {
                 let mut start = 0;
-                while let Some(index) = memchr::memmem::find(&piece[start..], needle) {
+                while let Some(index) = memchr::memmem::find(&piece[start..], form) {
                     let place = start + index;
-                    let blank = vec![0; needle.len()];
-                    piece[place..place + needle.len()].copy_from_slice(&blank);
-                    disk.write_all_at(&blank, from + place as u64)?;
+                    piece[place..place + form.len()].fill(0);
+                    let place = from + place as u64;
+                    disk.blank(place..place + form.len() as u64)?;
                     found += 1;
-                    start = place + needle.len();
+                    start = (place - from) as usize + form.len();
                 }
             }
-            at += PIECE.min(range.end - at);
+            at += PIECE;
         }
     }
     Ok(found)
@@ -216,8 +267,8 @@ impl Windows {
         Ok(image)
     }
 
-    /// Turns the copy into the edition of `key`, without a network, and starts it once more to see what it is. `Some` says why
-    /// it is something else.
+    /// Turns the copy into the edition of `key`, without a network, and starts it once more to see what it is and to remove
+    /// the key. `Some` says why it may not be activated.
     fn converted(
         &self,
         root: &Path,
@@ -239,11 +290,12 @@ impl Windows {
         if changed.code != Some(0) {
             return Ok(Some(String::from_utf8_lossy(&changed.stdout).into_owned()));
         }
-        let now = machine(STATE_SCRIPT, &[], ACTIVATE)?;
-        Ok(not_converted(
-            &String::from_utf8_lossy(&now.stdout),
-            &key.edition,
-        ))
+        let now = machine(CLEAR_SCRIPT, &given[1..], ACTIVATE)?;
+        let said = String::from_utf8_lossy(&now.stdout);
+        Ok(match now.code {
+            Some(0) => not_converted(&said, &key.edition),
+            _ => Some(said.into_owned()),
+        })
     }
 
     /// Activates the converted copy, once.
@@ -260,9 +312,20 @@ impl Windows {
             |script: &str| self.machine(root, work, image, network, script, &[], ACTIVATE, plain);
         let activated = machine(ACTIVATE_SCRIPT)?;
         let said = String::from_utf8_lossy(&activated.stdout).into_owned();
+        if activated.code != Some(0) {
+            return Ok(Licence::Refused {
+                reason: reason(&said, plain),
+            });
+        }
         // From what is on the disk now, as jobs will find it.
         let found = machine(STATE_SCRIPT)?;
-        Ok(match state(&String::from_utf8_lossy(&found.stdout)) {
+        let now = String::from_utf8_lossy(&found.stdout);
+        if found.code != Some(0) {
+            return Ok(Licence::Refused {
+                reason: reason(&now, plain),
+            });
+        }
+        Ok(match state(&now) {
             Some(State {
                 licensed: true,
                 minutes: 0,
@@ -318,6 +381,8 @@ impl Windows {
             &false.into(),
         )?;
         vm.user = SYSTEM.to_owned();
+        // Before the key can be on its disk.
+        fs::File::create_new(vm.dir.join(SCRUB))?.sync_all()?;
         let command = |argv: &[&str], limit: Duration| StepCommand {
             script: None,
             argv: argv.iter().map(|&word| word.to_owned()).collect(),
@@ -356,8 +421,9 @@ impl Windows {
             .read(true)
             .write(true)
             .open(&copy.disk)?;
-        let written = qcow2::merge(&vm.disk(), &disk)?;
-        wipe(&disk, &written, key)?;
+        let wrote = Overlay::open(&vm.disk())?;
+        wipe(&wrote, key)?;
+        wrote.merge(&disk)?;
         disk.sync_data()?;
         vm.destroy()?;
         Ok(exit)
@@ -391,7 +457,10 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::FileExt;
+
     use super::*;
+    use crate::microvm::qcow2;
 
     const KEY: &[u8] = b"AAAAA-BBBBB-CCCCC-DDDDD-EEE12";
 
@@ -464,24 +533,90 @@ mod tests {
         assert!(reason(&"é".repeat(1000), KEY).len() <= MAX_REASON);
     }
 
+    /// As the scripts that show a Windows key read the registry.
+    fn decoded(mut coded: [u8; 15]) -> String {
+        let n = coded[14] & 8 != 0;
+        coded[14] &= !8;
+        let mut text = Vec::new();
+        let mut last = 0;
+        for _ in 0..25 {
+            last = 0;
+            for byte in coded.iter_mut().rev() {
+                let value = last * 256 + usize::from(*byte);
+                *byte = (value / 24) as u8;
+                last = value % 24;
+            }
+            text.insert(0, LETTERS[last]);
+        }
+        if n {
+            text.remove(0);
+            text.insert(last, b'N');
+        }
+        let groups: Vec<_> = text
+            .chunks(5)
+            .map(|group| str::from_utf8(group).unwrap())
+            .collect();
+        groups.join("-")
+    }
+
     #[test]
-    fn no_copy_of_the_key_stays_on_the_disk_where_a_machine_wrote() {
-        let disk = tempfile::tempfile().unwrap();
-        disk.set_len(16 << 20).unwrap();
-        let wide: Vec<u8> = KEY.iter().flat_map(|byte| [*byte, 0]).collect();
-        let edge = 6 << 20;
-        // Across the edges of what was written, across two pieces, and one that was there before.
-        disk.write_all_at(KEY, (1 << 20) - 3).unwrap();
-        disk.write_all_at(&wide, (5 << 20) - 10).unwrap();
-        disk.write_all_at(KEY, edge - 5).unwrap();
-        disk.write_all_at(KEY, 10 << 20).unwrap();
-        disk.write_all_at(b"stays", (1 << 20) + 40).unwrap();
-        let written = 1 << 20..edge;
-        assert_eq!(wipe(&disk, &[written], KEY).unwrap(), 3);
-        let mut all = vec![0; 16 << 20];
-        disk.read_exact_at(&mut all, 0).unwrap();
-        assert_eq!(memchr::memmem::find_iter(&all, KEY).count(), 1);
-        assert_eq!(memchr::memmem::find(&all, &wide), None);
-        assert_eq!(&all[(1 << 20) + 40..][..5], b"stays");
+    fn a_key_is_known_in_the_way_windows_codes_it() {
+        for key in [
+            "BCDFG-HJKMP-QRTVW-XY234-67899",
+            "99999-99999-99999-99999-99999",
+            "N2222-33333-44444-66666-77777",
+            "22222-3N333-44444-66666-77777",
+            "99999-99999-99999-99999-999N9",
+        ] {
+            assert_eq!(decoded(coded(key.as_bytes()).unwrap()), key);
+        }
+        for none in ["", "BCDFG", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"] {
+            assert_eq!(coded(none.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn no_copy_of_the_key_is_left_in_what_a_machine_wrote() {
+        const KEY: &[u8] = b"BCDFG-HJKMP-QRTVW-XY234-67N89";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlay");
+        let size = 16 << 20;
+        // The first cluster of the disk is not in it, the others are, in reverse.
+        const CLUSTER: u64 = 1 << 16;
+        let clusters = size / CLUSTER;
+        qcow2::create(&path, size, "/x", qcow2::Below::Raw).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len((5 + clusters) * CLUSTER).unwrap();
+        file.write_all_at(&(4 * CLUSTER).to_be_bytes(), 3 * CLUSTER)
+            .unwrap();
+        let lies = |cluster: u64| (5 + clusters - cluster) * CLUSTER;
+        for cluster in 1..clusters {
+            file.write_all_at(&lies(cluster).to_be_bytes(), 4 * CLUSTER + cluster * 8)
+                .unwrap();
+        }
+        let put = |data: &[u8], at: u64| {
+            for (at, byte) in (at..).zip(data) {
+                file.write_all_at(&[*byte], lies(at / CLUSTER) + at % CLUSTER)
+                    .unwrap();
+            }
+        };
+        let all = forms(KEY);
+        assert_eq!(all.len(), 5);
+        // Across two clusters, across two pieces, at both ends of what was written, and in between.
+        put(&all[0], 9 * CLUSTER - 7);
+        put(&all[1], CLUSTER + (4 << 20) - 5);
+        put(&all[2], CLUSTER);
+        put(&all[3], size - all[3].len() as u64);
+        put(&all[4], 20 * CLUSTER - 9);
+        put(b"stays", 9 * CLUSTER + 100);
+        let overlay = Overlay::open(&path).unwrap();
+        assert_eq!(wipe(&overlay, KEY).unwrap(), 5);
+        assert_eq!(wipe(&overlay, KEY).unwrap(), 0);
+        let mut disk = vec![0; size as usize];
+        overlay.read(&mut disk, 0).unwrap();
+        for form in all {
+            assert_eq!(memchr::memmem::find(&disk, &form), None);
+        }
+        assert_eq!(&disk[(9 * CLUSTER + 100) as usize..][..5], b"stays");
     }
 }

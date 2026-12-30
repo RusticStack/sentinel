@@ -83,6 +83,8 @@ const JAIL_IMAGE: &str = "/image.ext4";
 pub const ENGINE_IMAGE: &str = "public.ecr.aws/docker/library/docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c";
 const JAIL_ENGINE: &str = "/engine.ext4";
 const JAIL_SCRATCH: &str = "/scratch.ext4";
+/// In the directory of a VM whose disk is overwritten before it is deleted, by whoever deletes it.
+const SCRUB: &str = "scrub";
 /// The drive a guest starts with in the place of the one with its caches, and that one.
 const JAIL_EMPTY: &str = "/empty.vmdk";
 const JAIL_CACHES: &str = "/caches";
@@ -3074,14 +3076,7 @@ impl Vm {
             return Ok(());
         }
         self.halt()?;
-        door::close(&self.dir);
-        fs::remove_dir_all(&self.dir).or_else(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        })?;
+        remove_dir(&self.dir)?;
         self.gone.store(true, Ordering::Release);
         Ok(())
     }
@@ -3541,10 +3536,28 @@ fn remove_named_with(systemctl: &OsStr, root: &Path, attempt: AttemptId) -> Resu
 
 fn remove_dir(dir: &Path) -> Result<()> {
     door::close(dir);
+    if dir.join(SCRUB).exists() {
+        scrub(&dir.join(snapshot::SCRATCH))?;
+    }
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::Io(e)),
         _ => Ok(()),
     }
+}
+
+/// Overwrites a file that is about to be deleted, so that its blocks do not keep what was in it.
+fn scrub(path: &Path) -> io::Result<()> {
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        file => file?,
+    };
+    let length = file.metadata()?.len();
+    io::copy(&mut io::repeat(0).take(length), &mut &file)?;
+    file.sync_data()
 }
 
 /// Whether the attempt runs in a VM here (its directory exists from the start of its start to destroy).
@@ -3794,6 +3807,36 @@ mod tests {
         fs::create_dir_all(vms.join("not-an-attempt")).unwrap();
         assert_eq!(owned(&dir), vec![attempt]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_held_a_key_is_overwritten_by_whoever_removes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let systemctl = FakeSystemctl::new(root.path(), "inactive", "", 0);
+        for held in [true, false] {
+            let attempt = AttemptId::new();
+            let dir = vm_dir(root.path(), attempt);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(snapshot::SCRATCH), [7; 100_000]).unwrap();
+            if held {
+                fs::write(dir.join(SCRUB), "").unwrap();
+            }
+            // Another name for the same blocks.
+            let blocks = root.path().join("blocks");
+            let _ = fs::remove_file(&blocks);
+            fs::hard_link(dir.join(snapshot::SCRATCH), &blocks).unwrap();
+            // As the start of a worker removes what a killed one left.
+            remove_named_with(systemctl.program.as_os_str(), root.path(), attempt).unwrap();
+            assert!(!dir.exists());
+            let left = if held { 0 } else { 7 };
+            assert_eq!(fs::read(&blocks).unwrap(), [left; 100_000]);
+        }
+        // Killed before it had a disk.
+        let dir = root.path().join("early");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(SCRUB), "").unwrap();
+        remove_dir(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     // ------------------------------------------------------------ guest images

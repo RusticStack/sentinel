@@ -35,6 +35,7 @@ This takes an hour or more. It downloads Microsoft's evaluation of Windows Serve
 |---|---|---|
 | Drivers for the virtual disk, network and random numbers | [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts) 0.1.302, pinned by digest | see the files in the medium |
 | A display of 1920x1080, so that programs with a window can be tested | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) 26.12.3, pinned by digest, signed by SignPath Foundation. Its certificate is trusted in the image for this driver alone | MIT |
+| [PowerShell](https://github.com/PowerShell/PowerShell) 7.7.1, which runs the steps. Its telemetry and its question for updates are off | GitHub, pinned by digest | MIT |
 | `--build-tools`: Visual Studio Build Tools 2022 with the C++ workload | Microsoft, the newest | Microsoft's own terms |
 | `--rust VERSION` | static.rust-lang.org, checked by its published sums | MIT or Apache-2.0 |
 | `--script FILE`: a PowerShell script of yours, run as administrator at the end | you | |
@@ -55,9 +56,9 @@ With a product key of your own:
 1. On **Platform > Windows**, enter the edition and the key. Sentinel stores it sealed and shows only its last group. On the command line it is `sentinel admin windows set-key`, which reads the key from standard input.
 2. Press **Activate** beside the image, or run `sentinel admin windows activate --worker ID`.
 
-The worker then works on a copy of the image. It changes the edition in a machine without a network, starts it once more and looks at the edition. What goes wrong up to here costs no activation. Only then does a machine get to Microsoft, once, to activate. The image is replaced only by a Windows that says it is activated; otherwise the page shows Microsoft's reason and the image takes no jobs. Sentinel never tries again by itself. An activation that still waits for its worker is withdrawn when the key is replaced or removed.
+The worker then works on a copy of the image. It changes the edition in a machine without a network, starts it once more and looks at the edition. What goes wrong up to here costs no activation. It removes the key where users could read it and checks that it is gone. Only then does a machine get to Microsoft, once, to activate. The image is replaced only by a Windows that says it is activated; otherwise the page shows Microsoft's reason and the image takes no jobs. Sentinel never tries again by itself. An activation that still waits for its worker is withdrawn when the key is replaced or removed.
 
-The key goes to that one worker, over the connection of the worker, for this one time. It is in memory there and never on its disk, except inside the machine that changes the edition, where every copy found is overwritten afterwards. A worker on [a machine where others have root](workers.md#a-machine-where-others-have-root) is given no key.
+The key goes to that one worker, over the connection of the worker, for this one time. The worker does not write it to a disk itself, but the machine that changes the edition does. So, before any machine gets a network, the key is removed from the registry and from every log and set-up file it is found in, and a copy in which one is still found is not activated. The disks these machines wrote to are overwritten before they are deleted, after a failure and after a worker that was killed too. That cannot reach what an SSD, a file system that writes everything to new places, or the swap space of the host still holds. What Windows keeps in its own licence store stays in the image. A worker on [a machine where others have root](workers.md#a-machine-where-others-have-root) is given no key.
 
 An activation belongs to the image. All its machines share it, and a new snapshot or a new Sentinel does not use another. **A new image needs a new activation**, and Windows does not say how many a key has left.
 
