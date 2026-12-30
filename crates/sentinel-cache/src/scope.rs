@@ -147,6 +147,8 @@ pub const WRITING_NAME: &str = "writing";
 pub const LEASE_NAME: &str = "lease";
 /// In an entry: which generation each compiler output was built beside, one file for each, see `gc::note_use`.
 pub const USES_NAME: &str = "used-by";
+/// Before the name of a generation that is being removed.
+pub const GONE_PREFIX: &str = "gone-";
 /// In a generation that no further job is to find. It stays for those that have it.
 pub const WITHDRAWN_NAME: &str = "withdrawn";
 

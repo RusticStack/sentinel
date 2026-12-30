@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, TryLockError},
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -45,8 +45,15 @@ fn valid_owner(owner: &str) -> bool {
 
 pub const RENEW_EVERY: Duration = Duration::from_secs(DEFAULT_TTL.as_secs() / 4);
 
-fn held() -> &'static Mutex<HashMap<PathBuf, (String, Duration)>> {
-    static HELD: OnceLock<Mutex<HashMap<PathBuf, (String, Duration)>>> = OnceLock::new();
+struct Held {
+    owner: String,
+    ttl: Duration,
+    /// The one generation of the entry that the holder reads. All of them while it is not known.
+    generation: Option<String>,
+}
+
+fn held() -> &'static Mutex<HashMap<PathBuf, Held>> {
+    static HELD: OnceLock<Mutex<HashMap<PathBuf, Held>>> = OnceLock::new();
     HELD.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("sentinel-cache-leases".into())
@@ -64,7 +71,7 @@ fn held() -> &'static Mutex<HashMap<PathBuf, (String, Duration)>> {
 pub fn renew_held() -> usize {
     let held = held().lock().unwrap_or_else(|p| p.into_inner());
     held.iter()
-        .filter(|(file, (owner, ttl))| rewrite(file, owner, *ttl).is_ok())
+        .filter(|(file, held)| rewrite(file, &held.owner, held.ttl).is_ok())
         .count()
 }
 
@@ -111,6 +118,29 @@ pub(crate) fn set_aside(entry: &Path, own: usize, from: &Path, to: &Path) -> std
     fs::rename(from, to).map(|()| true)
 }
 
+/// As [`set_aside`] for a generation of the entry, which only those who read it, or may yet choose it, hold.
+pub(crate) fn set_generation_aside(entry: &Path, name: &str, to: &Path) -> std::io::Result<bool> {
+    let _none_appears = APPEARING.write().unwrap_or_else(|p| p.into_inner());
+    if !pins(entry).is_ok_and(|pins| !pins.hold(name)) {
+        return Ok(false);
+    }
+    fs::rename(entry.join(name), to).map(|()| true)
+}
+
+/// Which generations of an entry somebody holds.
+#[derive(Debug, Default)]
+pub(crate) struct Pins {
+    pub(crate) leases: Leases,
+    pub(crate) all: bool,
+    pub(crate) generations: HashSet<String>,
+}
+
+impl Pins {
+    pub(crate) fn hold(&self, generation: &str) -> bool {
+        self.all || self.generations.contains(generation)
+    }
+}
+
 pub struct Lease {
     file: PathBuf,
     owner: String,
@@ -136,10 +166,14 @@ impl Lease {
                     use std::io::Write;
                     // Not synced: no reader outlives the machine's crash, and the job would wait for the disk.
                     f.write_all(format!("{expires} {owner}").as_bytes())?;
-                    held()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(file.clone(), (owner.to_owned(), ttl));
+                    held().lock().unwrap_or_else(|p| p.into_inner()).insert(
+                        file.clone(),
+                        Held {
+                            owner: owner.to_owned(),
+                            ttl,
+                            generation: None,
+                        },
+                    );
                     return Ok(Lease {
                         file,
                         owner: owner.to_owned(),
@@ -163,9 +197,17 @@ impl Lease {
             .unwrap_or_else(|p| p.into_inner())
             .get_mut(&self.file)
         {
-            slot.1 = ttl;
+            slot.ttl = ttl;
         }
         Ok(())
+    }
+
+    /// From now on the lease holds this generation and no other, or again all of them.
+    pub(crate) fn hold_only(&self, generation: Option<&str>) {
+        let mut held = held().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(held) = held.get_mut(&self.file) {
+            held.generation = generation.map(str::to_owned);
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -177,13 +219,6 @@ impl Lease {
         fs::remove_file(&self.file)?;
         Ok(())
     }
-}
-
-fn registered(file: &Path) -> bool {
-    held()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains_key(file)
 }
 
 /// Deregistered before the file is removed, so the keeper never rewrites a released lease.
@@ -295,11 +330,15 @@ pub struct Leases {
 }
 
 pub fn sweep(entry: &Path) -> Result<Leases, LeaseError> {
+    pins(entry).map(|pins| pins.leases)
+}
+
+pub(crate) fn pins(entry: &Path) -> Result<Pins, LeaseError> {
     let dir = entry.join(LEASE_NAME);
-    let mut found = Leases::default();
+    let mut pins = Pins::default();
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(found),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(pins),
         Err(e) => return Err(e.into()),
     };
     let now = unix_ms();
@@ -311,17 +350,25 @@ pub fn sweep(entry: &Path) -> Result<Leases, LeaseError> {
         }
         // A lease this process holds pins whatever the clock says: a job may be reading the generation through a
         // mount, and a machine that slept wakes up past every expiry.
-        if registered(&path) || live(&path, now) {
-            found.active += 1;
+        let generation = {
+            let held = held().lock().unwrap_or_else(|p| p.into_inner());
+            held.get(&path).map(|held| held.generation.clone())
+        };
+        if generation.is_some() || live(&path, now) {
+            pins.leases.active += 1;
+            match generation.flatten() {
+                Some(name) => _ = pins.generations.insert(name),
+                None => pins.all = true,
+            }
         } else {
             match fs::remove_file(&path) {
-                Ok(()) => found.expired += 1,
+                Ok(()) => pins.leases.expired += 1,
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
         }
     }
-    Ok(found)
+    Ok(pins)
 }
 
 /// Liveness is min(declared expiry, mtime + MAX_TTL): a torn or corrupt marker pins until provably stale.

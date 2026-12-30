@@ -233,22 +233,26 @@ impl Gc {
         if !self.tick() {
             return;
         }
-        let pinned = match lease::sweep(entry) {
-            Ok(found) => {
-                self.stats.leases_active += found.active as u64;
-                self.stats.leases_expired += found.expired as u64;
-                found.active > 0
+        let pins = match lease::pins(entry) {
+            Ok(pins) => {
+                self.stats.leases_active += pins.leases.active as u64;
+                self.stats.leases_expired += pins.leases.expired as u64;
+                pins
             }
             Err(_) => {
                 self.stats.errors += 1;
-                true
+                lease::Pins {
+                    all: true,
+                    ..Default::default()
+                }
             }
         };
-        if !pinned {
+        if !pins.all && pins.leases.active == 0 {
             self.writing(entry);
         }
-        let (current, used_ms, mut gens) = self.generations(entry);
+        // Before the generations: one that is stored between the two looks would seem to be gone.
         let uses = uses(entry, self.now_ms);
+        let (current, used_ms, mut gens) = self.generations(entry);
         for used in &uses {
             if let Some(candidate) = gens.iter_mut().find(|g| g.name == used.generation) {
                 candidate.used_ms = candidate.used_ms.max(used.at_ms);
@@ -264,7 +268,9 @@ impl Gc {
         let spare = others.max_by(|a, b| a.name.cmp(&b.name));
         let spare = spare.map(|g| g.name.clone());
         let spared = |g: &Candidate| {
-            Some(&g.name) == spare.as_ref() || wanted.iter().any(|(_, u)| u.generation == g.name)
+            Some(&g.name) == spare.as_ref()
+                || pins.hold(&g.name)
+                || wanted.iter().any(|(_, u)| u.generation == g.name)
         };
         // They go from the last to the first, so a file that several share goes with the first of them.
         gens.sort_by(|a, b| {
@@ -279,7 +285,7 @@ impl Gc {
         // Manifest bytes are read from disk: sums saturate rather than wrap or panic on a lying value.
         let seen = gens.iter().fold(0u64, |sum, g| sum.saturating_add(g.bytes));
         self.stats.payload_bytes = self.stats.payload_bytes.saturating_add(seen);
-        if pinned {
+        if pins.all {
             return;
         }
         // A young empty shell may be a pin or a writer between making the entry directory and its marker;
@@ -309,7 +315,7 @@ impl Gc {
             return;
         }
         for (_, used) in idle {
-            let _ = fs::remove_file(&used.file);
+            used.forget(entry);
         }
         let mut kept_bytes = 0u64;
         let mut kept = 0u64;
@@ -436,6 +442,10 @@ impl Gc {
             let Some(name) = name.to_str() else {
                 continue;
             };
+            if name.starts_with(scope::GONE_PREFIX) {
+                let _ = fs::remove_dir_all(child.path());
+                continue;
+            }
             if !name.starts_with("gen-") || !child.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
@@ -477,7 +487,14 @@ impl Gc {
         if !self.tick() {
             return;
         }
-        match fs::remove_dir_all(&cand.path) {
+        // A job that came since the look at the leases may have chosen it.
+        let gone = (cand.entry).join(format!("{}{}", scope::GONE_PREFIX, cand.name));
+        let removed = match lease::set_generation_aside(&cand.entry, &cand.name, &gone) {
+            Ok(false) => return,
+            Ok(true) => fs::remove_dir_all(&gone),
+            Err(e) => Err(e),
+        };
+        match removed {
             Ok(()) => {
                 self.stats.generations_removed += 1;
                 self.stats.bytes_freed = self.stats.bytes_freed.saturating_add(cand.bytes);
@@ -557,7 +574,7 @@ impl Gc {
             }
             let entry = cand.entry.clone();
             // All that it has is in others that stay.
-            if cand.bytes == 0 || !self.removable(&entry) {
+            if cand.bytes == 0 || lease::writing_lock_live(&entry) {
                 continue;
             }
             let bytes = cand.bytes;
@@ -665,6 +682,17 @@ struct Use {
     fresh: bool,
 }
 
+impl Use {
+    /// Unless a job has written it again since it was read, or is about to.
+    fn forget(&self, entry: &Path) {
+        let same = fs::read_to_string(&self.file).unwrap_or_default() == self.generation
+            && fs::metadata(&self.file).ok().as_ref().and_then(modified_ms) == Some(self.at_ms);
+        if same && lease::pins(entry).is_ok_and(|pins| !pins.all) {
+            let _ = fs::remove_file(&self.file);
+        }
+    }
+}
+
 /// The latest first.
 fn uses(entry: &Path, now_ms: i64) -> Vec<Use> {
     let children = fs::read_dir(entry.join(scope::USES_NAME)).into_iter();
@@ -719,4 +747,77 @@ fn unix_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_generation_that_a_job_chose_after_the_look_at_the_leases_stays() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("scope").join("entry");
+        let generation = |name: &str| {
+            fs::create_dir_all(entry.join(name)).unwrap();
+            Candidate {
+                path: entry.join(name),
+                entry: entry.clone(),
+                name: name.to_owned(),
+                used_ms: 0,
+                bytes: 1,
+            }
+        };
+        let mut gc = Gc {
+            root: temp.path().to_owned(),
+            stats: GcStats::default(),
+            work: 0,
+            max_work: 100,
+            now_ms: 0,
+            evictable: Vec::new(),
+            stale: Vec::new(),
+            resume: Vec::new(),
+            last: Vec::new(),
+            path: Vec::new(),
+        };
+        let (own, other) = ("gen-1-00000001", "gen-2-00000002");
+        let (first, second) = (generation(own), generation(other));
+
+        let job = lease::Lease::acquire(&entry, "attempt-1", lease::DEFAULT_TTL).unwrap();
+        gc.remove_gen(second);
+        assert!(entry.join(other).exists(), "the job may still choose it");
+        job.hold_only(Some(own));
+        gc.remove_gen(first);
+        assert!(entry.join(own).exists(), "the job reads it");
+        assert_eq!(gc.stats, GcStats::default());
+        gc.remove_gen(generation(other));
+        assert!(!entry.join(other).exists());
+        assert_eq!((gc.stats.generations_removed, gc.stats.bytes_freed), (1, 1));
+        drop(job);
+        gc.remove_gen(generation(own));
+        assert_eq!(gc.stats.generations_removed, 2);
+
+        fs::create_dir(entry.join("gone-gen-3-00000003")).unwrap();
+        gc.generations(&entry);
+        assert_eq!(fs::read_dir(&entry).unwrap().count(), 1, "only its leases");
+    }
+
+    #[test]
+    fn a_use_that_was_noted_again_since_the_look_is_not_forgotten() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(scope::USES_NAME);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("output"), "gen-1-00000001").unwrap();
+        let old = uses(temp.path(), 0).remove(0);
+        fs::write(dir.join("output"), "gen-2-00000002").unwrap();
+        old.forget(temp.path());
+        let new = uses(temp.path(), 0).remove(0);
+        assert_eq!(new.generation, "gen-2-00000002");
+
+        let pin = lease::Lease::acquire(temp.path(), "use", lease::DEFAULT_TTL).unwrap();
+        new.forget(temp.path());
+        assert!(new.file.exists(), "somebody may be writing it");
+        drop(pin);
+        new.forget(temp.path());
+        assert!(!new.file.exists());
+    }
 }

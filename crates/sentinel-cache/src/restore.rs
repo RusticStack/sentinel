@@ -156,6 +156,7 @@ pub fn restore_remote(
                 match crate::remote::hydrate(env, &mut attached, owner, policy) {
                     crate::remote::Hydro::Served(hydrated) => {
                         attached.outcome = Outcome::Hit(Box::new(hydrated.hit));
+                        hydrated.lease.hold_only(Some(&hydrated.generation));
                         attached.generation = Some(hydrated.generation);
                         attached.lease = Some(hydrated.lease);
                     }
@@ -175,6 +176,7 @@ pub fn restore_remote(
             attached.stats.first_touch_ns = first_touch(&blob, &attached.targets);
             crate::gc::touch(&entry_dir);
             attached.basis = blob.basis;
+            lease.hold_only(Some(&name));
             attached.generation = Some(name);
             attached.lease = Some(lease);
             attached.outcome = Outcome::Hit(hit);
@@ -1506,6 +1508,44 @@ mod tests {
         assert_eq!(stats.generations_removed, 1);
         assert!(!kept().contains(&own) && kept().contains(&stored[19]));
         assert_eq!(stats.estimated_bytes, 1060);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jobs_that_overlap_without_a_gap_keep_only_the_generations_they_read() {
+        use crate::gc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let (ds, dd) = (scope(), decl(&["/vendor"]));
+        let (entry, own) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&[("lib", b"lib")]]));
+        let job = |name: String| {
+            let ws = temp.path().join(name);
+            fs::create_dir(&ws).unwrap();
+            restore_one(&root, &ws, &dd, ds.clone())
+        };
+        let sweep = || {
+            let (budget, work) = (gc::DEFAULT_BUDGET_BYTES, gc::DEFAULT_PASS_WORK);
+            gc::sweep_at(&root, budget, work, 1_700_000_100_000)
+        };
+        let long = job("long".to_owned());
+        let mut running = job("before".to_owned());
+        for turn in 1..=6 {
+            let ws = temp.path().join(format!("turn-{turn}"));
+            let at = 1_700_000_000_000 + turn;
+            another_adds(&root, &ws, &ds, &format!("f{turn}"), at);
+            let next = job(format!("job-{turn}"));
+            drop(std::mem::replace(&mut running, next));
+            sweep();
+            let names = fs::read_dir(&entry).unwrap().flatten();
+            let names = names.filter_map(|e| e.file_name().into_string().ok());
+            let kept = names.filter(|name| gen_name_shape(name)).count();
+            assert!(kept <= 3, "the first, the newest and a spare: {kept}");
+            assert!(own.join("payload/0/lib").exists(), "a job reads it");
+        }
+        drop(long);
+        sweep();
+        assert!(!own.exists());
     }
 
     /// What the job's compiler output was built beside is told by this: without it the next job builds all of it again.
