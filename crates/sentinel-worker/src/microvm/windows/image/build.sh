@@ -12,10 +12,12 @@ say() { echo "windows-image: $*"; }
 fail() { say "FAILED: $*"; exit 1; }
 trap 'say "FAILED in line $LINENO"' ERR
 
+# One that stands still for a minute is begun again.
+got() { curl -sSfL --connect-timeout 30 --speed-limit 10000 --speed-time 60 --retry 5 --retry-all-errors "$@"; }
 fetch() { # NAME SHA256 URL
   if ! echo "$2  /kept/$1" | sha256sum -c --status 2>/dev/null; then
     say "fetching $1"
-    curl -sSfL --retry 3 -o "/kept/.$1" "$3"
+    got -o "/kept/.$1" "$3"
     echo "$2  /kept/.$1" | sha256sum -c --status || { rm -f "/kept/.$1"; fail "$1 is not the file it was"; }
     mv "/kept/.$1" "/kept/$1"
   fi
@@ -165,7 +167,7 @@ grep -q '1920x1080' said || { cat said; fail "the display is not there after a s
 
 if [ "$BUILD_TOOLS" = 1 ]; then
   say "the Build Tools"
-  curl -sSfL --retry 3 -o vs_BuildTools.exe https://aka.ms/vs/17/release/vs_BuildTools.exe
+  got -o vs_BuildTools.exe https://aka.ms/vs/17/release/vs_BuildTools.exe
   bring vs_BuildTools.exe
   script tools
 fi
