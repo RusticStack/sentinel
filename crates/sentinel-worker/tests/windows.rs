@@ -525,21 +525,35 @@ fn a_windows_job_reaches_the_internet_only_with_egress_and_private_addresses_nev
 #[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
 fn a_windows_job_sees_clicks_types_into_and_renders_a_window() {
     let place = Place::new(podman::Network::None);
-    let (run, jobs) = place.start(
-        r#"schema: 1
+    let desktop = r#"schema: 1
 on: [push]
 jobs:
   desktop:
     runs_on: {os: windows}
     resources: {cpu: 4, memory: 4GiB}
     steps:
+      - id: before
+        run: |
+          $shell = @(Get-Process explorer, sihost, ShellHost, StartMenuExperienceHost, SearchHost -ErrorAction Ignore)
+          if ($shell.Name -notcontains 'explorer') { 'no desktop'; exit 1 }
+          Set-Content shell.txt $shell.Id
+          $shell.Name -join ' '
+      - id: kept
+        run: |
+          foreach ($id in Get-Content shell.txt) { if (!(Get-Process -Id $id -ErrorAction Ignore)) { "the end of a step ended $id"; exit 1 } }
+          $late = @(Get-Process | Where-Object { $_.SessionId -eq (Get-Process -Id $PID).SessionId -and $_.Name -eq 'explorer' })
+          if (!$late) { 'no desktop any more'; exit 1 }
       - id: window
         run: './desktop.ps1'
-"#,
-    );
-    let ended = place.ended(run, jobs[0].1, Duration::from_secs(600));
-    println!("{ended}");
-    assert_eq!(ended.outcome, Outcome::Passed);
+"#;
+    // The first starts Windows, the second comes from its snapshot: a display has to be there in both.
+    for machine in ["started", "restored"] {
+        let (run, jobs) = place.start(desktop);
+        let ended = place.ended(run, jobs[0].1, Duration::from_secs(900));
+        println!("===== {machine}: {ended}");
+        assert_eq!(ended.outcome, Outcome::Passed);
+        assert_eq!(ended.summary.detail, "", "a cold start says so");
+    }
 }
 
 #[test]

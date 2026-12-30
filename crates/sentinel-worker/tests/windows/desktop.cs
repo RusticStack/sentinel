@@ -13,6 +13,42 @@ public static class Desktop
     [DllImport("user32.dll")] public static extern int GetKeyboardType(int kind);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int mode, byte[] into);
 
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+    delegate bool Each(IntPtr window, IntPtr parameter);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr parameter);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, System.Text.StringBuilder into, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, System.Text.StringBuilder into, int size);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point at);
+
+    /// Whose window it is, and where.
+    public static string Named(IntPtr window)
+    {
+        var name = new System.Text.StringBuilder(200);
+        var title = new System.Text.StringBuilder(200);
+        GetClassNameW(window, name, 200);
+        GetWindowTextW(window, title, 200);
+        uint process;
+        GetWindowThreadProcessId(window, out process);
+        Rect r;
+        GetWindowRect(window, out r);
+        string program;
+        try { program = System.Diagnostics.Process.GetProcessById((int)process).ProcessName; } catch (ArgumentException) { program = "?"; }
+        return window + " " + program + " " + name + " '" + title + "' " + r.Left + "," + r.Top + " to " + r.Right + "," + r.Bottom;
+    }
+
+    public static string At(int x, int y) { return Named(WindowFromPoint(new Point(x, y))); }
+
+    /// The windows on the screen, the front ones first.
+    public static string[] Visible()
+    {
+        var all = new System.Collections.Generic.List<string>();
+        EnumWindows((window, parameter) => { if (IsWindowVisible(window)) all.Add(Named(window)); return true; }, IntPtr.Zero);
+        return all.ToArray();
+    }
+
     /// The sizes the display can have.
     public static string Modes()
     {
@@ -90,7 +126,7 @@ public static class Desktop
         var thread = new Thread(() =>
         {
             Window = new Form { Text = "sentinel-window", Width = 500, Height = 300, StartPosition = FormStartPosition.CenterScreen, TopMost = true, BackColor = Color.Lime };
-            Box = new TextBox { Name = "box", AccessibleName = "box", Left = 20, Top = 20, Width = 300 };
+            Box = new TextBox { Name = "box", Left = 20, Top = 20, Width = 300 };
             var button = new Button { Name = "press", Text = "press", Left = 20, Top = 80, Width = 120, Height = 40 };
             button.Click += (s, e) => Clicks++;
             Window.Controls.Add(Box);
