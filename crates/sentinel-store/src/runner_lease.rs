@@ -24,6 +24,10 @@ pub const LIFETIME_MS: i64 = (6 * 60 + 30) * 60_000;
 /// The most unmet (repository, class) pairs one placement looks at.
 const MAX_CANDIDATES: usize = 256;
 
+/// Of the runners that need more than is free, how many one placement looks at more closely: the ones that wait longest. The
+/// oldest alone decides what jobs leave free, and the others stand for organizations that do not wait for that one.
+const MAX_WAITING: usize = 8;
+
 /// Why a lease ended.
 pub const IDLE: &str = "idle";
 pub const JOB_COMPLETED: &str = "job_completed";
@@ -59,7 +63,7 @@ pub struct Placed {
 /// Queued jobs no live lease is waiting for, the tenant with the fewest runners first and then the oldest job.
 /// A runner that already took a job waits for no other, so it does not count against the queue.
 const DEMAND_SQL: &str = "SELECT q.tenant_id, q.repo_id, q.class, g.share_cpu_millis,
-            g.share_memory_bytes, g.share_disk_bytes
+            g.share_memory_bytes, g.share_disk_bytes, MIN(q.queued_ms)
      FROM runner_jobs q
      JOIN tenants t ON t.id = q.tenant_id AND t.active = 1 AND t.runner_mode = 1
      JOIN pools p ON p.id = ?1
@@ -119,7 +123,13 @@ pub fn place(
     };
     let in_microvm = Capabilities(capabilities as u64).contains(Capabilities::MICROVM_RUNNERS);
     let free = dispatch::free_capacity(tx, worker)?;
+    let overdue = now.0.saturating_sub(dispatch::PATIENCE_MS);
+    let judge = |runner: &dispatch::Runner, share, older: &mut dispatch::OlderJobs| {
+        dispatch::judge_runner(tx, worker, share, runner, older, now)
+    };
     let mut found = None;
+    let mut without_room = Vec::new();
+    let mut waiting = Vec::new();
     let mut older = dispatch::OlderJobs::default();
     {
         let mut stmt = tx.prepare_cached(DEMAND_SQL)?;
@@ -135,7 +145,12 @@ pub fn place(
             } else {
                 memory
             };
-            if cpu > free.cpu_millis || reserved > free.memory_bytes {
+            if cpu > size.cpu_millis || reserved > size.memory_bytes {
+                continue;
+            }
+            let oldest: i64 = row.get(6)?;
+            let mut fits = cpu <= free.cpu_millis && reserved <= free.memory_bytes;
+            if !fits && oldest > overdue {
                 continue;
             }
             let tenant =
@@ -144,7 +159,8 @@ pub fn place(
             let mut room = free;
             if let Some(share) = share {
                 room = dispatch::room_in_share(tx, worker, tenant, size, free, share)?;
-                if cpu > room.cpu_millis || reserved > room.memory_bytes {
+                fits &= cpu <= room.cpu_millis && reserved <= room.memory_bytes;
+                if !fits && oldest > overdue {
                     continue;
                 }
             }
@@ -173,7 +189,13 @@ pub fn place(
                     })?,
                 free: room,
             };
-            if !dispatch::admits_runner(tx, worker, share, &runner, &mut older, now)? {
+            if !fits {
+                without_room.push((oldest, runner, share));
+                continue;
+            }
+            let verdict = judge(&runner, share, &mut older)?;
+            if verdict != dispatch::Verdict::Starts {
+                waiting.extend(overdue_runner(&runner, verdict, overdue));
                 continue;
             }
             let placed = Placed {
@@ -189,6 +211,12 @@ pub fn place(
         }
     }
     let Some((placed, reserved)) = found else {
+        without_room.sort_unstable_by_key(|(oldest, ..)| *oldest);
+        for (_, runner, share) in without_room.iter().take(MAX_WAITING) {
+            let verdict = judge(runner, *share, &mut older)?;
+            waiting.extend(overdue_runner(runner, verdict, overdue));
+        }
+        dispatch::note_waiting(worker, waiting, now);
         return Ok(None);
     };
     tx.prepare_cached(
@@ -210,6 +238,23 @@ pub fn place(
         now.0 + LIFETIME_MS
     ])?;
     Ok(Some(placed))
+}
+
+/// What jobs that came later have to know of a runner that does not start now.
+fn overdue_runner(
+    runner: &dispatch::Runner,
+    verdict: dispatch::Verdict,
+    overdue: i64,
+) -> Option<dispatch::Waiting> {
+    (verdict != dispatch::Verdict::Never && runner.queued_ms <= overdue).then_some(
+        dispatch::Waiting {
+            tenant: runner.tenant,
+            repo: runner.repo,
+            need: runner.need,
+            queued_ms: runner.queued_ms,
+            admitted: verdict != dispatch::Verdict::OverBound,
+        },
+    )
 }
 
 /// The name GitHub registers the runner under and states in every `workflow_job` for it. The whole lease id, so

@@ -16,6 +16,7 @@ mod placing;
 mod prefetch;
 mod queue;
 mod release;
+mod runners;
 mod waiting;
 
 pub use attempts::{
@@ -23,7 +24,7 @@ pub use attempts::{
     attempt_summary, decline, finish, free_unnamed, held_by, lapse, latest_attempt, log_ended,
     refuse, report, settled, settling, spec_gate, unacknowledged, verdict,
 };
-pub(crate) use bound::admits_runner;
+pub(crate) use bound::{Verdict, judge_runner};
 pub use capacity::{
     Approved, Capacity, IMAGE_KEY_BYTES, MAX_LABEL_BYTES, MAX_LABELS, ReportedProfile,
     approved_by_worker, encode_labels, free_capacity, held_by_tenant, held_by_worker, job_runtime,
@@ -52,6 +53,7 @@ pub use prefetch::{
 };
 pub use queue::{Fault, QueuePage, QueuedJob, list_queue, never_fits, wait_reason};
 pub use release::release_dependents;
+pub(crate) use runners::{Waiting, note_waiting};
 pub use waiting::{Bound, First, Machine, Machines, NETWORK_LABEL, WaitReason, runtime_names};
 
 /// Workers time their own lease from their heartbeat, never by comparing wall clocks.

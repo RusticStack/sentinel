@@ -23,6 +23,7 @@ use super::{
         largest_job, largest_vm_job, room_in_share, share_of, worker_facts, worker_runtime,
     },
     health,
+    runners::OlderRunners,
     waiting::{Bound, First},
 };
 use crate::{Error, Result, codec::TERMINAL_BASE, jobs, runs::ResolvedImage};
@@ -382,12 +383,13 @@ fn streams(conn: &Connection, tenants: &[ReadyTenant]) -> Result<Vec<Stream>> {
 /// Room kept for a waiting job, as much as it takes of the machine: no job that was queued at `since` or later and asks for less CPU than `below` may leave
 /// less than `need`.
 #[derive(Clone, Copy, Debug)]
-struct Path {
-    job: JobId,
-    need: Capacity,
-    since: i64,
-    below: i64,
-    first: First,
+pub(super) struct Path {
+    /// Absent for a GitHub runner.
+    pub(super) job: Option<JobId>,
+    pub(super) need: Capacity,
+    pub(super) since: i64,
+    pub(super) below: i64,
+    pub(super) first: First,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -436,6 +438,7 @@ struct Turns<'a> {
     oldest: Option<Path>,
     /// The oldest of the organization whose turn it is: within its bound, too, that one alone decides.
     own: Option<(TenantId, Path)>,
+    runners: OlderRunners,
 }
 
 /// What the bounds of a repository and of its organization leave its jobs.
@@ -467,15 +470,18 @@ struct Turn<'a> {
     overdue: Option<JobId>,
     /// The oldest such job of the repositories before it.
     others: Option<Path>,
+    /// The oldest GitHub runner that it leaves room for.
+    runner: Option<Path>,
     within: Within,
 }
 
 impl<'a> Turns<'a> {
-    fn new(streams: &'a [Stream]) -> Turns<'a> {
+    fn new(streams: &'a [Stream], runners: OlderRunners) -> Turns<'a> {
         Turns {
             left: streams.iter(),
             oldest: None,
             own: None,
+            runners,
         }
     }
 
@@ -500,33 +506,38 @@ impl<'a> Turns<'a> {
         if stream.key.queued <= fairness.overdue {
             own = overdue(conn, fairness, stream, bounds)?;
         }
-        if let Some(path) = kept(own, now) {
+        let runner = self.runners.within(stream.tenant, Some(&stream.repo));
+        if let Some(path) = kept(oldest_of(own, runner), now) {
             within.keep(within.repository, &path);
         }
         if self.own.is_some_and(|(tenant, _)| tenant != stream.tenant) {
             self.own = None;
         }
-        let of_organization = [self.own.map(|(_, path)| path), own]
-            .into_iter()
-            .flatten()
-            .min_by_key(|path| path.since);
+        let of_organization = oldest_of(self.own.map(|(_, path)| path), own);
         self.own = of_organization.map(|path| (stream.tenant, path));
-        if let Some(path) = kept(of_organization, now) {
+        let runner = self.runners.within(stream.tenant, None);
+        if let Some(path) = kept(oldest_of(of_organization, runner), now) {
             within.keep(within.organization, &path);
         }
         // Others make no room for a job that its own repository or organization keeps out.
-        self.oldest = [others, own.filter(|path| within.admits(path.need))]
-            .into_iter()
-            .flatten()
-            .min_by_key(|path| path.since);
+        self.oldest = oldest_of(others, own.filter(|path| within.admits(path.need)));
+        let runner = self.runners.before(conn, stream.tenant)?;
         Ok(Some(Turn {
             stream,
-            path: kept(self.oldest, now),
-            overdue: own.map(|path| path.job),
+            path: kept(oldest_of(self.oldest, runner), now),
+            overdue: own.and_then(|path| path.job),
             others,
+            runner,
             within,
         }))
     }
+}
+
+fn oldest_of(one: Option<Path>, other: Option<Path>) -> Option<Path> {
+    [one, other]
+        .into_iter()
+        .flatten()
+        .min_by_key(|path| path.since)
 }
 
 /// The path of an overdue job while room is kept for it.
@@ -584,7 +595,7 @@ fn path_row(
     let (since, below) = keeps_from(need.cpu_millis, r.get(4)?);
     Ok(JobId::from_bytes(r.get(0)?)
         .map(|job| Path {
-            job,
+            job: Some(job),
             need,
             since,
             below,
@@ -813,7 +824,7 @@ pub(super) const RUNNERS_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) F
      WHERE tenant_id = ?1 AND released_ms IS NULL";
 
 /// All the cores an organization holds. Its place in the order of the jobs counts those of its jobs alone.
-fn cores_held(
+pub(super) fn cores_held(
     conn: &Connection,
     known: &mut HashMap<TenantId, i64>,
     tenant: TenantId,
@@ -919,8 +930,8 @@ impl OlderJobs {
     }
 }
 
-fn older(one: Option<Path>, other: Path) -> Option<Path> {
-    Some(one.filter(|one| one.since <= other.since).unwrap_or(other))
+pub(super) fn older(one: Option<Path>, other: Path) -> Option<Path> {
+    oldest_of(one, Some(other))
 }
 
 /// What an organization's jobs have to leave on a worker, for explaining a wait.
@@ -948,7 +959,7 @@ pub(super) fn standing(
     let streams = streams(conn, &tenants)?;
     let mut bounds = Bounds::new(worker, facts, size, share, now);
     let fairness = waiting_fairness(conn, own, &streams, &mut bounds)?;
-    let mut turns = Turns::new(&streams);
+    let mut turns = Turns::new(&streams, OlderRunners::on(worker, own, now));
     let mut paths = Vec::new();
     while let Some(turn) = turns.next(conn, &fairness, &mut bounds)? {
         if turn.stream.tenant == tenant {
@@ -1281,7 +1292,12 @@ impl Placement<'_, '_> {
         far: Option<Capacity>,
         lease_ms: i64,
     ) -> Result<Option<Offer>> {
-        let mut turns = Turns::new(streams);
+        // Without a view of the whole pool this is a share, and all streams are of its organization.
+        let own = match self.locality {
+            None => streams.first().map(|stream| stream.tenant),
+            Some(_) => None,
+        };
+        let mut turns = Turns::new(streams, OlderRunners::on(self.worker, own, self.now));
         while let Some(mut turn) = turns.next(self.tx, &self.fairness, &mut self.bounds)? {
             // Of a long queue that has no room here every job would be read.
             let room = turn.within.repository.room().cpu_millis;
@@ -1307,7 +1323,7 @@ impl Placement<'_, '_> {
                     Err(e) if e.is_row_specific() => {
                         crate::skipped::note_blob("jobs", job.as_bytes());
                         if turn.overdue == Some(job) {
-                            turn.path = kept(turn.others, self.now);
+                            turn.path = kept(oldest_of(turn.others, turn.runner), self.now);
                             turns.oldest = turn.others;
                             turn.within.since = i64::MAX;
                             turns.own = None;

@@ -112,28 +112,48 @@ pub(super) const OTHERS_LATELY_SQL: &str = "SELECT EXISTS(
            OR (SELECT q.queued_ms FROM runner_jobs q WHERE q.tenant_id = ?1 AND q.repo_id = r.id
                ORDER BY q.job_id DESC LIMIT 1) >= ?3))";
 
-/// Whether the bounds let a GitHub runner start on the worker, or in the organization's share of it, and it leaves the room
-/// that is kept for older jobs.
-pub(crate) fn admits_runner(
+/// Whether a GitHub runner can start on a worker, or in its organization's share of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Starts,
+    /// It needs more than is free, or older jobs need what is.
+    NoRoom,
+    /// Its repository or its organization holds too much.
+    OverBound,
+    /// The worker is too small for it.
+    Never,
+}
+
+pub(crate) fn judge_runner(
     conn: &Connection,
     worker: WorkerId,
     share: Option<Capacity>,
     runner: &Runner,
     older: &mut OlderJobs,
     now: UnixMillis,
-) -> Result<bool> {
+) -> Result<Verdict> {
     let Some((_, facts)) = worker_facts(conn, worker)? else {
-        return Ok(false);
+        return Ok(Verdict::Never);
     };
     let size = facts.size().within(share);
+    let fits = |room: Capacity| runner.need.within(Some(room)) == runner.need;
+    if !fits(size) {
+        return Ok(Verdict::Never);
+    }
     let mut bounds = Bounds::new(worker, &facts, size, share.is_some(), now);
-    Ok(bounds
+    let admitted = bounds
         .repository(conn, runner.tenant, runner.repo.as_bytes())?
         .admits(runner.need)
         && bounds
             .organization(conn, runner.tenant)?
-            .admits(runner.need)
-        && older.left_room_by(conn, runner, share.is_some(), &mut bounds)?)
+            .admits(runner.need);
+    Ok(if !admitted {
+        Verdict::OverBound
+    } else if fits(runner.free) && older.left_room_by(conn, runner, share.is_some(), &mut bounds)? {
+        Verdict::Starts
+    } else {
+        Verdict::NoRoom
+    })
 }
 
 impl<'a> Bounds<'a> {
