@@ -270,21 +270,29 @@ mod tests {
     fn a_change_that_is_not_the_jobs_is_not_told_and_hides_none_that_is() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        for name in ["same", "edited"] {
+        fs::create_dir(root.join("cache")).unwrap();
+        for name in ["same", "edited", "cache/same"] {
             fs::write(root.join(name), "one").unwrap();
         }
         let mut noted = Noted::take(root).unwrap();
+        // A cache in the workspace is noted by itself too.
+        let cache = root.join("cache");
+        let mut inner = Noted::take(&cache).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         fs::write(root.join("edited"), "two").unwrap();
-        for name in ["same", "edited"] {
+        for name in ["same", "edited", "cache/same"] {
             let path = root.join(name);
-            unnoticed(&mut [(root, &mut noted)], &path, || {
+            let both = &mut [(root, &mut noted), (&*cache, &mut inner)];
+            unnoticed(both, &path, || {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             });
         }
         let mut out = Vec::new();
         noted.write_touched(root, &mut out).unwrap();
         assert_eq!(out, b"edited\0");
+        out.clear();
+        inner.write_touched(&cache, &mut out).unwrap();
+        assert_eq!(out, b"");
     }
 
     #[test]
