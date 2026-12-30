@@ -6,6 +6,8 @@
 //! states is what binds the two ([`bind`]). A lease is **over** once it has a `reason`, and **released** once
 //! its worker says nothing of the sandbox is left; its capacity is held until then.
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
     GithubAppId, InstallationId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId,
@@ -24,8 +26,9 @@ pub const LIFETIME_MS: i64 = (6 * 60 + 30) * 60_000;
 /// The most unmet (repository, class) pairs one placement looks at.
 const MAX_CANDIDATES: usize = 256;
 
-/// Of the runners that need more than is free, how many one placement looks at more closely: the ones that wait longest. The
-/// oldest alone decides what jobs leave free, and the others stand for organizations that do not wait for that one.
+/// Of the runners that need more than is free, how many one placement looks at more closely: the one of each organization
+/// that waits longest, then the next of each. The oldest alone decides what jobs leave free, and the others stand for
+/// organizations that do not wait for that one.
 const MAX_WAITING: usize = 8;
 
 /// Why a lease ended.
@@ -212,6 +215,14 @@ pub fn place(
     }
     let Some((placed, reserved)) = found else {
         without_room.sort_unstable_by_key(|(oldest, ..)| *oldest);
+        // By turns, or an organization with many repositories would hide the runners of the others.
+        let mut turns: HashMap<TenantId, i64> = HashMap::new();
+        for (turn, runner, _) in &mut without_room {
+            let taken = turns.entry(runner.tenant).or_default();
+            *turn = *taken;
+            *taken += 1;
+        }
+        without_room.sort_by_key(|(turn, ..)| *turn);
         for (_, runner, share) in without_room.iter().take(MAX_WAITING) {
             let verdict = judge(runner, *share, &mut older)?;
             waiting.extend(overdue_runner(runner, verdict, overdue));

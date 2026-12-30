@@ -568,6 +568,62 @@ fn an_organization_that_holds_less_leaves_no_room_for_the_runner_of_another() {
 }
 
 #[test]
+fn an_organization_with_many_waiting_runners_does_not_hide_the_one_of_another() {
+    let f = fixture();
+    let (tenant, repo) = (TenantId::new(), RepoId::new());
+    let user = Principal::new(UserId::new(), Permissions::ALL, None, None);
+    write(&f, |tx| {
+        provisioning::insert_human(tx, user.user, "second", true, NOW)?;
+        auth::create_namespace(
+            tx,
+            user,
+            tenant,
+            Namespace::parse("umbrella").unwrap(),
+            NamespaceKind::Organization,
+            NOW,
+        )?;
+        auth::create_repo(tx, user, tenant, repo, "app", NOW)?;
+        tenancy::grant_pool(tx, Authority::HostLocal, f.pool, tenant, NOW)?;
+        tx.execute("UPDATE tenants SET runner_mode = 1", [])?;
+        Ok(())
+    });
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    pipeline_job(&f, f.tenant, f.repo, 4, NOW);
+    let starts = |minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    assert!(starts(0));
+    for id in 1..=12 {
+        let many = RepoId::new();
+        write(&f, |tx| {
+            sentinel_store::jobs::insert_repo(tx, f.tenant, many, &format!("r{id}"), NOW)
+        });
+        job(&f, many, id, JobState::Queued, None);
+    }
+    write(&f, |tx| {
+        let class = RunnerClass::parse(CLASS).unwrap();
+        let seen = Observed {
+            job: 99,
+            run: 1_099,
+            class,
+            state: JobState::Queued,
+            runner: None,
+            conclusion: None,
+        };
+        runner::observe(tx, tenant, repo, &seen, at(NOW.0 + 1))
+    });
+    pipeline_job(&f, tenant, repo, 1, at(NOW.0 + 2));
+    let waits = write(&f, |tx| {
+        runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+    });
+    assert!(waits.is_none());
+    assert!(!starts(4), "its organization's own runner is older");
+}
+
+#[test]
 fn a_repository_that_runs_only_at_github_counts_as_one_that_needs_a_place() {
     let f = fixture();
     let owned = PoolId::new();
