@@ -31,6 +31,33 @@ pub(crate) const COMPARED_SQL: &str =
       AND state IN (16, 18) AND rerun_ms IS NULL AND reuse_fresh = 0
     ORDER BY finished_ms DESC LIMIT ?5";
 
+/// The jobs of one name that ended by themselves, passed or not, in the newest runs of a repository.
+const LATELY_SQL: &str = "SELECT j.terminal_ms - j.leased_ms
+    FROM (SELECT id FROM runs INDEXED BY runs_by_repo WHERE tenant_id = ?1 AND repo_id = ?2
+          ORDER BY created_ms DESC LIMIT ?4) r
+    CROSS JOIN jobs j ON j.run_id = r.id AND j.name = ?3
+    WHERE j.state_code IN (16, 18, 21) AND j.terminal_ms IS NOT NULL AND j.leased_ms IS NOT NULL
+    LIMIT ?5";
+
+/// How long a job without a usual time took lately. Nobody is shown this: a job that fails is no measure of one that
+/// passes, but it says about how much work its caches save.
+pub(crate) fn lately(
+    conn: &rusqlite::Connection,
+    tenant: sentinel_core::TenantId,
+    repo: &[u8; 16],
+    job: &str,
+) -> Result<Option<i64>> {
+    let mut lengths = conn
+        .prepare_cached(LATELY_SQL)?
+        .query_map(
+            params![tenant.as_bytes(), repo, job, SAMPLES as i64, ENOUGH as i64],
+            |r| r.get::<_, i64>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    lengths.sort_unstable();
+    Ok(lengths.get(lengths.len() / 2).map(|ms| (*ms).max(0)))
+}
+
 /// Records what started the run, and the median of the newest passed runs of the same repository, pipeline and trigger.
 pub(crate) fn fix(tx: &Transaction<'_>, run: RunId, trigger: &str) -> Result<()> {
     type Of = ([u8; 16], [u8; 16], Option<String>);
@@ -85,4 +112,34 @@ pub(crate) fn fix(tx: &Transaction<'_>, run: RunId, trigger: &str) -> Result<()>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_job_took_lately_is_found_without_reading_the_history() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LATELY_SQL}"))
+            .unwrap();
+        let nothing = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(nothing), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let all = plan.join("; ");
+        assert!(
+            all.contains("runs_by_repo (tenant_id=? AND repo_id=?)"),
+            "{all}"
+        );
+        assert!(
+            all.contains("SEARCH j") && all.contains("(run_id=? AND name=?)"),
+            "{all}"
+        );
+        assert!(!all.contains("TEMP B-TREE"), "{all}");
+    }
 }
