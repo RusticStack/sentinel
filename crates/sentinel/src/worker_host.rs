@@ -6,6 +6,7 @@
 //! starts the service. "Done" means that the service says it can run jobs, not that a process exists.
 
 mod enroll;
+mod guard;
 mod install;
 mod preflight;
 
@@ -52,8 +53,10 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
         return Err(Failure::failed(format!("cannot run setpriv: {error}")));
     }
     // Without the lock: an upgrade holds it while the service starts, which runs this.
-    if matches!(command, WorkerHostCommand::BoundWrites) {
-        return bound_writes(&layout, &mut host);
+    match command {
+        WorkerHostCommand::BoundWrites => return bound_writes(&layout, &mut host),
+        WorkerHostCommand::GuardWrites => return guard::run(&layout, &mut host),
+        _ => {}
     }
     // An upgrade that still has to fetch its release leaves the lock to the installer in that release.
     let fetches = matches!(&command, WorkerHostCommand::Upgrade(args) if args.source.is_none());
@@ -61,7 +64,8 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
     match command {
         WorkerHostCommand::Enroll(_)
         | WorkerHostCommand::Podman(_)
-        | WorkerHostCommand::BoundWrites => {
+        | WorkerHostCommand::BoundWrites
+        | WorkerHostCommand::GuardWrites => {
             unreachable!("handled above")
         }
         WorkerHostCommand::Install(args) => install::install(&layout, &mut host, &args),
@@ -97,7 +101,10 @@ fn bound_writes(layout: &Layout, host: &mut dyn host::Host) -> Result<()> {
         host::say("writes", "not bounded: the worker has no file system of its own");
         return Ok(());
     };
-    match waiting.bound()? {
+    let bound = waiting.bound();
+    // It is needed all the more where the bound cannot be set.
+    guard::start(layout, host, &waiting)?;
+    match bound? {
         Some(bytes) => host::say(
             "writes",
             format_args!("at most {} MB wait for the limited disk", bytes / 1_000_000),

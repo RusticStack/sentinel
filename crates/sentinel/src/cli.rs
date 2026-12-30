@@ -1116,6 +1116,9 @@ pub enum WorkerHostCommand {
     Uninstall(UninstallArgs),
     /// Bound what may wait in memory for the worker's disk where its writes are limited; each start of the service does this
     BoundWrites,
+    /// Lift the limit on writes while a process waits behind it for too long; `bound-writes` starts this where it is needed
+    #[command(hide = true)]
+    GuardWrites,
     /// Enroll without installing a service, for a worker that runs in a container
     Enroll(EnrollArgs),
     /// Run Podman as the worker does, to look at the containers and images of its jobs

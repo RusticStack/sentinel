@@ -237,6 +237,9 @@ fn reserve(file: &fs::File, free: u64) -> std::result::Result<u64, String> {
     Ok(lacks)
 }
 
+/// The transient unit of [`crate::worker_host`]'s guard over the limit.
+pub const GUARD: &str = "sentinel-worker-guard.service";
+
 /// How many seconds of writing at the limit may wait in memory. Of that, each cgroup may hold what is its part of the
 /// machine's memory, so what waits in truth is far less.
 const WAITING: u64 = 50;
@@ -249,8 +252,9 @@ const WAITING: u64 = 50;
 pub struct Waiting {
     /// `/sys/class/bdi` of the disk.
     knobs: PathBuf,
-    /// What `io.max` allows, in bytes a second.
-    limit: Option<u64>,
+    device: String,
+    /// The `io.max` of the groups that may hold the limit.
+    groups: [PathBuf; 2],
     root: PathBuf,
 }
 
@@ -263,18 +267,39 @@ impl Waiting {
         Some(Self::of(Path::new("/"), &device, uid))
     }
 
-    fn of(root: &Path, device: &str, uid: u32) -> Self {
+    pub fn of(root: &Path, device: &str, uid: u32) -> Self {
         let group = root.join("sys/fs/cgroup/user.slice");
-        let limit = [group.join(format!("user-{uid}.slice")), group]
-            .iter()
-            .filter_map(|group| fs::read_to_string(group.join("io.max")).ok())
-            .filter_map(|text| written(&text, device))
-            .min();
         Self {
             knobs: root.join("sys/class/bdi").join(device),
-            limit,
+            device: device.to_owned(),
+            groups: [
+                group.join(format!("user-{uid}.slice/io.max")),
+                group.join("io.max"),
+            ],
             root: root.to_owned(),
         }
+    }
+
+    /// Every `io.max` that limits writes to the disk now, with the bytes a second.
+    pub fn limits(&self) -> Vec<(PathBuf, u64)> {
+        let limit = |path: &PathBuf| {
+            let text = fs::read_to_string(path).ok()?;
+            Some((path.clone(), written(&text, &self.device)?))
+        };
+        self.groups.iter().filter_map(limit).collect()
+    }
+
+    /// Lets the group of `io_max` write so many bytes a second, or as many as it likes. The kernel hands on at once what
+    /// already waits for its turn.
+    pub fn limit(&self, io_max: &Path, bytes: Option<u64>) -> Result<()> {
+        let bytes = bytes.map_or_else(|| "max".to_owned(), |bytes| bytes.to_string());
+        fs::write(io_max, format!("{} wbps={bytes}", self.device)).map_err(at("write", io_max))
+    }
+
+    /// Whether the kernel restarts the machine when a process waits for too long.
+    pub fn panics(&self) -> bool {
+        let path = self.root.join("proc/sys/kernel/hung_task_panic");
+        fs::read_to_string(path).is_ok_and(|text| text.trim() != "0")
     }
 
     fn set(&self, knob: &str, value: u64) -> Result<()> {
@@ -292,7 +317,7 @@ impl Waiting {
     /// Sets the bound that goes with the limit, or none where there is no limit. Gives the bytes.
     pub fn bound(&self) -> Result<Option<u64>> {
         self.lift()?;
-        let Some(limit) = self.limit else {
+        let Some(limit) = self.limits().into_iter().map(|(_, bytes)| bytes).min() else {
             return Ok(None);
         };
         let path = self.knobs.join("max_bytes");
@@ -309,14 +334,12 @@ impl Waiting {
 
     /// What a person has to settle.
     pub fn faults(&self) -> Vec<String> {
-        if self.limit.is_none() {
+        if self.limits().is_empty() {
             return Vec::new();
         }
         let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
-        let kernel = self.root.join("proc/sys/kernel");
-        let panic = read(kernel.join("hung_task_panic"));
-        let panics = !matches!(panic.trim(), "" | "0");
-        let after = read(kernel.join("hung_task_timeout_secs"));
+        let panics = self.panics();
+        let after = read(self.root.join("proc/sys/kernel/hung_task_timeout_secs"));
         let after = after.trim();
         let mut faults = Vec::new();
         if read(self.knobs.join("strict_limit")).trim() != "1" {
@@ -330,7 +353,7 @@ impl Waiting {
         }
         if panics {
             faults.push(format!(
-                "writes are limited and kernel.hung_task_panic is 1: what a job in a container writes with direct I/O waits without a bound, and this machine restarts when an fsync behind it takes {after} s. Take the limit away, or set kernel.hung_task_panic to 0, or let only code you trust run in containers here"
+                "writes are limited and kernel.hung_task_panic is 1: what a job in a container writes with direct I/O waits without a bound, and this machine restarts when an fsync behind it takes {after} s. sentinel-worker-guard.service lifts the limit before that; without the limit, or with kernel.hung_task_panic at 0, nothing depends on it"
             ));
         }
         faults
@@ -359,6 +382,7 @@ pub fn unmount(layout: &Layout, host: &mut dyn Host, left: &mut Vec<String>) {
         if let Some(waiting) = Waiting::at(&layout.data, 0) {
             // A kernel without these settings has nothing to take back.
             let _ = waiting.lift();
+            host.run(&["systemctl", "stop", GUARD]);
         }
         host.run(&["systemctl", "disable", "--now", &service]);
         remove::gone(&unit, left);

@@ -504,12 +504,19 @@ WATCH
   watcher="$as_root systemd-run -q --pipe --wait --collect --unit=sentinel-verify.watch.$name --description=sentinel-verify.watch.$name \
     python3 -c \"\$(echo $(packed "$watcher") | base64 -d | gunzip)\" $unit \$(id -u $user) $watch ${own:-0} </dev/null >&2 4<&- & watched=\$!;"
 fi
+# Where the kernel restarts the machine when a process waits for too long, somebody has to end the wait before that: what tests write
+# with direct I/O queues at the limit without a bound.
+guard=:
+if [ -n "$own" ]; then
+  guard="[ \"\$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo 0)\" = 0 ] || { $as_root systemctl -q stop sentinel-verify.guard.$name 2>/dev/null; $as_root systemd-run -q --collect --unit=sentinel-verify.guard.$name --description=sentinel-verify.guard.$name -p TimeoutStopSec=90 -p OOMScoreAdjust=-900 \
+    python3 -c \"\$(echo $(packed "$(cat scripts/verify/guard-writes.py)") | base64 -d | gunzip)\" $disk /run/sentinel-verify.guard.$name $slice/$unit $slice user.slice/user-\$(id -u $user).slice; } || exit 90"
+fi
 run_on_host() {
   git bundle create -q "$work/bundle" "$ref" "$@"
   # Two that start at once both find no unit, so the first also holds a lock.
   on_host "$ready || exit 90; one=$tmp/sentinel-verify.name.$name; [ -e \$one ] || (umask 0; : >\$one); exec 4<\$one || exit 92; \
     if ! flock -n 4 || systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-    $bounds; $before; $watcher \
+    $bounds; $before; $guard; $watcher \
     $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit --slice=$slice \
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp $place \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
