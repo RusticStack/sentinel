@@ -4,7 +4,7 @@
 
 mod failing_disk;
 
-use std::{fs, path::PathBuf};
+use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, time::Duration};
 
 use sentinel_core::{AttemptId, JobId, RunId, TenantId};
 use sentinel_protocol::logs::{Frame, Stream};
@@ -118,6 +118,31 @@ fn a_log_whose_flush_failed_before_a_restart_is_written_again_before_a_resend_is
 
     let store = log.open();
     assert_eq!(log.append(&store, 2), Appended::Duplicate { through: 2 });
+    drop(store);
+    assert_eq!(log.after_a_power_cut(), [1, 2].map(frame));
+}
+
+#[test]
+fn a_quiet_log_that_was_closed_goes_on_without_a_copy_and_only_its_unproven_lines_are_written_again()
+ {
+    let log = Log::new();
+    let store = log.open();
+    let attempt = log.ids.2;
+    log.append(&store, 1);
+    store.sync(attempt).unwrap();
+    let segment = log.segment(&store);
+    let inode = || fs::metadata(&segment).unwrap().ino();
+    let (first, synced) = (inode(), failing_disk::syncs(&segment));
+
+    assert_eq!(store.close_idle(Duration::ZERO), 1);
+    log.append(&store, 2);
+    assert_eq!((inode(), failing_disk::syncs(&segment)), (first, synced));
+
+    // Closed with a line that no sync has proven, whose write then fails unseen.
+    assert_eq!(store.close_idle(Duration::ZERO), 1);
+    failing_disk::lose(&segment);
+    assert_eq!(log.append(&store, 2), Appended::Duplicate { through: 2 });
+    assert_eq!(inode(), first);
     drop(store);
     assert_eq!(log.after_a_power_cut(), [1, 2].map(frame));
 }

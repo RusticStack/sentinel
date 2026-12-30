@@ -25,13 +25,13 @@ fn disk() -> MutexGuard<'static, Disk> {
     DISK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The next sync of this file or directory fails.
+/// The next sync of this file or directory, which may not exist yet, fails.
 pub fn fail_next_sync(path: &Path) {
-    disk().fails_next = Some(path.canonicalize().unwrap());
+    let parent = path.parent().unwrap().canonicalize().unwrap();
+    disk().fails_next = Some(parent.join(path.file_name().unwrap()));
 }
 
 /// How often the file or directory was synced with success.
-#[allow(dead_code, reason = "not every test that includes this counts")]
 pub fn syncs(path: &Path) -> usize {
     let path = path.canonicalize().unwrap();
     disk().synced.iter().filter(|p| **p == path).count()

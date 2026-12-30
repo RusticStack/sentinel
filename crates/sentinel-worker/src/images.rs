@@ -81,8 +81,12 @@ pub fn prepare_anonymous_authfile(root: &Path) -> Result<PathBuf> {
     match options.open(&path) {
         Ok(mut file) => {
             restrict_file(&path)?;
-            file.write_all(EMPTY)?;
-            file.sync_data()?;
+            // Left behind after a failure, the file would be taken for good from memory by the next start.
+            file.write_all(EMPTY)
+                .and_then(|()| file.sync_data())
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&path);
+                })?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let metadata = std::fs::symlink_metadata(&path)?;
