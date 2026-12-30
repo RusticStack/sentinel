@@ -509,7 +509,11 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     );
     controller = Some(restarted);
     eventually("worker back after restart", || connected(&controller));
-    eventually("slow passed", || api.run(&slow_id)["state"] == "passed");
+    eventually_described(
+        "slow passed",
+        || api.run(&slow_id)["state"] == "passed",
+        || format!("{} {:?}", api.run(&slow_id), notices.lock().unwrap()),
+    );
     let slow_job = api.job(&slow_id, "slow");
     let slow_log = api.logs(slow_job["attempt"].as_str().unwrap());
     let text: String = slow_log["frames"]
