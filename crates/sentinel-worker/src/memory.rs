@@ -14,7 +14,8 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, RecvTimeoutError},
     thread::JoinHandle,
     time::Duration,
 };
@@ -53,16 +54,46 @@ const UNWRITTEN: u64 = 32 << 20;
 /// Has the cgroup of process `pid` wait for the disk with every small piece it writes from now on. Where the account's
 /// writes are limited, all of it waits in one line: a job stands behind everything a snapshot has put there.
 pub(crate) fn write_in_pieces(pid: u32) -> io::Result<()> {
+    hold(&cgroup_of(pid)?, UNWRITTEN)
+}
+
+/// What a program that also needs more memory as it goes may take until the next look, and have unwritten.
+const GROWS: u64 = 128 << 20;
+
+/// The same for a program that runs for long, whose need changes: looks every second until `ended` has no sender. Nothing
+/// happens before the process is in the unit `unit`, because until then it is in the cgroup of this one.
+pub(crate) fn keep_writing_in_pieces(pid: u32, unit: &str, ended: &Receiver<()>) -> io::Result<()> {
+    while ended.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
+        let held = cgroup_of(pid).and_then(|cgroup| {
+            if cgroup.file_name().is_some_and(|name| name == unit) {
+                hold(&cgroup, GROWS)
+            } else {
+                Ok(())
+            }
+        });
+        match held {
+            Err(error) if !gone(&error) => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn cgroup_of(pid: u32) -> io::Result<PathBuf> {
     let text = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
     let path = text
         .lines()
         .find_map(|line| line.strip_prefix("0::/"))
         .ok_or(io::ErrorKind::NotFound)?;
-    let cgroup = Path::new("/sys/fs/cgroup").join(path);
+    Ok(Path::new("/sys/fs/cgroup").join(path))
+}
+
+/// Leaves `cgroup` with `room` beside what it needs now.
+fn hold(cgroup: &Path, room: u64) -> io::Result<()> {
     // Its own memory shall not make room for what it writes. A kernel without swap has no such file.
     let _ = fs::write(cgroup.join("memory.swap.max"), "0");
     let used = needed(&fs::read_to_string(cgroup.join("memory.stat"))?);
-    match bound(&cgroup, used + UNWRITTEN) {
+    match bound(cgroup, used + room) {
         None => Ok(()),
         Some(instead) => Err(io::Error::other(instead)),
     }
@@ -235,6 +266,46 @@ mod tests {
     fn files_that_can_be_written_out_are_not_needed() {
         let stat = "anon 650\nfile 350\nkernel 40\nshmem 50\nsock 5\nfile_writeback 200\ninactive_file 50\nactive_file 50\nslab_reclaimable 10\n";
         assert_eq!(needed(stat), 735);
+    }
+
+    /// Needs the account's own systemd, as microVMs do.
+    #[test]
+    #[ignore = "needs systemd-run --user and a disk with a limit"]
+    fn a_unit_that_writes_for_long_leaves_little_unwritten() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let unit = format!("sentinel-test-pieces-{}", std::process::id());
+        let mut child = std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--collect", "--unit", &unit])
+            .args(["-p", "MemoryMax=9G", "--", "sh", "-c"])
+            // The first look comes before the first byte, as podman does in a build.
+            .arg("sleep 3; exec dd if=/dev/zero bs=1M count=2500 status=none of=$0")
+            .arg(dir.path().join("large"))
+            .spawn()
+            .unwrap();
+        let (going, ended) = std::sync::mpsc::channel();
+        let pid = child.id();
+        let scope_name = format!("{unit}.scope");
+        let most = std::thread::scope(|scope| {
+            scope.spawn(|| keep_writing_in_pieces(pid, &scope_name, &{ ended }).unwrap());
+            let mut most = 0;
+            while child.try_wait().unwrap().is_none() {
+                let stat = cgroup_of(pid)
+                    .and_then(|cgroup| fs::read_to_string(cgroup.join("memory.stat")));
+                if let Ok(stat) = stat {
+                    let of = |name| {
+                        let line = stat.lines().find_map(|line| line.strip_prefix(name));
+                        line.map_or(0, |bytes| bytes.trim().parse::<u64>().unwrap())
+                    };
+                    most = most.max(of("file_dirty ") + of("file_writeback "));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            drop(going);
+            most
+        });
+        println!("at most {} MiB unwritten", most >> 20);
+        assert!(most > 0, "nothing was written");
+        assert!(most < 2 * GROWS, "{most}");
     }
 
     #[test]

@@ -20,6 +20,7 @@ mod drive;
 mod fcapi;
 mod monitor;
 pub mod net;
+mod paced;
 mod qcow2;
 mod saved;
 mod snapshot;
@@ -3556,8 +3557,15 @@ fn scrub(path: &Path) -> io::Result<()> {
         file => file?,
     };
     let length = file.metadata()?.len();
-    io::copy(&mut io::repeat(0).take(length), &mut &file)?;
-    file.sync_data()
+    let mut paced = paced::Paced::new(&file);
+    let zeros = vec![0; 1 << 20];
+    let mut at = 0;
+    while at < length {
+        let piece = &zeros[..(length - at).min(1 << 20) as usize];
+        paced.write_all_at(piece, at)?;
+        at += piece.len() as u64;
+    }
+    paced.finish()
 }
 
 /// Whether the attempt runs in a VM here (its directory exists from the start of its start to destroy).

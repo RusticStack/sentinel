@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+use super::paced::Paced;
+
 const CLUSTER_BITS: u32 = 16;
 const CLUSTER: u64 = 1 << CLUSTER_BITS;
 /// What one entry of the first table covers: a cluster of entries that cover a cluster each.
@@ -191,18 +193,19 @@ impl Overlay {
         Ok(())
     }
 
-    /// Writes what it holds into `below`, the raw disk under it.
+    /// Writes what it holds into `below`, the raw disk under it, and returns once it is on the disk.
     pub(super) fn merge(&self, below: &fs::File) -> io::Result<()> {
         if self.bytes != below.metadata()?.len() {
             return Err(unread("it has another size than the disk below it"));
         }
+        let mut paced = Paced::new(below);
         let mut data = vec![0; CLUSTER as usize];
         for &(to, _) in &self.clusters {
             let data = &mut data[..(self.bytes.min(to + CLUSTER) - to) as usize];
             self.read(data, to)?;
-            below.write_all_at(data, to)?;
+            paced.write_all_at(data, to)?;
         }
-        Ok(())
+        paced.finish()
     }
 }
 

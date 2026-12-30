@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use super::{DIR, STAMP_AFTER};
+use super::{DIR, STAMP_AFTER, paced::Paced};
 
 /// Changes with what a snapshot saves or where it expects to find it. A snapshot is a cache: another format is swept.
 const FORMAT: u64 = 4;
@@ -419,9 +419,10 @@ pub(super) fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
     }
     let len = src.metadata()?.len();
     dst.set_len(len)?;
+    let mut dst = Paced::new(&dst);
     let mut buf = vec![0u8; 1 << 20];
     for data in data_ranges(&src)? {
-        copy_extent(&src, &dst, data.start, data.end, &mut buf)?;
+        copy_extent(&src, &mut dst, data.start, data.end, &mut buf)?;
     }
     Ok(())
 }
@@ -452,7 +453,7 @@ pub(super) fn data_ranges(file: &fs::File) -> io::Result<Vec<Range<u64>>> {
 /// Writes `src[from..to]` into `dst` at the same offsets, in bounded reads.
 fn copy_extent(
     src: &fs::File,
-    dst: &fs::File,
+    dst: &mut Paced,
     from: u64,
     to: u64,
     buf: &mut [u8],

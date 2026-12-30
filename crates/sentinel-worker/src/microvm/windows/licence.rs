@@ -10,9 +10,8 @@
 
 use std::{
     fs, io,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::MetadataExt,
     path::Path,
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -24,7 +23,7 @@ use sentinel_protocol::{agent::SYSTEM, secrets::SecretBytes};
 use super::{DISK, Image, Licence, Windows, build};
 use crate::{
     Error, Result,
-    microvm::{Network, SCRUB, Vm, qcow2::Overlay, templates},
+    microvm::{Network, SCRUB, Vm, qcow2::Overlay, snapshot::clone_file, templates},
     podman::{Exit, Limits},
 };
 
@@ -253,15 +252,7 @@ impl Windows {
             return Err(Error::Preparation(why));
         }
         let work = build::claim(root, room(&image.disk)?)?;
-        let copied = Command::new("cp")
-            .args(["--sparse=always", "--reflink=auto", "--"])
-            .arg(&image.disk)
-            .arg(work.join(DISK))
-            .status()?;
-        if !copied.success() {
-            return Err(Error::Preparation("the image could not be copied".into()));
-        }
-        fs::set_permissions(work.join(DISK), fs::Permissions::from_mode(0o600))?;
+        clone_file(&image.disk, &work.join(DISK))?;
         let ended = stages(
             root,
             image,
@@ -433,7 +424,6 @@ impl Windows {
         let wrote = Overlay::open(&vm.disk())?;
         wipe(&wrote, key)?;
         wrote.merge(&disk)?;
-        disk.sync_data()?;
         vm.destroy()?;
         Ok(exit)
     }

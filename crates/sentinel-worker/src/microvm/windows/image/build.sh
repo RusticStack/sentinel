@@ -18,12 +18,26 @@ rules=$(cat network.nft)
 printf '%s\n' "$rules" | nft -f - || fail "nft refused the rules of the network"
 nft list table ip6 sentinel_vm6 >/dev/null || fail "nft did not read the rules of the network"
 
-# One that stands still for a minute is begun again.
-got() { curl -sSfL --connect-timeout 30 --speed-limit 10000 --speed-time 60 --retry 5 --retry-all-errors "$@"; }
+# One that stands still for a minute is tried again from where it was. Every piece is on the disk before the next: what waits
+# there makes others wait.
+got() { # FILE URL
+  local left=6 ended
+  : >"$1"
+  while ((left--)); do
+    ended=0
+    curl -sSfL --connect-timeout 30 --speed-limit 10000 --speed-time 60 -C "$(stat -c %s "$1")" "$2" |
+      dd of="$1" bs=4M iflag=fullblock oflag=append,dsync conv=notrunc status=none || ended=${PIPESTATUS[0]}${PIPESTATUS[1]}
+    [ "$ended" != 0 ] || return 0
+    # Its server cannot begin in the middle.
+    [ "$ended" != 330 ] || : >"$1"
+    sleep 5
+  done
+  return 1
+}
 fetch() { # NAME SHA256 URL
   if ! echo "$2  /kept/$1" | sha256sum -c --status 2>/dev/null; then
     say "fetching $1"
-    got -o "/kept/.$1" "$3"
+    got "/kept/.$1" "$3"
     echo "$2  /kept/.$1" | sha256sum -c --status || { rm -f "/kept/.$1"; fail "$1 is not the file it was"; }
     mv "/kept/.$1" "/kept/$1"
   fi
@@ -168,7 +182,7 @@ bring /kept/pwsh.zip
 script pwsh
 if [ "$BUILD_TOOLS" = 1 ]; then
   say "the Build Tools"
-  got -o vs_BuildTools.exe https://aka.ms/vs/17/release/vs_BuildTools.exe
+  got vs_BuildTools.exe https://aka.ms/vs/17/release/vs_BuildTools.exe
   bring vs_BuildTools.exe
   script tools
 fi

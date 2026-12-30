@@ -6,8 +6,11 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read},
     os::unix::fs::PermissionsExt,
+    panic::resume_unwind,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::mpsc,
+    thread,
     time::Duration,
 };
 
@@ -15,8 +18,8 @@ use sentinel_core::UnixMillis;
 
 use super::{DISK, Image, Licence, META, Windows, dir, is_name};
 use crate::{
-    Error, Result,
-    microvm::{net, stop_unit},
+    Error, Result, memory,
+    microvm::{net, snapshot::clone_file, stop_unit},
     podman,
 };
 
@@ -139,7 +142,7 @@ impl Windows {
         let mut words = vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".to_owned()];
         match &order.medium {
             Some(medium) => {
-                fs::copy(medium, work.join("windows.iso"))?;
+                clone_file(medium, &work.join("windows.iso"))?;
                 words.push("WINDOWS=/w/windows.iso".into());
             }
             None => words.extend([
@@ -191,17 +194,38 @@ impl Windows {
             .stdout(Stdio::piped())
             .spawn()?;
         let mut last = String::new();
-        if let Some(said) = child.stdout.take() {
-            for line in BufReader::new(said.take(MAX_SAID)).split(b'\n') {
-                let line = String::from_utf8_lossy_owned(line?);
-                let line = line.trim();
-                if !line.is_empty() {
-                    say(line);
-                    line.clone_into(&mut last);
+        let said = child.stdout.take();
+        let pid = child.id();
+        let (going, ended) = mpsc::channel();
+        let held = thread::scope(|scope| {
+            // It writes many gigabytes, beside jobs. Whoever cannot be held back does not.
+            let holding = scope.spawn(move || {
+                let held = memory::keep_writing_in_pieces(pid, &format!("{UNIT}.scope"), &ended);
+                if held.is_err() {
+                    let _ = stop_unit("systemctl".as_ref(), UNIT);
                 }
-            }
-        }
+                held
+            });
+            let read = (|| {
+                for line in said
+                    .into_iter()
+                    .flat_map(|said| BufReader::new(said.take(MAX_SAID)).split(b'\n'))
+                {
+                    let line = String::from_utf8_lossy_owned(line?);
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        say(line);
+                        line.clone_into(&mut last);
+                    }
+                }
+                Ok(())
+            })();
+            drop(going);
+            let held = holding.join().unwrap_or_else(|panic| resume_unwind(panic));
+            read.and(held)
+        });
         let status = child.wait()?;
+        held?;
         if !status.success() {
             return Err(unprepared(format!("the image was not built: {last}")));
         }
