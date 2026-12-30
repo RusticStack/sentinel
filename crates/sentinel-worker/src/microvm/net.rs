@@ -440,6 +440,8 @@ exit "$code"
 /// has an uplink attaches `pasta` to the new network namespace once its first process has said its pid.
 /// Everything it starts is in the scope, so stopping the scope ends the VMM and `pasta` together.
 ///
+/// What the machine unmounts goes from the VM's copy of the mounts too (`slave`), or every running VM would keep the disk.
+///
 /// Its input is locked while the VM is on its way into the scope; it lets go first, before anything it starts could
 /// keep the lock.
 const LAUNCH_SCRIPT: &str = r#"#!/bin/sh
@@ -447,9 +449,9 @@ exec </dev/null
 dir=$1
 shift
 if [ ! -f "$dir/uplink" ]; then
-	exec podman --transient-store unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
+	exec podman --transient-store unshare unshare --mount --propagation slave --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
 fi
-podman --transient-store unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
+podman --transient-store unshare unshare --mount --propagation slave --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
 inner=$!
 until [ -s "$dir/netns.pid" ]; do
 	if ! kill -0 "$inner" 2>/dev/null; then
