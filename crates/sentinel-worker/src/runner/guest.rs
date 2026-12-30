@@ -221,6 +221,7 @@ mod tests {
             monitor: microvm::Monitor::Firecracker("/usr/local/bin/firecracker".into()),
             kernel: PathBuf::from("/var/lib/sentinel/vmlinux"),
             agent: PathBuf::from("/var/lib/sentinel/sentinel-agent"),
+            guest_agent: None,
             snapshots: true,
         })
     }

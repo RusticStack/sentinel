@@ -128,6 +128,8 @@ pub struct Setup {
     pub monitor: Monitor,
     pub kernel: PathBuf,
     pub agent: PathBuf,
+    /// The agent of the guest where that is not `agent`: a Windows image has one of its own, which is exchanged for this one.
+    pub guest_agent: Option<PathBuf>,
     /// Whether VMs start from snapshots of a booted guest. Off, every VM boots cold.
     pub snapshots: bool,
 }
@@ -168,7 +170,12 @@ impl Setup {
 
     /// What the snapshots of this setup depend on.
     fn basis(&self, initrd: Option<&Path>) -> io::Result<String> {
-        snapshot::basis(initrd, &self.kernel, self.monitor.program())
+        snapshot::basis(
+            initrd,
+            &self.kernel,
+            self.monitor.program(),
+            self.guest_agent.as_deref(),
+        )
     }
 
     /// Removes the snapshots that its monitor made with something else.
@@ -977,6 +984,8 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
             stream.set_read_timeout(Some(
                 left.clamp(Duration::from_millis(50), Duration::from_secs(5)),
             ))?;
+            // A guest that reads nothing more would otherwise hold a request, and the job's place, for good.
+            stream.set_write_timeout(Some(CONTROL_TIMEOUT))?;
             stream.write_all(format!("CONNECT {}\n", agent::PORT).as_bytes())?;
             let mut line = String::new();
             BufReader::new(stream.try_clone()?).read_line(&mut line)?;
@@ -994,11 +1003,18 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
             )?;
             match agent::read::<Reply>(&mut stream)? {
                 Some(Reply::Ready { version, .. }) if version == agent::VERSION => {}
+                Some(Reply::Ready { version, .. }) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "it speaks version {version} and this worker {}",
+                            agent::VERSION
+                        ),
+                    ));
+                }
                 other => return Err(io::Error::other(format!("agent answered {other:?}"))),
             }
             stream.set_read_timeout(None)?;
-            // A guest that reads nothing more would otherwise hold a request, and the job's place, for good.
-            stream.set_write_timeout(Some(CONTROL_TIMEOUT))?;
             let (tx, rx) = mpsc::sync_channel(REPLY_FRAMES);
             let mut reader = BufReader::with_capacity(agent::CHUNK, stream.try_clone()?);
             thread::Builder::new()
@@ -1024,6 +1040,12 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
                 if Instant::now() >= deadline {
                     return Err(Error::Preparation(format!(
                         "the guest agent did not answer: {e}"
+                    )));
+                }
+                // It answered, and will say the same again.
+                if e.kind() == io::ErrorKind::Unsupported {
+                    return Err(Error::Preparation(format!(
+                        "the guest agent does not fit: {e}"
                     )));
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -1697,10 +1719,13 @@ impl Plan<'_> {
         Ok(Some(policy.guest_rules()))
     }
 
-    /// Prepares the way to the agent of a guest without vsock.
-    fn open_door(&self, dir: &Path, keyed: bool) -> Result<()> {
+    /// Prepares the way to the agent of a guest without vsock. One that is `booted` has the agent of its image, while a
+    /// snapshot was made with this worker's.
+    fn open_door(&self, dir: &Path, keyed: bool, booted: bool) -> Result<()> {
         if self.shape.system == System::Windows {
-            door::open(dir, keyed)?;
+            let agent = self.setup.guest_agent.as_deref().filter(|_| booted);
+            let agent = agent.map(fs::read).transpose()?;
+            door::open(dir, keyed, agent.map(Into::into))?;
         }
         Ok(())
     }
@@ -1844,7 +1869,7 @@ impl Plan<'_> {
     /// The cold boot: the pinned kernel, the initramfs, the image and a fresh scratch disk.
     fn cold(&self) -> Result<(Vmm, Client)> {
         self.new_scratch(self.dir)?;
-        self.open_door(self.dir, true)?;
+        self.open_door(self.dir, true, true)?;
         let args = self.setup.monitor.boot(self.dir, &self.shape, false)?;
         let rules = self.rules()?;
         let mut vmm = self.spawn(
@@ -1939,7 +1964,7 @@ impl Plan<'_> {
         let (dir, unit) = (self.dir, self.unit);
         self.new_scratch(dir)?;
         // Each machine of the snapshot is claimed by its own attempt.
-        self.open_door(dir, false)?;
+        self.open_door(dir, false, true)?;
         let args = self.setup.monitor.boot(dir, &self.shape, true)?;
         // The template has the tap and the rules a VM of its shape has, but no uplink: it never runs a job.
         let rules = self.rules()?;
@@ -2033,7 +2058,7 @@ impl Plan<'_> {
     /// with no configuration that loads the snapshot, then the agent told the time and given fresh entropy.
     fn restore(&self, snap: &snapshot::Snapshot) -> Result<(Vmm, Client)> {
         self.copy_scratch(snap)?;
-        self.open_door(self.dir, true)?;
+        self.open_door(self.dir, true, false)?;
         let args = self.setup.monitor.wait();
         let rules = self.rules()?;
         let mut vmm = self.spawn(
@@ -3636,6 +3661,7 @@ mod tests {
             monitor: Monitor::Firecracker(dir.path().join("firecracker")),
             kernel: dir.path().join("vmlinux"),
             agent: dir.path().join("sentinel-agent"),
+            guest_agent: None,
             snapshots: true,
         };
         let error = setup.check().unwrap_err();
@@ -3682,6 +3708,7 @@ mod tests {
             monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent,
+            guest_agent: None,
             snapshots: true,
         };
         for _ in 0..20 {
@@ -3708,6 +3735,7 @@ mod tests {
             monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
+            guest_agent: None,
             snapshots: true,
         };
         assert!(setup.check().unwrap_err().contains("firecracker"));
@@ -4364,6 +4392,7 @@ mod tests {
             monitor: Monitor::Firecracker(file("firecracker")),
             kernel: file("vmlinux"),
             agent: file("agent"),
+            guest_agent: None,
             snapshots: true,
         };
         let own = initramfs(root.path(), &setup).unwrap();
@@ -4807,6 +4836,29 @@ mod tests {
             .unwrap();
             serve(stream)
         })
+    }
+
+    #[test]
+    fn an_agent_of_another_version_ends_the_wait_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("a.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let agent = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = [0; 64];
+            assert!(stream.read(&mut line).unwrap() > 0);
+            stream.write_all(b"OK 1\n").unwrap();
+            let _: Request = agent::read(&mut stream).unwrap().unwrap();
+            let ready = Reply::Ready {
+                version: agent::VERSION - 1,
+                kernel: "test".into(),
+            };
+            agent::write(&mut stream, &ready).unwrap();
+        });
+        let far = Instant::now() + Duration::from_secs(3600);
+        let error = connect(&socket, far, &mut || true).err().unwrap();
+        assert!(error.to_string().contains("does not fit"), "{error}");
+        agent.join().unwrap();
     }
 
     fn client_of(socket: &Path) -> Client {
@@ -5291,6 +5343,7 @@ mod tests {
             monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
+            guest_agent: None,
             snapshots: true,
         };
         let limits = Limits {

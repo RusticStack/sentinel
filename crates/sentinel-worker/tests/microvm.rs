@@ -45,6 +45,7 @@ fn setup() -> Setup {
         monitor: monitor::monitor(),
         kernel,
         agent,
+        guest_agent: None,
         snapshots: true,
     };
     setup.check().unwrap();
@@ -228,6 +229,7 @@ fn what_a_guest_writes_to_its_console_takes_no_disk_of_the_worker() {
 fn a_directory_is_read_in_the_same_order_in_every_guest() {
     // Guests restored from one snapshot share its disk.
     let setup = Setup {
+        guest_agent: None,
         snapshots: false,
         ..setup()
     };

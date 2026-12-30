@@ -1,7 +1,8 @@
 //! The agent of a Windows machine: a service of the system account that serves the worker over TCP.
 //!
 //! It listens before any code of a job is in the machine, takes its port for itself alone and never opens it again: when it
-//! ends, the worker sees the attempt end. A step runs as the user of the image's desktop session, so that it can open
+//! ends, the worker sees the attempt end. Only before anybody has claimed the machine does it make room for the agent of a
+//! worker that is newer than its image, which then runs as its child. A step runs as the user of the image's desktop session, so that it can open
 //! windows, in one job object with all other steps. What the worker does to files is done as that user too: a link the job
 //! left leads nowhere the job could not go itself, and the files belong to it.
 //!
@@ -14,12 +15,13 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
     os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket},
     path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use sentinel_protocol::agent::{self, Reply, Request, Stream, auth};
@@ -48,11 +50,50 @@ const SIGN_IN: Duration = Duration::from_secs(120);
 /// How far the clock may be from what the worker set it to when that was read back.
 const CLOCK_SLACK: Duration = Duration::from_secs(1);
 
+/// The argument of an agent that runs in the place of the image's own.
+const NEWER_ARG: &str = "newer";
+/// How long the port may stay taken by the connections of the agent before this one.
+const PORT_FREE: Duration = Duration::from_secs(20);
+
 pub fn main() {
-    if let Err(e) = service::run(|| serve_all(&listen()?, DRIVE.into(), User::Session)) {
+    let ended = if std::env::args().nth(1).as_deref() == Some(NEWER_ARG) {
+        run(false)
+    } else {
+        service::run(|| run(true))
+    };
+    if let Err(e) = ended {
         eprintln!("sentinel-agent: {e}");
         std::process::exit(1);
     }
+}
+
+/// Serves until the machine ends, or as long as the agent does that this one is exchanged for.
+fn run(renewable: bool) -> io::Result<()> {
+    let program = std::env::current_exe()?;
+    let own = auth::Program {
+        hash: blake3::hash(&fs::read(&program)?),
+        renewable,
+    };
+    let since = Instant::now();
+    let listener = loop {
+        match listen() {
+            Err(_) if !renewable && since.elapsed() < PORT_FREE => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            listener => break listener?,
+        }
+    };
+    // Only the system may write beside the agent.
+    let newer = program.with_file_name("newer").join("sentinel-agent.exe");
+    serve_all(&listener, DRIVE.into(), User::Session, own, &newer)?;
+    drop(listener);
+    let ended = Command::new(newer)
+        .arg(NEWER_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    Err(io::Error::other(format!("the newer agent ended: {ended}")))
 }
 
 /// The parts of a machine that its connections share.
@@ -60,13 +101,25 @@ struct Machine {
     /// Where the worker's paths are.
     root: PathBuf,
     key: OnceLock<auth::Key>,
+    own: auth::Program,
+    /// Whether the agent that takes this one's place is there.
+    exchanged: AtomicBool,
     steps: Arc<Steps>,
 }
 
-fn serve_all(listener: &TcpListener, root: PathBuf, user: User) -> io::Result<()> {
+/// Serves every connection. It returns when the program of another agent is at `newer`.
+fn serve_all(
+    listener: &TcpListener,
+    root: PathBuf,
+    user: User,
+    own: auth::Program,
+    newer: &Path,
+) -> io::Result<()> {
     let machine = Arc::new(Machine {
         root,
         key: OnceLock::new(),
+        own,
+        exchanged: AtomicBool::new(false),
         steps: Arc::new(Steps::new(user)?),
     });
     let unknown = Arc::new(AtomicUsize::new(0));
@@ -79,19 +132,42 @@ fn serve_all(listener: &TcpListener, root: PathBuf, user: User) -> io::Result<()
                 continue;
             }
         };
+        if machine.exchanged.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         if unknown.fetch_add(1, Ordering::SeqCst) >= MAX_UNKNOWN {
             unknown.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
         let (machine, unknown) = (Arc::clone(&machine), Arc::clone(&unknown));
+        let (newer, here) = (newer.to_owned(), listener.local_addr()?.port());
         thread::spawn(move || {
-            let known = introduce(stream, &machine.key);
+            let known = introduce(stream, &machine);
             unknown.fetch_sub(1, Ordering::SeqCst);
-            if let Ok(stream) = known {
-                let _ = serve(stream, &machine);
+            match known {
+                Ok((stream, auth::Entered::Worker)) => {
+                    let _ = serve(stream, &machine);
+                }
+                Ok((mut stream, auth::Entered::Newer(program))) => {
+                    let ready = install(&newer, &program).and_then(|()| auth::taken(&mut stream));
+                    drop(stream);
+                    if ready.is_ok() {
+                        machine.exchanged.store(true, Ordering::SeqCst);
+                        // The loop above waits for a connection.
+                        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, here));
+                    }
+                }
+                Err(_) => {}
             }
         });
     }
+}
+
+fn install(at: &Path, program: &[u8]) -> io::Result<()> {
+    if let Some(dir) = at.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(at, program)
 }
 
 /// The agent's port, which no other process can bind as well, whatever options it sets.
@@ -155,15 +231,15 @@ fn listen_on(address: SocketAddrV4) -> io::Result<TcpListener> {
     Ok(TcpListener::from(socket))
 }
 
-fn introduce(mut stream: TcpStream, key: &OnceLock<auth::Key>) -> io::Result<TcpStream> {
+fn introduce(mut stream: TcpStream, machine: &Machine) -> io::Result<(TcpStream, auth::Entered)> {
     stream.set_nodelay(true)?;
-    // Each read may take this long, and there are at most three.
+    // Each read may take this long. There are at most three, but for a program, which nobody sends once a job is here.
     stream.set_read_timeout(Some(INTRODUCTION))?;
     stream.set_write_timeout(Some(INTRODUCTION))?;
-    auth::accept(&mut stream, key)?;
+    let entered = auth::accept(&mut stream, &machine.key, &machine.own)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
-    Ok(stream)
+    Ok((stream, entered))
 }
 
 fn answer(result: io::Result<()>, what: &str) -> Reply {
@@ -271,6 +347,13 @@ fn serve(stream: TcpStream, machine: &Machine) -> io::Result<()> {
                 let wiped = steps.as_user(|| dirs.iter().try_for_each(|dir| wipe(&at(dir)?)));
                 send(&writer, &answer(wiped, "wipe"))?;
             }
+            // Cloud Hypervisor's guests get their caches as copies.
+            Request::Caches { .. } => send(
+                &writer,
+                &Reply::Failed {
+                    message: "there is no drive with caches in a Windows machine".into(),
+                },
+            )?,
             Request::Shutdown => {
                 let asked = std::process::Command::new("C:\\Windows\\System32\\shutdown.exe")
                     .args(["/s", "/t", "0", "/f"])

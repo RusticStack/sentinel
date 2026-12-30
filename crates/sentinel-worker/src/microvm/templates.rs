@@ -216,6 +216,7 @@ mod tests {
             monitor: Monitor::Firecracker("/nowhere/firecracker".into()),
             kernel: "/nowhere/vmlinux".into(),
             agent: "/nowhere/agent".into(),
+            guest_agent: None,
             snapshots: true,
         }
     }

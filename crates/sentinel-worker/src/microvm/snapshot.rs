@@ -113,8 +113,13 @@ fn host_identity() -> &'static str {
 }
 
 /// What every snapshot of a VMM depends on, whatever its image and shape. A Windows guest has no `initrd`.
-pub(super) fn basis(initrd: Option<&Path>, kernel: &Path, vmm: &Path) -> io::Result<String> {
-    let text = format!(
+pub(super) fn basis(
+    initrd: Option<&Path>,
+    kernel: &Path,
+    vmm: &Path,
+    guest_agent: Option<&Path>,
+) -> io::Result<String> {
+    let mut text = format!(
         "{FORMAT}\0{}\0{}\0{}\0{}\0{}",
         super::CPU_CONFIG,
         initrd
@@ -125,6 +130,9 @@ pub(super) fn basis(initrd: Option<&Path>, kernel: &Path, vmm: &Path) -> io::Res
         file_identity(vmm)?,
         host_identity(),
     );
+    if let Some(agent) = guest_agent {
+        text = format!("{text}\0{}", file_identity(agent)?);
+    }
     Ok(blake3::hash(text.as_bytes()).to_hex()[..16].to_owned())
 }
 
@@ -520,7 +528,7 @@ mod tests {
         args: &str,
     ) -> String {
         let (kernel, firecracker, initrd) = files;
-        let basis = basis(Some(initrd), kernel, firecracker).unwrap();
+        let basis = basis(Some(initrd), kernel, firecracker, None).unwrap();
         name(KEY, rootfs, &basis, shape, args)
     }
 
@@ -578,7 +586,7 @@ mod tests {
     fn a_replaced_kernel_agent_or_firecracker_is_a_different_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let (kernel, firecracker, initrd) = files(dir.path());
-        let of = |initrd: &Path| basis(Some(initrd), &kernel, &firecracker).unwrap();
+        let of = |initrd: &Path| basis(Some(initrd), &kernel, &firecracker, None).unwrap();
         let named = |basis: &str| name(KEY, "r", basis, &shape(), "a");
         let own = of(&initrd);
         assert_eq!(own, of(&initrd));
@@ -589,7 +597,10 @@ mod tests {
             assert_ne!(before, of(&initrd));
             assert_ne!(named(&before), named(&of(&initrd)));
         }
-        assert!(basis(Some(&initrd), &dir.path().join("none"), &firecracker).is_err());
+        assert!(basis(Some(&initrd), &dir.path().join("none"), &firecracker, None).is_err());
+        // An exchanged agent is in the memory that is saved.
+        let with = |agent: &Path| basis(None, &kernel, &firecracker, Some(agent)).unwrap();
+        assert_ne!(with(&initrd), with(&kernel));
     }
 
     #[test]

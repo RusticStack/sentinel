@@ -3311,6 +3311,7 @@ mod tests {
             windows: Some(Arc::new(crate::microvm::windows::Windows {
                 cloud_hypervisor: "/none".into(),
                 firmware: "/none".into(),
+                agent: "/none".into(),
                 image: "server".into(),
                 trial: false,
             })),

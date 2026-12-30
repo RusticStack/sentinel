@@ -35,6 +35,8 @@ pub struct Windows {
     pub cloud_hypervisor: PathBuf,
     /// The UEFI firmware (`CLOUDHV.fd`).
     pub firmware: PathBuf,
+    /// The agent that machines run (`sentinel-agent.exe`), whichever their image was made with.
+    pub agent: PathBuf,
     /// The image jobs get.
     pub image: String,
     /// Whether an evaluation may take jobs: only the operator can say that they are a trial.
@@ -212,6 +214,7 @@ impl Windows {
             kernel: self.firmware.clone(),
             // Its Linux build is the way to the one in the machine.
             agent: crate::step_agent::program().to_owned(),
+            guest_agent: Some(self.agent.clone()),
             snapshots: true,
         }
     }

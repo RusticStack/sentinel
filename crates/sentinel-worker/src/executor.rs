@@ -4145,6 +4145,7 @@ mod bookkeeping_tests {
         executor.state().runtime.windows = Some(Arc::new(crate::microvm::windows::Windows {
             cloud_hypervisor: dir.path().join("cloud-hypervisor"),
             firmware: dir.path().join("CLOUDHV.fd"),
+            agent: dir.path().join("sentinel-agent.exe"),
             image: "server".into(),
             trial: true,
         }));

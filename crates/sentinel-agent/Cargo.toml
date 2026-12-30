@@ -15,6 +15,8 @@ sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# Without assembly: it hashes little, and so needs no assembler to be checked for Windows elsewhere.
+blake3 = { workspace = true, features = ["pure"] }
 sentinel-protocol = { path = "../sentinel-protocol", features = ["agent-auth", "archive"] }
 windows-sys = { workspace = true, features = [
     "Win32_Networking_WinSock",

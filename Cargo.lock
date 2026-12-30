@@ -1197,6 +1197,7 @@ dependencies = [
 name = "sentinel-agent"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "libc",
  "sentinel-protocol",
  "tar",

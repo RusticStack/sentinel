@@ -453,6 +453,7 @@ mod worker {
     pub struct WindowsMachines {
         pub cloud_hypervisor: PathBuf,
         pub firmware: PathBuf,
+        pub agent: PathBuf,
         /// The name of the image, which was built on this machine.
         pub image: String,
         /// An evaluation of Windows may take jobs.
@@ -665,7 +666,7 @@ mod worker {
                 );
                 toml::from_str::<WorkerFile>(&text).map(|file| file.microvm.unwrap().windows)
             };
-            const FILES: &str = "[microvm.windows]\ncloud_hypervisor = '/a/ch'\nfirmware = '/a/CLOUDHV.fd'\nimage = 'server'\n";
+            const FILES: &str = "[microvm.windows]\ncloud_hypervisor = '/a/ch'\nfirmware = '/a/CLOUDHV.fd'\nagent = '/a/agent.exe'\nimage = 'server'\n";
             assert!(parse("").unwrap().is_none());
             assert!(!parse(FILES).unwrap().unwrap().trial);
             let trial = parse(&format!("{FILES}trial = true\n"));

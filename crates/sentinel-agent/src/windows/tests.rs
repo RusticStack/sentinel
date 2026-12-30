@@ -22,7 +22,14 @@ impl Worker {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("workspace")).unwrap();
         let at = root.path().to_owned();
-        thread::spawn(move || serve_all(&listener, at, User::Caller));
+        thread::spawn(move || {
+            let own = auth::Program {
+                hash: blake3::hash(b"own"),
+                renewable: true,
+            };
+            let newer = at.join("newer/agent.exe");
+            serve_all(&listener, at, User::Caller, own, &newer)
+        });
         let mut stream = TcpStream::connect(address).unwrap();
         auth::claim(&mut stream, &KEY).unwrap();
         let mut worker = Worker {
@@ -359,4 +366,35 @@ fn a_desktop_is_complete_when_it_started_nothing_for_a_while_and_one_that_never_
     })
     .unwrap();
     assert!(began.elapsed() >= Duration::from_millis(300));
+}
+
+#[test]
+fn an_agent_makes_room_only_for_a_program_that_arrived_whole() {
+    let listener = listen_on(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let newer = root.path().join("newer").join("agent.exe");
+    let at = newer.clone();
+    let agent = thread::spawn(move || {
+        let own = auth::Program {
+            hash: blake3::hash(b"own"),
+            renewable: true,
+        };
+        serve_all(&listener, DRIVE.into(), User::Caller, own, &at)
+    });
+    let program = vec![5; 300_000];
+    let hash = blake3::hash(&program);
+
+    let mut broken = TcpStream::connect(address).unwrap();
+    assert!(!auth::is(&mut broken, &hash).unwrap());
+    broken.write_all(&300_000u32.to_le_bytes()).unwrap();
+    broken.write_all(&program[..1000]).unwrap();
+    drop(broken);
+    // The one of the image still answers, and nothing of the other is there.
+    let mut whole = TcpStream::connect(address).unwrap();
+    assert!(!auth::is(&mut whole, &hash).unwrap());
+    assert!(!newer.exists());
+    auth::give(&mut whole, &program).unwrap();
+    agent.join().unwrap().unwrap();
+    assert_eq!(fs::read(&newer).unwrap(), program);
 }

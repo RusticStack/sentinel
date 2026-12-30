@@ -188,6 +188,7 @@ fn setup(config: &WorkerConfig) -> Option<Setup> {
         monitor: sentinel_worker::microvm::Monitor::Firecracker(files.firecracker.clone()),
         kernel: files.kernel.clone(),
         agent: sentinel_worker::step_agent::program().to_owned(),
+        guest_agent: None,
         snapshots: true,
     })
 }
@@ -197,6 +198,7 @@ fn windows(config: &WorkerConfig) -> Option<Windows> {
     Some(Windows {
         cloud_hypervisor: files.cloud_hypervisor.clone(),
         firmware: files.firmware.clone(),
+        agent: files.agent.clone(),
         image: files.image.clone(),
         trial: files.trial,
     })
