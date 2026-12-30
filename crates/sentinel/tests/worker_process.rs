@@ -38,13 +38,23 @@ impl Worker {
     /// Runs the worker of `root`, with the programs in its `bin` before the machine's and its service manager's
     /// socket at `notify`.
     fn run(root: tempfile::TempDir, controller: std::net::SocketAddr, fingerprint: &str) -> Worker {
+        let data = root.path().join("data");
+        Worker::run_in(root, &data, controller, fingerprint)
+    }
+
+    fn run_in(
+        root: tempfile::TempDir,
+        data: &Path,
+        controller: std::net::SocketAddr,
+        fingerprint: &str,
+    ) -> Worker {
         let bin = root.path().join("bin");
         let config = root.path().join("worker.toml");
         fs::write(
             &config,
             format!(
                 "data_dir = \"{}\"\nlog_format = \"json\"\ncontroller = \"{controller}\"\ncontroller_fingerprint = \"{fingerprint}\"\n",
-                root.path().join("data").display()
+                data.display()
             ),
         )
         .unwrap();
@@ -203,6 +213,46 @@ fn a_worker_is_ready_when_it_can_run_jobs_and_then_reports_its_link() {
     // SAFETY: signals the child this test started and has not reaped.
     unsafe { libc::kill(worker.process.id() as i32, libc::SIGTERM) };
     assert_eq!(worker.exit(), Some(0), "{}", worker.log());
+}
+
+/// Until a worker process has ended, the next one touches nothing in its data directory.
+#[test]
+fn a_second_worker_waits_for_the_data_directory_until_the_first_has_ended() {
+    let wait = |worker: &Worker, event: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !worker.log().contains(event) {
+            assert!(Instant::now() < deadline, "{event}: {}", worker.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let ask = |worker: &Worker| {
+        // SAFETY: signals the child this test started and has not reaped.
+        unsafe { libc::kill(worker.process.id() as i32, libc::SIGTERM) };
+    };
+    let mut first = Worker::start(away(), &"ab".repeat(32));
+    wait(&first, "\"link_configured\"");
+    let data = first.root.path().join("data");
+    let beside = || {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(first.root.path().join("bin"), root.path().join("bin")).unwrap();
+        let worker = Worker::run_in(root, &data, away(), &"ab".repeat(32));
+        wait(&worker, "\"data_dir_in_use\"");
+        worker
+    };
+    let (mut second, mut asked) = (beside(), beside());
+    ask(&asked);
+    assert_eq!(asked.exit(), Some(0), "{}", asked.log());
+    assert!(!asked.log().contains("link_configured"), "{}", asked.log());
+    assert!(
+        !second.log().contains("link_configured"),
+        "{}",
+        second.log()
+    );
+    ask(&first);
+    assert_eq!(first.exit(), Some(0), "{}", first.log());
+    wait(&second, "\"link_configured\"");
+    ask(&second);
+    assert_eq!(second.exit(), Some(0), "{}", second.log());
 }
 
 /// Neither a controller that is away nor a container runtime that does not answer ends the worker.
