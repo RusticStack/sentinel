@@ -1021,7 +1021,7 @@ services:
         command = "cat /proc/self/attr/current && echo && for label in $(ls /cache/labels); do cat /cache/labels/$label || exit 1; done && date +%s >/cache/labels/$(date +%s) && echo of the job >mine && sleep SECONDS"
         run = lambda seconds: self.push(self.pipeline("container", "", command.replace("SECONDS", str(seconds))).replace("    steps:", cache), "labels")
         first, second = (self.wait(run(1)) for _ in range(2))
-        level = re.findall(r"container_t:(s0:c\d+,c\d+)", self.log(first) + self.log(second))
+        level = re.findall(r"container_t:(s0:c[\dc.,]+)", self.log(first) + self.log(second))
         self.show("jobs of one organization have the same categories and read each other's cache",
                   first["state"] == second["state"] == "passed" and len(level) == 2 and level[0] == level[1] and re.search(r"\b\d{10}\b", self.log(second)) is not None, f"{self.ended(first)}; {self.ended(second)}")
         running = run(60)
@@ -1035,8 +1035,11 @@ services:
 $as run --rm --pull never --network none --security-opt label=level:{categories} --volume {data}:/d:ro $($as images --quiet | head -n 1) cat /d{path}""")[0] == 0
 
         stored = w.ok(f"sudo find {data} -path '*/cache/*/payload/*' -type f | grep .").splitlines()[0].removeprefix(data)
-        labels = w.ok(f"sudo ls -dZ {data}/workspaces {data}{Path(mine).parent} {data}{mine} {data}{stored} /run/user/*/sentinel-*/step-delivery/*; rpm -q container-selinux selinux-policy; findmnt -no OPTIONS {data}")
+        labels = w.ok(f"sudo ls -dZ {data}/workspaces {data}{Path(mine).parent} {data}{mine} {data}{stored}; rpm -q container-selinux selinux-policy; findmnt -no OPTIONS {data}")
         other = "s0:c1,c2" if level[0] != "s0:c1,c2" else "s0:c1,c3"
+        # They lie outside the data directory, and only root gets as far as to list them.
+        steps = w.ok("sudo sh -c 'ls -dZ /run/user/*/sentinel-*/step-delivery/*'")
+        self.show("the files of the job's steps have the categories of its organization", all(f":container_file_t:{level[0]} " in line for line in steps.strip().splitlines()), steps)
         self.show("a container of the same organization reads the job's files and its cache, one of another does not",
                   all(reads(level[0], path) and not reads(other, path) for path in (mine, stored)), labels)
         self.show("no container reads the worker's own files", not any(reads(level[0], path) for path in ("/worker.key", "/registry-auth/anonymous.json")),

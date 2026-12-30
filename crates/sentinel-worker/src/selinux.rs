@@ -1,6 +1,7 @@
 //! What SELinux, where it is on, has to be told before a container may use what the worker mounts into it.
 
 use std::{
+    collections::BTreeSet,
     io,
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
@@ -32,13 +33,18 @@ pub(crate) fn container_arguments(tenant: &[u8; 16]) -> impl Iterator<Item = Str
     .flatten()
 }
 
-/// Two different categories of the 1024 there are. One alone would be shared by far more organizations.
+/// Four of the 1024 categories there are, which make 45 billion sets. Of the pairs that Podman takes there are half a
+/// million, and SELinux keeps nothing apart between two organizations with the same one.
 fn level(tenant: &[u8; 16]) -> String {
     let hash = blake3::hash(tenant);
-    let [a, b, c, d, ..] = *hash.as_bytes();
-    let first = u16::from_le_bytes([a, b]) % 1024;
-    let second = (first + 1 + u16::from_le_bytes([c, d]) % 1023) % 1024;
-    format!("s0:c{},c{}", first.min(second), first.max(second))
+    let mut categories = BTreeSet::new();
+    for bytes in hash.as_bytes().as_chunks::<2>().0 {
+        if categories.len() < 4 {
+            categories.insert(u16::from_le_bytes(*bytes) % 1024);
+        }
+    }
+    let categories = categories.iter().map(|category| format!("c{category}"));
+    format!("s0:{}", categories.collect::<Vec<_>>().join(","))
 }
 
 /// A connection of which a container may inherit an end. A socket has the label of the process that makes it, and that of
@@ -129,19 +135,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_organization_has_two_categories_of_its_own() {
+    fn every_organization_has_categories_that_no_other_has_together() {
         let mut levels = std::collections::HashSet::new();
-        for number in 0..1000u128 {
+        for number in 0..5000u128 {
             let level = level(&number.to_le_bytes());
-            let (first, second) = level
-                .strip_prefix("s0:c")
-                .and_then(|level| level.split_once(",c"))
-                .unwrap();
-            let (first, second): (u16, u16) = (first.parse().unwrap(), second.parse().unwrap());
-            assert!(first < second && second < 1024, "{level}");
-            levels.insert(level);
+            let categories = level.strip_prefix("s0:c").unwrap().split(",c");
+            let categories: Vec<u16> = categories.map(|c| c.parse().unwrap()).collect();
+            assert!(
+                categories.len() == 4 && categories.is_sorted() && categories[3] < 1024,
+                "{level}"
+            );
+            assert!(levels.insert(level), "two organizations have the same");
         }
-        assert!(levels.len() > 980, "{}", levels.len());
     }
 
     #[test]
