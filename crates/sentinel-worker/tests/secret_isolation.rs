@@ -19,6 +19,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -242,6 +243,36 @@ fn settled(live: &Live, job: sentinel_core::JobId) -> sentinel_store::jobs::JobR
     live.job(job)
 }
 
+/// Puts a Podman first in the path that refuses once to remove private images when the returned file exists.
+fn refusing_podman(scratch: &Path) -> PathBuf {
+    let (dir, refuse) = (scratch.join("bin"), scratch.join("refuse"));
+    let path = std::env::var("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("podman"))
+        .find(|podman| podman.exists())
+        .unwrap();
+    fs::create_dir(&dir).unwrap();
+    let podman = dir.join("podman");
+    fs::write(
+        &podman,
+        format!(
+            "#!/bin/sh
+case \" $* \" in *' unshare rm -rf -- '*/image-stores/*|*' unshare rm -rf -- '*/tenants/gone-*)
+  if rm '{}' 2>/dev/null; then echo 'rm: cannot remove: Directory not empty' >&2; exit 1; fi ;;
+esac
+exec '{}' \"$@\"
+",
+            refuse.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+    // SAFETY: as for the registries above.
+    unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
+    refuse
+}
+
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
@@ -266,6 +297,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
     // environment (the registry helpers above ran to completion), and this
     // binary holds this one test.
     unsafe { std::env::set_var("CONTAINERS_REGISTRIES_CONF", &conf) };
+    let refuse = refusing_podman(scratch.path());
 
     let marker = format!("tenant-a-private-{}", AttemptId::new());
     let build = scratch.path().join("build");
@@ -605,25 +637,32 @@ jobs:
         panic!("a private store");
     };
     let kept = graph.parent().unwrap();
+    let set_aside = || {
+        let homes = fs::read_dir(live.worker_dir.join("tenants")).into_iter();
+        let mut names = homes.flatten().flatten().map(|entry| entry.file_name());
+        names.any(|name| name.to_string_lossy().starts_with("gone-"))
+    };
     let marked = live.worker;
     live.store
         .writer()
         .write(move |tx| workers::set_exposed(tx, Authority::HostLocal, marked, true))
         .unwrap();
     live.controller().wake();
-    for _ in 0..2 {
+    // Podman refuses once after each job. The worker tries again within half a minute, and no other job comes that would.
+    let gone = || {
         eventually(
             "the private images are gone",
-            Duration::from_secs(60),
-            || !kept.exists(),
+            Duration::from_secs(120),
+            || !kept.exists() && !set_aside(),
         );
+    };
+    for _ in 0..2 {
+        gone();
+        fs::write(&refuse, "").unwrap();
         run_private();
     }
-    eventually(
-        "the private images are gone",
-        Duration::from_secs(60),
-        || !kept.exists(),
-    );
+    gone();
+    assert!(!refuse.exists(), "Podman was asked and refused");
     let runtime = sentinel_worker::runtime_dir(&live.worker_dir);
     let (worker, worker_dir) = (live.worker, live.worker_dir.clone());
     live.stop();

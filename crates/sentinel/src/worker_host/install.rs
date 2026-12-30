@@ -470,7 +470,10 @@ pub fn upgrade(layout: &Layout, host: &mut dyn Host, args: &UpgradeArgs) -> Resu
         }
     }
     let new = release::place(layout, source, PACKAGE)?;
-    release::upgrade(layout, host, &Worker, &new)
+    release::upgrade(layout, host, &Worker, &new)?;
+    // The unit that has just started the worker sees to it that this stays.
+    disk::keep(&layout.data);
+    Ok(())
 }
 
 #[derive(Deserialize)]

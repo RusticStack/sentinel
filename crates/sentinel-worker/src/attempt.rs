@@ -2792,6 +2792,10 @@ fn publish_caches(
         sources,
         beside: Vec::new(),
     };
+    // The caches that are not compiler output, each with the generation the job left, and what the compiler output that
+    // the job was given was built beside.
+    let mut beside: Vec<(usize, String)> = Vec::new();
+    let mut restored: Vec<(usize, sentinel_cache::Basis)> = Vec::new();
     // Compiler output last: its record names what it was built beside.
     let mut order: Vec<usize> = (0..job.caches.len()).collect();
     order.sort_by_key(|index| job.caches[*index].scope.class == Class::Compiler);
@@ -2803,7 +2807,7 @@ fn publish_caches(
         attached.finished = finished;
         let compiler = attached.scope.class == Class::Compiler;
         if compiler {
-            attached.basis = basis.clone();
+            restored.push((index, std::mem::replace(&mut attached.basis, basis.clone())));
         }
         let started = Instant::now();
         let committed = sentinel_cache::publish::commit_with_budget(
@@ -2829,6 +2833,7 @@ fn publish_caches(
             }) => {
                 if !compiler {
                     basis.beside.push(Beside { listing, at: None });
+                    beside.push((index, generation.clone()));
                 }
                 attached.stats.committed = Some(sentinel_cache::Committed::Sealed {
                     staged_bytes: bytes,
@@ -2853,6 +2858,7 @@ fn publish_caches(
                         listing: hit.manifest.files_digest,
                         at: attached.at,
                     });
+                    beside.extend(attached.generation.clone().map(|name| (index, name)));
                 }
                 attached.stats.committed = Some(sentinel_cache::Committed::Skipped(why));
                 CacheOutcome::Skipped(why.as_str())
@@ -2873,6 +2879,26 @@ fn publish_caches(
                 outcome,
             },
         );
+    }
+    for (index, basis) in &restored {
+        let output = &job.caches[*index];
+        if sealed.iter().any(|cache| cache.index == *index) {
+            for (used, generation) in &beside {
+                let used = &job.caches[*used];
+                let _ = sentinel_cache::gc::note_use(&cache_root, output, used, generation);
+            }
+        } else if output.is_current(&cache_root) {
+            let known = job.caches.iter().filter_map(|used| match &used.outcome {
+                sentinel_cache::Outcome::Hit(hit) => {
+                    basis.with(&hit.manifest.files_digest)?;
+                    Some((used, used.generation.as_ref()?))
+                }
+                sentinel_cache::Outcome::Miss(_) => None,
+            });
+            for (used, generation) in known {
+                let _ = sentinel_cache::gc::note_use(&cache_root, output, used, generation);
+            }
+        }
     }
     sealed
 }

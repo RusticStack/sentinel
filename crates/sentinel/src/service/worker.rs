@@ -457,8 +457,11 @@ fn executor(
             Notice::StillReadable => {
                 tracing::error!(
                     event = "storage_still_readable",
-                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again after every job"
+                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again every half minute"
                 );
+            }
+            Notice::StillThere(why) => {
+                tracing::error!(event = "storage_not_removed", reason = %without_addresses(&why), "something of an organization without a job, such as its private images, could not be removed, so root can read it; it is tried again every half minute");
             }
             Notice::KeepsNothing => {
                 tracing::warn!(
@@ -601,6 +604,14 @@ fn executor(
         mirror_bytes = budgets.mirror_bytes,
         image_bytes = budgets.image_bytes
     );
+    if let Some((file, missing)) = crate::host::disk::unreserved(data_dir) {
+        tracing::warn!(
+            event = "disk_not_reserved",
+            file = %file.display(),
+            missing_bytes = missing,
+            "the file with the worker's file system is not fully reserved: if this machine's disk fills up, the file system is damaged; `sudo sentinel-worker upgrade` reserves it"
+        );
+    }
     executor.set_storage_budgets(budgets);
     executor.set_measured_disk(true);
     let private = match &network {
