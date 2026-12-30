@@ -199,7 +199,7 @@ One repository holds at most [two thirds of a machine](tenancy.md#what-one-repos
 
 On a machine that also runs other things, jobs share processors, memory and disk with them. The [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered. The limits here hold whatever a job does.
 
-**Disk.** The installer gives the worker an ext4 file system of its own, in the file `/var/lib/sentinel-worker.img`, which nothing jobs do can outgrow. It takes half of the free space, at most 200 GiB, and all of it at once. `--disk GIB` after `--with-packages` in the install command sets another size, and `--disk 0` makes none; then the worker leaves only 2 GiB of the machine's disk free. With less than 40 GiB free it makes none either, unless you name a size. To change it later, uninstall the worker and add it again. A file system that you mounted at `/var/lib/sentinel-worker` yourself, over `/etc/fstab`, is not the installer's: stop the worker, unmount it and take its line away before you uninstall.
+**Disk.** The installer gives the worker an ext4 file system of its own, in the file `/var/lib/sentinel-worker.img`, which nothing jobs do can outgrow. It takes half of the free space, at most 200 GiB, and all of it at once. Some hosting companies run `fstrim` in a rented machine from outside, which gives back what the worker does not use yet: `df` then shows it as free, but do not fill it with something else. `--disk GIB` after `--with-packages` in the install command sets another size, and `--disk 0` makes none; then the worker leaves only 2 GiB of the machine's disk free. With less than 40 GiB free it makes none either, unless you name a size. To change it later, uninstall the worker and add it again. A file system that you mounted at `/var/lib/sentinel-worker` yourself, over `/etc/fstab`, is not the installer's. If it lies in a file, `X-fstrim.notrim` among its options keeps the weekly `fstrim` from giving back the space of that file (util-linux 2.38 or newer, older ones ignore it). Before you uninstall, stop the worker, unmount it and take its line away.
 
 If the file system cannot be mounted one day, the machine starts without it and the worker does not: `systemctl status sentinel-worker` says `Dependency failed`. Jobs never fall back to the machine's own disk.
 
@@ -212,10 +212,12 @@ sudo tee /etc/systemd/system/sentinel-worker-disk.service.d/limit.conf <<'END'
 ExecStartPost=/bin/sh -c 'd=$$(findmnt -nro SOURCE /var/lib/sentinel-worker) && systemctl set-property --runtime user-$$(id -u sentinel-worker).slice IOWriteBandwidthMax= "IOWriteBandwidthMax=$$d 50M"'
 END
 sudo systemctl daemon-reload
-sudo systemctl restart sentinel-worker-disk sentinel-worker
+sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker)
+sudo systemctl restart sentinel-worker-disk
+sudo systemctl start sentinel-worker
 ```
 
-The restart ends running jobs. It works only if `losetup -l` shows 1 under `DIO` for `/var/lib/sentinel-worker.img`, which the installer switches on where the disk can do it: otherwise the machine's memory takes the data first and writes it out without a limit.
+This ends running jobs. It works only if `losetup -l` shows 1 under `DIO` for `/var/lib/sentinel-worker.img`, which the installer switches on where the disk can do it: otherwise the machine's memory takes the data first and writes it out without a limit.
 
 To find the number, start with 25 and double it. At each step let a job write for two minutes, because the disk of a rented machine takes a short burst much faster than what it takes for long, and look at the slowest of 100 commits beside it:
 

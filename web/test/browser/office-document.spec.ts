@@ -60,6 +60,7 @@ for (const [address, opener, entry] of [
   ["/organizations/acme/members", "Add people"],
   ["/repositories?open=acme/app&tab=settings", "Set access"],
   ["/repositories?open=acme/storefront-web&tab=settings", "Change"],
+  ["/repositories?open=acme/storefront-web&tab=settings", "Change what storefront-web may use"],
   ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
   ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that get it"],
   ["/organizations/acme/secrets?repo=app", "Add a secret"],
@@ -74,7 +75,7 @@ for (const [address, opener, entry] of [
     await fake("office", { admin: true, platform: true, proven: false });
     await page.setViewportSize({ width: 360, height: 740 });
     await page.goto(address);
-    await page.getByRole("button", { name: opener }).click();
+    await page.getByRole("button", { name: opener, exact: true }).click();
     if (entry) await page.getByRole("menuitem", { name: entry }).click();
     await expect(page.locator(DIALOG)).toBeVisible();
     await page.waitForTimeout(300);
