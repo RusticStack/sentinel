@@ -912,13 +912,16 @@ services:
         return self.api.call("GET", "/api/v1/runs?repository=acme/app")["runs"]
 
     def wait(self, run: str, states=None, limit=900):
+        ends = ("passed", "failed", "infra_failed", "timed_out", "canceled", "skipped")
         deadline = time.monotonic() + limit * self.slow
         while time.monotonic() < deadline:
             with contextlib.suppress(OSError, http.client.HTTPException, Failed):
                 seen = self.api.call("GET", f"/api/v1/runs/{run}")
                 state = seen["state"] if states is None else seen["jobs"][0]["state"]
-                if state in (states or ("passed", "failed", "infra_failed", "timed_out", "canceled", "skipped")):
+                if state in (states or ends):
                     return seen
+                if seen["state"] in ends:
+                    break
             time.sleep(1)
         raise Failed(f"{run} did not get there: {json.dumps(self.api.call('GET', f'/api/v1/runs/{run}'))[:1500]}; queue {json.dumps(self.api.call('GET', '/api/v1/queue?tenant=acme'))[:600]}")
 
