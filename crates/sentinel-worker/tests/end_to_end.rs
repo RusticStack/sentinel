@@ -961,13 +961,14 @@ jobs:
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
+    // Counted after the state is written, which is what was waited for above.
+    eventually("the given up attempt is counted", || {
         controller
             .stats()
             .abandoned
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    });
     assert!(executor2.state_is_idle());
     handle2.stop();
     link2.join().unwrap().unwrap();
