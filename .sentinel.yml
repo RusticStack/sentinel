@@ -194,11 +194,11 @@ pipelines:
           HOME: /tmp
           PATH: "/tmp/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         steps:
-          # The script calls Podman; Docker knows the same commands.
+          # The script calls Podman; Docker knows the same commands, but not where Podman is to keep its containers.
           - id: tools
             run: |
               mkdir -p /tmp/bin
-              printf '#!/bin/sh\nexec docker "$@"\n' > /tmp/bin/podman
+              printf '#!/bin/sh\n[ "$1" != --transient-store ] || shift\nexec docker "$@"\n' > /tmp/bin/podman
               chmod +x /tmp/bin/podman
               apt-get -qq update && apt-get -qq install -y --no-install-recommends git
           - id: build
