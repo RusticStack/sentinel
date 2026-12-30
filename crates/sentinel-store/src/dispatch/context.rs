@@ -24,7 +24,7 @@ pub struct JobContext {
     pub outputs: Vec<(String, String, String)>,
     /// The run asked for fresh execution of every reusable task.
     pub reuse_fresh: bool,
-    /// See [`crate::status::RunStatus::usual_ms`]; for this job.
+    /// See [`crate::status::RunStatus::usual_ms`]; for this job. Without one, how long it took lately, failed or not.
     pub usual_ms: Option<i64>,
 }
 
@@ -129,6 +129,10 @@ pub fn job_context(conn: &Connection, worker: WorkerId, attempt: AttemptId) -> R
         }
     }
     let event = crate::provenance::event_facts(conn, run)?;
+    let usual_ms = match usual_ms {
+        None => crate::usual::lately(conn, tenant, &repo, &job_name)?,
+        known => known,
+    };
     let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
     Ok(JobContext {
         tenant,
