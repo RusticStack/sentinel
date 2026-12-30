@@ -18,7 +18,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -49,6 +49,9 @@ const MAX_UNKNOWN: usize = 16;
 const SIGN_IN: Duration = Duration::from_secs(120);
 /// How far the clock may be from what the worker set it to when that was read back.
 const CLOCK_SLACK: Duration = Duration::from_secs(1);
+
+/// How long Windows may take to notice that its machine is a copy.
+const RENEWAL: Duration = Duration::from_secs(5);
 
 /// The argument of an agent that runs in the place of the image's own.
 const NEWER_ARG: &str = "newer";
@@ -104,6 +107,8 @@ struct Machine {
     own: auth::Program,
     /// Whether the agent that takes this one's place is there.
     exchanged: AtomicBool,
+    /// `seed_version` when the last connection ended, or zero: what the snapshot of this machine has, which is made after it.
+    seed: AtomicU64,
     steps: Arc<Steps>,
 }
 
@@ -120,6 +125,7 @@ fn serve_all(
         key: OnceLock::new(),
         own,
         exchanged: AtomicBool::new(false),
+        seed: AtomicU64::new(0),
         steps: Arc::new(Steps::new(user)?),
     });
     let unknown = Arc::new(AtomicUsize::new(0));
@@ -147,6 +153,7 @@ fn serve_all(
             match known {
                 Ok((stream, auth::Entered::Worker)) => {
                     let _ = serve(stream, &machine);
+                    machine.seed.store(seed_version(), Ordering::SeqCst);
                 }
                 Ok((mut stream, auth::Entered::Newer(program))) => {
                     let ready = install(&newer, &program).and_then(|()| auth::taken(&mut stream));
@@ -333,8 +340,11 @@ fn serve(stream: TcpStream, machine: &Machine) -> io::Result<()> {
             }
             Request::OomKills => send(&writer, &Reply::OomKills(steps.out_of_memory()))?,
             Request::Resume { realtime_ns, .. } => {
-                // Its random numbers are the system's own affair: it sees the machine's generation change.
-                send(&writer, &answer(set_clock(realtime_ns), "resume"))?;
+                let ready = set_clock(realtime_ns).and_then(|()| {
+                    // Windows takes no entropy from a program. It renews its own when it sees that this is a copy.
+                    renewed(machine.seed.load(Ordering::SeqCst), RENEWAL, seed_version)
+                });
+                send(&writer, &answer(ready, "resume"))?;
             }
             Request::MemoryLimit { bytes } => {
                 send(&writer, &answer(steps.limit_memory(bytes), "memory limit"))?;
@@ -402,6 +412,31 @@ fn wipe(dir: &Path) -> io::Result<()> {
             }
             fs::remove_dir(entry.path())?;
         }
+    }
+    Ok(())
+}
+
+/// How often Windows has renewed the seed of all its random numbers. Every process compares it before it uses its own.
+fn seed_version() -> u64 {
+    // `RNGSeedVersion` of `KUSER_SHARED_DATA`, whose address and layout are the same in every Windows since 10.
+    let at = std::ptr::with_exposed_provenance::<u64>(0x7FFE_0000 + 0x250);
+    // SAFETY: the system maps this page readable into every process, and the field is aligned.
+    unsafe { at.read_volatile() }
+}
+
+/// Waits until the seed is another than `before`: until then every copy of this machine draws the same numbers.
+fn renewed(before: u64, limit: Duration, now: impl Fn() -> u64) -> io::Result<()> {
+    if before == 0 {
+        return Err(io::Error::other(
+            "nobody saw the machine before its snapshot",
+        ));
+    }
+    let deadline = Instant::now() + limit;
+    while now() == before {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("Windows did not renew its random numbers"));
+        }
+        thread::sleep(Duration::from_millis(1));
     }
     Ok(())
 }

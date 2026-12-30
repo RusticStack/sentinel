@@ -261,6 +261,13 @@ impl Place {
         let (run, jobs) = self.start(yaml);
         let ended = self.ended(run, jobs[0].1, Duration::from_secs(900));
         assert_eq!(ended.summary.detail, "", "{ended}");
+        if restored {
+            let notices = self.notices.lock().unwrap_or_else(|p| p.into_inner());
+            let cold = notices
+                .iter()
+                .find(|notice| notice.starts_with("ColdStart"));
+            assert_eq!(cold, None, "{ended}");
+        }
         ended
     }
 
@@ -447,6 +454,36 @@ jobs:
         [StepOutcome::Failed { code: 5 }, StepOutcome::NotRun]
     );
     place.no_machine_is_left();
+}
+
+/// Exit codes have 32 bits here. Whatever keeps only the lowest eight turns these into a success.
+#[test]
+#[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn a_program_that_ends_with_a_multiple_of_256_fails_its_windows_step() {
+    let place = Place::new(podman::Network::None);
+    for (shell, code) in [("powershell", 256), ("powershell", 65536), ("pwsh", 256)] {
+        let (run, jobs) = place.start(&format!(
+            r#"schema: 1
+on: [push]
+jobs:
+  fails:
+    runs_on: {{os: windows}}
+    resources: {{cpu: 4, memory: 4GiB}}
+    steps:
+      - id: fail
+        shell: {shell}
+        run: 'cmd /c exit {code}'
+"#
+        ));
+        let ended = place.ended(run, jobs[0].1, Duration::from_secs(600));
+        println!("{shell} {code}: {ended}");
+        assert_eq!(ended.outcome, Outcome::Failed, "{shell} {code}");
+        assert_eq!(
+            ended.failure,
+            Some(FailureClass::CommandFailed),
+            "{shell} {code}"
+        );
+    }
 }
 
 #[test]

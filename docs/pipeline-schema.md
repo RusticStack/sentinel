@@ -188,7 +188,7 @@ desktop:
 ```
 
 - **No `image`.** A job runs in a machine of its own, made from what the worker's operator built. `runs_on.labels` choose between workers.
-- **Shells.** `powershell`, the default, is the Windows PowerShell that every Windows has. `pwsh` and `bash` have to be in the machine's image. A command that PowerShell runs itself ends the step when it fails. A program that fails does so in `pwsh` from 7.4 on; in `powershell` the step goes on, and only the exit code of the last program counts. Write one program to a step, or check `$LASTEXITCODE` after each.
+- **Shells.** `powershell`, the default, is the Windows PowerShell that every Windows has. `pwsh` and `bash` have to be in the machine's image. A command that PowerShell runs itself ends the step when it fails. A program that fails does so in `pwsh` from 7.4 on; in `powershell` the step goes on, and only the exit code of the last program counts. Write one program to a step, or check `$LASTEXITCODE` after each. The `bash` of Git for Windows sees only the lowest eight bits of a program's exit code and takes 256 and its multiples for a success: use PowerShell for a program that ends with a count.
 - **Paths** are written as everywhere here, with `/`. `/x/y` is `C:\x\y`, and the workspace is `C:\workspace`.
 - **Secrets** come as variables only: `secret_files` is refused, and so are `docker`, `services`, `registry_auth` and `reuse`.
 - [Values from the run](#variables) reach no variable that chooses what a shell starts either: besides the names listed there, `PATHEXT`, `COMSPEC`, `TEMP`, `TMP`, `PS*` and those of Windows' own directories, in any case.
