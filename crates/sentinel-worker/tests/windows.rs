@@ -673,6 +673,50 @@ jobs:
     }
 }
 
+/// SENTINEL_WINDOWS_AGENT_TESTS is the program that `cargo test --no-run -p sentinel-agent --target x86_64-pc-windows-msvc`
+/// makes, with the linker and libraries that `scripts/release/package.sh` takes for the agent. One of the tests looks at a
+/// program of the Build Tools.
+#[test]
+#[ignore = "needs a KVM host, a Windows with the Build Tools (SENTINEL_WINDOWS_DISK) and SENTINEL_WINDOWS_AGENT_TESTS"]
+fn the_agent_passes_its_own_tests_in_a_windows_machine() {
+    let place = Place::new(podman::Network::None);
+    let origin = place.temp.path().join("origin");
+    fs::copy(
+        required("SENTINEL_WINDOWS_AGENT_TESTS"),
+        origin.join("tests.exe"),
+    )
+    .unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-q", "-m", "tests"]);
+    // Each in a process of its own, as nextest runs them.
+    let (run, jobs) = place.start(
+        r#"schema: 1
+on: [push]
+jobs:
+  tests:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    steps:
+      - id: tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tests = @(.\tests.exe --list --format terse | Where-Object { $_.EndsWith(': test') } | ForEach-Object { $_ -replace ': test$' })
+          $failed = 0
+          foreach ($test in $tests) {
+            $said = .\tests.exe --exact $test 2>&1
+            if ($LASTEXITCODE -or !($said -match '^test result: ok\. 1 passed')) { $failed++; "FAILED $test"; $said }
+          }
+          "$($tests.Count) tests, $failed failed"
+          exit [int]($failed -or !$tests)
+"#,
+    );
+    let ended = place.ended(run, jobs[0].1, Duration::from_secs(900));
+    println!("{ended}");
+    assert_eq!(ended.outcome, Outcome::Passed);
+    let told = |line: &str| line.ends_with(" tests, 0 failed") && !line.starts_with("0 ");
+    assert!(ended.stdout.lines().any(told));
+}
+
 #[test]
 #[ignore = "needs a KVM host and a Windows with the Build Tools and Rust (SENTINEL_WINDOWS_DISK)"]
 fn a_windows_job_builds_with_the_tools_of_its_image() {

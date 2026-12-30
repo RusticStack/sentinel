@@ -8,7 +8,7 @@ This directory of the Sentinel x86_64 worker package carries programs that are n
 | `vmlinux` | the Linux 6.18.71 guest kernel, built with Firecracker's own CI guest configuration | GPL-2.0-only, with the Linux-syscall-note | see "Kernel source" below |
 | `cloud-hypervisor` | Cloud Hypervisor v55.0, the monitor of the machines of Windows jobs, the static program of the upstream release, unmodified | Apache-2.0 and BSD-3-Clause (`licenses/cloud-hypervisor-Apache-2.0`, `licenses/cloud-hypervisor-BSD-3-Clause`) | https://github.com/cloud-hypervisor/cloud-hypervisor/tree/v55.0, whose `Cargo.lock` names the libraries inside it |
 | `CLOUDHV.fd` | the UEFI firmware of those machines, from the releases of Cloud Hypervisor's EDK II, unmodified | BSD-2-Clause-Patent (`licenses/CLOUDHV-License.txt`) | https://github.com/cloud-hypervisor/edk2/tree/ch-97eeb7b09 |
-| `sentinel-agent.exe` | Sentinel's own agent in those machines, when the package was put together with it | that of Sentinel | the commit in `BUILD-INFO` |
+| `sentinel-agent.exe` | Sentinel's own agent in those machines, when the package was built with it. Microsoft's Visual C++ runtime is linked into it, as into every program that brings its own | that of Sentinel, and Microsoft's for the runtime | the commit in `BUILD-INFO` |
 
 ## Kernel source
 

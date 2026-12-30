@@ -79,12 +79,12 @@ jobs:
         with:
           go-version-file: web/go.mod
           cache: false
-      - run: rustup target add "$(uname -m)-unknown-linux-musl"
-      - name: Node, and for x86_64 the monitors and the guest kernel
+      - run: rustup target add "$(uname -m)-unknown-linux-musl" x86_64-pc-windows-msvc
+      - name: Node, and for x86_64 the monitors, the guest kernel and what the agent for Windows is linked with
         env:
           # What rootless Podman always has, whichever network program the runner's image brings.
           KERNEL_BUILD_NETWORK: host
-        run: scripts/release/package.sh fetch-assets
+        run: scripts/release/package.sh fetch-assets --accept-microsoft-terms
       - name: build and verify the packages
         run: scripts/release/package.sh build --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -96,7 +96,7 @@ jobs:
           retention-days: 7
 
   windows:
-    name: Windows CLI and agent
+    name: Windows CLI
     runs-on: windows-2025
     timeout-minutes: 45
     permissions:
@@ -110,7 +110,7 @@ jobs:
       - name: the packaged program starts
         shell: pwsh
         run: |
-          Expand-Archive (Get-Item dist\*-cli.zip) unpacked
+          Expand-Archive (Get-Item dist\*.zip) unpacked
           & (Get-Item unpacked\*\bin\sentinel.exe) --version
           if ($LASTEXITCODE -ne 0) { throw "sentinel.exe does not start" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -137,9 +137,10 @@ jobs:
           pattern: packages-*
           path: dist
           merge-multiple: true
-      - name: the Windows agent goes into the worker, the workers into the server packages, and everything into the manifest
+      - name: the workers go into the server packages, and everything into the manifest
         run: |
-          ls dist/sentinel-*-x86_64-windows-agent.zip
+          tar -tzf dist/sentinel-*-x86_64-linux-worker.tar.gz >entries
+          grep '/microvm/sentinel-agent.exe$' entries
           scripts/release/package.sh assemble --out dist
           scripts/release/package.sh verify --out dist
           scripts/release/set-version.sh --notes >dist/NOTES.md

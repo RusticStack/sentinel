@@ -1,17 +1,14 @@
 <#
 .SYNOPSIS
-Build and package the Windows x86_64 Sentinel CLI and the agent for the machines of Windows jobs (docs/releasing.md).
+Build and package the Windows x86_64 Sentinel CLI (docs/releasing.md).
 
 .DESCRIPTION
-Runs `cargo build --locked --release` for both from the checkout this script is
-in and writes sentinel-<version>-x86_64-windows-cli.zip and
-sentinel-<version>-x86_64-windows-agent.zip into -Out, each with one top directory
-named like the archive holding bin\sentinel.exe or bin\sentinel-agent.exe, LICENSE,
-THIRD-PARTY-LICENSES.md and BUILD-INFO. Entries use forward slashes and the
+Runs `cargo build --locked --release` from the checkout this script is in and writes
+sentinel-<version>-x86_64-windows-cli.zip into -Out, with one top directory named like
+the archive holding bin\sentinel.exe, LICENSE, THIRD-PARTY-LICENSES.md and BUILD-INFO. Entries use forward slashes and the
 commit's timestamp. It does not write SHA256SUMS: copy the archive next to the
 Linux packages and run `scripts/release/package.sh assemble` in the same
-checkout, which puts the agent into the Linux worker. -Binary packages an existing
-sentinel.exe and no agent instead of building them.
+checkout. -Binary packages an existing sentinel.exe instead of building one.
 #>
 param(
     [string]$Out,
@@ -93,7 +90,3 @@ if ($Binary) {
 & cargo build --locked --release -p sentinel
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 Write-Package cli (Join-Path $targetDir 'release\sentinel.exe')
-# Named, so that .cargo/config.toml gives it its own C runtime: a machine that was just installed has none.
-& cargo build --locked --release -p sentinel-agent --target x86_64-pc-windows-msvc
-if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-Write-Package agent (Join-Path $targetDir 'x86_64-pc-windows-msvc\release\sentinel-agent.exe')
