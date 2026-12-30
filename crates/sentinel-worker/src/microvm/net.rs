@@ -394,8 +394,10 @@ if [ -f "$dir/egress.nft" ]; then
 	ip addr add 10.211.0.1/30 dev vmtap
 	ip link set vmtap up
 	echo 1 > /proc/sys/net/ipv4/ip_forward
+	# SELinux has a domain for nft that may not read the worker's files.
+	rules=$(cat "$dir/egress.nft")
 	# Without the lines of the rules that nft quotes, see `complaint`.
-	if ! said=$(nft -f "$dir/egress.nft" 2>&1); then
+	if ! said=$(printf '%s\n' "$rules" | nft -f - 2>&1); then
 		printf '%s\n' "$said" | sed -n 's/^.*Error: /sentinel: the rules of the job'"'"'s network: /p' >&2
 		exit 1
 	fi

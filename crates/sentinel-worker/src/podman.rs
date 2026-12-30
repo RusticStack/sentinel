@@ -1474,6 +1474,7 @@ fn fixed_file(root: &Path, name: &str, container: &str, text: &str) -> Result<Mo
         std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
         std::fs::rename(&new, &path)?;
     }
+    crate::selinux::open_to_containers([path.as_path()])?;
     Ok(Mount {
         host: path,
         container: container.to_owned(),
@@ -1831,6 +1832,7 @@ impl Container {
             store,
             network,
             None,
+            &[0; 16],
             &std::sync::atomic::AtomicBool::new(false),
         )
     }
@@ -1849,6 +1851,7 @@ impl Container {
         store: &Store,
         network: Network,
         pod: Option<&str>,
+        tenant: &[u8; 16],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Container> {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -1912,6 +1915,7 @@ impl Container {
                 "{WORKSPACE_MOUNT}/{private}:ro,size=4k,mode=0555,notmpcopyup"
             ));
         }
+        cmd.args(crate::selinux::container_arguments(tenant));
         cmd.args(limits.file_size_argument());
         for mount in mounts.iter().chain(&system).chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {

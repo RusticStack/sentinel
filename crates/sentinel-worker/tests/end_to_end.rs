@@ -571,7 +571,13 @@ jobs:
     let tail = logs
         .tail(run, inspect, inspect_attempt, 0, 100_000, None)
         .unwrap();
-    assert!(tail.complete && tail.gaps.is_empty());
+    assert!(
+        tail.complete && tail.gaps.is_empty(),
+        "complete: {}, gaps: {:?}, frames: {}",
+        tail.complete,
+        tail.gaps,
+        tail.frames.len()
+    );
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut last_seq = 0;

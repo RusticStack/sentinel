@@ -297,7 +297,8 @@ class Machine:
         """What an administrator may care about: every file outside the places that change by themselves, the accounts and
         the units that start by themselves."""
         text = self.run(
-            "sudo find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run -o -path /var/tmp -o -path /var/log "
+            # /var has a file system of its own on Fedora.
+            "sudo find / /var -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run -o -path /var/tmp -o -path /var/log "
             "-o -path /var/cache -o -path /var/lib/apt -o -path /var/lib/dpkg -o -path /var/lib/dnf -o -path /usr/lib/sysimage "
             "-o -path /var/lib/systemd -o -path /home -o -path /root -o -path /var/lib/cloud -o -path /var/lib/docker -o -path /var/lib/containerd \\) -prune -o -print; "
             "for f in passwd group subuid subgid; do sudo sed \"s|^|$f: |\" /etc/$f; done; "
@@ -392,8 +393,8 @@ class Proof:
         return ""
 
     def journals(self):
-        for machine, units in ((self.server, "-u sentinel-server -u sentinel-web"), (self.worker, "-u sentinel-worker")):
-            text = machine.run(f"sudo journalctl --no-pager -n 60 -o short-monotonic {units}; sudo dmesg | grep -iE 'denied|audit' | tail -20", timeout=60)[1]
+        for machine, units in ((self.server, "-u sentinel-server -u sentinel-web -u caddy"), (self.worker, "-u sentinel-worker")):
+            text = machine.run(f"sudo journalctl --no-pager -n 60 -o short-monotonic {units}; sudo dmesg | grep -iE 'denied|audit' | tail -20; sudo journalctl --no-pager _TRANSPORT=audit | grep 'avc: *denied' | tail -20", timeout=60)[1]
             print(textwrap.indent(text[-6000:], f"  {machine.name}| "), flush=True)
 
     def all(self) -> bool:
@@ -408,7 +409,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if not self.args.tcg and (not self.args.only or "full" in self.args.only) else {"memory": 6144}))
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
+                    for name in ("job", "selinux", "beside", "stress", "near", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -464,7 +465,7 @@ class Proof:
         self.server.ok(f"""set -e; cd "$(mktemp -d)"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=The owner' -keyout ca.key -out ca.pem -addext keyUsage=critical,keyCertSign 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj /CN=old.example.com -keyout privkey.pem -out site.csr 2>/dev/null
-printf 'subjectAltName=DNS:old.example.com,DNS:{NAME}' >names
+printf 'subjectAltName=DNS:old.example.com,DNS:{NAME}\\nsubjectKeyIdentifier=hash\\nauthorityKeyIdentifier=keyid' >names
 openssl x509 -req -in site.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 30 -extfile names -out site.pem 2>/dev/null
 sudo mkdir -p /etc/ssl/sentinel; cat site.pem ca.pem | sudo tee /etc/ssl/sentinel/fullchain.pem >/dev/null; sudo cp privkey.pem ca.pem /etc/ssl/sentinel/""")
 
@@ -744,7 +745,7 @@ services:
         s = self.server
         # A public authority gives no certificate here, so Caddy signs with its own; the machines trust it as they would a public one.
         s.ok("sudo sed -i '1i {\\n\\tlocal_certs\\n}' /etc/caddy/Caddyfile && sudo systemctl restart caddy")
-        find = "sudo sh -c 'cat $(find / -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
+        find = "sudo sh -c 'cat $(find / /var -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
         for _ in range(60 * self.slow):
             self.ca = s.run(find, quiet=True)[1]
             if "BEGIN CERTIFICATE" in self.ca:
@@ -756,6 +757,7 @@ services:
     def behind_nginx(self, text: str):
         s = self.server
         self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text, text)
+        s.ok("[ ! -e /sys/fs/selinux/enforce ] || sudo setsebool -P httpd_can_network_connect on")
         self.show("nginx takes the file of the installer", *(lambda ran: (ran[0] == 0, ran[1]))(
             s.run("sudo cp /etc/sentinel/proxy/nginx.conf /etc/nginx/conf.d/sentinel.conf && sudo nginx -t && sudo systemctl reload nginx")))
         self.show("the old site is still there", self.old_site(), "https://old.example.com/ answers as before")
@@ -1006,6 +1008,34 @@ services:
             ended = self.wait(run)
             told = self.ended(ended)
             self.show(f"a microVM that is killed{', of a job that may run twice' if again else ''}", ended["state"] == "passed" if again else ended["state"] == "infra_failed" and "killed from outside" in told, told)
+
+    def selinux(self):
+        """What one job can use of another's where SELinux is on, and what it could reach out of its container."""
+        w = self.worker
+        if w.run("[ -e /sys/fs/selinux/enforce ]")[0] != 0:
+            return
+        cache = "    cache:\n      - {name: labels, class: downloads, key: labels, paths: [/cache/labels]}\n    steps:"
+        command = "cat /proc/self/attr/current && ls /cache/labels && cat /cache/labels/* /dev/null && date +%s >/cache/labels/$(date +%s) && echo of the job >mine && sleep SECONDS"
+        run = lambda seconds: self.push(self.pipeline("container", "", command.replace("SECONDS", str(seconds))).replace("    steps:", cache), "labels")
+        first, second = (self.wait(run(1)) for _ in range(2))
+        level = re.findall(r"container_t:(s0:c\d+,c\d+)", self.log(first) + self.log(second))
+        self.show("jobs of one organization have the same categories and read each other's cache",
+                  first["state"] == second["state"] == "passed" and len(level) == 2 and level[0] == level[1], f"{self.ended(first)}; {self.ended(second)}")
+        running = run(60)
+        self.wait(running, ("running",))
+        data = "/var/lib/sentinel-worker"
+        mine = self.retry(lambda: w.ok(f"sudo find {data}/workspaces -name mine | grep .").strip(), 30).removeprefix(data)
+
+        def reads(categories: str, path: str) -> bool:
+            """Whether a container with everything of the worker's account in it, and only SELinux in its way, reads the file."""
+            return w.run(f"""cd / && as="sudo -H -u sentinel-worker XDG_RUNTIME_DIR=/run/user/$(id -u sentinel-worker) podman --transient-store"
+$as run --rm --pull never --network none --security-opt label=level:{categories} --volume {data}:/d:ro $($as images --quiet | head -n 1) cat /d{path}""")[0] == 0
+
+        other = "s0:c1,c2" if level[0] != "s0:c1,c2" else "s0:c1,c3"
+        self.show("a container of the same organization reads the job's file, one of another does not", reads(level[0], mine) and not reads(other, mine), mine)
+        self.show("no container reads the worker's own files", not any(reads(level[0], path) for path in ("/worker.key", "/registry-auth/anonymous.json")),
+                  w.ok(f"sudo ls -lZ {data} {data}/registry-auth"))
+        self.wait(running)
 
     def reboot(self):
         s, w = self.server, self.worker

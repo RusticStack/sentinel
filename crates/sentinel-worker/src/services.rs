@@ -584,6 +584,7 @@ impl Shared {
                         "CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETPCAP,SETUID",
                     ])
                     .args(["--security-opt", "no-new-privileges"])
+                    .args(crate::selinux::container_arguments(&setting.tenant))
                     // Podman would run the image's own check outside the job's limits, as often as the image says, and give
                     // an image that starts an init the cgroups to write to.
                     .args(["--no-healthcheck", "--systemd=false"])

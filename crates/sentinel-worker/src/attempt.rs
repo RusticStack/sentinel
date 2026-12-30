@@ -166,10 +166,7 @@ struct SecretDirectory {
 impl SecretDirectory {
     fn create(root: &Path, attempt: AttemptId) -> Result<Self> {
         let base = secret_root(root);
-        if let Some(runtime) = base.parent() {
-            create_private_dir(runtime, true)?;
-        }
-        create_private_dir(&base, true)?;
+        create_delivery_root(&base)?;
         let attempt_dir = base.join(attempt.to_string());
         create_private_dir(&attempt_dir, false)?;
         let files_dir = attempt_dir.join("files");
@@ -277,6 +274,15 @@ fn declares_outputs(compiled: &CompiledJob, reads_dependencies: bool) -> bool {
             .steps
             .iter()
             .any(|step| !step.outputs.is_empty())
+}
+
+/// `base` in the private runtime of the worker, for files that containers read.
+pub(crate) fn create_delivery_root(base: &Path) -> Result<()> {
+    if let Some(runtime) = base.parent() {
+        create_private_dir(runtime, true)?;
+    }
+    create_private_dir(base, true)?;
+    crate::selinux::open_to_containers([base])
 }
 
 pub(crate) fn create_private_dir(path: &Path, allow_existing: bool) -> Result<()> {
@@ -1384,6 +1390,7 @@ fn prepare(
                     &store,
                     job.network.clone(),
                     pod,
+                    job.context.tenant.as_bytes(),
                     cancel,
                 )?;
                 if let Some(bounds) = &container.other_bounds {

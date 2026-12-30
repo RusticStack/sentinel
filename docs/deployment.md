@@ -75,6 +75,7 @@ For a proxy you configure yourself:
 - **Overwrite `X-Forwarded-For`**, never append to it. The controller limits requests per client and takes the last entry of the last such header as the client.
 - **Do not buffer answers**, and allow reads of an hour: logs and events arrive as they are written.
 - **Allow bodies of 8 MiB**, the size of an upload chunk, and pass them on unchanged: webhook signatures cover the raw bytes.
+- **SELinux** (Fedora, RHEL) keeps a proxy from connecting to the two ports, and it answers 502. `setsebool -P httpd_can_network_connect on` allows it.
 - **Keep few idle connections**, for less than 5 seconds. The controller serves 64 connections in all.
 
 A sign-in that ends at the wrong address means that `public_url` is wrong.
