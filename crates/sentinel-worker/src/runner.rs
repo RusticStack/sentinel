@@ -48,7 +48,7 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result,
-    memory::Relief,
+    memory::{self, Relief},
     podman::{self, LABEL_WORKER, Limits, Network},
     process,
     step_agent::{self, End, Step},
@@ -301,7 +301,6 @@ impl Plan {
             text(&mut args, label);
         }
         args.extend(limits.cgroup_arguments());
-        args.extend(limits.memory_high_argument());
         args.extend(["--pids-limit".to_owned(), limits.pids.to_string()]);
         args.extend(network.arguments());
         for pair in [
@@ -425,11 +424,14 @@ impl Plan {
                 )));
             }
             let (pid, layer) = self.inspect(&store)?;
+            podman::has_its_image(pid)?;
             self.network.confine(Some(pid), Some(cancel))?;
-            let relief = match podman::cgroup_of(pid) {
-                Some(cgroup) => Relief::start(&cgroup, self.memory_bytes)?,
-                None => None,
-            };
+            let relief = podman::cgroup_of(pid)
+                .map(|cgroup| match memory::bound(&cgroup, self.memory_bytes) {
+                    Some(found) => Err(Error::Preparation(found)),
+                    None => Ok(Relief::start(&cgroup, self.memory_bytes)?),
+                })
+                .transpose()?;
             Ok((pid, layer, relief))
         });
         let (pid, layer, _relief) = match started {

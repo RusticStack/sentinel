@@ -14,7 +14,7 @@ use std::{
 
 use sentinel_core::{AttemptId, Event, Fence, UnixMillis};
 use sentinel_link::session::{
-    ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
+    ArtifactCode, Capacity, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
 };
 use sentinel_pipeline::RunSpec;
 use sentinel_protocol::{
@@ -27,7 +27,7 @@ use crate::{
     artifacts::{self, REPLY_TIMEOUT},
     attempt::{self, CacheNote, Cancel, Job, Report, Verdict},
     images::Images,
-    logpipe::LogPipe,
+    logpipe::{Courier, LogPipe, Word as LogWord},
     podman,
     recovery::{self, Leftover, Recovered},
     redact::Redactor,
@@ -63,7 +63,7 @@ pub enum Notice {
         retry: Duration,
     },
     MirrorsUnavailable(String),
-    /// The machine gives microVMs other memory bounds than this worker set. Said once.
+    /// The machine gives jobs other memory bounds than this worker set. Said once.
     OtherBounds(String),
     /// Podman's whole error, mirrors and proxies included. What the job is told leaves those out.
     PullFailed(String),
@@ -241,6 +241,10 @@ pub const LEASE_GUARD: Duration = Duration::from_secs(5);
 const LEASE: Duration = Duration::from_millis(sentinel_protocol::limits::LEASE_MS as u64);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long a job that was to end at once may take before the controller is told what it still holds. That costs a
+/// session, and most are gone before.
+const WITHHOLD_AFTER: Duration = Duration::from_secs(5);
+
 /// The wait before a leftover the controller could not be told of is tried again.
 const ABANDON_RETRY: Duration = Duration::from_secs(1);
 pub const SPEC_RETRY: Duration = Duration::from_secs(10);
@@ -249,15 +253,20 @@ const REPORT_KEEP: Duration = Duration::from_secs(600);
 pub const SPEC_DEADLINE: Duration = Duration::from_secs(60);
 
 struct Live {
+    fence: Fence,
     cancel: Cancel,
+    /// The word that a step began is out, or on its way.
+    stepped: bool,
     logs: Arc<LogPipe>,
     canceling: bool,
     lost: bool,
     /// The verdict is out: what still runs here is this worker's own cleanup, which no cancel and no lost lease is
     /// about.
     settling: bool,
-    /// The controller has given its capacity to others, and processes of it may still run here.
-    overdue: bool,
+    /// Since when the controller may give its capacity to others although processes of it may still run here.
+    overdue: Option<Instant>,
+    /// What it asked for.
+    asked: Capacity,
     /// What of its containers takes memory.
     footprint: Option<podman::Footprint>,
     store: podman::Store,
@@ -273,7 +282,35 @@ impl Live {
         if let Some(footprint) = &self.footprint {
             footprint.kill();
         }
-        (!std::mem::replace(&mut self.overdue, true)).then(|| self.store.clone())
+        if self.overdue.is_some() {
+            return None;
+        }
+        self.overdue = Some(Instant::now());
+        Some(self.store.clone())
+    }
+}
+
+/// Why an attempt never started here.
+struct Unprepared {
+    class: sentinel_core::FailureClass,
+    summary: Option<Vec<u8>>,
+}
+
+impl Unprepared {
+    fn of(class: sentinel_core::FailureClass) -> Unprepared {
+        let summary = None;
+        Unprepared { class, summary }
+    }
+
+    fn because(detail: String) -> Unprepared {
+        let summary = AttemptSummary {
+            detail,
+            ..AttemptSummary::default()
+        };
+        Unprepared {
+            class: sentinel_core::FailureClass::Preparation,
+            summary: summary.encode().ok(),
+        }
     }
 }
 
@@ -558,8 +595,7 @@ struct State {
     reporter: Option<Reporter>,
     unconfirmed: HashMap<AttemptId, Unconfirmed>,
     awaiting: HashMap<AttemptId, Awaiting>,
-    /// Attempts whose spec arrived and whose live entry is not made yet, with whether a cancel came meanwhile.
-    starting: HashMap<AttemptId, bool>,
+    /// From the moment the spec arrived.
     live: HashMap<AttemptId, Live>,
     pending: Vec<(AttemptId, Fence, Word)>,
     lease_deadline: Option<Instant>,
@@ -577,15 +613,25 @@ struct State {
     /// Runner-mode leases this worker holds. A lease stays here until nothing of its sandbox is left, because
     /// the controller gives its capacity away once this worker stops naming it.
     runners: HashMap<[u8; 16], HeldRunner>,
+    /// The overdue attempts whose share the capacity of this session leaves out.
+    withheld: HashSet<AttemptId>,
 }
 
 impl State {
+    /// The controller places jobs by the capacity the session stated. While that includes what an overdue attempt still
+    /// holds, any offer may be for that room, and none says so.
+    fn overcommitted(&self) -> bool {
+        self.live
+            .iter()
+            .any(|(attempt, live)| live.overdue.is_some() && !self.withheld.contains(attempt))
+    }
+
     fn takes_offers(&self) -> bool {
         !self.draining
             && self.cleaning == Cleaning::Done
             && self.live.len() + self.awaiting.len() < MAX_LIST_ITEMS
             && self.reporter.is_some()
-            && !self.live.values().any(|live| live.overdue)
+            && !self.overcommitted()
     }
 }
 
@@ -749,7 +795,9 @@ pub struct Inner {
     runner_policy: std::sync::OnceLock<crate::runner::Policy>,
     /// The runner image is not ready to start from yet: every offer is declined.
     runner_waits: AtomicBool,
+    /// Never held over the disk: whoever keeps the lease takes it.
     state: Mutex<State>,
+    courier: Courier,
     wiping: Mutex<()>,
     /// Parked while the worker has nothing to watch. Absent until it runs.
     watchdog: std::sync::OnceLock<thread::Thread>,
@@ -942,7 +990,7 @@ impl Executor {
             prefetch,
             mirrors,
             Box::new(move |notice| notify(notice)),
-        );
+        )?;
         // The first try is made here, so a healthy worker states its capacity in its first hello.
         let first = Inner::get_ready(&executor.0, READY_RETRY_MIN);
         let watched = Arc::downgrade(&executor.0);
@@ -985,10 +1033,15 @@ impl Executor {
         prefetch: crate::prefetch::Prefetcher,
         mirrors: Option<crate::checkout::Mirrors>,
         notify: Box<dyn Fn(Notice) + Send + Sync>,
-    ) -> Executor {
+    ) -> Result<Executor> {
+        let courier = Courier::start({
+            let root = root.clone();
+            move |attempt| recovery::unmark(&root, attempt)
+        })?;
         let spool = SpoolSpace::new(root.clone(), DEFAULT_SPOOL_RESERVE, DEFAULT_SPOOL_QUOTA);
         let floor = admission_floor(crate::spool::filesystem_bytes(&root).unwrap_or(0));
-        Executor(Arc::new(Inner {
+        Ok(Executor(Arc::new(Inner {
+            courier,
             tenants: crate::tenants::Tenants::new(root.clone()),
             root,
             worker,
@@ -1001,7 +1054,6 @@ impl Executor {
                 reporter: None,
                 unconfirmed: HashMap::new(),
                 awaiting: HashMap::new(),
-                starting: HashMap::new(),
                 live: HashMap::new(),
                 pending: Vec::new(),
                 lease_deadline: None,
@@ -1016,6 +1068,7 @@ impl Executor {
                 exposed: None,
                 cleaning: Cleaning::Done,
                 runners: HashMap::new(),
+                withheld: HashSet::new(),
             }),
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
             measured_disk: std::sync::atomic::AtomicBool::new(false),
@@ -1043,7 +1096,7 @@ impl Executor {
             seals: Seals::default(),
             overlays: std::sync::atomic::AtomicBool::new(false),
             copies: std::sync::atomic::AtomicBool::new(false),
-        }))
+        })))
     }
 
     pub fn set_spool_limits(&self, reserve: u64, quota: u64) {
@@ -1070,34 +1123,50 @@ impl Executor {
                 cancel.store(true, Ordering::Release);
             }
         }
-        let (waiting, live, reporter) = {
+        let (mut unbegun, mut begun, live, reporter) = {
             let mut state = self.state();
+            let state = &mut *state;
             state.draining = true;
-            let waiting: Vec<(AttemptId, Fence)> = state
+            let mut unbegun: Vec<(AttemptId, Fence)> = state
                 .awaiting
                 .drain()
                 .map(|(attempt, waiting)| (attempt, waiting.offer.fence))
                 .collect();
+            let mut begun = Vec::new();
             let live: Vec<(AttemptId, Option<podman::Store>)> = state
                 .live
                 .iter_mut()
                 .map(|(attempt, live)| {
-                    live.lost = !live.settling;
+                    let judged = state.unconfirmed.contains_key(attempt);
+                    // From here on no word of its own gets out, so none can say that a step began after all.
+                    if !live.settling && !live.lost && !judged {
+                        let list = if live.stepped {
+                            &mut begun
+                        } else {
+                            &mut unbegun
+                        };
+                        list.push((*attempt, live.fence));
+                    }
+                    live.lost |= !live.settling;
                     (*attempt, live.end())
                 })
                 .collect();
-            (waiting, live, state.reporter.clone())
+            (unbegun, begun, live, state.reporter.clone())
         };
-        let mut handed_back = 0;
-        if let Some(reporter) = reporter {
-            for (attempt, fence) in waiting {
-                if reporter.decline(attempt, fence).is_ok() {
-                    handed_back += 1;
-                    (self.notify)(Notice::HandedBack(attempt));
-                }
+        // At once: the job can start elsewhere while its remains are put away here.
+        unbegun.retain(|(attempt, fence)| {
+            let told = |reporter: &Reporter| reporter.decline(*attempt, *fence).is_ok();
+            let back = reporter.as_ref().is_some_and(told);
+            if back {
+                (self.notify)(Notice::HandedBack(*attempt));
             }
-        }
-        let ended = live.len();
+            back
+        });
+        let handed_back = unbegun.len();
+        let ended = live
+            .iter()
+            .filter(|(attempt, _)| !unbegun.iter().any(|(back, _)| back == attempt))
+            .count();
         for (attempt, store) in live {
             if let Some(store) = store {
                 Inner::remove_beside(&self.0, attempt, store);
@@ -1107,11 +1176,28 @@ impl Executor {
         // guest or container left behind once the worker exits would have none.
         let until = Instant::now() + grace;
         let (left, sandboxes) = loop {
-            let (left, sandboxes) = {
+            let (left, sandboxes, gone, reporter) = {
                 let state = self.state();
                 let sandboxes = state.runners.values().filter(|r| r.running.is_some());
-                (state.live.len(), sandboxes.count())
+                let connected = state.reporter.is_some();
+                let gone: Vec<(AttemptId, Fence)> = begun
+                    .extract_if(.., |(attempt, _)| {
+                        connected && !state.live.contains_key(attempt)
+                    })
+                    .collect();
+                (
+                    state.live.len(),
+                    sandboxes.count(),
+                    gone,
+                    state.reporter.clone(),
+                )
             };
+            // Nothing of it runs any more, so the controller need not wait for its lease to run out.
+            if let Some(reporter) = reporter {
+                for (attempt, fence) in gone {
+                    let _ = reporter.abandon(attempt, fence);
+                }
+            }
             if (left == 0 && sandboxes == 0) || Instant::now() >= until {
                 break (left, sandboxes);
             }
@@ -1228,6 +1314,8 @@ impl Executor {
         pipe.register_secret(value)
     }
 
+    /// Runs on the thread that reads the connection, so everything that may wait for the disk is left to the attempt's
+    /// own thread. The attempt is held, and can be canceled, stopped and lost, from here on.
     fn accept_spec(
         &self,
         attempt: AttemptId,
@@ -1235,108 +1323,99 @@ impl Executor {
         bytes: Vec<u8>,
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle,
     ) {
-        let waiting = {
+        let (offer, cancel, logs) = {
             let mut state = self.state();
             if state.awaiting.get(&attempt).is_none_or(|w| w.declining) {
                 return;
             }
             let waiting = state.awaiting.remove(&attempt).expect("checked present");
-            // In one step with the removal, so a cancel never finds the attempt in neither place.
-            state.starting.insert(attempt, waiting.canceled);
-            waiting
-        };
-        let offer = waiting.offer;
-        let job_index = offer.job_index as usize;
-        let decoded = RunSpec::decode(&bytes);
-        let detail = match &decoded {
-            Ok(spec) => refused_delivery(spec, job_index, &secret_bundle),
-            Err(_) => Some("this worker cannot read the run spec".to_owned()),
-        };
-        match (decoded, detail) {
-            (Ok(spec), None) => {
-                self.spawn(
-                    offer,
-                    spec,
-                    context,
-                    job_index,
-                    waiting.secrets,
-                    secret_bundle,
-                );
-            }
-            (_, detail) => {
-                self.state().starting.remove(&attempt);
-                let summary = AttemptSummary {
-                    detail: detail.unwrap_or_default(),
-                    ..AttemptSummary::default()
-                };
-                self.send(
-                    attempt,
-                    offer.fence,
-                    Event::Failed(sentinel_core::FailureClass::Preparation),
-                    summary.encode().ok(),
-                )
-            }
-        }
-    }
-
-    fn spawn(
-        &self,
-        offer: Offer,
-        spec: RunSpec,
-        context: JobContext,
-        job_index: usize,
-        secrets: Vec<sentinel_protocol::secrets::SecretBytes>,
-        secret_bundle: sentinel_protocol::secrets::DeliveryBundle,
-    ) {
-        let cancel: Cancel = Arc::new(AtomicBool::new(false));
-        let logs = {
-            let mut state = self.state();
             let mut redactor = Redactor::new();
-            for secret in &secrets {
+            for secret in &waiting.secrets {
                 redactor.register(secret.as_slice());
             }
             for value in &secret_bundle.values {
                 redactor.register(value.expose());
             }
-            match LogPipe::open_in(&self.spool, offer.attempt, redactor, state.reporter.clone()) {
-                Ok(pipe) => Arc::new(pipe),
-                Err(_) => {
-                    state.starting.remove(&offer.attempt);
-                    drop(state);
-                    self.send(
-                        offer.attempt,
-                        offer.fence,
-                        Event::Failed(sentinel_core::FailureClass::Publication),
-                        None,
-                    );
-                    return;
-                }
-            }
-        };
-        {
-            let mut state = self.state();
-            let canceled = state.starting.remove(&offer.attempt).unwrap_or(false);
-            if state.draining {
-                drop(state);
-                logs.discard();
-                return;
-            }
-            cancel.store(canceled, Ordering::Release);
+            let cancel: Cancel = Arc::new(AtomicBool::new(waiting.canceled));
+            let logs = Arc::new(LogPipe::unopened(attempt, redactor, state.reporter.clone()));
             state.live.insert(
-                offer.attempt,
+                attempt,
                 Live {
+                    fence: waiting.offer.fence,
                     cancel: Arc::clone(&cancel),
+                    stepped: false,
                     logs: Arc::clone(&logs),
                     canceling: false,
                     lost: false,
                     settling: false,
-                    overdue: false,
+                    overdue: None,
+                    asked: Capacity {
+                        cpu_millis: waiting.offer.cpu_millis,
+                        memory_bytes: waiting.offer.memory_bytes,
+                    },
                     footprint: None,
                     store: podman::Store::Shared,
                 },
             );
-        }
+            (waiting.offer, cancel, logs)
+        };
+        let fence = offer.fence;
         let executor = Arc::clone(&self.0);
+        let spawned = thread::Builder::new()
+            .name(format!("sentinel-attempt-{attempt}"))
+            .spawn(move || {
+                let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    executor.prepare(&offer, context, &bytes, secret_bundle, &logs)
+                }))
+                .unwrap_or_else(|_| Err(Unprepared::of(sentinel_core::FailureClass::Runtime)));
+                // Lost or given back meanwhile: it is not begun, and nobody waits for a word about it.
+                let wanted = || {
+                    let state = executor.state();
+                    state.live.get(&attempt).is_some_and(|live| !live.lost)
+                };
+                match prepared {
+                    Ok(job) if !wanted() => {
+                        drop(job);
+                        logs.discard();
+                        recovery::unmark(&executor.root, attempt);
+                        executor.state().live.remove(&attempt);
+                    }
+                    Ok(job) => Inner::run_attempt(&executor, job, &cancel, &logs),
+                    Err(why) => {
+                        logs.discard();
+                        let event = Event::Failed(why.class);
+                        executor.send(attempt, fence, event, why.summary);
+                        executor.state().live.remove(&attempt);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let event = Event::Failed(sentinel_core::FailureClass::Runtime);
+            self.send(attempt, fence, event, None);
+            self.state().live.remove(&attempt);
+        }
+    }
+}
+
+impl Inner {
+    /// Everything an attempt needs on this worker's disk before it may start.
+    fn prepare(
+        &self,
+        offer: &Offer,
+        context: JobContext,
+        bytes: &[u8],
+        secret_bundle: sentinel_protocol::secrets::DeliveryBundle,
+        logs: &LogPipe,
+    ) -> std::result::Result<Job, Unprepared> {
+        use sentinel_core::FailureClass::{Preparation, Publication};
+        let job_index = offer.job_index as usize;
+        let spec = RunSpec::decode(bytes)
+            .map_err(|_| Unprepared::because("this worker cannot read the run spec".to_owned()))?;
+        if let Some(detail) = refused_delivery(&spec, job_index, &secret_bundle) {
+            return Err(Unprepared::because(detail));
+        }
+        logs.open_spool(&self.spool)
+            .map_err(|_| Unprepared::of(Publication))?;
         // One guard: a second `self.state()` inside the literal would wait on the first, which lives to the end of
         // the statement.
         let (prepare_hold, network, mut runtime, exposed) = {
@@ -1363,7 +1442,8 @@ impl Executor {
         if self.tenants.plain() {
             (self.notify)(Notice::KeyRefused);
         }
-        if let Ok(Some(home)) = &home
+        let home = home.map_err(|_| Unprepared::of(Preparation))?;
+        if let Some(home) = &home
             && let Some(tried) = home.overlays()
         {
             runtime.overlays = tried.is_ok();
@@ -1375,23 +1455,10 @@ impl Executor {
         }
         // Decided once: the cancel, stop, lease-loss and shutdown paths run podman against this store, so the
         // attempt must run in the same one. A store that cannot be prepared fails the attempt; it never falls back.
-        let prepared = home.map_err(crate::Error::from).and_then(|home| {
-            let store = attempt::store_for(&self.root, &secret_bundle, &context.storage)?;
-            Ok((home, store))
-        });
-        let Ok((home, store)) = prepared else {
-            self.state().live.remove(&offer.attempt);
-            logs.discard();
-            self.send(
-                offer.attempt,
-                offer.fence,
-                Event::Failed(sentinel_core::FailureClass::Preparation),
-                None,
-            );
-            return;
-        };
+        let store = attempt::store_for(&self.root, &secret_bundle, &context.storage)
+            .map_err(|_| Unprepared::of(Preparation))?;
         let context_fresh = context.reuse_fresh;
-        let mut job = Job {
+        let job = Job {
             worker: self.worker,
             attempt: offer.attempt,
             fence: offer.fence,
@@ -1419,105 +1486,83 @@ impl Executor {
             live.store = store.clone();
         }
         // A crash after this point must leave a marker for recovery, so an unwritable marker means the attempt must not start.
-        if recovery::mark(&self.root, offer.attempt, offer.fence).is_err() {
-            self.state().live.remove(&offer.attempt);
-            logs.discard();
-            self.send(
-                offer.attempt,
-                offer.fence,
-                Event::Failed(sentinel_core::FailureClass::Publication),
-                None,
-            );
-            return;
-        }
-        let unstarted = Arc::clone(&logs);
-        let spawned = thread::Builder::new()
-            .name(format!("sentinel-attempt-{}", offer.attempt))
-            .spawn(move || {
-                let (attempt, fence) = (job.attempt, job.fence);
-                (executor.notify)(Notice::Started(attempt));
-                let pipe = Arc::clone(&logs);
-                let output: Arc<dyn attempt::Output> = logs;
-                let sink: Arc<dyn artifacts::Sink> = executor.clone();
-                // A panic must not leave the attempt held and renewed: tear it down and report a runtime failure.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    attempt::run(
-                        &executor.root,
-                        &mut job,
-                        &*executor,
-                        output,
-                        Arc::clone(&sink),
-                        &cancel,
-                    )
-                }));
-                let verdict = match ran {
-                    Ok((verdict, _)) => verdict,
-                    Err(_) => {
-                        cancel.store(true, Ordering::Release);
-                        executor.remove_sandbox(attempt, store.clone());
-                        if let Err(error) = crate::workspace::remove_attempt_dirs(
-                            &job.home(&executor.root)
-                                .join(crate::workspace::WORKSPACES_DIR)
-                                .join(attempt.to_string()),
-                        ) {
-                            executor.cleanup_failed(attempt, "workspace", &error.to_string());
-                        }
-                        if attempt::Output::complete(&*pipe) {
-                            recovery::mark_ended(&executor.root, attempt);
-                        }
-                        executor.send(
-                            attempt,
-                            fence,
-                            Event::Failed(sentinel_core::FailureClass::Runtime),
-                            None,
-                        );
-                        // The verdict was out already when the panic came after it.
-                        executor.say(attempt, fence, Word::Settled(None));
-                        Verdict::Failed(
-                            sentinel_core::FailureClass::Runtime,
-                            "the attempt thread panicked".into(),
-                        )
-                    }
-                };
-                let delivered = {
-                    let mut state = executor.state();
-                    state.live.remove(&job.attempt);
-                    state.artifact_waits.remove(&job.attempt);
-                    !state.pending.iter().any(|p| p.0 == job.attempt)
-                };
-                if delivered {
-                    recovery::unmark(&executor.root, job.attempt);
-                }
-                let refused = pipe.refusals();
-                if refused.total() > 0 {
-                    (executor.notify)(Notice::SpoolRefused {
-                        attempt: job.attempt,
-                        refused,
-                    });
-                }
-                (executor.notify)(Notice::Finished(job.attempt, verdict));
-                // Its place closes here, and before the sweep that counts what was sealed.
-                drop(job);
-                executor.sweep_caches();
-                executor.clean();
-                // Last, because it gives way to jobs, and nothing else is to wait for that.
-                executor.sweep_images(executor.image_budget());
-            });
-        if spawned.is_err() {
-            self.state().live.remove(&offer.attempt);
-            recovery::unmark(&self.root, offer.attempt);
-            unstarted.discard();
-            self.send(
-                offer.attempt,
-                offer.fence,
-                Event::Failed(sentinel_core::FailureClass::Runtime),
-                None,
-            );
-        }
+        recovery::mark(&self.root, offer.attempt, offer.fence)
+            .map_err(|_| Unprepared::of(Publication))?;
+        Ok(job)
     }
-}
 
-impl Inner {
+    /// Runs a prepared attempt to its end, on its own thread.
+    fn run_attempt(executor: &Arc<Inner>, mut job: Job, cancel: &Cancel, pipe: &Arc<LogPipe>) {
+        let store = job.store.clone();
+        let (attempt, fence) = (job.attempt, job.fence);
+        (executor.notify)(Notice::Started(attempt));
+        let output: Arc<dyn attempt::Output> = Arc::<LogPipe>::clone(pipe);
+        let sink: Arc<dyn artifacts::Sink> = executor.clone();
+        // A panic must not leave the attempt held and renewed: tear it down and report a runtime failure.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            attempt::run(
+                &executor.root,
+                &mut job,
+                &**executor,
+                output,
+                Arc::clone(&sink),
+                cancel,
+            )
+        }));
+        let verdict = match ran {
+            Ok((verdict, _)) => verdict,
+            Err(_) => {
+                cancel.store(true, Ordering::Release);
+                executor.remove_sandbox(attempt, store.clone());
+                if let Err(error) = crate::workspace::remove_attempt_dirs(
+                    &job.home(&executor.root)
+                        .join(crate::workspace::WORKSPACES_DIR)
+                        .join(attempt.to_string()),
+                ) {
+                    executor.cleanup_failed(attempt, "workspace", &error.to_string());
+                }
+                if attempt::Output::complete(&**pipe) {
+                    recovery::mark_ended(&executor.root, attempt);
+                }
+                executor.send(
+                    attempt,
+                    fence,
+                    Event::Failed(sentinel_core::FailureClass::Runtime),
+                    None,
+                );
+                // The verdict was out already when the panic came after it.
+                executor.say(attempt, fence, Word::Settled(None));
+                Verdict::Failed(
+                    sentinel_core::FailureClass::Runtime,
+                    "the attempt thread panicked".into(),
+                )
+            }
+        };
+        let delivered = {
+            let mut state = executor.state();
+            state.live.remove(&job.attempt);
+            state.artifact_waits.remove(&job.attempt);
+            !state.pending.iter().any(|p| p.0 == job.attempt)
+        };
+        if delivered {
+            recovery::unmark(&executor.root, job.attempt);
+        }
+        let refused = pipe.refusals();
+        if refused.total() > 0 {
+            (executor.notify)(Notice::SpoolRefused {
+                attempt: job.attempt,
+                refused,
+            });
+        }
+        (executor.notify)(Notice::Finished(job.attempt, verdict));
+        // Its place closes here, and before the sweep that counts what was sealed.
+        drop(job);
+        executor.sweep_caches();
+        executor.clean();
+        // Last, because it gives way to jobs, and nothing else is to wait for that.
+        executor.sweep_images(executor.image_budget());
+    }
+
     /// One try to get the worker ready: probe the runtime and clear what a previous process left. An attempt whose
     /// container still runs must not be run again beside it, so nothing is accepted before this succeeds. Returns
     /// `retry`, the wait before the next try, unless the worker is ready.
@@ -1600,7 +1645,6 @@ impl Inner {
         state.cleaning == Cleaning::Due
             && state.live.is_empty()
             && state.awaiting.is_empty()
-            && state.starting.is_empty()
             && self.tenants.is_empty()
     }
 
@@ -1783,7 +1827,7 @@ impl Inner {
     fn remove_beside(inner: &Arc<Inner>, attempt: AttemptId, store: podman::Store) {
         let over = move |inner: &Inner| {
             if let Some(live) = inner.state().live.get_mut(&attempt) {
-                live.overdue = false;
+                live.overdue = None;
             }
         };
         let work = {
@@ -1802,6 +1846,12 @@ impl Inner {
             }
             over(inner);
         }
+    }
+
+    /// Ends a lease whose sandbox never was.
+    fn runner_failed(&self, lease: sentinel_core::RunnerLeaseId, error: String) {
+        (self.notify)(Notice::RunnerFailed { lease, error });
+        self.runner_gone(lease);
     }
 
     /// Nothing of the lease's sandbox is left: its capacity is the controller's again. A report the link loses
@@ -2091,9 +2141,7 @@ impl Inner {
     /// Whether `attempt` may still have a workspace or a container in progress in this process.
     fn is_active(&self, attempt: AttemptId) -> bool {
         let state = self.state();
-        state.live.contains_key(&attempt)
-            || state.awaiting.contains_key(&attempt)
-            || state.starting.contains_key(&attempt)
+        state.live.contains_key(&attempt) || state.awaiting.contains_key(&attempt)
     }
 
     /// Whether the lease, in hex, may still have a sandbox or a directory in progress in this process.
@@ -2214,8 +2262,7 @@ impl Inner {
     /// Whoever adds the first of those wakes it.
     fn watchdog_rest(&self) -> Duration {
         let state = self.state();
-        if !(state.live.is_empty() && state.awaiting.is_empty() && state.starting.is_empty())
-            || state.cleaning != Cleaning::Done
+        if !(state.live.is_empty() && state.awaiting.is_empty()) || state.cleaning != Cleaning::Done
         {
             return WATCHDOG_INTERVAL;
         }
@@ -2232,8 +2279,7 @@ impl Inner {
     /// Takes an offer. From here on there is a lease to lose and a spec to ask for again.
     fn await_spec(&self, mut state: std::sync::MutexGuard<'_, State>, offer: Offer) {
         let now = Instant::now();
-        let holds = !(state.awaiting.is_empty() && state.starting.is_empty())
-            || state.live.values().any(|live| !live.settling);
+        let holds = !state.awaiting.is_empty() || state.live.values().any(|live| !live.settling);
         // A deadline that covers nothing may be from before the connection was lost, and the spec, which has a
         // connection of its own, can be here before the first renewal of this one.
         if !holds || state.lease_deadline.is_none() {
@@ -2314,6 +2360,7 @@ impl Inner {
                 return;
             }
             live.settling |= matches!(word, Word::Verdict(..));
+            live.stepped |= matches!(word, Word::Report(Event::StepsStarted, _));
         }
         let sent = state
             .reporter
@@ -2433,7 +2480,7 @@ impl Report for Inner {
         };
         if let Some(live) = self.state().live.get_mut(&attempt) {
             live.footprint = Some(footprint);
-            if live.overdue {
+            if live.overdue.is_some() {
                 let _ = live.end();
             }
         }
@@ -2720,6 +2767,44 @@ impl LinkExecutor for Executor {
         self.ready.load(Ordering::Acquire)
     }
 
+    fn withhold(&self) -> Capacity {
+        let mut state = self.state();
+        let overdue: Vec<(AttemptId, Capacity)> = state
+            .live
+            .iter()
+            .filter(|(_, live)| live.overdue.is_some())
+            .map(|(attempt, live)| (*attempt, live.asked))
+            .collect();
+        state.withheld = overdue.iter().map(|(attempt, _)| *attempt).collect();
+        drop(state);
+        overdue
+            .into_iter()
+            .fold(Capacity::default(), |sum, (attempt, asked)| Capacity {
+                cpu_millis: sum.cpu_millis.saturating_add(asked.cpu_millis),
+                memory_bytes: sum.memory_bytes.saturating_add(
+                    if crate::microvm::exists(&self.root, attempt) {
+                        sentinel_protocol::microvm::reserved_bytes(asked.memory_bytes)
+                    } else {
+                        asked.memory_bytes
+                    },
+                ),
+            })
+    }
+
+    fn withholds_otherwise(&self) -> bool {
+        let state = self.state();
+        let since = |attempt| state.live.get(attempt).and_then(|live| live.overdue);
+        state
+            .withheld
+            .iter()
+            .any(|attempt| since(attempt).is_none())
+            || state.live.iter().any(|(attempt, live)| {
+                live.overdue
+                    .is_some_and(|since| since.elapsed() >= WITHHOLD_AFTER)
+                    && !state.withheld.contains(attempt)
+            })
+    }
+
     fn availability(&self) -> Option<(u64, sentinel_protocol::negotiate::Availability)> {
         let version = self.images.version().wrapping_add(
             self.cache_version
@@ -2752,16 +2837,16 @@ impl LinkExecutor for Executor {
     }
 
     fn exposed(&self, exposed: bool) {
+        // Said again after a reconnect. The private images on the disk are then those of the jobs that run.
+        if self.state().exposed == Some(exposed) {
+            return;
+        }
         let unclean = self.tenants.unclean(exposed);
         {
             let mut state = self.state();
             let before = state.exposed.replace(exposed);
-            // Said again after a reconnect. The private images on the disk are then those of the jobs that run.
-            if before == Some(exposed) {
-                return;
-            }
             // A job of before the change still puts things where they lay then.
-            let busy = !(state.live.is_empty() && state.starting.is_empty());
+            let busy = !state.live.is_empty();
             let changed = before.unwrap_or(false) != exposed;
             if unclean || (changed && busy) {
                 state.cleaning = Cleaning::Due;
@@ -2802,7 +2887,11 @@ impl LinkExecutor for Executor {
         if state.runners.contains_key(&lease.lease) {
             return true;
         }
-        if state.draining || state.runners.len() >= MAX_RUNNERS || state.reporter.is_none() {
+        if state.draining
+            || state.runners.len() >= MAX_RUNNERS
+            || state.reporter.is_none()
+            || state.overcommitted()
+        {
             return false;
         }
         // A microVM runner on a worker whose microVM setup is absent or failed its check would be
@@ -2861,31 +2950,27 @@ impl LinkExecutor for Executor {
                 }
             }
         };
-        let plan = planned
-            .ok_or_else(|| crate::Error::Preparation("the worker is shutting down".into()))
-            .and_then(|(limits, network, setup)| self.runner_plan(id, limits, network, setup));
-        let failed = match plan {
-            Ok(plan) => {
-                let inner = Arc::clone(&self.0);
-                let spawned = thread::Builder::new()
-                    .name(plan.name().to_owned())
-                    .spawn(move || inner.run_sandbox(id, plan, config, cancel));
-                match spawned {
-                    Ok(_) => return,
-                    // The closure, and the configuration with it, is gone with the failed start.
-                    Err(e) => format!("no thread for the runner: {e}"),
-                }
-            }
-            Err(e) => {
-                wipe(&mut config);
-                e.to_string()
-            }
+        let Some((limits, network, setup)) = planned else {
+            wipe(&mut config);
+            self.runner_failed(id, "the worker is shutting down".to_owned());
+            return;
         };
-        (self.notify)(Notice::RunnerFailed {
-            lease: id,
-            error: failed,
-        });
-        self.runner_gone(id);
+        let inner = Arc::clone(&self.0);
+        let spawned = thread::Builder::new()
+            .name(format!("sentinel-runner-{id}"))
+            .spawn(
+                move || match inner.runner_plan(id, limits, network, setup) {
+                    Ok(plan) => inner.run_sandbox(id, plan, config, cancel),
+                    Err(error) => {
+                        wipe(&mut config);
+                        inner.runner_failed(id, error.to_string());
+                    }
+                },
+            );
+        // The closure, and the configuration with it, is gone with the failed start.
+        if let Err(error) = spawned {
+            self.runner_failed(id, format!("no thread for the runner: {error}"));
+        }
     }
 
     /// Ends a lease. A running sandbox is stopped and reports itself once it is gone; a lease still waiting
@@ -2994,12 +3079,10 @@ impl LinkExecutor for Executor {
                 }
                 Some(_) => return,
                 None => {
-                    // Offered and accepted, or its spec arrived and it is starting: the cancel is kept, so the
-                    // attempt starts canceled instead of running a job the controller already gave up on.
+                    // Offered and accepted: the cancel is kept, so the attempt starts canceled instead of running a
+                    // job the controller already gave up on.
                     if let Some(waiting) = state.awaiting.get_mut(&attempt) {
                         waiting.canceled = true;
-                    } else if let Some(canceled) = state.starting.get_mut(&attempt) {
-                        *canceled = true;
                     }
                     return;
                 }
@@ -3046,7 +3129,10 @@ impl LinkExecutor for Executor {
         let state = self.state();
         state
             .live
-            .keys()
+            .iter()
+            // Named again, a lost attempt would get its lease back and its job would look as if it ran.
+            .filter(|(_, live)| !live.lost)
+            .map(|(attempt, _)| attempt)
             .chain(state.awaiting.keys())
             .chain(state.unconfirmed.keys())
             .copied()
@@ -3079,7 +3165,8 @@ impl LinkExecutor for Executor {
         };
         self.linked.notify_all();
         for pipe in pipes {
-            pipe.attached(reporter.clone());
+            self.courier
+                .tell(&pipe, LogWord::Attached(reporter.clone()));
         }
         if leftovers {
             let executor = Arc::clone(&self.0);
@@ -3092,7 +3179,7 @@ impl LinkExecutor for Executor {
             if !word.clone().say(&reporter, attempt, fence) {
                 self.state().pending.push((attempt, fence, word));
             } else if word.ends_the_job() {
-                recovery::unmark(&self.root, attempt);
+                self.courier.unmark(attempt);
             }
         }
         let awaiting: Vec<AttemptId> = {
@@ -3121,7 +3208,7 @@ impl LinkExecutor for Executor {
             .map(|l| Arc::clone(&l.logs))
             .collect();
         for pipe in pipes {
-            pipe.resync();
+            self.courier.tell(&pipe, LogWord::Resync);
         }
     }
 
@@ -3137,7 +3224,7 @@ impl LinkExecutor for Executor {
             )
         };
         for pipe in pipes {
-            pipe.detached();
+            self.courier.tell(&pipe, LogWord::Detached);
         }
         for watch in watches {
             watch.resolve(Reply::Done(ArtifactCode::Interrupted));
@@ -3166,19 +3253,19 @@ impl LinkExecutor for Executor {
 
     fn log_acked(&self, attempt: AttemptId, through: u64) {
         if let Some(pipe) = self.pipe(attempt) {
-            pipe.acked(through);
+            self.courier.tell(&pipe, LogWord::Acked(through));
         }
     }
 
     fn log_refused(&self, attempt: AttemptId) {
         if let Some(pipe) = self.pipe(attempt) {
-            pipe.refused();
+            self.courier.tell(&pipe, LogWord::Refused);
         }
     }
 
     fn log_ended(&self, attempt: AttemptId) {
         if let Some(pipe) = self.pipe(attempt) {
-            pipe.end_acked();
+            self.courier.tell(&pipe, LogWord::Ended);
         }
     }
 
@@ -3390,7 +3477,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
-    fn a_shutdown_ends_the_running_attempt_without_reporting_it() {
+    fn a_shutdown_ends_the_running_attempt_and_says_that_it_was_cut_off() {
         require_podman();
         let (live, executor) = Live::start(|dir, worker| {
             Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap()
@@ -3415,10 +3502,44 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(
-            !matches!(live.job(job).state, JobState::Terminal(_)),
-            "a leaving worker reported a verdict"
+        eventually("the job ended", Duration::from_secs(5), || {
+            matches!(live.job(job).state, JobState::Terminal(_))
+        });
+        assert_eq!(
+            live.job(job).state,
+            JobState::Terminal(Outcome::InfraFailed),
+            "it was cut off, which is neither its verdict nor a cancel"
         );
+        live.stop();
+    }
+
+    #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+    fn a_shutdown_gives_back_at_once_what_has_begun_no_step() {
+        require_podman();
+        let (live, executor) = Live::start(|dir, worker| {
+            Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap()
+        });
+        executor.set_prepare_hold(Duration::from_secs(120));
+        let yaml = format!(
+            "schema: 1\non: [push]\njobs:\n  work:\n    image: {IMAGE}@{DIGEST}\n    resources: {{ cpu: 1, memory: 128MiB }}\n    steps:\n      - id: say\n        run: 'echo ran'\n"
+        );
+        let (_, jobs) = live.enqueue(&yaml);
+        eventually("it prepares", Duration::from_secs(60), || {
+            live.job(jobs[0]).state == JobState::Preparing
+        });
+        let began = Instant::now();
+        executor.shutdown(Duration::from_secs(60));
+        // It may be offered here again for a moment, and is not taken.
+        eventually("the queue", Duration::from_secs(5), || {
+            live.job(jobs[0]).state == JobState::Queued
+        });
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "not by its lease"
+        );
+        assert!(podman::owned(live.worker).unwrap().is_empty());
+        assert!(recovery::leftovers(&live.worker_dir).unwrap().is_empty());
         live.stop();
     }
 
@@ -3645,7 +3766,8 @@ mod bookkeeping_tests {
                 };
                 seen.lock().unwrap().push(line);
             }),
-        );
+        )
+        .unwrap();
         executor.ready.store(true, Ordering::Release);
         (executor, notices)
     }
@@ -3676,12 +3798,18 @@ mod bookkeeping_tests {
         executor.state().live.insert(
             attempt,
             Live {
+                fence: Fence(1),
                 cancel: Arc::clone(&cancel),
+                stepped: false,
                 logs: Arc::new(logs),
                 canceling: false,
                 lost: false,
                 settling: false,
-                overdue: false,
+                overdue: None,
+                asked: Capacity {
+                    cpu_millis: 1000,
+                    memory_bytes: 1 << 30,
+                },
                 footprint: None,
                 store: podman::Store::Shared,
             },
@@ -3703,6 +3831,129 @@ mod bookkeeping_tests {
             image_platform: "linux/amd64".into(),
             job_index: 0,
         }
+    }
+
+    /// Waits until no attempt's thread has one to end.
+    fn ended(executor: &Executor) {
+        let began = Instant::now();
+        while !executor.state().live.is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(20), "still held");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The thread that reads the connection is the one that keeps the lease.
+    fn at_once(what: &str, act: impl FnOnce()) {
+        let began = Instant::now();
+        act();
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(1), "{what} waited {took:?}");
+    }
+
+    #[test]
+    fn a_disk_that_stands_still_while_an_attempt_starts_holds_up_neither_the_link_nor_the_watchdog()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let attempt = AttemptId::new();
+        // Opening it to write waits for a reader, as the marker's sync waits for the disk.
+        let marker = dir
+            .path()
+            .join(recovery::ATTEMPTS_DIR)
+            .join(attempt.to_string());
+        let made = std::process::Command::new("mkfifo").arg(&marker).status();
+        assert!(made.unwrap().success());
+
+        executor.await_spec(executor.state(), offer(attempt, TenantId::new()));
+        let spec = {
+            let yaml = format!(
+                "schema: 1\non: [push]\njobs:\n  a:\n    image: alpine@sha256:{}\n    steps:\n      - id: s\n        run: 'true'\n",
+                "0".repeat(64)
+            );
+            let sha = "0123456789abcdef0123456789abcdef01234567";
+            let source = PinnedSource::new("https://github.com/o/r.git", sha, None).unwrap();
+            RunSpec::new(source, compile_str(&yaml).unwrap())
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+        at_once("the spec", || {
+            executor.spec(attempt, context(TenantId::new()), spec);
+        });
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(100));
+            at_once("a beat", || {
+                assert_eq!(executor.held(), [attempt]);
+                executor.renewed(UnixMillis(0));
+            });
+        }
+        at_once("another offer", || {
+            executor.offered(&offer(AttemptId::new(), TenantId::new()));
+        });
+        at_once("the watchdog", || {
+            executor.0.watch_lease();
+            executor.watch_specs();
+        });
+        at_once("a lost connection", || executor.detached());
+        at_once("a lost lease", || {
+            executor.state().lease_deadline = Some(Instant::now());
+            executor.0.watch_lease();
+        });
+        assert!(
+            executor.state().live[&attempt]
+                .cancel
+                .load(Ordering::Acquire)
+        );
+
+        std::fs::read(&marker).unwrap();
+        ended(&executor);
+        assert!(said(&executor).is_empty(), "a lost attempt has no verdict");
+    }
+
+    #[test]
+    fn a_late_answer_leaves_only_what_is_left_since_the_beat_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let cancel = live(&executor, AttemptId::new());
+        let ago = |time| Instant::now().checked_sub(time).unwrap();
+        let limit = LEASE - LEASE_GUARD;
+        executor.renewed_at(UnixMillis(i64::MAX), ago(limit - Duration::from_secs(5)));
+        executor.0.watch_lease();
+        assert!(!cancel.load(Ordering::Acquire));
+        executor.renewed_at(UnixMillis(i64::MAX), ago(limit));
+        executor.0.watch_lease();
+        assert!(cancel.load(Ordering::Acquire), "its time was up");
+    }
+
+    #[test]
+    fn what_the_controller_says_of_a_log_waits_for_the_pipe_and_not_the_connection_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let attempt = AttemptId::new();
+        live(&executor, attempt);
+        let pipe = executor.pipe(attempt).unwrap();
+        for _ in 0..3 {
+            attempt::Output::write(
+                &*pipe,
+                0,
+                sentinel_protocol::logs::Stream::Stdout,
+                b"line\n",
+            );
+        }
+        pipe.stalled(|| {
+            at_once("the connection", || {
+                for through in 1..=3 {
+                    executor.log_acked(attempt, through);
+                }
+                executor.log_ended(attempt);
+                executor.bulk_detached();
+                executor.detached();
+            });
+        });
+        // It has to be told that the log ended, or this waits for a minute.
+        at_once("the end", || {
+            assert!(attempt::Output::complete(&*pipe));
+        });
     }
 
     #[test]
@@ -3881,6 +4132,56 @@ mod bookkeeping_tests {
     }
 
     #[test]
+    fn an_attempt_whose_lease_was_lost_is_not_named_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let attempt = AttemptId::new();
+        live(&executor, attempt);
+        executor.state().lease_deadline = Some(Instant::now());
+        assert_eq!(executor.held(), [attempt]);
+        executor.0.watch_lease();
+        assert!(executor.held().is_empty());
+    }
+
+    #[test]
+    fn a_job_that_does_not_end_is_left_out_of_the_capacity_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let share = |cpu_millis, memory_bytes| Capacity {
+            cpu_millis,
+            memory_bytes,
+        };
+        let [stuck, runs] = [(); 2].map(|()| AttemptId::new());
+        live(&executor, stuck);
+        live(&executor, runs);
+        assert_eq!(executor.withhold(), Capacity::default());
+
+        let ended = |ago| {
+            executor.state().live.get_mut(&stuck).unwrap().overdue = Instant::now().checked_sub(ago)
+        };
+        ended(Duration::ZERO);
+        assert!(executor.state().overcommitted());
+        assert!(
+            !executor.withholds_otherwise(),
+            "it ends in a moment as a rule"
+        );
+        ended(WITHHOLD_AFTER);
+        assert!(executor.withholds_otherwise());
+
+        assert_eq!(executor.withhold(), share(1000, 1 << 30));
+        assert!(!executor.state().overcommitted() && !executor.withholds_otherwise());
+        let vm = dir.path().join("microvm/vms").join(stuck.to_string());
+        std::fs::create_dir_all(vm).unwrap();
+        let reserved = sentinel_protocol::microvm::reserved_bytes(1 << 30);
+        assert_eq!(executor.withhold(), share(1000, reserved));
+
+        executor.state().live.remove(&stuck);
+        assert!(executor.withholds_otherwise(), "its share comes back");
+        assert_eq!(executor.withhold(), Capacity::default());
+        assert!(!executor.withholds_otherwise());
+    }
+
+    #[test]
     fn a_directory_left_by_a_finished_runner_is_reaped_by_the_running_worker() {
         let dir = tempfile::tempdir().unwrap();
         let (executor, _) = executor(dir.path());
@@ -3911,7 +4212,7 @@ mod bookkeeping_tests {
         plant(dir.path(), left);
         plant(dir.path(), running);
         // An attempt between its spec arriving and its live entry has no workspace yet, but is not a leftover either.
-        executor.state().starting.insert(running, false);
+        live(&executor, running);
         executor.reap_leftovers();
         assert!(!exists(dir.path(), left), "the leftover stayed");
         assert!(
@@ -3920,7 +4221,7 @@ mod bookkeeping_tests {
         );
         assert_eq!(*notices.lock().unwrap(), vec!["reaped 1".to_string()]);
         // Once it is no longer in progress its tree is a leftover like any other.
-        executor.state().starting.remove(&running);
+        executor.state().live.remove(&running);
         executor.reap_leftovers();
         assert!(!exists(dir.path(), running));
     }
@@ -4144,6 +4445,7 @@ mod bookkeeping_tests {
             trust: Trust::Protected,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         }
     }
 
@@ -4163,30 +4465,17 @@ mod bookkeeping_tests {
     fn a_store_that_cannot_be_decided_fails_the_attempt_and_never_runs_it_in_the_shared_one() {
         let dir = tempfile::tempdir().unwrap();
         let (executor, _) = executor(dir.path());
-        let offer = Offer {
-            attempt: AttemptId::new(),
-            tenant: TenantId::new(),
-            run: RunId::new(),
-            job: JobId::new(),
-            fence: Fence(1),
-            lease_until: UnixMillis(i64::MAX),
-            cpu_millis: 1000,
-            memory_bytes: 128 << 20,
-            image_digest: format!("sha256:{}", "0".repeat(64)),
-            image_platform: "linux/amd64".into(),
-            job_index: 0,
-        };
-        let attempt = offer.attempt;
+        let (attempt, tenant) = (AttemptId::new(), TenantId::new());
+        executor.await_spec(executor.state(), offer(attempt, tenant));
         // Registry credentials need the tenant's own store, and a file stands where its directory belongs.
         std::fs::write(dir.path().join(crate::podman::STORES_DIR), b"").unwrap();
-        executor.spawn(
-            offer,
-            spec(),
-            context(TenantId::new()),
-            0,
-            Vec::new(),
+        executor.accept_spec(
+            attempt,
+            context(tenant),
+            spec().encode().unwrap(),
             registry_bundle(),
         );
+        ended(&executor);
         let state = executor.state();
         assert!(
             state.live.is_empty(),
@@ -4251,6 +4540,7 @@ mod bookkeeping_tests {
                     }],
                 },
             );
+            ended(&executor);
             let state = executor.state();
             let (_, _, word) = state
                 .pending
@@ -4270,29 +4560,16 @@ mod bookkeeping_tests {
     }
 
     #[test]
-    fn an_offer_that_arrives_while_draining_leaves_no_spool_behind() {
+    fn a_spec_that_arrives_while_draining_leaves_no_spool_behind() {
         let dir = tempfile::tempdir().unwrap();
         let (executor, _) = executor(dir.path());
-        executor.state().draining = true;
-        let offer = Offer {
-            attempt: AttemptId::new(),
-            tenant: TenantId::new(),
-            run: RunId::new(),
-            job: JobId::new(),
-            fence: Fence(1),
-            lease_until: UnixMillis(i64::MAX),
-            cpu_millis: 1000,
-            memory_bytes: 128 << 20,
-            image_digest: format!("sha256:{}", "0".repeat(64)),
-            image_platform: "linux/amd64".into(),
-            job_index: 0,
-        };
-        executor.spawn(
-            offer,
-            spec(),
-            context(TenantId::new()),
-            0,
-            Vec::new(),
+        let (attempt, tenant) = (AttemptId::new(), TenantId::new());
+        executor.await_spec(executor.state(), offer(attempt, tenant));
+        executor.shutdown(Duration::ZERO);
+        executor.accept_spec(
+            attempt,
+            context(tenant),
+            spec().encode().unwrap(),
             registry_bundle(),
         );
         assert!(executor.state().live.is_empty());

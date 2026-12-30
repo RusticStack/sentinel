@@ -9,6 +9,7 @@ use std::{
 
 use sentinel_core::{AttemptId, Fence, RepoId, RunId, TenantId, UnixMillis, WorkerId};
 use sentinel_github::apps::Apps;
+use sentinel_protocol::negotiate::USUAL_TIME;
 use sentinel_store::{Store, dispatch};
 
 use super::Inner;
@@ -232,7 +233,13 @@ impl Inner {
                 worker,
                 attempt,
             ) {
-                Ok(spec) => {
+                Ok(mut spec) => {
+                    let told = self
+                        .peer(worker)
+                        .is_some_and(|peer| peer.protocol >= USUAL_TIME);
+                    if !told {
+                        spec.0.usual = None;
+                    }
                     // What cannot be put on the wire never will be: the worker is told so at once, or it would ask
                     // again until it hands the attempt back, and the job would be placed over and over.
                     if let Err(Error::Protocol(what)) =
@@ -431,6 +438,10 @@ fn resolve_spec(
                 worker.as_bytes(),
                 c.tenant.as_bytes(),
             ),
+            usual: c
+                .usual_ms
+                .and_then(|ms| u64::try_from(ms).ok())
+                .map(Duration::from_millis),
         };
         let mut spec = sentinel_pipeline::RunSpec::decode(&bytes)
             .map_err(|_| StoreError::Corrupt("run spec"))?;
@@ -449,8 +460,7 @@ fn resolve_spec(
                 if !approved(destinations, &binding) {
                     return Err(StoreError::Forbidden);
                 }
-                let now = UnixMillis::steady();
-                let (tenant, repo) = sources::attempt_repo(&tx, worker, attempt, now)?;
+                let (tenant, repo) = sources::attempt_repo(&tx, worker, attempt)?;
                 if (tenant, repo) != (binding.tenant, binding.repo) {
                     return Err(StoreError::Forbidden);
                 }
@@ -557,8 +567,7 @@ fn resolve_spec(
         })?;
         let (tenant, repo) = (binding.tenant, binding.repo);
         store.read(move |conn| {
-            if sources::attempt_repo(conn, worker, attempt, UnixMillis::steady())? != (tenant, repo)
-            {
+            if sources::attempt_repo(conn, worker, attempt)? != (tenant, repo) {
                 return Err(StoreError::Forbidden);
             }
             Ok(())
@@ -619,7 +628,7 @@ fn resolve_spec(
         // The fence is rechecked in the same transaction that writes the manifest, so an attempt that lost
         // its lease records nothing.
         store.writer().write(move |tx| {
-            if sources::attempt_repo(tx, worker, attempt, UnixMillis::steady())?.0 != tenant {
+            if sources::attempt_repo(tx, worker, attempt)?.0 != tenant {
                 return Err(StoreError::Forbidden);
             }
             if !recorded_primary {
@@ -673,9 +682,7 @@ fn job_token(
     )>,
     SpecFault,
 > {
-    let wanted = store.read(|conn| {
-        sentinel_store::job_tokens::wanted(conn, worker, attempt, UnixMillis::steady())
-    })?;
+    let wanted = store.read(|conn| sentinel_store::job_tokens::wanted(conn, worker, attempt))?;
     let Some(wanted) = wanted else {
         return Ok(None);
     };

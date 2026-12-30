@@ -1,4 +1,5 @@
 /** The controller's JSON about where repositories come from: GitHub installations, Git servers, first pipelines, deliveries. */
+import type { GithubCheck } from "./types.ts";
 
 export interface Installation {
   id: string;
@@ -72,6 +73,13 @@ export interface BoundSource {
   version: number;
 }
 
+/** What a repository's jobs may hold together of each worker. */
+export interface RepositoryBound {
+  /** Its own value; null where it has what its pools say. */
+  percent: number | null;
+  pools: { name: string; percent: number }[];
+}
+
 export type Credential = { kind: "none" } | { kind: "https"; username: string; secret: string } | { kind: "ssh"; private_key: string };
 
 export type Source = { bound: false } | BoundSource;
@@ -130,6 +138,22 @@ export interface Undelivered {
 
 export interface Deliveries {
   deliveries: Delivery[];
+}
+
+/** A commit without a run here that others checked on GitHub: the newest pushed to the default branch, and that of each open pull request. */
+export interface GithubCommit {
+  sha: string;
+  pr: number | null;
+  /** The branch pushed to as a full name, or the pull request's own as a bare one. */
+  ref: string;
+  subject: string | null;
+  author: string | null;
+  at_ms: number;
+  on_github: GithubCheck[];
+}
+
+export interface OnlyOnGithub {
+  commits: GithubCommit[];
 }
 
 /** A job of a GitHub Actions workflow, and whether it could run on a Sentinel runner. */

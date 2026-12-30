@@ -14,12 +14,13 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
+use sentinel_cache::attach::Attached;
 use sentinel_core::{AttemptId, Event, Fence, JobId, RepoId, RunId, WorkerId};
 use sentinel_link::session::JobContext;
 use sentinel_pipeline::EventValues;
@@ -33,9 +34,9 @@ use sentinel_worker::{
 };
 
 /// A job built from what an earlier one left behind, and how to run it.
-struct Recipe {
+struct Recipe<'a> {
     digest: &'static str,
-    pipeline: &'static str,
+    pipeline: &'a str,
     /// How long the job waits between its checkout and its caches.
     hold: Option<attempt::Hold>,
 }
@@ -110,7 +111,26 @@ impl Report for Silent {
 }
 
 /// What one passing attempt at `sha` printed.
-fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId) -> String {
+fn build(
+    recipe: &Recipe<'_>,
+    worker_dir: &Path,
+    repo_dir: &Path,
+    sha: &str,
+    repo: RepoId,
+) -> String {
+    build_with_caches(recipe, worker_dir, repo_dir, sha, repo).0
+}
+
+/// What one passing attempt at `sha` printed, and the caches it had.
+fn build_with_caches(
+    recipe: &Recipe<'_>,
+    worker_dir: &Path,
+    repo_dir: &Path,
+    sha: &str,
+    repo: RepoId,
+) -> (String, Vec<Attached>) {
+    // Two at once would get in each other's way.
+    static OVERLAYS: OnceLock<bool> = OnceLock::new();
     fs::create_dir_all(worker_dir).unwrap();
     let source = PinnedSource::new(repo_dir.to_str().unwrap(), sha, Some("main")).unwrap();
     let mut job = Job {
@@ -143,6 +163,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
             checkouts: Vec::new(),
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: Images::for_worker_data_dir(worker_dir).unwrap(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
@@ -155,7 +176,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         prepare_hold: recipe.hold.clone(),
         network: Network::None,
         runtime: Runtime {
-            overlays: podman::mounts_overlays(worker_dir).is_ok(),
+            overlays: *OVERLAYS.get_or_init(|| podman::mounts_overlays(worker_dir).is_ok()),
             ..isolation::runtime().unwrap_or_default()
         },
         store: Store::Shared,
@@ -184,7 +205,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         );
     }
     assert_eq!(verdict, Verdict::Passed, "{}\n{text}", summary.detail);
-    text
+    (text, job.caches)
 }
 
 #[test]
@@ -415,6 +436,88 @@ fn a_cache_holds_what_the_last_job_left_whatever_it_wrote_or_removed() {
         }
     }
     assert!(generations >= 2, "{generations}");
+}
+
+/// Fills what is missing, builds when a dependency is newer than the output, and with `change` in the checkout writes
+/// over its dependencies. It lasts long enough for two of them to run side by side, and builds in a later second than
+/// that of any time the dependencies got, because its shell compares no finer.
+const DEPENDENT_STEPS: &str = r#"
+    steps:
+      - id: go
+        run: |
+          deps=/cache/deps out=/cache/out
+          [ -e $deps/lib ] || { mkdir -p $deps/d; cp lock $deps/lib; echo kept > $deps/d/gone; echo filled; }
+          if [ -d $out ] && ! [ $out/app -nt $deps/lib ]; then sleep 2; cp $deps/lib $out/app; echo built; fi
+          if [ -e change ]; then echo changed > $deps/lib; rm -r $deps/d; echo more > $deps/new; fi
+          sleep 3
+          echo "$(cat $deps/lib) $(ls $deps | tr '\n' ' ')"
+"#;
+
+/// Dependencies that another job filled, beside older output: one job copies them, the next ones are shown that copy.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn dependencies_beside_older_output_are_copied_once_and_later_jobs_share_the_copy() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let first = commit(&origin, &[("lock", "one\n")]);
+    let second = commit(&origin, &[("lock", "two\n")]);
+    let changing = commit(&origin, &[("change", "")]);
+    let pipeline = |out: &str| {
+        format!(
+            "schema: 1\non: [push]\njobs:\n  build:\n    image: docker.io/library/rust:1-alpine\n    resources: {{ cpu: 1, memory: 512MiB }}\n    timeout: 5m\n    cache:\n      - {{ name: deps, class: dependencies, key: \"deps-${{{{ hash_files('lock') }}}}\", paths: [/cache/deps] }}\n{out}{DEPENDENT_STEPS}"
+        )
+    };
+    let installs = pipeline("");
+    let builds =
+        pipeline("      - { name: out, class: compiler, key: out, paths: [/cache/out] }\n");
+    let repo = RepoId::new();
+    let run = |pipeline: &str, sha: &str| {
+        let recipe = Recipe {
+            digest: DIGEST,
+            pipeline,
+            hold: None,
+        };
+        let (text, mut caches) = build_with_caches(&recipe, &worker, &origin, sha, repo);
+        let deps = caches.iter().position(|c| c.name == "deps").unwrap();
+        (text, caches.swap_remove(deps))
+    };
+    let both = |one: &str, other: &str| {
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| run(&builds, one));
+            let other = run(&builds, other);
+            (one.join().unwrap(), other)
+        })
+    };
+
+    assert_eq!(run(&builds, &first).0, "filled\nbuilt\none d lib \n");
+    assert_eq!(run(&installs, &second).0, "filled\ntwo d lib \n");
+
+    let (one, other) = both(&second, &second);
+    for (text, deps) in [&one, &other] {
+        assert_eq!(text, "built\ntwo d lib \n");
+        assert!(deps.stats.copied_bytes > 0 && deps.targets[0].overlay.is_none());
+    }
+    assert!(one.1.at.is_some() && one.1.at == other.1.at);
+
+    // Each has the same tree below its own changes.
+    let (reads, writes) = both(&second, &changing);
+    assert_eq!(reads.0, "two d lib \n");
+    assert_eq!(writes.0, "changed lib new \n");
+    let lower = |deps: &Attached| {
+        assert_eq!((deps.stats.copied_bytes, deps.at), (0, one.1.at));
+        deps.targets[0].overlay.as_ref().unwrap().lower.clone()
+    };
+    let kept = lower(&reads.1);
+    assert_eq!(kept, lower(&writes.1));
+    let time = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let at = std::time::UNIX_EPOCH + Duration::from_nanos(one.1.at.unwrap() as u64);
+    assert_eq!(fs::read(kept.join("lib")).unwrap(), b"two\n");
+    assert_eq!(fs::read(kept.join("d/gone")).unwrap(), b"kept\n");
+    assert!(!kept.join("new").exists());
+    for path in [&kept, &kept.join("lib"), &kept.join("d")] {
+        assert_eq!(time(path), at, "{}", path.display());
+    }
 }
 
 const GO_DIGEST: &str = "sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80";

@@ -12,11 +12,6 @@ pub fn second_after(ns: i64) -> i64 {
     (ns.div_euclid(SECOND) + 1).saturating_mul(SECOND)
 }
 
-/// The last instant that also such a tool takes for earlier than `ns`.
-pub(crate) fn second_before(ns: i64) -> i64 {
-    ns.div_euclid(SECOND) * SECOND - 1
-}
-
 pub fn to_ns(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),

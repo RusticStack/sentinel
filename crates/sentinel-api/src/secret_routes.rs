@@ -16,7 +16,11 @@ use crate::{
     State,
     auth::{self, Identity},
     http::Request,
-    routes::{Reply, Route, err, header_value, identify, ok, parse, store_error},
+    routes::{
+        Reply, Route, err, header_value, identify, ok, parse,
+        proof::{Final, last_step},
+        store_error,
+    },
 };
 
 const MAX_REPO_NAME: usize = 128;
@@ -384,12 +388,21 @@ fn put(state: &State, request: &mut Request, slug: &str, name: &str, query: &str
     Ok(Reply::Json(200, value, Vec::new()))
 }
 
-fn delete(state: &State, request: &Request, slug: &str, name: &str, query: &str) -> Route {
+fn delete(state: &State, request: &mut Request, slug: &str, name: &str, query: &str) -> Route {
     let who = write_identity(state, request)?;
     checked_name(name)?;
     let expected = if_match(request)?;
     let idempotency = idempotency_key(request)?;
     let params = params(query)?;
+    state
+        .store
+        .read(|c| {
+            let (_, scope) = resolve(c, &who, slug, params.repo.as_deref())?;
+            secrets::authorize(c, who.principal, scope, true)
+        })
+        .map_err(store_error)?;
+    let given = Final::read(request)?;
+    last_step(state, request, &who, given.proof.as_ref(), name)?;
     let principal = who.user.to_string();
     let (slug, name, repo) = (slug.to_owned(), name.to_owned(), params.repo);
     let now = UnixMillis::now();

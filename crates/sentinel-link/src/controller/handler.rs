@@ -1,22 +1,25 @@
 //! What the controller does with each message of a worker.
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 
-use sentinel_cache::remote::{Need, Pace, Upload};
+use sentinel_cache::remote::{Need, OFFER_BUDGET, Pace, Upload};
 use sentinel_core::{AttemptId, Event, Fence, JobId, RunId, RunnerLeaseId, UnixMillis, WorkerId};
 use sentinel_protocol::{
     limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES},
     logs::Frame,
-    negotiate::{CACHE_CREDIT, Profile},
+    negotiate::{CACHE_CREDIT, FETCH_CREDIT, Profile},
 };
 use sentinel_store::{artifacts, classes, dispatch, objects, retention, workers};
 
 use super::{
     Inner,
-    deferred::{Deferred, shield_stop},
+    deferred::Deferred,
     publishing::{Captured, InFlight, OpenFile, Planned, lease_holder, quota_refusal},
     specs::{SpecRequest, Submitted},
 };
@@ -148,62 +151,80 @@ impl SessionHandler for Inner {
         }
     }
     fn ping(&self, worker: WorkerId, held: &[AttemptId]) -> Result<Beat> {
-        let now = UnixMillis::steady();
+        // Before the leases: what is not here any more has reached them.
+        let waiting = self.deferred_attempts();
+        let renewed = dispatch::renew(
+            &self.store,
+            worker,
+            held,
+            &waiting,
+            dispatch::DEFAULT_LEASE_MS,
+            UnixMillis::steady(),
+        )
+        .map_err(|_| Error::Internal("lease renewal"))?;
+        Ok(Beat {
+            lease_until: renewed.until,
+            stop: renewed.stop,
+            unnamed: renewed.unnamed,
+        })
+    }
+
+    fn beat(
+        &self,
+        worker: WorkerId,
+        held: &[AttemptId],
+        unnamed: Vec<AttemptId>,
+    ) -> Vec<AttemptId> {
         let wall = UnixMillis::now();
-        let peer = self
-            .fleet
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&worker)
-            .cloned();
-        let record_seen = peer.as_ref().is_some_and(|p| {
+        let peer = self.peer(worker);
+        let seen = peer.as_ref().is_some_and(|p| {
             let last = p.seen_recorded_ms.load(Ordering::Relaxed);
             wall.0.saturating_sub(last) >= workers::SEEN_RECORD_INTERVAL_MS
         });
-        // A worker names an attempt until it is done with it. One read of its own index entries; a read that fails is
-        // left to the next beat.
-        let mut unnamed = self
-            .store
-            .read(|c| dispatch::settling(c, worker))
-            .unwrap_or_default();
-        unnamed.retain(|attempt| !held.contains(attempt));
-        if held.is_empty() && unnamed.is_empty() && !record_seen {
-            return Ok(Beat {
-                lease_until: UnixMillis(now.0 + dispatch::DEFAULT_LEASE_MS),
-                stop: Vec::new(),
-                cancel: Vec::new(),
+        if seen || !unnamed.is_empty() {
+            let written = self.write(move |tx| {
+                if seen {
+                    workers::seen(tx, worker, wall)?;
+                }
+                dispatch::free_unnamed(tx, &unnamed, UnixMillis::steady())
             });
-        }
-        let held = held.to_vec();
-        let wanted = held.clone();
-        let ((lease_until, mut stop), freed) = self.write(move |tx| {
-            if record_seen {
-                workers::seen(tx, worker, wall)?;
+            // What failed is left to the next beat.
+            if let Ok(freed) = written {
+                if freed > 0 {
+                    self.wake();
+                }
+                if seen && let Some(peer) = &peer {
+                    peer.seen_recorded_ms.store(wall.0, Ordering::Relaxed);
+                }
             }
-            let freed = dispatch::free_unnamed(tx, &unnamed, now)?;
-            let beat = dispatch::renew(tx, worker, &held, dispatch::DEFAULT_LEASE_MS, now)?;
-            Ok((beat, freed))
-        })?;
-        if freed > 0 {
-            self.wake();
         }
-        let deferred = self.deferred_attempts();
-        shield_stop(&mut stop, &deferred);
-        if record_seen && let Some(peer) = peer {
-            peer.seen_recorded_ms.store(wall.0, Ordering::Relaxed);
+        if let Some(peer) = &peer {
+            if peer.declined.swap(false, Ordering::AcqRel) {
+                self.wake();
+            }
+            let unstated = peer.unstated().take();
+            if let Some((profile, capacity)) = unstated {
+                let _ = self.profiled(worker, &profile, capacity);
+            }
         }
-        let cancel = if wanted.is_empty() {
-            Vec::new()
-        } else {
-            self.store
-                .read(|c| dispatch::cancel_requested(c, worker, &wanted))
-                .map_err(|_| Error::Internal("store read"))?
-        };
-        Ok(Beat {
-            lease_until,
-            stop,
-            cancel,
-        })
+        if held.is_empty() {
+            return Vec::new();
+        }
+        self.store
+            .read(|c| dispatch::cancel_requested(c, worker, held))
+            .unwrap_or_default()
+    }
+
+    fn arrived(&self, attempt: AttemptId) {
+        self.arrivals(|queue| queue.arrived(attempt));
+    }
+
+    fn handled(&self, attempt: AttemptId) {
+        self.arrivals(|queue| queue.handled(attempt));
+    }
+
+    fn waiting_bytes(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.waiting_bytes)
     }
 
     fn acknowledged(&self, worker: WorkerId, attempt: AttemptId, fence: Fence) {
@@ -283,11 +304,11 @@ impl SessionHandler for Inner {
         Inner::runner_held(self, worker, leases);
     }
 
-    fn profiled(&self, worker: WorkerId, profile: &Profile, capacity: Capacity) -> Result<()> {
+    fn profiled(&self, worker: WorkerId, profile: &Profile, stated: Capacity) -> Result<()> {
         let capacity = dispatch::Capacity {
-            cpu_millis: i64::try_from(capacity.cpu_millis)
+            cpu_millis: i64::try_from(stated.cpu_millis)
                 .map_err(|_| Error::Protocol("capacity"))?,
-            memory_bytes: i64::try_from(capacity.memory_bytes)
+            memory_bytes: i64::try_from(stated.memory_bytes)
                 .map_err(|_| Error::Protocol("capacity"))?,
             disk_bytes: i64::try_from(profile.disk_bytes)
                 .map_err(|_| Error::Protocol("profile disk"))?,
@@ -327,7 +348,7 @@ impl SessionHandler for Inner {
                 return Ok(());
             }
         }
-        self.write(move |tx| {
+        let written = self.write_store(move |tx| {
             dispatch::report_capacity(tx, worker, capacity)?;
             dispatch::report_profile(
                 tx,
@@ -340,10 +361,19 @@ impl SessionHandler for Inner {
                     load_ns,
                 },
             )
-        })
-        .map_err(|_| Error::Internal("profile write"))?;
-        if let Some(peer) = &peer {
-            *peer.stated() = Some(lasting);
+        });
+        match (written, &peer) {
+            (Ok(_), Some(peer)) => {
+                *peer.stated() = Some(lasting);
+                *peer.unstated() = None;
+            }
+            (Ok(_), None) => {}
+            // The next beat tries again. Ending the session for it would cost its jobs their leases.
+            (Err(e), Some(peer)) if e.is_transient() => {
+                *peer.unstated() = Some((profile.clone(), stated));
+                return Ok(());
+            }
+            (Err(_), _) => return Err(Error::Internal("profile write")),
         }
         self.wake();
         Ok(())
@@ -425,15 +455,20 @@ impl SessionHandler for Inner {
         })
     }
 
-    fn cache_need(&self, worker: WorkerId, need: &Need) -> Option<std::path::PathBuf> {
+    fn cache_need(&self, worker: WorkerId, need: &Need) -> Option<session::CacheSource> {
         let root = self.cache_authorize(
             worker,
             need.attempt,
             (need.tenant, need.repo, need.trust),
             None,
         )?;
-        self.demand.asked(worker, need);
-        Some(root)
+        let served = need.stored(&root).is_some();
+        self.demand
+            .asked(worker, need, served, UnixMillis::steady());
+        let credited = self
+            .peer(worker)
+            .is_some_and(|peer| peer.protocol >= FETCH_CREDIT);
+        Some(session::CacheSource { root, credited })
     }
 
     fn cache_offer(&self, worker: WorkerId, upload: &Upload) -> Option<std::path::PathBuf> {
@@ -447,7 +482,29 @@ impl SessionHandler for Inner {
         let paced = self
             .peer(worker)
             .is_some_and(|peer| peer.protocol >= CACHE_CREDIT);
-        (paced && self.demand.take(worker, upload)).then_some(root)
+        if !paced {
+            return None;
+        }
+        // Refused as too large before anything is written, so it takes nothing of what may be copied.
+        if self.pace.takes(upload.total) > OFFER_BUDGET {
+            return Some(root);
+        }
+        let now = UnixMillis::steady();
+        let lacking = self.demand.lacking(worker, upload, now);
+        let wanted = !lacking.is_empty()
+            && upload.stored(&root) != Some(upload.total)
+            && self
+                .store
+                .read(|c| {
+                    for other in &lacking {
+                        if workers::awaited(c, *other, UnixMillis::now())? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .unwrap_or(false);
+        (wanted && self.demand.due(upload, now)).then_some(root)
     }
 
     fn cache_pace(&self) -> Arc<Pace> {
@@ -544,15 +601,11 @@ impl SessionHandler for Inner {
     }
 
     fn declined(&self, worker: WorkerId, attempt: AttemptId, fence: Fence) {
-        if let Ok(state) = self
-            .write(move |tx| dispatch::decline(tx, worker, attempt, fence, UnixMillis::steady()))
-        {
-            self.stats.lapsed.fetch_add(1, Ordering::Relaxed);
-            self.stats.handed_back.fetch_add(1, Ordering::Relaxed);
-            if state.is_terminal() {
-                self.wake();
-            }
+        // Before the job is in the queue again, or it would be offered to the same worker at once.
+        if let Some(peer) = self.peer(worker) {
+            peer.declined.store(true, Ordering::Release);
         }
+        self.receive(worker, attempt, fence, Deferred::Decline);
     }
 
     fn artifact_begin(&self, worker: WorkerId, attempt: AttemptId, name: &str) -> ArtifactReply {

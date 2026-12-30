@@ -564,9 +564,13 @@ fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
     let root = session(&f, "root");
     let before = sentinel_core::UnixMillis::now().0 - 2 * 86_400_000;
     let ask = |more: Value, s: &(String, String)| {
-        let mut body = json!({ "kind": "logs", "before_ms": before, "confirm": "acme" });
+        let mut body =
+            json!({ "kind": "logs", "before_ms": before, "proof": { "confirm": "acme" } });
         for (name, value) in more.as_object().unwrap() {
-            body[name] = value.clone();
+            match name.as_str() {
+                "before_ms" => body[name] = value.clone(),
+                _ => body["proof"][name] = value.clone(),
+            }
         }
         post(&f, PATH, body, s)
     };
@@ -588,7 +592,7 @@ fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
         "POST",
         PATH,
         Some(
-            &json!({ "kind": "logs", "before_ms": before, "confirm": "acme", "password": PASSWORD }),
+            &json!({ "kind": "logs", "before_ms": before, "proof": { "confirm": "acme", "password": PASSWORD } }),
         ),
         &[("authorization", &f.auth)],
     );
@@ -642,4 +646,161 @@ fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
         })
         .unwrap();
     assert_eq!(audited, 3);
+}
+
+#[test]
+fn what_cannot_be_taken_back_wants_the_name_and_the_password_whatever_was_proved_before() {
+    let f = Fixture::new(1);
+    let shorter = json!({ "log_retention_secs": 86_400 });
+    let headers = [("if-match", "0"), ("idempotency-key", "delete")];
+    for (method, path, body, name) in [
+        ("POST", "/admin/tenants/beta/suspend", json!({}), "beta"),
+        ("DELETE", "/tenants/acme/secrets/TOKEN", json!({}), "TOKEN"),
+        (
+            "PATCH",
+            "/admin/settings",
+            json!({ "storage": shorter }),
+            "platform",
+        ),
+        (
+            "PATCH",
+            "/admin/settings",
+            json!({ "backup": { "keep": 3 } }),
+            "platform",
+        ),
+        (
+            "PUT",
+            "/admin/tenants/acme/storage",
+            shorter.clone(),
+            "acme",
+        ),
+        (
+            "PUT",
+            "/tenants/acme/repos/app/storage",
+            shorter.clone(),
+            "app",
+        ),
+    ] {
+        let path = format!("/api/v1{path}");
+        // Five wrong proofs end a session.
+        let root = session(&f, "root");
+        let ask = |proof: Option<Value>, bearer: bool| {
+            let mut body = body.clone();
+            if let Some(proof) = proof {
+                body["proof"] = proof;
+            }
+            let mut headers = headers.to_vec();
+            match bearer {
+                true => headers.push(("authorization", &f.auth)),
+                false => headers.extend([
+                    ("cookie", root.0.as_str()),
+                    ("x-sentinel-csrf", root.1.as_str()),
+                ]),
+            }
+            let (status, _, body) = call(&f.base, method, &path, Some(&body), &headers);
+            (status, body)
+        };
+        let (status, body) = ask(None, false);
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("proof"),
+            "{body}"
+        );
+        let (status, body) = ask(
+            Some(json!({ "confirm": "another", "password": PASSWORD })),
+            false,
+        );
+        assert_eq!(
+            (status, &body["details"]["field"]),
+            (400, &json!("confirm")),
+            "{path}: {body}"
+        );
+        let (status, body) = ask(
+            Some(json!({ "confirm": name, "password": "not it at all" })),
+            false,
+        );
+        assert_eq!(
+            (status, &body["details"]["reason"]),
+            (403, &json!("wrong_password")),
+            "{path}: {body}"
+        );
+        let right = json!({ "confirm": name, "password": PASSWORD });
+        let (status, body) = ask(Some(right), true);
+        assert_eq!(
+            (status, &body["details"]["step_up"]),
+            (403, &json!(true)),
+            "a token cannot prove who holds it: {path}: {body}"
+        );
+    }
+}
+
+#[test]
+fn five_wrong_proofs_of_the_last_step_end_the_session_and_change_nothing() {
+    let f = Fixture::new(1);
+    let s = session(&f, "root");
+    let suspend = |password: &str| {
+        let proof = json!({ "confirm": "beta", "password": password });
+        post(
+            &f,
+            "/api/v1/admin/tenants/beta/suspend",
+            json!({ "proof": proof }),
+            &s,
+        )
+        .0
+    };
+    for _ in 0..5 {
+        assert_eq!(send(&f, "GET", "/api/v1/me", None, &s).0, 200);
+        assert_eq!(suspend("not it at all"), 403);
+    }
+    assert_eq!(send(&f, "GET", "/api/v1/me", None, &s).0, 401);
+    assert_eq!(suspend(PASSWORD), 401, "the right one comes too late");
+    let (_, _, tenants) = send(
+        &f,
+        "GET",
+        "/api/v1/admin/tenants",
+        None,
+        &session(&f, "root"),
+    );
+    let beta = tenants["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tenant| tenant["slug"] == "beta");
+    assert_eq!(beta.unwrap()["active"], true, "{tenants}");
+}
+
+#[test]
+fn backups_that_go_sooner_need_the_proof_and_more_do_not() {
+    let f = Fixture::new(1);
+    let s = session(&f, "root");
+    let set = |backup: Value, proof: Option<Value>| {
+        let mut body = json!({ "backup": backup });
+        if let Some(proof) = proof {
+            body["proof"] = proof;
+        }
+        let (status, _, body) = send(&f, "PATCH", "/api/v1/admin/settings", Some(body), &s);
+        (status, body["settings"]["backup"].clone())
+    };
+    let keep = |keep: Value, proof: Option<Value>| {
+        let (status, backup) = set(json!({ "keep": keep }), proof);
+        (status, backup["keep"].clone())
+    };
+    let proof = json!({ "confirm": "platform", "password": PASSWORD });
+    assert_eq!(keep(json!(30), None), (200, json!(30)));
+    assert_eq!(keep(json!(3), None).0, 400);
+    assert_eq!(keep(Value::Null, None).0, 400, "the default is fewer too");
+    // Of 25 hours only two and a half are left.
+    let often = json!({ "interval_secs": 300 });
+    assert_eq!(set(often.clone(), None).0, 400);
+    let both = json!({ "interval_secs": 300, "keep": 200 });
+    assert_eq!(set(both, None).0, 400, "more of them, over less time");
+    let rare = json!({ "interval_secs": 30_000, "keep": 12 });
+    assert_eq!(set(rare, None).0, 400, "the next one deletes 18");
+    let as_far = json!({ "interval_secs": 1500, "keep": 60 });
+    assert_eq!(set(as_far.clone(), None), (200, as_far));
+    let (status, backup) = set(often, Some(proof.clone()));
+    assert_eq!((status, &backup["interval_secs"]), (200, &json!(300)));
+    assert_eq!(keep(json!(3), Some(proof)), (200, json!(3)), "at once");
+    assert_eq!(keep(json!(4), None), (200, json!(4)));
+    assert_eq!(keep(json!(4), None), (200, json!(4)), "as it was");
 }

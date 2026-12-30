@@ -190,6 +190,19 @@ pub fn pool(host: &Host, args: &PoolArgs, now: UnixMillis) -> Result<(), Error> 
                 })?;
             out!(host, "{id}");
         }
+        PoolCommand::Bound { name, percent } => {
+            let (owned, percent) = (name.clone(), *percent);
+            host.store
+                .writer()
+                .write(move |tx| {
+                    let pool = lookup::pool_by_name(tx, &owned)?;
+                    tenancy::bound_pool(tx, Authority::HostLocal, pool, percent)
+                })
+                .map_err(|error| match error {
+                    sentinel_store::Error::NotFound => fail("no such pool"),
+                    other => fail(format!("cannot bound the pool: {other}")),
+                })?;
+        }
     }
     Ok(())
 }

@@ -29,6 +29,7 @@ const EVENTS: Record<string, string> = {
   "membership-removed": "Removed from an organization",
   "grant-changed": "Access to a repository changed",
   "pool-granted": "Pool opened to an organization",
+  "pool-bounded": "What one repository may use of a pool changed",
   "pool-grant-revoked": "Pool withdrawn from an organization",
   "namespace-created": "Organization created",
   "worker-enrollment-issued": "Command for a worker created",
@@ -60,6 +61,8 @@ const EVENTS: Record<string, string> = {
   "storage-threshold-notified": "Warned about storage",
   "storage-cleanup": "Had logs or artifacts deleted",
   "storage-cleanup-called-off": "Called a clean-up off",
+  "retention-shortened": "Shortened how long logs or artifacts are kept",
+  "retention-called-off": "Called a shorter time off",
 };
 
 export function eventWords(event: string): string {

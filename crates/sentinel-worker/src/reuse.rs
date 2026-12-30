@@ -168,7 +168,6 @@ pub fn prepare(
         workspace,
         workspace_mount: crate::podman::WORKSPACE_MOUNT,
         backend: sentinel_cache::clone::detect(&cache_root),
-        checkout_began: std::time::SystemTime::now(),
         compiled: &[],
         overlay: None,
     };
@@ -310,6 +309,7 @@ mod tests {
                 checkouts: Vec::new(),
                 reuse_fresh: false,
                 storage: Default::default(),
+                usual: None,
             },
             images: Images::with_download(|_, _, _, _, _| Ok(false)),
             caches: Vec::new(),

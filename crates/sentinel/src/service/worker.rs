@@ -217,6 +217,10 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let setup = setup(config);
     let selection = select(config, setup.as_ref())?;
     capabilities = capabilities.union(sentinel_worker::host::capabilities(&selection));
+    if selection.microvm && matches!(config.runner, Some((_, Sandbox::Microvm))) {
+        capabilities =
+            capabilities.union(sentinel_protocol::negotiate::Capabilities::MICROVM_RUNNERS);
+    }
     let runtime = sentinel_worker::attempt::Runtime {
         default: Some(selection.default),
         microvm: setup.filter(|_| selection.microvm).map(Arc::new),
@@ -338,6 +342,9 @@ fn executor(
                     containers_removed = recovered.containers_removed,
                     workspaces_removed = recovered.workspaces_removed
                 );
+                if let Some(error) = &recovered.layers_kept {
+                    tracing::warn!(event = "container_layers_kept", error = %without_addresses(error), "what containers left on the disk before the machine started again could not be removed; the next start of the worker tries again");
+                }
             }
             Notice::NotReady { error, retry } => {
                 status.runtime(Some(error.clone()));
@@ -359,7 +366,7 @@ fn executor(
                 tracing::warn!(event = "attempt_spec_refused", attempt = %attempt);
             }
             Notice::HandedBack(attempt) => {
-                tracing::warn!(event = "attempt_handed_back", attempt = %attempt, "the run spec never arrived; the attempt was returned to the queue unstarted");
+                tracing::warn!(event = "attempt_handed_back", attempt = %attempt, "the attempt went back to the queue; no step of it had begun");
             }
             Notice::Stopped(attempt) => {
                 tracing::info!(event = "attempt_stopped", attempt = %attempt);
@@ -380,7 +387,7 @@ fn executor(
                 tracing::warn!(event = "mirrors_unavailable", reason = %without_addresses(&why), "checkouts will fetch directly for this process");
             }
             Notice::OtherBounds(found) => {
-                tracing::warn!(event = "microvm_bounds_overridden", %found, "something on this machine, such as a drop-in in /etc/systemd/user/sentinel-vm-.scope.d, replaces the memory bounds of microVMs");
+                tracing::warn!(event = "memory_bounds_overridden", %found, "something on this machine, such as a drop-in in /etc/systemd/user/sentinel-vm-.scope.d, replaces the memory bounds of jobs: they may be ended although their memory would do");
             }
             Notice::Wiped => {
                 tracing::info!(

@@ -6,10 +6,12 @@
 use sentinel_protocol::limits::MAX_LIST_ITEMS;
 
 mod attempts;
+mod bound;
 mod capacity;
 mod context;
 mod endings;
 pub mod health;
+mod leases;
 mod placing;
 mod prefetch;
 mod queue;
@@ -19,8 +21,9 @@ mod waiting;
 pub use attempts::{
     Held, LOST_ELSEWHERE_MS, LOST_PAUSE_MS, LogState, MAX_LOST_RERUNS, SpecGate, acknowledge,
     attempt_summary, decline, finish, free_unnamed, held_by, lapse, latest_attempt, log_ended,
-    refuse, renew, report, settled, settling, spec_gate, unacknowledged, verdict,
+    refuse, report, settled, settling, spec_gate, unacknowledged, verdict,
 };
+pub(crate) use bound::admits_runner;
 pub use capacity::{
     Approved, Capacity, IMAGE_KEY_BYTES, MAX_LABEL_BYTES, MAX_LABELS, ReportedProfile,
     approved_by_worker, encode_labels, free_capacity, held_by_tenant, held_by_worker, job_runtime,
@@ -37,16 +40,19 @@ pub use endings::{
     cancel_run, expire, expire_batch, expired, expired_scoped, lapse_due, reconcile_revoked,
     reconcile_startup, release_after, revocations, revoked_among, sweep_queue_timeouts,
 };
+pub use leases::{Leases, Renewed, renew};
+pub(crate) use leases::{Noted as NotedLeases, note_revoked};
 pub use placing::{
     HELD_COUNT_SQL, LARGE_JOB_CPU, LOCALITY_WAIT_MS, Offer, PATIENCE_MS, PR_RESERVE_DIVISOR,
     any_in_motion, any_ready, disk_wanted, place, place_in_fleet,
 };
+pub(crate) use placing::{OlderJobs, Runner};
 pub use prefetch::{
     MAX_PREFETCH_HINTS, PREFETCH_FANOUT, PREFETCH_SCAN, prefetch_hints, prefetch_name,
 };
 pub use queue::{Fault, QueuePage, QueuedJob, list_queue, never_fits, wait_reason};
 pub use release::release_dependents;
-pub use waiting::{First, Machine, Machines, NETWORK_LABEL, WaitReason, runtime_names};
+pub use waiting::{Bound, First, Machine, Machines, NETWORK_LABEL, WaitReason, runtime_names};
 
 /// Workers time their own lease from their heartbeat, never by comparing wall clocks.
 pub const DEFAULT_LEASE_MS: i64 = sentinel_protocol::limits::LEASE_MS;
@@ -71,12 +77,16 @@ mod tests {
 
     use super::*;
     use super::{
-        capacity::{FREE_CAPACITY_SQL, HELD_BY_TENANT_SQL},
+        bound::{HELD_BY_REPO_SQL, OTHERS_LATELY_SQL},
+        capacity::{
+            FREE_CAPACITY_SQL, HELD_BY_TENANT_SQL, HELD_BY_WORKER_SQL, RESERVED_ON_HOST_SQL,
+        },
         endings::QUEUED_TOO_LONG_SQL,
         placing::{
             ANY_HELD_SQL, ANY_QUEUED_SQL, CANDIDATES_SQL, DISK_WANTED_SQL, LARGE_WAITING_SQL,
             OVERDUE_SQL, PAGE, PR_CANDIDATES_SQL, PR_WAITING_SQL, READY_REPOS_SQL,
-            READY_TENANTS_SQL, REPO_HELD_SQL, TENANT_HELD_SQL,
+            READY_TENANTS_SQL, REPO_HELD_SQL, REPO_PR_WAITING_SQL, RUNNERS_HELD_SQL,
+            TENANT_HELD_SQL,
         },
         prefetch::PREFETCH_HEAD_SQL,
         queue::{
@@ -103,6 +113,16 @@ mod tests {
             "jobs_ready_pr",
         ),
         ("large-job probe", LARGE_WAITING_SQL, "jobs_ready_large"),
+        (
+            "pull-request probe of a repository",
+            REPO_PR_WAITING_SQL,
+            "jobs_ready_pr",
+        ),
+        (
+            "other repositories lately",
+            OTHERS_LATELY_SQL,
+            "runs_by_repo",
+        ),
         ("pull-request probe", PR_WAITING_SQL, "jobs_ready_pr"),
         (
             "overdue probe",
@@ -111,9 +131,15 @@ mod tests {
         ),
         ("ready tenants", READY_TENANTS_SQL, "jobs_ready_repo"),
         ("ready repositories", READY_REPOS_SQL, "jobs_ready_repo"),
+        (
+            "the smallest job of a repository",
+            READY_REPOS_SQL,
+            "COVERING INDEX jobs_ready_size (tenant_id=? AND repo_id=?)",
+        ),
         ("held count", HELD_COUNT_SQL, "attempts_held_by_"),
         ("tenant held", TENANT_HELD_SQL, "attempts_held_by_repo"),
         ("repository held", REPO_HELD_SQL, "attempts_held_by_repo"),
+        ("runners held", RUNNERS_HELD_SQL, "runner_leases_"),
         (
             "free capacity",
             FREE_CAPACITY_SQL,
@@ -174,6 +200,50 @@ mod tests {
             assert!(
                 !plans.iter().any(scans_queue),
                 "{name} scans the queue: {plans:?}"
+            );
+        }
+    }
+
+    /// A column that is missing in the index costs a look into the table for each attempt that is held, for each job placed.
+    #[test]
+    fn what_is_held_is_summed_from_an_index_alone() {
+        let conn = migrated();
+        for (name, sql, index) in [
+            ("tenant held", TENANT_HELD_SQL, "attempts_held_by_repo"),
+            (
+                "held by a repository",
+                HELD_BY_REPO_SQL,
+                "attempts_held_by_repo",
+            ),
+            ("repository held", REPO_HELD_SQL, "attempts_held_by_repo"),
+            ("held count", HELD_COUNT_SQL, "attempts_held_by_"),
+            (
+                "free capacity",
+                FREE_CAPACITY_SQL,
+                "attempts_held_by_worker",
+            ),
+            (
+                "held within a share",
+                HELD_BY_TENANT_SQL,
+                "attempts_held_by_worker",
+            ),
+            (
+                "held on workers",
+                HELD_BY_WORKER_SQL,
+                "attempts_held_by_worker",
+            ),
+            (
+                "reserved on a host",
+                RESERVED_ON_HOST_SQL,
+                "attempts_held_by_worker",
+            ),
+        ] {
+            let plans = explain(&conn, sql);
+            assert!(
+                plans
+                    .iter()
+                    .any(|p| p.contains(&format!("COVERING INDEX {index}"))),
+                "{name} reads the table beside {index}: {plans:?}"
             );
         }
     }
@@ -322,6 +392,11 @@ mod tests {
             ":path_disk": 0i64,
             ":overdue": 0i64,
             ":pr_reserve": 0i64,
+            ":room_cpu": i64::MAX,
+            ":own_since": i64::MAX,
+            ":own_cpu": 0i64,
+            ":own_memory": 0i64,
+            ":own_vm_memory": 0i64,
             ":exclusive": 0i64,
             ":far_cpu": 0i64,
             ":far_memory": 0i64,
@@ -369,7 +444,7 @@ mod tests {
             .iter()
             .copied()
             .filter(|(name, _)| {
-                !["after", "path", "pr_", "excl", "far"]
+                !["after", "path", "pr_", "excl", "far", "room", "own"]
                     .iter()
                     .any(|part| name[1..].starts_with(part))
                     && *name != ":overdue"
@@ -380,7 +455,15 @@ mod tests {
             ])
             .collect();
         assert_eq!(run("overdue probe", OVERDUE_SQL, &overdue), 1);
-        assert_eq!(run("pull-request probe", PR_WAITING_SQL, bounds), 1);
+        assert_eq!(run("pull-request probe", PR_WAITING_SQL, bounds), 0);
+        let (id, lately) = (worker.as_bytes().to_vec(), 0i64);
+        let held: &[(&str, &dyn rusqlite::ToSql)] = &[("?1", &id), ("?2", &t), ("?3", &repo)];
+        assert_eq!(run("held by a repository", HELD_BY_REPO_SQL, held), 1);
+        let others: &[(&str, &dyn rusqlite::ToSql)] = &[("?1", &t), ("?2", &repo), ("?3", &lately)];
+        assert_eq!(
+            run("other repositories lately", OTHERS_LATELY_SQL, others),
+            1
+        );
         assert_eq!(
             run(
                 "ready tenants",

@@ -228,6 +228,7 @@ fn prepared(conn: &Connection) -> u64 {
 /// the time spent outside the commits.
 fn writer_cycle(
     conn: &mut Connection,
+    leases: &dispatch::Leases,
     ids: (TenantId, RepoId, PoolId, WorkerId),
     spec: &RunSpec,
 ) -> sentinel_store::Result<(RunId, AttemptId, u64)> {
@@ -253,7 +254,7 @@ fn writer_cycle(
     let job = job.ok_or(sentinel_store::Error::NotFound)?;
     let mut offer = None;
     step(&mut |tx| {
-        dispatch::expire_batch(tx, &[], NOW)?;
+        dispatch::expire_batch(tx, leases, &[], NOW)?;
         dispatch::sweep_queue_timeouts(tx, NOW)?;
         locks::sweep_waits(tx, NOW)?;
         dispatch::lapse_due(tx, NOW, |_| false)?;
@@ -274,7 +275,6 @@ fn writer_cycle(
     ] {
         step(&mut |tx| {
             workers::seen(tx, worker, NOW)?;
-            dispatch::renew(tx, worker, &[attempt], dispatch::DEFAULT_LEASE_MS, NOW)?;
             dispatch::report(tx, worker, attempt, fence, event, None, NOW, None)?;
             checks::record_job(tx, tenant, job, NOW)
         })?;
@@ -313,7 +313,7 @@ fn reader_cycle(
 ) -> sentinel_store::Result<u64> {
     let (tenant, repo, worker) = (w.tenant, w.repo, w.worker);
     let started = Instant::now();
-    black_box(dispatch::expired_scoped(conn, NOW)?);
+    black_box(dispatch::expired_scoped(conn, w.store.leases(), NOW)?);
     black_box(dispatch::unacknowledged(conn, NOW)?);
     black_box(dispatch::cancel_pending(conn, worker)?);
     black_box(dispatch::prefetch_hints(conn, &[worker])?);
@@ -357,10 +357,10 @@ fn cycle(w: &World, jobs: usize) -> Result<serde_json::Value, String> {
     let ids = (w.tenant, w.repo, w.pool, w.worker);
     let spec = Arc::new(spec()?);
     let write = || {
-        let spec = Arc::clone(&spec);
+        let (spec, leases) = (Arc::clone(&spec), Arc::clone(w.store.leases()));
         w.store
             .writer()
-            .raw(move |conn| writer_cycle(conn, ids, &spec))
+            .raw(move |conn| writer_cycle(conn, &leases, ids, &spec))
             .map_err(err("writer cycle"))
     };
     // The first cycle prepares the statements the others reuse.

@@ -30,9 +30,18 @@ fn boot() -> io::Result<&'static str> {
 /// Held while something is written; the note stays for [`WRITTEN_AFTER`] from its end, however that came.
 pub(crate) struct Writing(PathBuf);
 
+impl Writing {
+    /// Everything was synced, so the note can go at once.
+    pub(crate) fn written(mut self) -> io::Result<()> {
+        fs::remove_file(std::mem::take(&mut self.0))
+    }
+}
+
 impl Drop for Writing {
     fn drop(&mut self) {
-        forget_later(std::mem::take(&mut self.0));
+        if !self.0.as_os_str().is_empty() {
+            forget_later(std::mem::take(&mut self.0));
+        }
     }
 }
 

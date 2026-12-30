@@ -1,6 +1,7 @@
 //! Where an attempt's steps run: a rootless container or a microVM, behind the calls the attempt makes.
 
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -22,9 +23,82 @@ pub struct Caches {
     pub mounts: Vec<PathBuf>,
 }
 
+/// What came of copying caches out of a microVM, in their order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Brought {
+    /// How many are there whole.
+    pub whole: usize,
+    /// Why the one after them did not come. Those behind it were not tried.
+    pub stopped: Option<NotCopied>,
+}
+
+/// Why a cache did not come out of a microVM. In words of ours only: the error can quote the guest, and it is said where
+/// nothing redacts. A number is the system's error number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotCopied {
+    Late,
+    Canceled,
+    /// The worker's disk is full.
+    NoSpace,
+    /// The guest streamed more than fits on its disk.
+    TooLarge,
+    /// The guest could not read what is to be copied.
+    Unread(Option<i32>),
+    /// The worker could not make this kind of entry.
+    Refused(&'static str, io::ErrorKind),
+    /// What the guest sent is no archive.
+    Garbled,
+    /// The machine, or the agent in it, is gone.
+    Lost,
+    /// One before it did not come.
+    Behind,
+}
+
+impl NotCopied {
+    /// For the job's record.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Late => "too_slow",
+            Self::Canceled => "canceled",
+            Self::NoSpace => "no_space",
+            Self::TooLarge => "too_large",
+            Self::Unread(_) => "unreadable",
+            Self::Refused(..) => "not_copied",
+            Self::Garbled | Self::Lost => "vm_lost",
+            Self::Behind => "behind_another",
+        }
+    }
+}
+
+impl std::fmt::Display for NotCopied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not copied out of the microVM: ")?;
+        let number = match self {
+            Self::Late => return f.write_str("it took too long"),
+            Self::Canceled => return f.write_str("canceled"),
+            Self::NoSpace => return f.write_str("the worker's disk is full"),
+            Self::TooLarge => return f.write_str("it is larger than the job's disk"),
+            Self::Garbled => return f.write_str("what the microVM sent cannot be read"),
+            Self::Lost => return f.write_str("the microVM stopped answering"),
+            Self::Behind => return f.write_str("another cache before it failed"),
+            Self::Unread(number) => {
+                f.write_str("the microVM could not read it")?;
+                number
+            }
+            Self::Refused(entry, kind) => {
+                return write!(f, "the worker could not make {entry} ({kind})");
+            }
+        };
+        match number {
+            Some(number) => write!(f, " (os error {number})"),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Sandbox {
-    Container(Container),
+    Container(Box<Container>),
     Vm(Box<microvm::Vm>),
 }
 
@@ -99,16 +173,19 @@ impl Sandbox {
         }
     }
 
-    /// Copies `caches` to the host until `until`, which can take minutes. After an error none of them is whole.
+    /// Copies `caches` to the host, one after the other until one fails or `until` has come, which can take minutes.
     pub fn bring_caches(
         &self,
         workspace: &Path,
-        caches: &Caches,
+        caches: &[Caches],
         cancel: &AtomicBool,
         until: Instant,
-    ) -> Result<()> {
+    ) -> Brought {
         match self {
-            Sandbox::Container(_) => Ok(()),
+            Sandbox::Container(_) => Brought {
+                whole: caches.len(),
+                stopped: None,
+            },
             Sandbox::Vm(vm) => vm.bring_caches(workspace, caches, cancel, until),
         }
     }

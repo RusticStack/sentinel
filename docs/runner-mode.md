@@ -12,7 +12,7 @@ In a private repository the same risk remains if its Actions settings let workfl
 
 ## Set it up
 
-1. **Choose the classes.** Add the labels you want to serve to the setting `runners.classes` ([configuration](configuration.md#runner-classes)): `sentinel-<n>vcpu-ubuntu-2404`, or with `-arm` at the end. A class reserves its number of cores and 2 GiB of memory for each.
+1. **Choose the classes.** Add the labels you want to serve to the setting `runners.classes` ([configuration](configuration.md#runner-classes)): `sentinel-<n>vcpu-ubuntu-2404`, or with `-arm` at the end. A class reserves its number of cores and 2 GiB of memory for each, and in a microVM what [the VM takes](workers.md#limits-and-priority) as well.
 2. **Prepare workers.** In `worker.toml` of each machine that should serve them:
 
    ```toml
@@ -72,6 +72,8 @@ GitHub gives a job to any runner with a fitting label, so use the Sentinel label
 | `runner_public_repository` | The repository is not private |
 | `runner_permissions` | The App lacks a permission |
 | Waits although a worker is free | No connected worker has the label, or it declines: look for `runner_image_unusable`, `runner_microvm_unavailable` or `offer_refused_low_disk` in its log |
+| Waits, and other runners or jobs of its repository or organization are at work | They hold as much of the workers [as they may](tenancy.md#what-one-repository-may-hold) |
+| Waits up to some minutes, and jobs of pipelines wait as well | Room is kept for [a job that has waited longer](workers.md#which-job-goes-first) |
 | GitHub refuses the runner | Its version is more than 30 days behind GitHub's; use a newer image |
 
 A runner that gets no job within two minutes is removed. A job may run for at most 6.5 hours. When a worker loses its connection, its jobs go on; when it restarts, its running jobs fail at GitHub.

@@ -205,6 +205,7 @@ fn run_with(
             trust: Trust::Protected,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: images.unwrap_or_else(|| Images::for_worker_data_dir(&worker_dir).unwrap()),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
@@ -271,6 +272,22 @@ fn a_later_step_and_the_job_see_what_a_step_declared() {
         ran.summary.outputs,
         [("release-tag".to_owned(), "1.4.0 it's".to_owned())]
     );
+}
+
+/// The job has 256 MiB of memory, and Podman puts a file system in memory there for a container with a read-only system.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_job_can_write_more_than_its_memory_to_var_tmp() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    steps:
+      - {id: write, run: 'mkdir -p /var/tmp && ! grep " /var/tmp tmpfs " /proc/mounts && for n in 1 2 3 4 5 6; do dd if=/dev/zero of=/var/tmp/$n bs=1M count=100 || exit 1; done'}
+      - {id: read, run: 'test "$(cat /var/tmp/* | wc -c)" = 629145600 && test ! -e /tmp/1'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{}", ran.log);
 }
 
 /// A branch name Git accepts and a shell would run.

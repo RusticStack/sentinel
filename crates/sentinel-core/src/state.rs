@@ -147,7 +147,7 @@ pub enum Event {
     /// A broken condition ends infra_failed, never a silent skip or a silent run.
     ConditionFailed,
     Leased(Fence),
-    /// Declined or never acknowledged. The fence is not rewound, so the next lease still passes the lapsed attempt's.
+    /// Declined, never acknowledged, or given back by a worker that had begun no step. The fence is not rewound, so the next lease still passes the lapsed attempt's.
     OfferLapsed,
     PreparationStarted,
     StepsStarted,
@@ -290,7 +290,7 @@ impl JobControl {
                 self.fence = fence;
                 JobState::Leased
             }
-            (JobState::Leased, Event::OfferLapsed) => JobState::Queued,
+            (JobState::Leased | JobState::Preparing, Event::OfferLapsed) => JobState::Queued,
             (JobState::Leased, Event::PreparationStarted) => JobState::Preparing,
             (JobState::Leased | JobState::Preparing, Event::StepsStarted) => JobState::Running,
             (JobState::Preparing | JobState::Running, Event::FinalizationStarted) => {
@@ -751,7 +751,14 @@ mod tests {
                 Err(TransitionError::Forbidden { .. })
             );
         }
-        j.apply(Actor::Worker(Fence(2)), Event::StepsStarted)
+        j.apply(Actor::Worker(Fence(2)), Event::PreparationStarted)
+            .unwrap();
+        assert_eq!(
+            j.apply(Actor::Controller, Event::OfferLapsed),
+            Ok(JobState::Queued)
+        );
+        j.apply(Actor::Controller, Event::Leased(Fence(3))).unwrap();
+        j.apply(Actor::Worker(Fence(3)), Event::StepsStarted)
             .unwrap();
         assert_matches!(
             j.apply(Actor::Controller, Event::OfferLapsed),

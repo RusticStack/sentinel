@@ -48,8 +48,10 @@ mod launch;
 mod login;
 mod logs;
 mod overview;
+pub(crate) mod proof;
 mod run;
 mod setup;
+mod shorter;
 mod start;
 mod summaries;
 mod uploads;
@@ -67,7 +69,7 @@ use launch::dispatch_run;
 use login::{login, logout, session_csrf};
 use logs::{attempt_logs, log_search};
 pub(crate) use logs::{no_log, stream_name};
-pub(crate) use run::run_json;
+pub(crate) use run::{OnGithub, run_json};
 use uploads::{
     artifact_json, artifact_pin, run_artifact_attach, upload_abort, upload_begin, upload_chunk,
     upload_commit, upload_status,
@@ -459,6 +461,9 @@ pub(crate) fn route(
         return reply;
     }
     if let Some(reply) = cleanup::route(state, request, method, &parts, query) {
+        return reply;
+    }
+    if let Some(reply) = shorter::route(state, request, method, &parts, query) {
         return reply;
     }
     if let Some(reply) = admin::route(state, request, method, &parts, query) {
@@ -1192,7 +1197,7 @@ fn ready(state: &State, request: &Request) -> Route {
     }
     if let Some(backups) = state.objects.backups() {
         let status = backups.status();
-        if !status["last_failure"].is_null() {
+        if !status["schedule"]["last_failure"].is_null() {
             degraded.push("backup_failing");
         }
         if crate::metrics::backup_objects_lost(&status).is_some_and(|lost| lost > 0) {

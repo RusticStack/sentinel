@@ -760,10 +760,27 @@ pub(crate) fn retire_database(worker: WorkerId, store: &Store) -> Result<usize> 
 /// Notes in `store` which layers it has, to be held while Podman may add some.
 pub(crate) fn note_new_layers(store: &Store) -> Result<Writing> {
     let graph = graph_of(store)?;
+    Ok(unwritten::note(&graph, &layers_in(&graph))?)
+}
+
+fn layers_in(graph: &Path) -> String {
     // No job waits for a list that cannot be read: then every layer counts as new.
-    let layers = listed(&graph, LAYERS).unwrap_or_default();
-    let known = Vec::from_iter(layers.iter().filter_map(|l| text(l, "id"))).join(" ");
-    Ok(unwritten::note(&graph, &known)?)
+    let layers = listed(graph, LAYERS).unwrap_or_default();
+    Vec::from_iter(layers.iter().filter_map(|l| text(l, "id"))).join(" ")
+}
+
+/// Runs a call of the operator that may bring an image, on the terminal it was given. Perhaps no registry has that
+/// image, so it is on the disk when this returns, although the disk then writes everybody's data first.
+pub fn run_by_hand(store: &Store, args: &[std::ffi::OsString]) -> Result<std::process::ExitStatus> {
+    let graph = graph_of(store)?;
+    let before = layers_in(&graph);
+    let note = unwritten::note(&graph, &before)?;
+    let status = podman_in(store).args(args).status()?;
+    if layers_in(&graph) != before {
+        rustix::fs::syncfs(std::fs::File::open(&graph)?).map_err(std::io::Error::from)?;
+    }
+    note.written()?;
+    Ok(status)
 }
 
 /// The stores in which a pod was made. Podman 4 builds an image of its own for the first one.
@@ -1419,7 +1436,7 @@ pub struct Limits {
 impl Limits {
     /// CPU and memory, as `podman create` and `podman pod create` take them. There is no swap.
     pub(crate) fn cgroup_arguments(&self) -> [String; 6] {
-        let (_, memory) = memory::bounds(self.memory_bytes);
+        let memory = memory::most(self.memory_bytes);
         [
             "--cpus".to_owned(),
             format!("{}.{:03}", self.cpu_millis / 1000, self.cpu_millis % 1000),
@@ -1428,12 +1445,6 @@ impl Limits {
             "--memory-swap".to_owned(),
             format!("{memory}b"),
         ]
-    }
-
-    /// The limit the kernel writes files out at, which `podman pod create` does not take.
-    pub(crate) fn memory_high_argument(&self) -> Option<String> {
-        let (high, _) = memory::bounds(self.memory_bytes);
-        high.map(|high| format!("--cgroup-conf=memory.high={high}"))
     }
 
     /// No single file can be larger than the whole declared disk.
@@ -1551,6 +1562,8 @@ pub struct Container {
     /// Who starts its steps, where their files are put, and what takes memory. Absent in a handle that only removes.
     steps: Option<Box<(StepAgent, StepFiles, Option<Footprint>)>>,
     _relief: Option<Relief>,
+    /// What this machine gave it instead of the memory bounds it was to have.
+    pub other_bounds: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1616,6 +1629,33 @@ pub(crate) fn cgroup_of(pid: i32) -> Option<std::path::PathBuf> {
     cgroup.join("memory.events").exists().then_some(cgroup)
 }
 
+/// Fails when the first process of a container has an empty root. Podman without `--transient-store` takes the image away
+/// from a container it does not know while that starts, and the runtime then uses the directory below. The agent
+/// comes from a mount of its own and starts all the same, so every step would fail as if its command were missing.
+pub(crate) fn has_its_image(pid: i32) -> Result<()> {
+    match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
+        Ok(mounts) if lost_its_image(&mounts) => Err(Error::Preparation(
+            "the container started without its image: something calls Podman as the worker's account and not through \
+             `sentinel-worker podman`"
+                .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The root of an overlay is `/`. That of a directory below one is its path.
+fn lost_its_image(mounts: &str) -> bool {
+    root_of(mounts)
+        .and_then(|root| root.split(' ').nth(3))
+        .is_some_and(|dir| dir.ends_with("/merged"))
+}
+
+fn root_of(mounts: &str) -> Option<&str> {
+    mounts
+        .lines()
+        .find(|line| line.split(' ').nth(4) == Some("/"))
+}
+
 /// Where the root of the process `pid` takes changes, as the kernel tells it: Podman takes 50 ms to answer that.
 fn layer_of(pid: i32) -> Option<std::path::PathBuf> {
     upper_dir(&std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok()?)
@@ -1623,10 +1663,7 @@ fn layer_of(pid: i32) -> Option<std::path::PathBuf> {
 
 /// `None` too for a path that is escaped, or relative, as Podman gives it when an image has very many layers.
 fn upper_dir(mounts: &str) -> Option<std::path::PathBuf> {
-    let root = mounts
-        .lines()
-        .find(|line| line.split(' ').nth(4) == Some("/"))?;
-    let (_, source) = root.split_once(" - overlay ")?;
+    let (_, source) = root_of(mounts)?.split_once(" - overlay ")?;
     let dir = source
         .rsplit(' ')
         .next()?
@@ -1829,8 +1866,6 @@ impl Container {
             .args(step_agent::arguments())
             .args(labels(worker, attempt))
             .args(limits.cgroup_arguments())
-            // A pod has it for all of its containers.
-            .args(limits.memory_high_argument().filter(|_| pod.is_none()))
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
             .args(match pod {
@@ -1918,6 +1953,18 @@ impl Container {
         if pod.is_none() {
             network.confine(init_pid, Some(cancel)).map_err(undone)?;
         }
+        if let Some(pid) = init_pid
+            && let Err(error) = has_its_image(pid)
+        {
+            // Podman would say that it removed the container and leave its layer on the disk for ever.
+            if let Ok(layer) = writable_layer(&name, store) {
+                if let Some(cgroup) = &cgroup {
+                    end_all(cgroup, STOP_TIMEOUT);
+                }
+                ran_without_image(&layer);
+            }
+            return Err(undone(error));
+        }
         let layer = match init_pid.and_then(layer_of) {
             Some(layer) => layer,
             None => writable_layer(&name, store).map_err(undone)?,
@@ -1925,9 +1972,12 @@ impl Container {
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }
+        let mut other_bounds = None;
         let relief = match &cgroup {
+            // A pod has both for all of its containers.
             Some(cgroup) if pod.is_none() => {
-                Relief::start(cgroup, limits.memory_bytes).map_err(|e| undone(e.into()))?
+                other_bounds = memory::bound(cgroup, limits.memory_bytes);
+                Some(Relief::start(cgroup, limits.memory_bytes).map_err(|e| undone(e.into()))?)
             }
             _ => None,
         };
@@ -1944,6 +1994,7 @@ impl Container {
             store: store.clone(),
             steps: Some(Box::new((agent, steps, footprint))),
             _relief: relief,
+            other_bounds,
         })
     }
 
@@ -2413,6 +2464,23 @@ pub(crate) fn writable_layer(name: &str, store: &Store) -> Result<std::path::Pat
     )))
 }
 
+/// Whether the container with this layer, which does not run, was started while its image was not mounted. Podman without
+/// `--transient-store` takes the image away from a container it does not know while that starts; the runtime then uses the
+/// directory below, and leaves there what it needs for its own mounts. Mounts of Podman are not seen from here, so otherwise
+/// it is empty. It is emptied, because Podman never removes such a container ("replacing mount point: directory not empty").
+pub(crate) fn ran_without_image(layer: &Path) -> bool {
+    let Ok(left) = std::fs::read_dir(layer.with_file_name("merged")) else {
+        return false;
+    };
+    let mut without = false;
+    for entry in left.flatten() {
+        without = true;
+        let path = entry.path();
+        let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+    }
+    without
+}
+
 /// Removes a pod with every container in it. One that is gone when asked is the outcome wanted.
 pub fn remove_pod(name: &str, store: &Store) -> Result<()> {
     let mut cmd = podman_in(store);
@@ -2448,6 +2516,7 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
         store: store.clone(),
         steps: None,
         _relief: None,
+        other_bounds: None,
     };
     container.remove_known(limit)
 }
@@ -2472,6 +2541,13 @@ mod tests {
         assert_eq!(upper_dir(&root("c1/diff")), None, "not from here");
         assert_eq!(upper_dir(&root("/a\\040b/diff")), None, "escaped");
         assert_eq!(upper_dir("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"), None);
+        assert!(!lost_its_image(&root("/s/overlay/c1/diff")));
+        assert!(!lost_its_image(
+            "1 0 8:1 /s/vfs/dir/c1 / rw - ext4 /dev/sda1 rw\n"
+        ));
+        assert!(lost_its_image(
+            "1 0 8:1 /s/overlay/c1/merged / rw - ext4 /dev/sda1 rw\n"
+        ));
     }
 
     /// Lines of Podman 5.7, with shorter names.

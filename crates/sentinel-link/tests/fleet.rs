@@ -186,7 +186,9 @@ fn deployment() -> Deployment {
                 UnixMillis(1),
             )?;
             tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant_a, UnixMillis(1))?;
-            tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant_b, UnixMillis(1))
+            tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant_b, UnixMillis(1))?;
+            // One repository fills a machine here.
+            tenancy::bound_pool(tx, Authority::HostLocal, pool, 100)
         })
         .unwrap();
     let identity = Identity::generate("controller").unwrap();
@@ -722,12 +724,9 @@ fn a_mixed_fleet_places_a_two_tenant_burst_by_capacity_then_survives_a_partition
         .unwrap();
     assert_eq!(d.state(d.tenant_a, heavy_attempt.job), JobState::Leased);
     assert!(heavy_attempt.acknowledged);
-    let lease_before = heavy_attempt.lease_until;
-    eventually("the recovered lease renewed", || {
-        d.held(large)
-            .iter()
-            .any(|h| h.attempt == heavy_attempt.attempt && h.lease_until > lease_before)
-    });
+    let lease = || d.store.leases().until(large, heavy_attempt.attempt);
+    let lease_before = lease();
+    eventually("the recovered lease renewed", || lease() > lease_before);
     assert_eq!(
         recorders[2]
             .offers
@@ -955,8 +954,8 @@ fn a_controller_restart_reconnects_the_whole_fleet_and_leaves_live_leases_alone(
     let before: Vec<(AttemptId, UnixMillis)> = ids
         .iter()
         .map(|id| {
-            let held = d.held(*id);
-            (held[0].attempt, held[0].lease_until)
+            let attempt = d.held(*id)[0].attempt;
+            (attempt, d.store.leases().until(*id, attempt).unwrap())
         })
         .collect();
 
@@ -984,9 +983,7 @@ fn a_controller_restart_reconnects_the_whole_fleet_and_leaves_live_leases_alone(
     // Startup reconciliation settles only what lapsed while the controller was down: these leases still held.
     for (id, (attempt, lease)) in ids.iter().zip(&before) {
         eventually("the lease renewed by the reconnected worker", || {
-            d.held(*id)
-                .iter()
-                .any(|h| h.attempt == *attempt && h.acknowledged && h.lease_until > *lease)
+            d.store.leases().until(*id, *attempt) > Some(*lease)
         });
     }
     for job in &burst[0] {
@@ -1748,7 +1745,8 @@ fn priority_cannot_bypass_ownership_capabilities_or_capacity() {
                 PoolKind::Shared,
                 UnixMillis(1),
             )?;
-            tenancy::grant_pool(tx, Authority::HostLocal, private, tenant_a, UnixMillis(1))
+            tenancy::grant_pool(tx, Authority::HostLocal, private, tenant_a, UnixMillis(1))?;
+            tenancy::bound_pool(tx, Authority::HostLocal, private, 100)
         })
         .unwrap();
 

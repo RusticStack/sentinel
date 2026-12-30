@@ -10,17 +10,24 @@
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
 # exclusively, for measurements. The first line of the output says which commit of which worktree was checked out.
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
-# one, and the others wait in the order they came. A name runs one command at a time; -k ends the one
+# one and reference two, and the others wait in the order they came and say who is on. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
+# The exit code is the command's, and 0 only when the run has ended and said so itself; else it is 94.
 #
-# The hosts also run production services. Everything here stays in /var/tmp/sv, at idle CPU and I/O
-# priority, and never as root. All runs together share one slice with a bound on processors and memory. There is no limit
-# on writes, and there must be none: the file system is shared, its journal waits for the data that such a limit holds
-# back, and with it every fsync of every database on the machine. What helps them is to write less.
+# The hosts also run production services. A command runs at idle CPU and I/O priority and never as root. All runs
+# together share one slice with a bound on processors and memory. On the servers a run sees a file system of its
+# own as /var/tmp and as the account's home, and can write nowhere else on the disk. It lies in one file of a fixed size, which
+# this script makes, mounts again after a restart of the machine, and fills with the tools of the account. The limit on
+# writes is on its loop device alone, and must never be on the disk of the machine: the journal of the shared file system
+# would wait for the data that the limit holds back, and with it every fsync of every database there.
+# Beside every run a watcher measures what an fsync on the machine's own file system takes. When they
+# take long while the tests write more than the rest of the machine, the run is ended with exit code 143 and a line that
+# says so.
 #
 # Needs in .env (git-ignored): SENTINEL_KVM_SSH, SENTINEL_REFERENCE_SSH or SENTINEL_ARM64_SSH, an ssh
 # destination each; SENTINEL_LOCAL_SSH for a machine of your own, which can be wsl:DISTRIBUTION on Windows;
-# optional SENTINEL_SSH_CONFIG (ssh -F) and SENTINEL_VERIFY_USER (sentinel-verify).
+# optional SENTINEL_SSH_CONFIG (ssh -F), SENTINEL_VERIFY_USER (sentinel-verify) and SENTINEL_VERIFY_WATCH, the
+# milliseconds of the watcher.
 set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
@@ -41,15 +48,21 @@ env_file=.env
 # shellcheck disable=SC1090
 [ ! -f "$env_file" ] || . "$env_file"
 # What all runs of a host may use together: the processors, a third of the machine always left, the memory, and how many
-# runs are on at once (nothing: one per three cores). How much may wait to be written follows from the memory.
+# runs are on at once (nothing: one per three cores). `containers` bounds what the tests start beside their run. On
+# reference and arm64 both bounds, those of the worker there and what the services use add up to less than the memory,
+# because a service that finds none left is ended. How much may wait to be written follows from the memory.
+# `own` is the size of the runs' own file system in GiB, `keep` what has to stay free beside it, `write` the MB a second
+# it takes from the runs, `write_containers` those it takes from what they start in containers and microVMs (what the worker there may write comes on top; kvm compiles nothing, so most of it goes to the microVMs), and `watch` the milliseconds that 99 of 100 fsyncs of the machine have to stay below.
 # On kvm 12 to 23 are the second threads of 0 to 11. Two processors cannot be divided by naming them.
+own= keep= write= write_containers= watch=
 case $host in
-  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' runs=1 ;;
-  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
-  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
-  local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
+  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 watch=50 own=150 keep=200 write=25 write_containers=50 ;;
+  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 watch=50 own=150 keep=200 write=50 write_containers=25 ;;
+  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= watch=50 own=25 keep=40 write=15 write_containers=7 ;;
+  local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' containers='MemoryHigh=20% MemoryMax=25%' runs= ;;
   *) usage ;;
 esac
+watch=${SENTINEL_VERIFY_WATCH:-$watch}
 [ -n "$dest" ] || { echo "no ssh destination for '$host' in $env_file" >&2; exit 2; }
 user=${SENTINEL_VERIFY_USER:-sentinel-verify}
 # Without the keepalive a connection that died under a long run is waited for until someone notices.
@@ -64,6 +77,58 @@ on_host() {
 }
 unit=sentinel-verify-$name.service
 as_root='$([ "$(id -u)" = 0 ] || echo sudo -n)'
+# Beside system.slice, so that the weight of all runs together stands against that of all services together. Containers and
+# microVMs of the tests run under the account's own service manager, in its slice, and are bounded there a second time.
+slice=sentinelverify.slice
+
+# Scripts travel as arguments, and Windows takes 32767 characters for a whole command.
+packed() { printf %s "$1" | gzip -9n | base64 | tr -d '\n'; }
+
+# `tmp` is where the host finds what a run sees as /var/tmp.
+tmp=/var/tmp disk=/var/lib/sentinel-verify ready=: place= limit=IOWriteBandwidthMax= limit_containers=IOWriteBandwidthMax=
+if [ -n "$own" ]; then
+  tmp=$disk/tmp
+  ready=$(cat <<'READY'
+set -euo pipefail
+disk=$1 size=$2 keep=$3 user=$4 slice=$5
+exec 3>/run/sentinel-verify.disk
+flock 3
+if ! mountpoint -q "$disk"; then
+  if [ ! -e "$disk.img" ]; then
+    rm -f "$disk.img.new"
+    # What a worker's file may still take is not free, though df says so.
+    promised=$(stat -c '%s %b' "${disk%/*}"/sentinel-*.img 2>/dev/null | awk '{ sum += $1 - $2 * 512 } END { printf "%d", sum / 1073741824 }') || true
+    free=$(($(df --output=avail -BG "${disk%/*}" | tail -n 1 | tr -dc 0-9) - promised))
+    [ $((free - size)) -ge "$keep" ] || { echo "nothing was started: ${free} GiB are free, and beside the $size for the tests $keep have to stay" >&2; exit 1; }
+    (umask 077; fallocate -l "${size}G" "$disk.img.new")
+    # The file reads as zeros, so the journal is not written. To discard would give the reserved space back.
+    mkfs.ext4 -q -m 0 -E nodiscard,lazy_journal_init=1 "$disk.img.new"
+    mv "$disk.img.new" "$disk.img"
+  fi
+  mkdir -p "$disk"
+  mount -o loop,noatime "$disk.img" "$disk"
+fi
+device=$(findmnt -nro SOURCE "$disk")
+case $device in /dev/loop*) ;; *) echo "$disk is on $device and not on a file of its own" >&2; exit 1 ;; esac
+# Without it the data waits in the machine's memory a second time and is written from there without a limit.
+[ "$(losetup -nO DIO "$device" | tr -d ' ')" = 1 ] || losetup --direct-io=on "$device"
+[ -d "$disk/tmp" ] || install -d -m 1777 "$disk/tmp"
+# align-toolchain.sh removes the mark when it has changed the tools.
+if [ ! -e "$disk/tools" ]; then
+  install -d -o "$user" -g "$user" -m 750 "$disk/home"
+  systemd-run -q --pipe --wait --collect --slice="$slice" -p User="$user" -p Nice=19 -p IOSchedulingClass=idle \
+    -p "IOWriteBandwidthMax=$device 25M" -p MemoryMax=1G /bin/bash -o pipefail -c \
+    'cd && tar -c --exclude=./.local/share/containers --exclude=./.ssh . | tar -x -C "$1"' tools "$disk/home" </dev/null >&2
+  : >"$disk/tools"
+fi
+READY
+)
+  ready="$as_root bash -c \"\$(echo $(packed "$ready") | base64 -d | gunzip)\" ready $disk $own $keep $user $slice"
+  place="-p BindPaths=$tmp:/var/tmp -p BindPaths=$disk/home:\$(getent passwd $user | cut -d: -f6) -p ProtectSystem=strict"
+  # Cleared first, because the number of the device can change.
+  limit="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) ${write}M\""
+  limit_containers="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) ${write_containers}M\""
+fi
 
 if [ $end = 1 ]; then
   on_host "systemctl -q is-active $unit || { echo 'nothing runs under that name'; exit 0; }; $as_root systemctl stop $unit && echo ended"
@@ -71,26 +136,30 @@ if [ $end = 1 ]; then
 fi
 if [ $end = 2 ]; then
   on_host "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; \
-    $as_root systemd-run -q --pipe --wait --collect -p User=$user -p Nice=19 -p IOSchedulingClass=idle \
+    $ready || exit 90; \
+    $as_root systemd-run -q --pipe --wait --collect --slice=$slice $place -p User=$user -p Nice=19 -p IOSchedulingClass=idle \
       /bin/sh -c '[ ! -x ~/.local/bin/mbx ] || MBX_CACHE_DIR=/var/tmp/sv/.mbx ~/.local/bin/mbx clean /var/tmp/sv/$name/src'; \
-    $as_root rm -rf --one-file-system /var/tmp/sv/$name /var/tmp/sentinel-verify.name.$name && echo removed"
+    $as_root rm -rf --one-file-system $tmp/sv/$name $tmp/sentinel-verify.name.$name && echo removed"
   exit
 fi
 
-# The disk of a WSL distribution is a file that only grows, on the drive it was installed on, and the swap file is in TEMP. A
-# drive that runs full takes Windows with it.
+# The disk of a WSL distribution is a file that only grows, on the drive it was installed on, and the swap file is in the
+# account's own Temp, whatever TEMP says. A drive that runs full takes Windows with it.
 room=
 case $dest in wsl:*)
-  disk=$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss' /s | tr -d '\r' | awk -v wanted="${dest#wsl:}" '
+  folder=$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss' /s | tr -d '\r' | awk -v wanted="${dest#wsl:}" '
     function found() { if (name == wanted) print path; name = path = "" }
     /^HKEY/ { found() }
     sub(/^ *DistributionName +REG_SZ +/, "") { name = $0 }
     sub(/^ *BasePath +REG_SZ +/, "") { path = $0 }
     END { found() }')
-  [ -n "$disk" ] || { echo "WSL has no distribution ${dest#wsl:}" >&2; exit 2; }
-  for place in "$TEMP" "${disk#'\\?\'}"; do
-    room=$(df -BG --output=avail "$(cygpath -u "$place")" | tail -n 1 | tr -dc 0-9)
-    [ "$room" -ge 15 ] || { echo "nothing was started: ${room} GB are free on the drive of $place, and a run in WSL needs 15" >&2; exit 75; }
+  [ -n "$folder" ] || { echo "WSL has no distribution ${dest#wsl:}" >&2; exit 2; }
+  # What the swap file has taken already, it does not take again.
+  swap=$(find "$(cygpath -u "$LOCALAPPDATA\\Temp")" -maxdepth 2 -name swap.vhdx -printf '%s\n' 2>/dev/null | sort -n | tail -n 1) || true
+  for drive in "$LOCALAPPDATA\\Temp" "${folder#'\\?\'}"; do
+    room=$(df -BG --output=avail "$(cygpath -u "$drive")" | tail -n 1 | tr -dc 0-9)
+    [ $((room + ${swap:-0} / 1073741824)) -ge 15 ] || { echo "nothing was started: ${room} GB are free on the drive of $drive, and a run in WSL needs 15" >&2; exit 75; }
+    swap=
   done
   ;;
 esac
@@ -117,8 +186,13 @@ set -uo pipefail
 # systemd takes the end by its signal for a success, and a run that was ended has passed nothing.
 trap 'exit 143' TERM
 root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4 plain=$5 runs=$6
-command=$(printf %s "$7" | base64 -d) ref=$8 snapshot=$9 tested=$(printf %s "${10}" | base64 -d) room=${11}
+command=$(printf %s "$7" | base64 -d) ref=$8 snapshot=$9 tested=$(printf %s "${10}" | base64 -d) room=${11} own=${12}
 umask 022
+# The cache keeps to its size, so names fill the disk.
+if [ -n "$own" ] && [ "$(df --output=avail -BG /var/tmp | tail -n 1 | tr -dc 0-9)" -lt 5 ]; then
+  echo "nothing was started: the disk of the tests is full; remove with -d what is not needed of: $(cd /var/tmp/sv && ls | xargs)" >&2
+  exit 75
+fi
 mkdir -p "$root" || exit 90
 cat >"$root/bundle" || exit 90
 # Not nproc, which counts only what the runs may use.
@@ -179,11 +253,14 @@ if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   # One cache and one budget of processors and memory for the compilers of all runs together. It places the target
   # directories too, and removes the ones used longest ago when everything together is over its size.
   export MBX_CACHE_DIR=/var/tmp/sv/.mbx MBX_SUMMARY=short MBX_SAVINGS=off MBX_GC_AUTO=0
-  size=$(($(df --output=size -BG /var/tmp | tail -n 1 | tr -dc 0-9) / 5))
+  size=$(($(df --output=size -BG /var/tmp | tail -n 1 | tr -dc 0-9) / $([ -n "$own" ] && echo 2 || echo 5)))
   # Where this disk is a file on another drive, that one has less room than this one says.
   [ -z "$room" ] || size=$((room / 2 < size ? room / 2 : size))
   export MBX_GC_MAX_TOTAL_SIZE=$((size < 100 ? size : 100))GiB
-  export MBX_SCHEDULER_CPUS=$((all * 2 / 3)) MBX_SCHEDULER_MEMORY=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2560))MiB
+  # Not more memory than all runs may have, or the compilers it lets start hold each other up.
+  budget=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2560)) high=$(cat /sys/fs/cgroup/sentinelverify.slice/memory.high 2>/dev/null)
+  case $high in '' | max) ;; *) high=$((high >> 20)); budget=$((high < budget ? high : budget)) ;; esac
+  export MBX_SCHEDULER_CPUS=$((all * 2 / 3)) MBX_SCHEDULER_MEMORY=${budget}MiB
   export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$MBX_SCHEDULER_CPUS}
 else
   shims=
@@ -212,6 +289,27 @@ exec 9</var/tmp/sentinel-verify.lock || exit 92
 # keeps the turn, so later arrivals queue behind it instead of holding the lock among themselves for ever.
 [ -e /var/tmp/sentinel-verify.turn ] || (umask 0; : >/var/tmp/sentinel-verify.turn)
 exec 8</var/tmp/sentinel-verify.turn || exit 92
+# Who waits is told who is on. A run writes the file when it is let in, so the others are those that wait.
+rm -f "$root/since"
+tell() {
+  local now on= waiting=0 run other minutes
+  now=$(cut -d . -f 1 /proc/uptime)
+  for run in /sys/fs/cgroup/sentinelverify.slice/sentinel-verify-*.service; do
+    other=${run##*/sentinel-verify-} other=${other%.service}
+    if [ "$other" = "$1" ]; then
+      continue
+    elif [ -s "/var/tmp/sv/$other/since" ]; then
+      minutes=$(((now - $(cat "/var/tmp/sv/$other/since")) / 60))
+      on="$on, $other for $minutes min$([ $minutes -lt 30 ] || echo ' (LONG)')"
+    else
+      waiting=$((waiting + 1))
+    fi
+  done
+  on=${on#, }
+  echo "on-host: $1 waits for its turn. On now: ${on:-nobody}. Waiting beside it: $waiting" >&2
+}
+{ sleep 10; while :; do tell "$1"; sleep 300; done; } 8<&- 9<&- &
+teller=$!
 set -e
 flock -x 8
 # So many runs share the machine, and the next one waits with the turn in its hand: more of them only make
@@ -246,6 +344,8 @@ until flock -w 180 "$lock" 9; do
 done
 exec 8<&-
 set +e
+kill $teller
+cut -d . -f 1 /proc/uptime >"$root/since"
 # Whoever started this waits for it to change the bounds.
 [ "$lock" = -s ] || { : >"$root/alone"; sleep 3; }
 # The cache's cleaning takes the target directory of a checkout once no build is on in it, though the command may still need
@@ -302,41 +402,110 @@ if [ -n "$shims" ]; then
       "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
   fi
 fi
+# The last thing a run does. The ref is of this run alone, so what an earlier one left is no answer.
+echo "$ref $code" >"$root/code"
 exit $code
 REMOTE
 )
 
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
-script=$(printf %s "$remote" | base64 | tr -d '\n')
-# Beside system.slice, so that the weight of all runs together stands against that of all services together. Containers and
-# microVMs of the tests run under the account's own service manager, in its slice, and are bounded there a second time.
-slice=sentinelverify.slice
+script=$(packed "$remote")
 bounds="bound() {
-  $as_root systemctl set-property --runtime $slice CPUWeight=10 $memory \"\$@\" &&
-  $as_root systemctl set-property --runtime user-\$(id -u $user).slice CPUWeight=10 MemoryHigh=20% MemoryMax=25% \"\$@\"
+  $as_root systemctl set-property --runtime $slice CPUWeight=10 $memory $limit \"\$@\" &&
+  $as_root systemctl set-property --runtime user-\$(id -u $user).slice CPUWeight=10 $containers $limit_containers \"\$@\"
 }"
 # Named processors leave whole cores to the services. A measurement chooses its own, so it gets as much time as a quota,
-# and the memory that its jobs are given.
-ordinary="bound AllowedCPUs=$processors CPUQuota=$([ -n "$processors" ] || echo "$quota") IOWriteBandwidthMax="
+# and the memory that its jobs are given, but not where a worker is on the machine.
+ordinary="bound AllowedCPUs=$processors CPUQuota=$([ -n "$processors" ] || echo "$quota")"
 # It holds from when the measurement has the machine to itself until it ends. A run that comes to wait meanwhile leaves it.
 if [ $lock = -x ]; then
-  before="$as_root rm -f /var/tmp/sv/$name/alone; { until [ -e /var/tmp/sv/$name/alone ]; do sleep 1; done; bound AllowedCPUs= CPUQuota=$quota MemoryHigh=45% MemoryMax=50% IOWriteBandwidthMax=; } & lift=\$!"
+  before="$as_root rm -f $tmp/sv/$name/alone; { until [ -e $tmp/sv/$name/alone ]; do sleep 1; done; bound AllowedCPUs= CPUQuota=$quota $(case $host in reference | arm64) ;; *) echo MemoryHigh=45% MemoryMax=50% ;; esac); } & lift=\$!"
   after="kill \$lift 2>/dev/null; $ordinary"
 else
-  before="{ [ -e /var/tmp/sentinel-verify.lock ] && ! (flock -n -s 9) 9</var/tmp/sentinel-verify.lock; } || $ordinary || exit 90"
+  before="{ [ -e $tmp/sentinel-verify.lock ] && ! (flock -n -s 9) 9<$tmp/sentinel-verify.lock; } || $ordinary || exit 90"
   after=:
+fi
+# It looks only while the run writes. Loop devices are left out: what goes through one arrives at the disk under the same name.
+watcher='watched=;'
+if [ -n "$watch" ]; then
+  watcher=$(cat <<'WATCH'
+import os, subprocess, sys, time
+unit, bound, limited = sys.argv[1], float(sys.argv[3]), sys.argv[4] != "0"
+groups = ["/sys/fs/cgroup/sentinelverify.slice/" + unit, "/sys/fs/cgroup/user.slice/user-%s.slice" % sys.argv[2]]
+
+def bytes_of(groups):
+    total = 0
+    for group in groups:
+        try:
+            for line in open(group + "/io.stat"):
+                device, *values = line.split()
+                if not device.startswith("7:"):
+                    total += sum(int(v[7:]) for v in values if v.startswith("wbytes="))
+        except OSError:
+            pass
+    return total
+
+written = lambda: bytes_of(groups)
+all_written = lambda: bytes_of(["/sys/fs/cgroup"])
+
+running = lambda: os.path.isdir(groups[0])
+patience = time.monotonic() + 60
+while not running() and time.monotonic() < patience:
+    time.sleep(0.2)
+path = "/var/lib/sentinel-verify.watch.%d" % os.getpid()
+file = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+os.unlink(path)
+worst, longest, seen, ended, who = 0, 0, 0, False, ""
+while running() and not ended:
+    before = written()
+    time.sleep(1)
+    if written() - before < 1e6:
+        continue
+    before, before_all, begin, waits = written(), all_written(), time.monotonic(), []
+    while time.monotonic() - begin < 10 and running():
+        start = time.monotonic()
+        os.pwrite(file, b"x" * 4096, 0)
+        os.fdatasync(file)
+        waits.append((time.monotonic() - start) * 1000)
+        time.sleep(0.02)
+    # The numbers of the run go with it.
+    if not waits or not running():
+        break
+    waits.sort()
+    p99, ours = waits[int(len(waits) * 0.99)], written() - before
+    others = max(0, all_written() - before_all - ours)
+    if p99 >= worst:
+        who = "the tests wrote %.0f MB and everything else %.0f" % (ours / 1e6, others / 1e6)
+    seen, worst, longest = seen + len(waits), max(worst, p99), max(longest, waits[-1])
+    # With a limit of their own, tests that write less than the rest of the machine are not what holds it up. Without one,
+    # on a machine of your own, they give way in any case.
+    if p99 > bound and ours > 20e6 and (ours > others or not limited) and running():
+        ended = True
+        print("on-host: this run was ENDED BY THE WATCHER: 1 of 100 fsyncs on the disk of the machine took over %.0f ms (at most %.0f) "
+              "within 10 s, in which %s" % (p99, waits[-1], who), flush=True)
+        subprocess.run(["systemctl", "stop", unit])
+if seen and not ended:
+    print("on-host: beside this run an fsync on the disk of the machine took at most %.0f ms, 99 of 100 within 10 s at most %.0f, "
+          "in which %s" % (longest, worst, who))
+WATCH
+)
+  watcher="$as_root systemd-run -q --pipe --wait --collect --unit=sentinel-verify.watch.$name --description=sentinel-verify.watch.$name \
+    python3 -c \"\$(echo $(packed "$watcher") | base64 -d | gunzip)\" $unit \$(id -u $user) $watch ${own:-0} </dev/null >&2 4<&- & watched=\$!;"
 fi
 run_on_host() {
   git bundle create -q "$work/bundle" "$ref" "$@"
   # Two that start at once both find no unit, so the first also holds a lock.
-  on_host "one=/var/tmp/sentinel-verify.name.$name; [ -e \$one ] || (umask 0; : >\$one); exec 4<\$one || exit 92; \
+  on_host "$ready || exit 90; one=$tmp/sentinel-verify.name.$name; [ -e \$one ] || (umask 0; : >\$one); exec 4<\$one || exit 92; \
     if ! flock -n 4 || systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-    $bounds; $before; \
+    $bounds; $before; $watcher \
     $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit --slice=$slice \
-    -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp \
+    -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp $place \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room'; code=\$?; $after; flock -u 4; exit \$code" <"$work/bundle"
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d | gunzip)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room' '$own'; code=\$?; \
+    if [ \$code = 0 ] && { systemctl -q is-active $unit || [ \"\$(cat $tmp/sv/$name/code)\" != '$ref 0' ]; }; then \
+      echo 'on-host: the wait for $name ended without its result, so this is no success' >&2; code=94; fi; \
+    $after; wait \$watched; flock -u 4; exit \$code" <"$work/bundle"
 }
 # What the host has already stays here.
 sent=refs/verify-sent/$host code=0
@@ -347,5 +516,5 @@ if [ $code = 93 ]; then
   code=0
   run_on_host || code=$?
 fi
-case $code in 75 | 9[0-3] | 255) ;; *) git update-ref "$sent/$name" "$snapshot" ;; esac
+case $code in 75 | 9[0-4] | 255) ;; *) git update-ref "$sent/$name" "$snapshot" ;; esac
 exit $code

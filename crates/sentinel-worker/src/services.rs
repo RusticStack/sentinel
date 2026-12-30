@@ -39,18 +39,13 @@ const PREPARATION_SECS: u64 = 60 * 60;
 const READY_MOUNT: &str = "/.sentinel-ready";
 /// What one service keeps of its log, in memory.
 const LOG_BYTES: &str = "max-size=1mb";
-/// How Podman says that the image has nothing by the name of the command, or nothing that can be executed
-/// (`ErrOCIRuntimeNotFound` and `ErrOCIRuntimePermissionDenied` in its `libpod/define`).
-const NO_SUCH_COMMAND: [&str; 2] = [
-    "OCI runtime attempted to invoke a command that was not found",
-    "OCI permission denied",
-];
 /// Runs the health check until it succeeds, and says when it begins and when it is done: Podman can take long before the
 /// one and after the other. Not every image has a `sleep` that takes fractions.
 const UNTIL_READY: &str = r#"echo '?'; until (eval "$check") </dev/null >/dev/null 2>&1; do sleep 0.05 2>/dev/null || sleep 1; done; echo '!'"#;
 const READY: u8 = b'!';
-/// Podman's own exit code when it failed itself, before the command it was to run.
-const PODMAN_FAILED: i32 = 125;
+/// What `podman exec` exits with when it failed itself: 125 as documented, and 255 when it had the container already, as
+/// with a full disk or without its monitor.
+const PODMAN_FAILED: [i32; 2] = [125, 255];
 
 /// One service as the worker runs it.
 #[derive(Clone, Debug)]
@@ -455,17 +450,34 @@ impl Shared {
         if output.success() {
             return Ok(output);
         }
-        let why = format!("{what}: {}", output.stderr_excerpt());
-        let said = String::from_utf8_lossy(&output.stderr);
-        Err(
-            if NO_SUCH_COMMAND.iter().any(|reason| said.contains(reason)) {
-                Failed::declared(
-                    "its command is not in the image, or cannot be executed there".into(),
-                )
-            } else {
-                Error::Runtime(why).into()
-            },
-        )
+        let class = if cannot_execute(&String::from_utf8_lossy(&output.stderr)) {
+            FailureClass::CommandFailed
+        } else {
+            FailureClass::Preparation
+        };
+        Err(Failed {
+            class,
+            why: format!("{what}: {}", output.stderr_excerpt()),
+        })
+    }
+
+    /// Why a start failed: only the command of a service whose container had its image can be missing there.
+    fn not_started(&self, container: &str, failed: Failed) -> Failed {
+        if failed.class != FailureClass::CommandFailed {
+            return failed;
+        }
+        match podman::writable_layer(container, &self.setting.store) {
+            Ok(layer) if podman::ran_without_image(&layer) => Error::Preparation(
+                "the container started without its image: something calls Podman as the worker's account and not \
+                 through `sentinel-worker podman`"
+                    .into(),
+            )
+            .into(),
+            Ok(_) => Failed::declared(
+                "its command is not in the image, or cannot be executed there".into(),
+            ),
+            Err(error) => error.into(),
+        }
     }
 
     fn start_pod(&self) -> Served<()> {
@@ -524,7 +536,7 @@ impl Shared {
         hold(cgroup, &setting.limits)?;
         let relief =
             Relief::start(cgroup, setting.limits.memory_bytes).map_err(crate::Error::from)?;
-        self.update(|state| state._relief = relief);
+        self.update(|state| state._relief = Some(relief));
         Ok(())
     }
 
@@ -614,7 +626,8 @@ impl Shared {
                 cmd.args(["start", "--", name]).env_remove("INVOCATION_ID");
             },
             "podman start",
-        )?;
+        )
+        .map_err(|failed| self.not_started(name, failed))?;
         let layer = podman::writable_layer(name, &setting.store)?;
         let mut storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
         storage.push(layer);
@@ -679,11 +692,12 @@ impl Shared {
                 timeout.as_secs()
             ))),
             Err(error) => Err(error.into()),
-            // The check only ends by itself when it succeeds: the container ended, or it has no shell.
+            // The check only ends by itself when it succeeds: the container ended, it has no shell, or Podman failed.
             Ok(output) => {
                 let state = &self.inspect(&[container.to_owned()])[0];
-                Err(match state {
-                    State::Ended { out_of_memory, .. } => Failed {
+                let said = output.stderr_excerpt();
+                Err(match (state, output.code) {
+                    (State::Ended { out_of_memory, .. }, _) => Failed {
                         class: if *out_of_memory {
                             FailureClass::OutOfMemory
                         } else {
@@ -691,15 +705,21 @@ impl Shared {
                         },
                         why: format!("{state} before it was ready"),
                     },
-                    State::Other(_)
-                        if began.get().is_none() && output.code == Some(PODMAN_FAILED) =>
-                    {
-                        Error::Runtime(format!("podman exec: {}", output.stderr_excerpt())).into()
+                    _ if cannot_execute(&String::from_utf8_lossy(&output.stderr)) => {
+                        Failed::declared(format!("its health check cannot run: {said}"))
                     }
-                    State::Other(_) => Failed::declared(format!(
-                        "its health check cannot run: {}",
-                        output.stderr_excerpt()
-                    )),
+                    (State::Other(status), Some(code))
+                        if status == "running"
+                            && began.get().is_some()
+                            && !PODMAN_FAILED.contains(&code) =>
+                    {
+                        Failed::declared(format!(
+                            "its health check ended with {code} before it succeeded: {said}"
+                        ))
+                    }
+                    _ => {
+                        Error::Runtime(format!("podman exec: {said} (the service: {state})")).into()
+                    }
                 })
             }
         }
@@ -732,6 +752,37 @@ impl Shared {
         };
         containers.iter().map(state).collect()
     }
+}
+
+/// Whether the OCI runtime says that the image has no such command, or nothing that can be executed. Podman's own words and
+/// exit codes for that (`ErrOCIRuntimeNotFound`, `ErrOCIRuntimePermissionDenied`, 126, 127) do not tell: it gives them to
+/// every message with "no such file or directory", "permission denied" or "operation not permitted" in it, whether that is
+/// about the command, a cgroup, a mount or a limit of the machine.
+fn cannot_execute(said: &str) -> bool {
+    // runc: Go's `exec.Error`.
+    let runc = said.split_once(": exec: \"").is_some_and(|(_, said)| {
+        [
+            "executable file not found",
+            "no such file or directory",
+            "permission denied",
+            "is a directory",
+        ]
+        .iter()
+        .any(|why| said.contains(why))
+    });
+    // crun: `find_executable`, and before version 1.15 or so its callers.
+    let crun = [
+        ("executable file `", "` not found"),
+        ("the path `", "` exists but it is not executable"),
+        ("the path `", "` is not a regular file"),
+        ("open executable", ": Permission denied"),
+    ]
+    .iter()
+    .any(|(start, end)| {
+        said.split_once(start)
+            .is_some_and(|(_, said)| said.contains(end))
+    });
+    runc || crun
 }
 
 /// Without the first line when its start is missing: a secret cut in two there would not be recognized in the job's log.
@@ -797,14 +848,11 @@ fn pod_cgroup<'a>(container: &'a Path, id: &str) -> Option<&'a Path> {
 /// Holds everything below `cgroup` to the job's limits. Podman passes them to systemd, but with its cgroupfs manager
 /// it leaves a rootless pod without any, so they are read back and written here.
 fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
-    let (high, max) = memory::bounds(limits.memory_bytes);
+    let max = memory::most(limits.memory_bytes);
     let cpu = format!("{} 100000", u64::from(limits.cpu_millis) * 100);
     let wanted = [
         ("memory.max", max.to_string()),
-        (
-            "memory.high",
-            high.map_or_else(|| "max".to_owned(), |high| high.to_string()),
-        ),
+        ("memory.high", limits.memory_bytes.to_string()),
         ("memory.swap.max", "0".to_owned()),
         ("cpu.max", cpu.clone()),
         ("pids.max", limits.pids.to_string()),
@@ -817,7 +865,11 @@ fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
     }
     // The kernel rounds the memory limit down to whole pages.
     let memory = read("memory.max").trim().parse::<u64>();
-    if memory.is_ok_and(|bytes| bytes <= max) && read("cpu.max").trim() == cpu {
+    let high = read("memory.high").trim().parse::<u64>();
+    if memory.is_ok_and(|bytes| bytes <= max)
+        && high.is_ok_and(|bytes| bytes <= limits.memory_bytes)
+        && read("cpu.max").trim() == cpu
+    {
         return Ok(());
     }
     Err(Error::Runtime(
@@ -918,6 +970,103 @@ mod tests {
         );
     }
 
+    /// Recorded from Podman 5.7 with runc 1.5.1 and crun 1.24, but for the last command, which is from the source of crun
+    /// 1.14. Podman ends most of the others in the words for a missing command too.
+    #[test]
+    fn only_what_the_runtime_says_of_the_command_blames_the_command() {
+        let runc = "Error: unable to start container \"ID\": runc: runc create failed: unable to start container process: error during container init: ";
+        let crun = "Error: unable to start container \"ID\": crun: ";
+        let absent = ": OCI runtime attempted to invoke a command that was not found";
+        let denied = ": OCI permission denied";
+        for (runtime, said, end) in [
+            (
+                runc,
+                r#"exec: "/nowhere": stat /nowhere: no such file or directory"#,
+                absent,
+            ),
+            (
+                runc,
+                r#"exec: "nowhere": executable file not found in $PATH"#,
+                absent,
+            ),
+            (runc, r#"exec: "/x": permission denied"#, denied),
+            (runc, r#"exec: "/etc": is a directory"#, ""),
+            (
+                crun,
+                "executable file `/nowhere` not found: No such file or directory",
+                absent,
+            ),
+            (
+                crun,
+                "executable file `nowhere` not found in $PATH: No such file or directory",
+                absent,
+            ),
+            (
+                crun,
+                "the path `/x` exists but it is not executable: Operation not permitted",
+                denied,
+            ),
+            (
+                crun,
+                "the path `/etc` is not a regular file: Operation not permitted",
+                denied,
+            ),
+            (crun, "open executable: Permission denied", denied),
+        ] {
+            assert!(cannot_execute(&format!("{runtime}{said}{end}")), "{said}");
+        }
+        for (runtime, said, end) in [
+            (
+                runc,
+                "failed to fulfil mount request: open /w/src: no such file or directory",
+                absent,
+            ),
+            (
+                runc,
+                "error setting cgroup config for procHooks process: unable to set unified resource \"memory.nope\": openat2 /sys/fs/cgroup/c.scope/memory.nope: no such file or directory",
+                absent,
+            ),
+            (
+                runc,
+                "error setting rlimits for ready process: error setting rlimit type 7: operation not permitted",
+                denied,
+            ),
+            (
+                crun,
+                "cannot stat `/w/src`: No such file or directory",
+                absent,
+            ),
+            (
+                crun,
+                "open `memory.nope`: No such file or directory",
+                absent,
+            ),
+            (
+                crun,
+                "setrlimit `RLIMIT_NOFILE`: Operation not permitted",
+                denied,
+            ),
+            ("", "Error: beginning transaction: database is locked", ""),
+            (
+                "",
+                "Error: unable to start container \"ID\": mounting storage for container ID: write /r/overlay-layers/.tmp-mountpoints.json1: no space left on device",
+                "",
+            ),
+            (
+                "",
+                "Error: saving container ID state: writing container ID state: database or disk is full",
+                "",
+            ),
+            (
+                "",
+                "Error: OCI runtime error: unable to start container \"ID\": runc: runc create failed: container with given ID already exists",
+                "",
+            ),
+        ] {
+            assert!(!cannot_execute(&format!("{runtime}{said}{end}")), "{said}");
+        }
+    }
+
     #[test]
     fn a_log_whose_start_was_cut_away_begins_with_a_whole_line() {
         assert_eq!(whole_lines(b"all of it"), b"all of it");
@@ -958,12 +1107,9 @@ mod tests {
         }
         hold(dir.path(), &limits).unwrap();
         let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
-        let (high, max) = memory::bounds(limits.memory_bytes);
+        let max = memory::most(limits.memory_bytes);
         assert_eq!(read("memory.max"), max.to_string());
-        assert_eq!(
-            read("memory.high").trim(),
-            high.map_or_else(|| "max".to_owned(), |high| high.to_string())
-        );
+        assert_eq!(read("memory.high"), limits.memory_bytes.to_string());
         assert_eq!(read("memory.swap.max"), "0");
         assert_eq!(read("cpu.max"), "150000 100000");
         assert_eq!(read("pids.max"), "64");

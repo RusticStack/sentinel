@@ -82,7 +82,7 @@ else echo "WARNING: this host has no flock; this run is not serialized with othe
 podman_ok=0; podman_why=
 if [ "$(id -u)" = 0 ]; then podman_why="running as root; rootless Podman needs an unprivileged account"
 elif ! command -v podman >/dev/null; then podman_why="podman is not installed"
-elif ! podman info >/dev/null 2>&1; then podman_why="podman info fails for $(id -un) (subordinate ids or runtime directory)"
+elif ! podman --transient-store info >/dev/null 2>&1; then podman_why="podman info fails for $(id -un) (subordinate ids or runtime directory)"
 else podman_ok=1; fi
 
 results_ok=0; results_fail=0; results_skip=0

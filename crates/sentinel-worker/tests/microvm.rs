@@ -19,7 +19,7 @@ use sentinel_pipeline::run::StepCommand;
 use sentinel_worker::{
     microvm::{self, Setup, Vm},
     podman::{self, Limits, Mount, Network, Store, Terminated},
-    sandbox::Caches,
+    sandbox::{Caches, NotCopied},
 };
 
 use neighbour::Neighbour;
@@ -401,10 +401,16 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
     assert_eq!(names, ["new"]);
     assert!(cache.path().join("restored").exists(), "left as it was");
 
-    let caches = Caches {
-        views: vec!["vendor".into()],
-        mounts: vec![cache.path().to_path_buf()],
-    };
+    let caches = [
+        Caches {
+            views: vec!["vendor".into()],
+            ..Caches::default()
+        },
+        Caches {
+            mounts: vec![cache.path().to_path_buf()],
+            ..Caches::default()
+        },
+    ];
     vm.sync_out(workspace.path(), &["out/app".into(), "missing".into()])
         .unwrap();
     assert!(
@@ -413,8 +419,11 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
     );
     let brought =
         |until| vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false), until);
+    let came = brought(Instant::now());
+    assert_eq!((came.whole, came.stopped), (0, Some(NotCopied::Late)));
     vm.yield_cpu();
-    brought(Instant::now() + Duration::from_secs(60)).unwrap();
+    let came = brought(Instant::now() + Duration::from_secs(60));
+    assert_eq!((came.whole, came.stopped), (2, None));
     assert_eq!(
         fs::read_to_string(workspace.path().join("vendor/new")).unwrap(),
         "fresh\n"
@@ -449,8 +458,6 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         "the guest serves steps after a timeout"
     );
 
-    // Last, because a copy that is cut off ends the connection to the guest.
-    brought(Instant::now()).unwrap_err();
     vm.destroy().unwrap();
     assert!(!microvm::exists(root.path(), attempt));
     assert!(microvm::owned(root.path()).is_empty());

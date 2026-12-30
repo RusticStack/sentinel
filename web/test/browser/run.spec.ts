@@ -173,7 +173,13 @@ test("an earlier attempt is chosen in the job's head, with who asked for the nex
   await expect(page.getByRole("region", { name: "Why it failed" })).toHaveCount(0);
   await expect(log(page)).toBeVisible();
 
-  // The machines lost it: nobody asked, and it says what happened to them.
+  // The machines lost it: what its worker said of it stands there, once it is known.
+  await fake("lose", { run: FAILED, job: "test", attempts: [EARLIER_ATTEMPT], message: "the virtual machine around the job was killed from outside" });
+  await page.reload();
+  const why = page.getByRole("region", { name: "Why it ended" });
+  await expect(why).toContainText("Attempt 1 ended by a fault.");
+  await expect(why).toContainText("the virtual machine around the job was killed from outside");
+  // Until then, and as nobody asked, it says what happened to them.
   await fake("lose", { run: FAILED, job: "test", attempts: [EARLIER_ATTEMPT], of: 30 });
   await page.reload();
   await expect(page.getByText("The worker was lost while the job ran.")).toBeVisible();
@@ -624,6 +630,15 @@ test("a cache that was too large to store says what comes of it", async ({ page,
   await page.goto(summary(FAILED));
   const section = page.getByRole("region", { name: "Caches" });
   await expect(section.getByRole("listitem").filter({ hasText: "target" })).toContainText("Not stored: too large for the time there is. The next job starts without it. The worker tries again after 6 hours.");
+  await expect(section.getByText("Not stored")).toHaveCount(1);
+});
+
+test("a cache that did not come out of its microVM says what kept it", async ({ page, fake }) => {
+  const caches = [{ name: "gradle", outcome: "absent", bytes: 0, publish: "unreadable" }, { name: "cargo", outcome: "hit", bytes: 5, publish: "unchanged" }];
+  await fake("caches", { attempt: FAILED_ATTEMPT, caches });
+  await page.goto(summary(FAILED));
+  const section = page.getByRole("region", { name: "Caches" });
+  await expect(section.getByRole("listitem").filter({ hasText: "gradle" })).toContainText("Not stored: the microVM could not read all of it. The next job starts without it.");
   await expect(section.getByText("Not stored")).toHaveCount(1);
 });
 

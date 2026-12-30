@@ -126,6 +126,7 @@ pub fn session(
     on_event: &dyn Fn(Event),
 ) -> Result<()> {
     let ready = executor.ready();
+    let withheld = executor.withhold();
     let mut link: Link = session::connect(
         &config.controller,
         &config.dialed,
@@ -133,7 +134,16 @@ pub fn session(
         config.worker,
         config.hello.clone(),
         if ready {
-            config.capacity
+            Capacity {
+                cpu_millis: config
+                    .capacity
+                    .cpu_millis
+                    .saturating_sub(withheld.cpu_millis),
+                memory_bytes: config
+                    .capacity
+                    .memory_bytes
+                    .saturating_sub(withheld.memory_bytes),
+            }
         } else {
             Capacity::default()
         },
@@ -179,7 +189,9 @@ pub fn session(
                 ^ u64::from_le_bytes(config.worker.as_bytes()[8..].try_into().expect("8 bytes"));
             scope.spawn(move || serve_bulk(&dialer, bulk, executor, &gate, seed));
         }
-        let outcome = link.run(executor, || handle.stopped() || executor.ready() != ready);
+        let outcome = link.run(executor, || {
+            handle.stopped() || executor.ready() != ready || executor.withholds_otherwise()
+        });
         stop_bulk.store(true, Ordering::Release);
         closer.close();
         outcome

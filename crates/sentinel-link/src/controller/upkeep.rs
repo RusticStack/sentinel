@@ -6,7 +6,7 @@ use std::{
 };
 
 use sentinel_core::{TenantId, UnixMillis};
-use sentinel_store::{artifacts, classes, cleanup, retention, skipped};
+use sentinel_store::{artifacts, classes, cleanup, retention, shorter, skipped};
 
 use super::Inner;
 
@@ -119,6 +119,18 @@ impl Inner {
         self.logs.close_idle(sentinel_store::logs::WRITER_IDLE);
         removed.logs = self.log_retention(now);
         removed += self.clean_ups(now);
+        // What it stamps goes with the next pass.
+        let (limits, outcome) = shorter::put_in_force(&self.store, &self.objects.deployment(), now);
+        if let Some(limits) = limits {
+            self.objects.set_deployment(limits);
+        }
+        if let Err(error) = outcome {
+            tracing::warn!(
+                event = "retention_change_failed",
+                %error,
+                "a shorter retention is not in force yet; the next pass retries"
+            );
+        }
         self.class_snapshots(now);
         if removed.any() {
             self.stats

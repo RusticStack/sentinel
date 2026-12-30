@@ -1,4 +1,4 @@
-use std::{assert_matches, collections::VecDeque};
+use std::{assert_matches, collections::VecDeque, sync::Arc};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -10,7 +10,7 @@ use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersi
 use sentinel_store::{
     Durability, Error, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
-    dispatch::{self, Capacity, First, Machine, Machines, WaitReason},
+    dispatch::{self, Bound, Capacity, First, Machine, Machines, WaitReason},
     jobs,
     provenance::{self, Provenance},
     runs,
@@ -69,6 +69,8 @@ fn fixture() -> Fixture {
                 PoolKind::Shared,
                 NOW,
             )?;
+            // What one repository may hold together is asked by tests of its own.
+            tenancy::bound_pool(tx, Authority::HostLocal, pool, 100)?;
             tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant, NOW)
         })
         .unwrap();
@@ -1014,6 +1016,373 @@ fn what_an_old_job_holds_up_is_told_so() {
     finish(&f, w, &held, now);
     assert_eq!(place(&f, w, f.pool, now).unwrap().job, old);
     assert_eq!(place(&f, w, f.pool, now).unwrap().job, young);
+}
+
+fn bound(f: &Fixture, pool: PoolId, percent: i64) {
+    f.store
+        .writer()
+        .write(move |tx| tenancy::bound_pool(tx, Authority::HostLocal, pool, percent))
+        .unwrap();
+}
+
+fn bound_repo(f: &Fixture, repo: RepoId, percent: Option<i64>) {
+    f.store
+        .writer()
+        .write(move |tx| tenancy::bound_repository(tx, Authority::HostLocal, repo, percent, NOW))
+        .unwrap();
+}
+
+fn cores_of(offers: &[dispatch::Offer]) -> i64 {
+    offers.iter().map(|offer| offer.cpu_millis).sum()
+}
+
+#[test]
+fn one_repository_leaves_room_for_whoever_comes_next() {
+    let f = fixture();
+    bound(&f, f.pool, 67);
+    let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    let (_, jobs) = run(&f, f.tenant, f.repo, &n_jobs(3, "4", ""), at(1_000));
+    let held = fill_all(&f, w, f.pool, at(1_010));
+    assert_eq!(cores_of(&held), 8_000, "while nobody else waits, too");
+    assert_eq!(
+        reason(&f, jobs[2], &[w]),
+        WaitReason::Bound(Bound::Cpu {
+            organization: false,
+            held: 8_000,
+            most: 8_040
+        })
+    );
+    assert_eq!(
+        reason(&f, jobs[2], &[w]).text(),
+        "this repository already uses 8 of its 8 cores on a worker"
+    );
+    assert_eq!(told(&f, &[w]), [reason(&f, jobs[2], &[w])]);
+    let (other, repo) = other_tenant(&f, "quiet");
+    let (_, next) = run(&f, other, repo, &single_job(4, "4GiB", "2GiB"), at(2_000));
+    assert_eq!(place(&f, w, f.pool, at(2_010)).unwrap().job, next[0]);
+    finish(&f, w, &held[0], at(3_000));
+    assert_eq!(place(&f, w, f.pool, at(3_010)).unwrap().job, jobs[2]);
+}
+
+#[test]
+fn memory_is_bounded_like_cores_and_a_repository_can_have_its_own_bound() {
+    let f = fixture();
+    bound_repo(&f, f.repo, Some(50));
+    let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    let jobs: Vec<JobId> = (0..4)
+        .map(|n| {
+            run(
+                &f,
+                f.tenant,
+                f.repo,
+                &single_job(1, "12GiB", "2GiB"),
+                at(1_000 + n),
+            )
+            .1[0]
+        })
+        .collect();
+    assert_eq!(fill_all(&f, w, f.pool, at(1_010)).len(), 1);
+    assert!(
+        reason(&f, jobs[1], &[w])
+            .text()
+            .starts_with("this repository already uses 12 GiB of its 19.99 GiB of memory"),
+        "{}",
+        reason(&f, jobs[1], &[w]).text()
+    );
+    bound_repo(&f, f.repo, None);
+    assert_eq!(fill_all(&f, w, f.pool, at(1_020)).len(), 2);
+}
+
+/// Judged by what they ask for, both would be within the bound.
+#[test]
+fn a_repository_holds_what_its_microvms_take_and_not_what_its_jobs_ask_for() {
+    use Capabilities as C;
+    let f = fixture();
+    bound(&f, f.pool, 67);
+    let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    let vms = C::OS_LINUX
+        .union(C::ISOLATION_MICROVM)
+        .union(C::MICROVM_DEFAULT);
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE workers SET capabilities = capabilities | ?1",
+                [vms.0 as i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let jobs: Vec<JobId> = (0..2)
+        .map(|n| {
+            run(
+                &f,
+                f.tenant,
+                f.repo,
+                &single_job(1, "13GiB", "2GiB"),
+                at(1_000 + n),
+            )
+            .1[0]
+        })
+        .collect();
+    assert_eq!(fill_all(&f, w, f.pool, at(1_010)).len(), 1);
+    assert_matches!(
+        reason(&f, jobs[1], &[w]),
+        WaitReason::Bound(Bound::Memory { organization: false, held, .. }) if held > 13 << 30
+    );
+}
+
+#[test]
+fn a_job_larger_than_the_bound_runs_when_nothing_else_of_its_repository_does() {
+    let f = fixture();
+    bound(&f, f.pool, 67);
+    let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    let (_, small) = run(
+        &f,
+        f.tenant,
+        f.repo,
+        &single_job(1, "1GiB", "2GiB"),
+        at(1_000),
+    );
+    let first = place(&f, w, f.pool, at(1_010)).unwrap();
+    assert_eq!(first.job, small[0]);
+    let (_, large) = run(
+        &f,
+        f.tenant,
+        f.repo,
+        &single_job(11, "30GiB", "2GiB"),
+        at(1_020),
+    );
+    assert_eq!(place(&f, w, f.pool, at(1_030)), None);
+    finish(&f, w, &first, at(2_000));
+    assert_eq!(place(&f, w, f.pool, at(2_010)).unwrap().job, large[0]);
+}
+
+/// Otherwise something small of the repository would always run, and the large job never.
+#[test]
+fn small_jobs_of_a_repository_do_not_keep_its_large_one_out_for_ever() {
+    for organization in [false, true] {
+        let f = fixture();
+        bound(&f, f.pool, 67);
+        let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+        let small = if organization {
+            let repo = another_repo(&f, f.tenant, "small");
+            bound_repo(&f, f.repo, Some(100));
+            repo
+        } else {
+            f.repo
+        };
+        let mut held = VecDeque::new();
+        let arrives = |now| run(&f, f.tenant, small, &single_job(2, "1GiB", "2GiB"), at(now));
+        for n in 0..3 {
+            arrives(1_000 + n);
+            held.push_back(place(&f, w, f.pool, at(1_100)).unwrap());
+        }
+        let (_, large) = run(
+            &f,
+            f.tenant,
+            f.repo,
+            &single_job(11, "30GiB", "2GiB"),
+            at(2_000),
+        );
+        let started = (1..60).find(|minute| {
+            let now = 2_000 + minute * MINUTE;
+            arrives(now - 100);
+            if let Some(ended) = held.pop_front() {
+                finish(&f, w, &ended, at(now));
+            }
+            while let Some(offer) = place(&f, w, f.pool, at(now + 10)) {
+                if offer.job == large[0] {
+                    return true;
+                }
+                held.push_back(offer);
+            }
+            false
+        });
+        assert!(
+            started.is_some_and(|m| m <= 12),
+            "{organization}: {started:?}"
+        );
+    }
+}
+
+#[test]
+fn a_repository_alone_in_its_organizations_pool_has_all_of_it() {
+    let f = fixture();
+    let (tenant, repo, pool) = isolated_tenant(&f, "alone");
+    let w = worker(&f, pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    bound(&f, pool, 67);
+    let quiet = another_repo(&f, tenant, "quiet");
+    let day = 24 * 60 * MINUTE;
+    let now = 100 * day;
+    run(
+        &f,
+        tenant,
+        quiet,
+        &single_job(1, "1GiB", "2GiB"),
+        at(now - 8 * day),
+    );
+    let once = place(&f, w, pool, at(now - 8 * day)).unwrap();
+    finish(&f, w, &once, at(now - 8 * day + 10));
+    run(&f, tenant, repo, &n_jobs(3, "4", ""), at(now));
+    let held = fill_all(&f, w, pool, at(now + 10));
+    assert_eq!(cores_of(&held), 12_000, "the other ran nothing for a week");
+    run(
+        &f,
+        tenant,
+        quiet,
+        &single_job(1, "1GiB", "2GiB"),
+        at(now + 20),
+    );
+    run(&f, tenant, repo, &n_jobs(3, "4", ""), at(now + 30));
+    for offer in &held {
+        finish(&f, w, offer, at(now + 40));
+    }
+    assert_eq!(cores_of(&fill_all(&f, w, pool, at(now + 60))), 9_000);
+}
+
+#[test]
+fn an_organization_is_bounded_in_a_pool_it_shares_and_not_within_its_share() {
+    let f = fixture();
+    bound(&f, f.pool, 67);
+    let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    let repos = ["a", "b", "c"].map(|name| another_repo(&f, f.tenant, name));
+    let jobs = repos.map(|repo| {
+        run(
+            &f,
+            f.tenant,
+            repo,
+            &single_job(4, "4GiB", "2GiB"),
+            at(1_000),
+        )
+        .1[0]
+    });
+    let held = fill_all(&f, w, f.pool, at(1_010));
+    assert_eq!(cores_of(&held), 8_000);
+    let left = jobs
+        .into_iter()
+        .find(|job| held.iter().all(|offer| offer.job != *job))
+        .unwrap();
+    assert_eq!(
+        reason(&f, left, &[w]).text(),
+        "this organization already uses 8 of its 8 cores on a worker"
+    );
+    let (other, theirs) = other_tenant(&f, "other");
+    let (_, next) = run(&f, other, theirs, &single_job(4, "4GiB", "2GiB"), at(1_020));
+    assert_eq!(place(&f, w, f.pool, at(1_030)).unwrap().job, next[0]);
+
+    let f = fixture();
+    bound(&f, f.pool, 50);
+    let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    grant_share(&f, f.tenant, Some(share(8, 20, 100))).unwrap();
+    let second = another_repo(&f, f.tenant, "second");
+    run(&f, f.tenant, f.repo, &n_jobs(6, "1", ""), at(1_000));
+    let held = fill_all(&f, w, f.pool, at(1_010));
+    assert_eq!(cores_of(&held), 6_000, "alone in its share");
+    for offer in &held {
+        finish(&f, w, offer, at(1_020));
+    }
+    for repo in [f.repo, second] {
+        run(&f, f.tenant, repo, &n_jobs(6, "1", ""), at(1_100));
+    }
+    let held = fill_all(&f, w, f.pool, at(1_110));
+    assert_eq!(cores_of(&held), 8_000, "half of the share for each");
+    assert_eq!(cores_of(&held[..4]) + cores_of(&held[4..]), 8_000);
+}
+
+/// Cores kept free for a pull request that its own repository keeps out would serve nobody.
+#[test]
+fn nobody_makes_room_for_what_the_bound_keeps_out() {
+    let f = fixture();
+    bound(&f, f.pool, 67);
+    let w = worker(&f, f.pool, 12_000, 40 << 30, 200 << 30, &[], None, &[]);
+    let (other, theirs) = other_tenant(&f, "other");
+    for pull_request in [true, false] {
+        let cpu = if pull_request { 4 } else { 8 };
+        let mut held = Vec::new();
+        for n in 0..3 {
+            let (id, _) = run(
+                &f,
+                f.tenant,
+                f.repo,
+                &single_job(cpu, "4GiB", "2GiB"),
+                at(1_000 + n),
+            );
+            if pull_request {
+                record_event(&f, f.tenant, f.repo, id, "pull_request");
+            }
+        }
+        held.extend(fill_all(&f, w, f.pool, at(1_010)));
+        assert_eq!(cores_of(&held), 8_000);
+        let (_, push) = run(&f, other, theirs, &single_job(3, "4GiB", "2GiB"), at(1_020));
+        let started = place(&f, w, f.pool, at(1_030)).unwrap();
+        assert_eq!(started.job, push[0], "{pull_request}");
+        held.push(started);
+        while !held.is_empty() {
+            for offer in std::mem::take(&mut held) {
+                finish(&f, w, &offer, at(1_040));
+            }
+            held = fill_all(&f, w, f.pool, at(1_050));
+        }
+    }
+}
+
+/// The most a repository holds, for pushes and for pull requests, beside a pull request of somebody else that waits.
+#[test]
+fn a_job_that_would_fit_alone_starts_on_a_machine_of_any_size() {
+    for (cores, memory, most) in [(12, 40, 8), (6, 10, 4), (1, 4, 1)] {
+        for pull_request in [false, true] {
+            for asked in 1..=cores {
+                let f = fixture();
+                bound(&f, f.pool, 67);
+                let w = worker(
+                    &f,
+                    f.pool,
+                    i64::from(cores) * 1_000,
+                    memory << 30,
+                    200 << 30,
+                    &[],
+                    None,
+                    &[],
+                );
+                let (other, theirs) = other_tenant(&f, "other");
+                let waits = |tenant, repo, cpu, now, pull: bool| {
+                    let (id, jobs) =
+                        run(&f, tenant, repo, &single_job(cpu, "1GiB", "2GiB"), at(now));
+                    if pull {
+                        record_event(&f, tenant, repo, id, "pull_request");
+                    }
+                    jobs[0]
+                };
+                // As many of one core as start, then the one in question, and a stream of somebody else's.
+                let mut held = VecDeque::new();
+                for n in 0..cores {
+                    waits(f.tenant, f.repo, 1, 1_000 + i64::from(n), pull_request);
+                }
+                held.extend(fill_all(&f, w, f.pool, at(1_100)));
+                assert_eq!(held.len(), most, "{cores} cores, {pull_request}");
+                let wanted = waits(f.tenant, f.repo, asked, 1_200, pull_request);
+                let started = (1..60).find(|minute| {
+                    let now = 2_000 + minute * MINUTE;
+                    waits(other, theirs, 1, now - 100, true);
+                    if let Some(ended) = held.pop_front() {
+                        finish(&f, w, &ended, at(now));
+                    }
+                    while let Some(offer) = place(&f, w, f.pool, at(now + 10)) {
+                        if offer.job == wanted {
+                            return true;
+                        }
+                        held.push_back(offer);
+                    }
+                    false
+                });
+                assert!(
+                    started.is_some_and(|m| m <= 35),
+                    "{asked} of {cores} cores, {pull_request}: {started:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2335,13 +2704,14 @@ fn a_revoked_worker_holds_nothing_and_its_attempts_are_settled() {
     let store = &f.store;
     assert!(!store.read(|c| dispatch::is_held(c, w, aa)).unwrap());
     assert_matches!(
-        store.writer().write(move |tx| dispatch::renew(
-            tx,
+        dispatch::renew(
+            store,
             w,
             &[aa],
+            &Default::default(),
             dispatch::DEFAULT_LEASE_MS,
             at(2_400)
-        )),
+        ),
         Err(Error::Forbidden)
     );
     assert_matches!(
@@ -2458,27 +2828,40 @@ fn a_passed_lease_stays_expired_and_a_renewed_one_is_not_expired() {
             dispatch::acknowledge(tx, w, ba, bf, at(2_200)).map(|_| ())
         })
         .unwrap();
-    let lapsed = at(2_100 + dispatch::DEFAULT_LEASE_MS + 1);
-    let (_, stop) = f
-        .store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[aa], dispatch::DEFAULT_LEASE_MS, lapsed))
-        .unwrap();
+    let lapsed = at(2_200 + dispatch::DEFAULT_LEASE_MS + 1);
+    let dispatch::Renewed { stop, .. } = dispatch::renew(
+        &f.store,
+        w,
+        &[aa],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        lapsed,
+    )
+    .unwrap();
     assert_eq!(stop, vec![aa]);
-    f.store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[ba], dispatch::DEFAULT_LEASE_MS, at(20_000)))
-        .unwrap();
+    dispatch::renew(
+        &f.store,
+        w,
+        &[ba],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        at(20_000),
+    )
+    .unwrap();
     assert_matches!(
-        f.store
-            .writer()
-            .write(move |tx| dispatch::expire(tx, ba, lapsed, None)),
+        f.store.writer().write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::expire(tx, &leases, ba, lapsed, None)
+        }),
         Err(Error::Conflict)
     );
     assert_eq!(state(&f, b.job), JobState::Leased);
     f.store
         .writer()
-        .write(move |tx| dispatch::expire(tx, aa, lapsed, None))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::expire(tx, &leases, aa, lapsed, None)
+        })
         .unwrap();
     assert_eq!(state(&f, a.job), JobState::Terminal(Outcome::InfraFailed));
 }

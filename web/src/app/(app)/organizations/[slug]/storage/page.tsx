@@ -11,6 +11,7 @@ import { Link } from "@/components/ui/link";
 import { OrganizationPage } from "@/features/organization/page";
 import { CleanUp } from "@/features/storage/clean-up";
 import { LimitsForm } from "@/features/storage/limits-form";
+import { Waiting } from "@/features/storage/waiting";
 import { Parts, StorageByRepository } from "@/features/storage/repositories";
 import { Trend } from "@/features/storage/trend";
 import { days } from "@/lib/amounts";
@@ -86,8 +87,9 @@ async function OfRepository({ slug, name }: { slug: string; name: string }) {
               </Section>
             }
           >
+            <Waiting path={`${repositoryPath(slug, name)}/storage/shorter`} subject={name} above="the organization" waiting={repo.waiting} />
             <div className="-mt-px">
-              <LimitsForm key={JSON.stringify(repo.policy)} path={`${repositoryPath(slug, name)}/storage`} subject={name} policy={repo.policy} above={effective} effective={repo.effective} repository />
+              <LimitsForm key={JSON.stringify([repo.policy, repo.waiting])} path={`${repositoryPath(slug, name)}/storage`} subject={name} policy={repo.policy} above={effective} effective={repo.effective} repository />
             </div>
           </WithRail>
         );
@@ -129,9 +131,10 @@ async function OfAll({ slug }: { slug: string }) {
               <CleanUp slug={slug} path={`${outside ? `/api/v1/admin/tenants/${encodeURIComponent(slug)}` : tenantPath(slug)}/storage/cleanups`} platform={outside} repositories={value.repos.map(({ name }) => name)} cleanups={value.cleanups} />
             </Section>
             <Section title={`Limits of ${slug}`}>
+              <Waiting path={defaults ? `/api/v1/admin/tenants/${encodeURIComponent(slug)}/storage/shorter` : null} subject={slug} above="the platform" waiting={value.waiting} />
               {defaults ? (
                 <Load of={defaults} what="the platform's own limits">
-                  {(all) => <LimitsForm key={JSON.stringify(value.policy)} path={`/api/v1/admin/tenants/${encodeURIComponent(slug)}/storage`} subject={slug} policy={value.policy} above={limitsOf(all, personal)} effective={value.effective} />}
+                  {(all) => <LimitsForm key={JSON.stringify([value.policy, value.waiting])} path={`/api/v1/admin/tenants/${encodeURIComponent(slug)}/storage`} subject={slug} policy={value.policy} above={limitsOf(all, personal)} effective={value.effective} />}
                 </Load>
               ) : (
                 <OwnLimits limits={value.effective} />

@@ -139,7 +139,7 @@ grep -q 'worker configuration valid' "$state/stdout.log" || { cat "$state/stdout
 echo "ok  started in the user instance; worker --check reported a valid configuration"
 
 # 4. The executor, when this account has rootless Podman.
-if [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)" != true ]; then
+if [ "$(podman --transient-store info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)" != true ]; then
   echo "skip  rootless Podman does not answer for this account; executor step not run"
   exit 0
 fi

@@ -816,7 +816,9 @@ fn a_removed_repository_returns_with_its_name_and_a_followed_account_says_so() {
     let who = d.sign_in();
     let (_, added) = d.add(&who, &[91, 92]);
     let source = format!("{TENANT}/repos/widget/source");
-    let (status, body) = d.call(&who, "DELETE", &source, Value::Null);
+    assert_eq!(d.call(&who, "DELETE", &source, Value::Null).0, 400);
+    let proof = json!({ "proof": { "confirm": "widget", "password": PASSWORD } });
+    let (status, body) = d.call(&who, "DELETE", &source, proof);
     assert_eq!(status, 200, "{body}");
     let (_, body) = d.get(&who, &source);
     assert_eq!(
@@ -845,6 +847,7 @@ fn a_removed_repository_returns_with_its_name_and_a_followed_account_says_so() {
         "GitHub is asked at once, not in five minutes"
     );
 
+    cold::forget_proof(&d.store, &who.0);
     let (status, _) = d.call(&who, "DELETE", &installation, Value::Null);
     assert_eq!(status, 403, "releasing an account needs a fresh proof");
     d.step_up(&who);
@@ -1139,6 +1142,22 @@ fn an_administrator_chooses_where_jobs_may_write() {
     assert_eq!(status, 400, "{refused}");
     let (_, held) = put(json!({"version": held["version"], "write_refs": null}));
     assert_eq!(held["write_refs"]["chosen"], false, "{held}");
+}
+
+#[test]
+fn a_repository_gets_a_bound_of_its_own_and_gives_it_back() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    let bound = format!("{TENANT}/repos/widget/bound");
+    assert_eq!(d.get(&who, &bound).1["percent"], Value::Null);
+    for (chosen, status) in [(json!(0), 400), (json!(101), 400), (json!(40), 200)] {
+        let answer = d.call(&who, "PUT", &bound, json!({ "percent": chosen }));
+        assert_eq!(answer.0, status, "{}", answer.1);
+    }
+    assert_eq!(d.get(&who, &bound).1["percent"], 40);
+    let answer = d.call(&who, "PUT", &bound, json!({ "percent": null }));
+    assert_eq!((answer.0, &answer.1["percent"]), (200, &Value::Null));
 }
 
 #[test]

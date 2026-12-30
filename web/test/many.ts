@@ -5,6 +5,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { chromium, expect } from "@playwright/test";
+import { confirmed } from "./browser/final.ts";
 
 const config: { origin: string; username: string; password: string; repositories: number } = JSON.parse(await readFile(process.argv[2]!, "utf8"));
 const browser = await chromium.launch();
@@ -37,8 +38,10 @@ try {
       await page.getByRole("button", { name: /^Show \d+ more$/ }).click();
     }
     await expect(page.getByText(` of ${summary.total}`)).toHaveCount(0);
-    const names = await page.getByRole("region", { name: "Repositories", exact: true }).getByRole("listitem").filter({ hasText: "service-" }).allInnerTexts();
-    expect(new Set(names.map((text) => text.match(/service-\d+/)![0])).size, "each of them, and none twice").toBe(config.repositories);
+    // By the title of the link: a row that is not drawn yet has no inner text.
+    const names = await page.getByRole("region", { name: "Repositories", exact: true }).getByRole("listitem").getByRole("link").evaluateAll((links) => links.flatMap((link) => link.getAttribute("title")?.match(/service-\d+/) ?? []));
+    expect(names.length, "each of them").toBe(config.repositories);
+    expect(new Set(names).size, "and none twice").toBe(config.repositories);
   });
   await step("a repository is found by a part of its name", async () => {
     await page.goto("/repositories");
@@ -66,7 +69,7 @@ try {
     await reach.getByRole("button", { name: "Close" }).first().click();
     await expect(row).not.toContainText("new ones too");
     await more("MANY_TOKEN", "Delete");
-    await page.getByRole("alertdialog").getByRole("button", { name: "Delete secret" }).click();
+    await confirmed(page, "MANY_TOKEN", "Delete secret", config.password);
     // What is deleted stays in the list without a menu, for the jobs that still name it.
     await expect(page.getByRole("button", { name: "More about MANY_TOKEN" })).toHaveCount(0);
   });

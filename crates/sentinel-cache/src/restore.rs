@@ -38,8 +38,6 @@ pub struct Context<'a> {
     pub workspace: &'a Path,
     pub workspace_mount: &'a str,
     pub backend: Backend,
-    /// When the checkout of this workspace began: no file it wrote is older.
-    pub checkout_began: SystemTime,
     /// The compiler entries already restored into this workspace. Restore those first: what they were built beside
     /// decides which times every other entry's files get.
     pub compiled: &'a [Attached],
@@ -78,6 +76,7 @@ pub fn restore_remote(
         refused: false,
         basis: Basis::default(),
         at: None,
+        keeps: false,
         newest: None,
         targets: Vec::with_capacity(decl.paths.len()),
         finished: false,
@@ -184,7 +183,7 @@ pub fn restore_remote(
     attached
 }
 
-fn current(entry: &Path) -> Result<(String, PathBuf), Miss> {
+pub(crate) fn current(entry: &Path) -> Result<(String, PathBuf), Miss> {
     let file = fs::File::open(entry.join(scope::CURRENT_NAME)).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => Miss::Absent,
         _ => Miss::Unavailable,
@@ -304,15 +303,28 @@ fn trees(blob: &FilesBlob, targets: usize) -> Option<Vec<Tree<'_>>> {
 }
 
 /// The times a generation's files get. A dependency that a restored compiler output was not built with has to look
-/// newer than that output, however old it is, and where possible still older than the checkout.
+/// newer than that output and than whatever was there when it was sealed, however old it is. Jobs that restore the same
+/// generations agree on that time, so that one copy with it serves them all, and it is older than a checkout that begins
+/// later than the second in which the last of them was sealed.
 fn times_for(env: &Context<'_>, manifest: &manifest::Manifest) -> Times {
     if manifest.boundary.class == Class::Compiler {
         return Times::Listed;
     }
-    let checkout = times::second_before(times::to_ns(env.checkout_began - times::TICK));
     let newer = || {
-        let built = env.compiled.iter().filter_map(|c| c.newest).max();
-        Times::At(built.map_or(checkout, |built| checkout.max(times::second_after(built))))
+        let sealed = |manifest: &manifest::Manifest| {
+            i64::try_from(manifest.sealed_ms)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000)
+        };
+        let built = env.compiled.iter().flat_map(|c| {
+            let hit = match &c.outcome {
+                Outcome::Hit(hit) => Some(sealed(&hit.manifest)),
+                Outcome::Miss(_) => None,
+            };
+            let beside = c.basis.beside.iter().filter_map(|b| b.at);
+            beside.chain(hit).chain(c.newest)
+        });
+        Times::At(times::second_after(built.fold(sealed(manifest), i64::max)))
     };
     let mut times = Times::Listed;
     for compiled in env.compiled.iter().filter(|c| c.outcome.is_hit()) {
@@ -356,18 +368,38 @@ pub(crate) fn materialize(
         return Err(Miss::Unavailable);
     }
     settled::ensure(gen_dir, &blob)?;
+    let dated = match times {
+        Times::Listed => None,
+        Times::At(at) => Some(settled::dated(gen_dir, at)).filter(|dir| {
+            let payload = dir.join("payload");
+            let mut trees = trees.iter().enumerate();
+            trees.all(|(i, tree)| check_payload_tree(&payload.join(i.to_string()), tree).is_ok())
+        }),
+    };
+    if let Some(dated) = &dated {
+        settled::use_dated(dated);
+    }
+    let shown = match times {
+        Times::Listed => Some(gen_dir),
+        Times::At(_) => dated.as_deref(),
+    };
     let mut overlays = vec![None; targets.len()];
     for (index, (tree, target)) in trees.iter().zip(targets).enumerate() {
         let src = gen_dir.join("payload").join(index.to_string());
-        // The sealed tree can only be shown as it is: with other times than it carries, it has to be copied.
+        // A sealed tree can only be shown as it is: with times that none has, it has to be copied.
         if let Some(scratch) = env.overlay
             && target.mount
-            && times == Times::Listed
+            && let Some(shown) = shown
             && let Some((_, mtime)) = tree.dirs.iter().find(|(rel, _)| rel.is_empty())
         {
+            let src = shown.join("payload").join(index.to_string());
+            let mtime = match times {
+                Times::Listed => *mtime,
+                Times::At(at) => at,
+            };
             let work = scratch.join(&attached.name).join(index.to_string());
             clone::open_dirs(&src, tree)
-                .and_then(|()| clone::upper(&target.dir, *mtime))
+                .and_then(|()| clone::upper(&target.dir, mtime))
                 .and_then(|()| fs::create_dir_all(&work))
                 .map_err(|_| Miss::Unavailable)?;
             overlays[index] = Some(attach::Overlay { lower: src, work });
@@ -396,6 +428,10 @@ pub(crate) fn materialize(
         Times::Listed => None,
         Times::At(at) => Some(at),
     };
+    attached.keeps = attached.at.is_some()
+        && shown.is_none()
+        && env.overlay.is_some()
+        && targets.iter().all(|target| target.mount);
     attached.newest = newest;
     for (target, overlay) in attached.targets.iter_mut().zip(overlays) {
         target.overlay = overlay;
@@ -551,6 +587,7 @@ mod tests {
         attach,
         manifest::{Beside, DirEntry, FileEntry, Manifest},
         outcome::Hit,
+        publish::{Published, SkipReason},
         scope::{Os, Platform},
     };
 
@@ -683,7 +720,6 @@ mod tests {
             workspace: ws,
             workspace_mount: MOUNT,
             backend: Backend::Copy,
-            checkout_began: SystemTime::now(),
             compiled: &[],
             overlay: None,
         }
@@ -1132,10 +1168,269 @@ mod tests {
                 Some(at) => assert_eq!(time(), at),
                 None => {
                     assert_eq!(a.at, Some(time()));
-                    assert!(time() > LISTED && time() < times::to_ns(env.checkout_began));
+                    assert!(time() > LISTED && time() < times::to_ns(SystemTime::now()));
                 }
             }
         }
+    }
+
+    /// A job that restores dependencies beside output, both already sealed.
+    #[cfg(unix)]
+    fn beside_output(root: &Path, ws: &Path, cs: &Scope, ds: &Scope) -> Attached {
+        let ((_, cd), dd) = (compiler(), decl(&["/vendor"]));
+        fs::create_dir(ws).unwrap();
+        let compiled = [restore_one(root, ws, &cd, cs.clone())];
+        assert!(compiled[0].outcome.is_hit());
+        let scratch = ws.join("up");
+        let env = Context {
+            compiled: &compiled,
+            overlay: Some(&scratch),
+            ..env(root, ws)
+        };
+        let deps = restore(&env, &dd, Some(KEY.to_owned()), ds.clone(), "attempt-1");
+        assert!(deps.outcome.is_hit());
+        deps
+    }
+
+    #[cfg(unix)]
+    fn put_away(root: &Path, deps: &mut Attached) -> crate::publish::Published {
+        deps.finished = true;
+        crate::publish::commit(
+            root,
+            deps,
+            Trust::Protected,
+            UnixMillis(1_700_000_009_000),
+            Instant::now() + Duration::from_secs(60),
+            &|| false,
+        )
+        .unwrap()
+    }
+
+    /// What the job's compiler output was built beside is told by this: without it the next job builds all of it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_that_changed_nothing_says_so_also_while_another_job_writes_to_the_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, (cs, cd)) = (temp.path().join("cache"), compiler());
+        let (ds, dd) = (scope(), decl(&["/vendor"]));
+        let (entry, _) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&[("lib", b"lib")]]));
+        seal(&root, &Seal::at(&cs, KEY, &cd, &[&[("app", b"built")]]));
+        let mut left = beside_output(&root, &temp.path().join("left"), &cs, &ds);
+        let mut changed = beside_output(&root, &temp.path().join("changed"), &cs, &ds);
+        fs::write(changed.targets[0].dir.join("lib"), "new").unwrap();
+
+        let writer = lease::WriteLock::acquire(&entry).unwrap().unwrap();
+        for (deps, told) in [
+            (&mut left, SkipReason::Unchanged),
+            (&mut changed, SkipReason::Busy),
+        ] {
+            assert_eq!(put_away(&root, deps), Published::Skipped(told));
+        }
+        drop(writer);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_time_nobody_asks_for_any_more_makes_room_for_another() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let (cs, cd) = compiler();
+        let (ds, dd) = (scope(), decl(&["/vendor"]));
+        let (_, gdir) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&[("lib", b"lib")]]));
+        let mut jobs = 0;
+        // Each branch has output of its own, so the same dependencies need another time beside it.
+        let mut job = |branch: i64| {
+            let entry = cs.entry_dir(&root, attach::entry_key(cs.class, KEY));
+            let _ = fs::remove_dir_all(entry);
+            let payloads: &[&[(&str, &[u8])]] = &[&[("app", b"built")]];
+            seal(
+                &root,
+                &Seal {
+                    mtime: (1_750_000_000 + 10 * branch) * 1_000_000_000,
+                    ..Seal::at(&cs, KEY, &cd, payloads)
+                },
+            );
+            jobs += 1;
+            let deps = beside_output(&root, &temp.path().join(jobs.to_string()), &cs, &ds);
+            let copied = deps.stats.copied_bytes > 0;
+            (deps, copied)
+        };
+        let kept = |deps: &Attached| settled::dated(&gdir, deps.at.unwrap()).exists();
+
+        for branch in [1, 2, 1] {
+            let (mut deps, _) = job(branch);
+            put_away(&root, &mut deps);
+            assert!(kept(&deps));
+        }
+        // Another job may be looking at any of them.
+        let (first, copied) = job(1);
+        assert!(!copied);
+        let (mut third, copied) = job(3);
+        assert!(copied);
+        put_away(&root, &mut third);
+        assert!(!kept(&third) && kept(&first));
+        drop((first, third));
+
+        let (mut third, copied) = job(3);
+        assert!(copied);
+        put_away(&root, &mut third);
+        assert!(kept(&third));
+        assert_eq!(settled::count_dated(&gdir), crate::publish::MAX_DATED);
+        drop(third);
+        for (branch, wanted) in [(1, false), (3, false), (2, true)] {
+            assert_eq!(job(branch).1, wanted, "{branch}");
+        }
+    }
+
+    /// It is shown that directory by its path, so even a moment without it could end the job.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_copy_stays_where_it_is_for_a_job_that_comes_while_another_is_put_away() {
+        use std::{cell::RefCell, os::unix::fs::MetadataExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let (cs, cd) = compiler();
+        let (ds, dd) = (scope(), decl(&["/vendor"]));
+        let names: Vec<String> = (0..600).map(|i| format!("f{i}")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"lib"[..])).collect();
+        let (entry, gdir) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&files]));
+        let job = |branch: i64| {
+            let _ = fs::remove_dir_all(cs.entry_dir(&root, attach::entry_key(cs.class, KEY)));
+            let payloads: &[&[(&str, &[u8])]] = &[&[("app", b"built")]];
+            seal(
+                &root,
+                &Seal {
+                    mtime: (1_750_000_000 + 10 * branch) * 1_000_000_000,
+                    ..Seal::at(&cs, KEY, &cd, payloads)
+                },
+            );
+            beside_output(&root, &temp.path().join(branch.to_string()), &cs, &ds)
+        };
+        let mut kept = Vec::new();
+        for branch in [1, 2] {
+            let mut deps = job(branch);
+            put_away(&root, &mut deps);
+            kept.push(settled::dated(&gdir, deps.at.unwrap()));
+        }
+        let moved = || kept.iter().map(|copy| fs::metadata(copy).unwrap());
+        let before: Vec<_> = moved().map(|m| (m.ctime(), m.ctime_nsec())).collect();
+
+        let mut third = job(3);
+        third.finished = true;
+        let came = RefCell::new(None);
+        let staged = || {
+            let writing = fs::read_dir(entry.join(scope::WRITING_NAME));
+            writing.is_ok_and(|mut found| {
+                found.any(|f| f.unwrap().file_name().to_string_lossy().starts_with("gen-"))
+            })
+        };
+        crate::publish::commit(
+            &root,
+            &third,
+            Trust::Protected,
+            UnixMillis(1_700_000_009_000),
+            Instant::now() + Duration::from_secs(60),
+            &|| {
+                if came.borrow().is_none() && staged() {
+                    let lease = Lease::acquire(&entry, "attempt-2", lease::DEFAULT_TTL);
+                    came.replace(Some(lease.unwrap()));
+                }
+                false
+            },
+        )
+        .unwrap();
+        assert!(came.borrow().is_some());
+        assert!(!settled::dated(&gdir, third.at.unwrap()).exists());
+        let after: Vec<_> = moved().map(|m| (m.ctime(), m.ctime_nsec())).collect();
+        assert_eq!(before, after, "none was moved meanwhile");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependencies_that_got_another_time_are_copied_for_one_job_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let (cs, cd) = compiler();
+        let (ds, dd) = (scope(), decl(&["/vendor"]));
+        let (entry, gdir) = seal(
+            &root,
+            &Seal::at(&ds, KEY, &dd, &[&[("lib", b"lib"), ("a/b", b"b")]]),
+        );
+        let (_, built) = seal(
+            &root,
+            &Seal {
+                basis: Basis {
+                    sources: None,
+                    beside: vec![Beside {
+                        listing: [9; 32],
+                        at: None,
+                    }],
+                },
+                ..Seal::at(&cs, KEY, &cd, &[&[("app", b"built")]])
+            },
+        );
+        let listing = manifest::read_files(&gdir).unwrap().digest();
+        let job = |name: &str| beside_output(&root, &temp.path().join(name), &cs, &ds);
+        let time = |path: &Path| times::to_ns(fs::metadata(path).unwrap().modified().unwrap());
+        let commit = |deps: &mut Attached| put_away(&root, deps);
+        let unchanged = crate::publish::Published::Skipped(crate::publish::SkipReason::Unchanged);
+
+        // Two at once need the same.
+        let (mut first, mut beside) = (job("first"), job("beside"));
+        let at = first.at.unwrap();
+        assert_eq!(beside.at, Some(at));
+        assert_eq!(
+            (first.stats.copied_bytes, beside.stats.copied_bytes),
+            (4, 4)
+        );
+        // A time the job changed is not one the record of its output knows of.
+        clone::date(&first.targets[0].dir.join("lib"), std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(commit(&mut first), unchanged);
+        assert_eq!(commit(&mut beside), unchanged);
+        assert_eq!(settled::count_dated(&gdir), 1);
+        assert_eq!(time(&gdir.join("payload/0/lib")), LISTED);
+
+        // The output that was built beside it says so.
+        fs::remove_dir_all(built.parent().unwrap()).unwrap();
+        seal(
+            &root,
+            &Seal {
+                basis: Basis {
+                    sources: None,
+                    beside: vec![Beside {
+                        listing,
+                        at: Some(at),
+                    }],
+                },
+                ..Seal::at(&cs, KEY, &cd, &[&[("app", b"built")]])
+            },
+        );
+        let mut next = job("next");
+        assert_eq!((next.at, next.stats.copied_bytes), (Some(at), 0));
+        let lower = next.targets[0].overlay.as_ref().unwrap().lower.clone();
+        for rel in ["", "lib", "a", "a/b"] {
+            assert_eq!(time(&lower.join(rel)), at, "{rel}");
+        }
+        assert_eq!(commit(&mut next), unchanged);
+
+        // What it adds is sealed with the times that the rest had in the job.
+        fs::write(next.targets[0].dir.join("new"), b"new").unwrap();
+        let crate::publish::Published::Sealed { generation, .. } = commit(&mut next) else {
+            panic!("not sealed");
+        };
+        let blob = manifest::read_files(&entry.join(&generation)).unwrap();
+        assert_eq!(blob.entries.len(), 3);
+        for old in blob.entries.iter().filter(|e| !e.path.ends_with("new")) {
+            assert_eq!(old.mtime, at, "{}", old.path);
+            assert_eq!(time(&entry.join(&generation).join(&old.path)), at);
+        }
+
+        // After a power loss nobody knows what the copy holds.
+        fs::write(gdir.join(settled::BOOT_NAME), "another").unwrap();
+        let blob = manifest::read_files(&gdir).unwrap();
+        settled::ensure(&gdir, &blob).unwrap();
+        assert_eq!(settled::count_dated(&gdir), 0);
     }
 
     #[test]

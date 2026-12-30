@@ -16,6 +16,7 @@ const SECTIONS: { label: string; section: PlatformSection }[] = [
   { label: "Storage and backups", section: "storage" },
   { label: "Git servers and runners", section: "servers" },
   { label: "Audit", section: "audit" },
+  { label: "Service log", section: "log" },
 ];
 
 /** The most applications shown at once. The next follow as they are decided. */

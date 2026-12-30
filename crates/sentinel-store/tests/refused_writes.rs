@@ -340,38 +340,42 @@ fn a_clock_stepped_backwards_expires_no_lease_and_never_shortens_one() {
         "the deadline clock is monotonic"
     );
 
-    let (_, job, attempt, fence, worker, lease) = fx.placed();
+    let (_, job, attempt, _, worker, lease) = fx.placed();
     let behind = UnixMillis(lease.0 - 3_600_000);
 
-    let (until, stopped) = fx
-        .store
-        .writer()
-        .write(move |tx| {
-            dispatch::renew(tx, worker, &[attempt], dispatch::DEFAULT_LEASE_MS, behind)
-        })
-        .unwrap();
+    let dispatch::Renewed {
+        until,
+        stop: stopped,
+        ..
+    } = dispatch::renew(
+        &fx.store,
+        worker,
+        &[attempt],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        behind,
+    )
+    .unwrap();
     assert!(stopped.is_empty());
     assert!(until < lease);
     assert_eq!(
-        fx.store
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT lease_until_ms FROM attempts WHERE id = ?1 AND fence = ?2",
-                    rusqlite::params![attempt.as_bytes().as_slice(), fence.0 as i64],
-                    |r| r.get::<_, i64>(0),
-                )?)
-            })
-            .unwrap(),
-        lease.0,
+        fx.store.leases().until(worker, attempt),
+        Some(lease),
         "a renewal on a clock that stepped back cannot shorten the lease"
     );
 
-    let due = fx.store.read(|c| dispatch::expired(c, behind)).unwrap();
+    let due = fx
+        .store
+        .read(|c| dispatch::expired(c, fx.store.leases(), behind))
+        .unwrap();
     assert!(due.is_empty(), "a backwards step expires nothing: {due:?}");
     let settled = fx
         .store
         .writer()
-        .write(move |tx| dispatch::reconcile_startup(tx, behind, None))
+        .write({
+            let leases = Arc::clone(fx.store.leases());
+            move |tx| dispatch::reconcile_startup(tx, &leases, behind, None)
+        })
         .unwrap();
     assert_eq!((settled.expired, settled.lapsed), (0, 0));
     assert_eq!(fx.state(fx.tenant, job), JobState::Leased);
@@ -379,13 +383,18 @@ fn a_clock_stepped_backwards_expires_no_lease_and_never_shortens_one() {
     // The same lease still ends when the clock that decides deadlines passes it.
     let after = UnixMillis(lease.0 + 1);
     assert_eq!(
-        fx.store.read(|c| dispatch::expired(c, after)).unwrap(),
+        fx.store
+            .read(|c| dispatch::expired(c, fx.store.leases(), after))
+            .unwrap(),
         vec![attempt]
     );
     let state = fx
         .store
         .writer()
-        .write(move |tx| dispatch::expire(tx, attempt, after, None))
+        .write({
+            let leases = Arc::clone(fx.store.leases());
+            move |tx| dispatch::expire(tx, &leases, attempt, after, None)
+        })
         .unwrap();
     assert_eq!(state, JobState::Terminal(Outcome::InfraFailed));
     assert_eq!(

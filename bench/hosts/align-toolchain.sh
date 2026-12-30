@@ -124,4 +124,7 @@ grep -q sentinel-toolchain "$home/.profile" || cat >> "$home/.profile" <<EOF
 PATH="\$HOME/.local/bin:\$HOME/.local/pnpm-$PNPM/bin:\$HOME/.local/node-$NODE/bin:\$HOME/.cargo/bin:\$PATH"
 EOF
 
-su - "$ACCOUNT" -c ". ~/.profile; export XDG_RUNTIME_DIR=/run/user/\$(id -u); rustc --version; cargo nextest --version | head -1; podman --version; podman info --format '{{.Host.OCIRuntime.Name}} {{.Host.OCIRuntime.Version}} | conmon {{.Host.Conmon.Version}} | {{.Host.NetworkBackend}} | {{.Host.Pasta.Version}}' ; node --version; pnpm --version"
+# on-host.sh gives its runs a copy of this home on a disk of their own, and copies it again when the mark is gone.
+rm -f /var/lib/sentinel-verify/tools
+
+su - "$ACCOUNT" -c ". ~/.profile; export XDG_RUNTIME_DIR=/run/user/\$(id -u); rustc --version; cargo nextest --version | head -1; podman --version; podman --transient-store info --format '{{.Host.OCIRuntime.Name}} {{.Host.OCIRuntime.Version}} | conmon {{.Host.Conmon.Version}} | {{.Host.NetworkBackend}} | {{.Host.Pasta.Version}}' ; node --version; pnpm --version"

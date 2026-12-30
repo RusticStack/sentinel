@@ -241,11 +241,11 @@ impl Deployment {
             }
             r.call()
         } else if method == "DELETE" {
-            let mut r = agent.delete(&url);
+            let mut r = agent.delete(&url).force_send_body();
             for (k, v) in headers {
                 r = r.header(*k, *v);
             }
-            r.call()
+            r.send(body.unwrap_or_default().as_bytes())
         } else {
             let mut r = agent.post(&url).header("content-type", "application/json");
             for (k, v) in headers {
@@ -1248,7 +1248,15 @@ fn two_organizations_have_an_app_each_and_neither_sees_the_other() {
     );
 
     // Removing one leaves the other.
-    let (status, removed) = d.delete(&alice, "/api/v1/tenants/beta/github/app");
+    let mine = "/api/v1/tenants/beta/github/app";
+    assert_eq!(d.delete(&alice, mine).0, 400, "without the proof");
+    let name = d.get(&alice, mine).1["app"]["name"].clone();
+    let (status, _, removed) = d.call(
+        "DELETE",
+        mine,
+        Some(&json!({ "proof": { "confirm": name, "password": PASSWORD } })),
+        &[("cookie", &alice.cookie), ("x-sentinel-csrf", &alice.csrf)],
+    );
     assert_eq!(status, 200, "{removed}");
     assert_eq!(d.hook(&beta.app, beta.secret.as_bytes(), PING), crossed);
     assert_eq!(at(&renewed), Value::Null);

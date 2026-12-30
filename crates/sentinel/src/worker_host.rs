@@ -37,6 +37,17 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
     let layout = Layout::under(Path::new("/"), &PRODUCT);
     let mut host = System;
     if let WorkerHostCommand::Podman(args) = &command {
+        let own = rustix::process::geteuid().as_raw().to_string();
+        if account(&mut host).is_ok_and(|uid| uid == own) {
+            // Podman ends at an interrupt by itself, and what it brought until then is still to be written.
+            let _ = ctrlc::set_handler(|| ());
+            let status = sentinel_worker::podman::run_by_hand(
+                &sentinel_worker::podman::Store::Shared,
+                &args.args,
+            )
+            .map_err(|error| Failure::failed(error.to_string()))?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
         let error = podman(&layout, &mut host, &args.args)?.exec();
         return Err(Failure::failed(format!("cannot run setpriv: {error}")));
     }
@@ -62,25 +73,45 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
     }
 }
 
+/// The user id of the worker's account.
+fn account(host: &mut dyn host::Host) -> Result<String> {
+    let uid = host.run(&["id", "-u", ACCOUNT]);
+    if !uid.ok {
+        return Err(Failure::refused("no worker is installed on this machine"));
+    }
+    Ok(uid.out.trim().to_owned())
+}
+
+/// What can bring an image. This program then runs once more as the account, to see it onto the disk.
+const BRING: &[&str] = &[
+    "build", "commit", "create", "import", "load", "play", "pull", "run",
+];
+
 /// Without the option, any command of Podman takes the image from under jobs that are just starting.
 fn podman(layout: &Layout, host: &mut dyn host::Host, args: &[OsString]) -> Result<Command> {
     if !host.is_root() {
         return Err(Failure::refused("run it as root, for example with sudo"));
     }
-    let uid = host.run(&["id", "-u", ACCOUNT]);
-    if !uid.ok {
-        return Err(Failure::refused("no worker is installed on this machine"));
-    }
+    let uid = account(host)?;
     let mut command = Command::new("setpriv");
     command
         .arg(format!("--reuid={ACCOUNT}"))
         .arg(format!("--regid={ACCOUNT}"))
-        .args(["--init-groups", "--", "podman", "--transient-store"])
+        .args(["--init-groups", "--"]);
+    // An option may come before the word, and one word too many costs a moment.
+    if args.iter().any(|arg| BRING.iter().any(|word| arg == word)) {
+        let this = std::env::current_exe()
+            .map_err(|error| Failure::failed(format!("cannot find this program: {error}")))?;
+        command.arg(this).args(["worker", "podman"]);
+    } else {
+        command.args(["podman", "--transient-store"]);
+    }
+    command
         .args(args)
         // The operator's directory may be closed to the account.
         .current_dir("/")
         .env("HOME", &layout.data)
-        .env("XDG_RUNTIME_DIR", format!("/run/user/{}", uid.out.trim()))
+        .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
         .env_remove("DBUS_SESSION_BUS_ADDRESS");
     Ok(command)
 }
@@ -157,6 +188,22 @@ mod tests {
             .get_envs()
             .find(|(name, _)| *name == "XDG_RUNTIME_DIR");
         assert_eq!(runtime.unwrap().1.unwrap(), "/run/user/998");
+
+        let brings = ["--log-level".into(), "debug".into(), "load".into()];
+        let command = podman(&layout, &mut host, &brings).unwrap();
+        let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+        let this = std::env::current_exe().unwrap();
+        assert_eq!(args[3..5], ["--", this.to_str().unwrap()]);
+        // The path is that of `sentinel`, which takes a worker's commands after a word of their own.
+        let again = <crate::cli::Cli as clap::Parser>::try_parse_from(&args[4..]).unwrap();
+        let crate::cli::Command::Worker(crate::cli::WorkerRoleArgs {
+            command: Some(WorkerHostCommand::Podman(again)),
+            ..
+        }) = again.command
+        else {
+            panic!("another command: {args:?}");
+        };
+        assert_eq!(again.args, brings);
 
         let mut host = Fake::default().answer("id -u", false, "no such user");
         assert_eq!(podman(&layout, &mut host, &[]).unwrap_err().code, 2);

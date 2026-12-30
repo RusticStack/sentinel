@@ -1006,10 +1006,16 @@ fn what_repeats_without_a_change_is_told_to_nobody() {
         };
         dispatch::report_profile(tx, worker, &profile)
     });
-    write!(f, move |tx| {
-        dispatch::renew(tx, worker, &[attempt], 60_000, UnixMillis::steady())?;
-        Ok(())
-    });
+    let none = Default::default();
+    dispatch::renew(
+        &f.store,
+        worker,
+        &[attempt],
+        &none,
+        60_000,
+        UnixMillis::steady(),
+    )
+    .unwrap();
     f.live_line(1, "one more line");
     get(&f, "/api/v1/me", &f.auth);
     std::thread::sleep(Duration::from_millis(300));
