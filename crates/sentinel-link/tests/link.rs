@@ -2294,6 +2294,7 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
 
 struct HalfSent {
     process: WorkerProcess,
+    recorder: Arc<Recorder>,
     offers: mpsc::Receiver<(Offer, Instant)>,
     reporter: session::Reporter,
     worker: WorkerId,
@@ -2332,6 +2333,7 @@ fn half_sent(d: &Deployment) -> HalfSent {
     eventually("the half-sent entry is staged", || staged_bytes(d) == 3);
     HalfSent {
         process,
+        recorder,
         offers,
         reporter,
         worker: id,
@@ -2380,6 +2382,49 @@ fn an_upload_that_is_being_synced_when_its_job_ends_does_not_hold_up_the_next_of
         assert_eq!(staged_bytes(&d), 3);
     });
     eventually("the staged bytes are gone", || staged_bytes(&d) == 0);
+    half.process.stop().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_that_ends_before_its_output_is_synced_does_not_cost_the_worker_its_connection() {
+    let d = deployment();
+    let half = half_sent(&d);
+    let other = half.offers.recv_timeout(Duration::from_secs(10)).unwrap().0;
+    // A log is opened by reading what it lacks. From a pipe that waits until somebody writes, and so the test decides
+    // when the controller goes on.
+    let gate = |offer: &Offer| {
+        let dir = d.logs.attempt_dir(offer.run, offer.job, offer.attempt);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("holes");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        pipe
+    };
+    let open = |pipe: &std::path::Path| {
+        drop(std::fs::OpenOptions::new().write(true).open(pipe).unwrap());
+    };
+    let (ending, going_on) = (gate(&half.offer), gate(&other));
+    half.reporter.log(half.offer.attempt, &line(1)).unwrap();
+    half.reporter.log(other.attempt, &line(1)).unwrap();
+    // Both have arrived when the first is stored, so they are synced together.
+    thread::sleep(Duration::from_millis(200));
+    open(&ending);
+    let stats = d.controller().stats();
+    eventually("the first line is stored", || {
+        stats.log_frames.load(Ordering::SeqCst) == 1
+    });
+    d.store
+        .leases()
+        .cut(half.worker, half.offer.attempt, UnixMillis(0));
+    d.controller().wake();
+    eventually("the ended job is let go of", || staged_bytes(&d) == 0);
+    open(&going_on);
+    eventually("the other job's line is acknowledged", || {
+        let acks = half.recorder.log_acks.lock().unwrap();
+        acks.contains(&(other.attempt, 1))
+    });
+    assert_eq!(stats.bulk_attached.load(Ordering::SeqCst), 1);
     half.process.stop().unwrap();
 }
 

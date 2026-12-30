@@ -111,9 +111,11 @@ impl Inner {
 
     /// Lets go of what is kept in memory and staged for attempts that have ended. On a thread of its own: it waits for an
     /// upload that is just being synced, and dispatch must not.
+    ///
+    /// Their logs stay open: a connection may hold lines it has yet to sync and acknowledge. The end of a log closes it,
+    /// and `LogStore::close_idle` one whose end never comes.
     pub(super) fn release_loop(&self, ends: &Receiver<(WorkerId, AttemptId)>) {
         for (worker, attempt) in ends {
-            self.logs.forget(attempt);
             self.cancel_publication(attempt);
             if let Some(peer) = self.peer(worker) {
                 peer.logging
