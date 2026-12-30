@@ -16,11 +16,11 @@ use std::{
 
 use sentinel_core::UnixMillis;
 
-use super::{DISK, Image, Licence, META, Windows, dir, is_name};
+use super::{DISK, Image, Licence, META, Windows, dir, is_name, paid};
 use crate::{
     Error, Result, memory,
     microvm::{net, snapshot::clone_file, stop_unit},
-    podman,
+    podman, sync_dir,
 };
 
 /// Below the images, which have names without a dot in front.
@@ -253,17 +253,31 @@ impl Drop for Work {
     }
 }
 
-/// The empty directory for a new disk, if nobody else makes one and there are `room` bytes.
-pub(super) fn claim(root: &Path, room: u64) -> Result<Work> {
+/// Held by whoever makes or changes an image.
+pub(super) fn lock(root: &Path) -> Result<fs::File> {
     let images = dir(root);
-    fs::create_dir_all(images.join(KEPT))?;
+    fs::create_dir_all(&images)?;
     let lock = fs::File::create(images.join(LOCK))?;
     if lock.try_lock().is_err() {
         return Err(unprepared("another image is being made"));
     }
-    let path = images.join(WORK);
-    // What was cut off, and its machine with it.
-    clear(&path)?;
+    Ok(lock)
+}
+
+/// Finishes the image that was being put in its place, and removes everything else that was cut off, with its machine.
+fn tidy(root: &Path) -> Result<()> {
+    paid::tidy(root)?;
+    let work = dir(root).join(WORK);
+    settle(root, &work)?;
+    clear(&work)
+}
+
+/// The empty directory for a new disk, if nobody else makes one and there are `room` bytes.
+pub(super) fn claim(root: &Path, room: u64) -> Result<Work> {
+    let lock = lock(root)?;
+    fs::create_dir_all(dir(root).join(KEPT))?;
+    let path = dir(root).join(WORK);
+    tidy(root)?;
     if crate::spool::free_bytes(root).is_some_and(|free| free < room) {
         return Err(unprepared(format!(
             "this needs {} GiB of free space while it runs",
@@ -274,14 +288,12 @@ pub(super) fn claim(root: &Path, room: u64) -> Result<Work> {
     Ok(Work { path, _lock: lock })
 }
 
-/// Removes what a worker or a command that was killed left of an image it made.
+/// Finishes or removes what a worker or a command that was killed left of an image it made.
 pub(super) fn sweep(root: &Path) {
-    let images = dir(root);
-    let free = |lock: &fs::File| lock.try_lock().is_ok();
-    if images.join(WORK).exists()
-        && let Some(_lock) = fs::File::open(images.join(LOCK)).ok().filter(free)
+    if dir(root).exists()
+        && let Ok(_lock) = lock(root)
     {
-        let _ = clear(&images.join(WORK));
+        let _ = tidy(root);
     }
 }
 
@@ -296,15 +308,39 @@ pub(super) fn put(root: &Path, work: &Path, mut image: Image) -> Result<Image> {
     image.id = format!("sha256:{}", blake3::Hash::from_bytes(id).to_hex());
     image.bytes = fs::metadata(&made)?.len();
     image.disk = there.join(DISK);
-    // Without its record the former image is none, whatever happens in between.
-    if let Err(error) = fs::remove_file(there.join(META))
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(error.into());
-    }
-    fs::rename(made, &image.disk)?;
-    image.publish(root)?;
+    // From here on whoever is cut off is followed by one that goes on.
+    image.write(work)?;
+    settle(root, work)?;
     Ok(image)
+}
+
+/// Puts the disk in `work` where the record beside it says, if there is one, which is written last. A power cut or the end of
+/// the worker at any step leaves something this goes on from, and no moment has a record beside the disk of another.
+pub(super) fn settle(root: &Path, work: &Path) -> Result<()> {
+    let record = work.join(META);
+    let text = match fs::read(&record) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        text => text?,
+    };
+    let Some(image) = Image::recorded(root, &text) else {
+        return Ok(());
+    };
+    let there = dir(root).join(&image.name);
+    fs::create_dir_all(&there)?;
+    if work.join(DISK).exists() {
+        if let Err(error) = fs::remove_file(there.join(META))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        sync_dir(&there)?;
+        fs::rename(work.join(DISK), &image.disk)?;
+        sync_dir(&there)?;
+    }
+    fs::rename(record, there.join(META))?;
+    sync_dir(&there)?;
+    sync_dir(work)?;
+    Ok(())
 }
 
 /// Ends a build that may still run and removes its directory, part of which belongs to the account's other users.

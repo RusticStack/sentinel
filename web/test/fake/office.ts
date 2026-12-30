@@ -862,6 +862,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (a === "windows" && b === "images") {
       if (wrong("windows")) return true;
       const image = it.windows.images.find(({ worker }) => worker === path.split("/").at(-2))!;
+      if (image.licence.state === "refused" && !image.licence.kept && !body.another_activation) return invalid("invalid another_activation: this may use another activation of your key");
       image.activation = { by: state.me.display_name, asked_ms: now, given: false };
       return ok(it.windows);
     }

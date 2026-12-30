@@ -58,12 +58,14 @@ pub fn said(tx: &Transaction<'_>, worker: WorkerId, image: &Image, now: UnixMill
     Ok(())
 }
 
-/// Has the image of `worker` activated with the stored key.
+/// Has the image of `worker` activated with the stored key. `another` says that this may use another activation, which it
+/// takes where Microsoft was asked for this image before.
 pub fn ask(
     tx: &Transaction<'_>,
     authority: Authority,
     actor: Option<UserId>,
     worker: WorkerId,
+    another: bool,
     now: UnixMillis,
 ) -> Result<()> {
     authority.require_platform(tx)?;
@@ -89,6 +91,11 @@ pub fn ask(
     if matches!(image.licence, Licence::Activated { .. }) {
         return Err(Error::InvalidInput(
             "worker: its image is activated already",
+        ));
+    }
+    if matches!(image.licence, Licence::Refused { .. }) && !image.licence.is_kept() && !another {
+        return Err(Error::InvalidInput(
+            "another_activation: this image was sent to Microsoft before, and this may use another activation of your key. Say so to go on",
         ));
     }
     if windows_key::row(tx)?.is_none() {
@@ -212,7 +219,7 @@ mod tests {
         };
         let ask = |worker| {
             write(Box::new(move |tx| {
-                ask(tx, Authority::HostLocal, None, worker, UnixMillis(8))
+                ask(tx, Authority::HostLocal, None, worker, false, UnixMillis(8))
             }));
         };
         write(Box::new(move |tx| {
@@ -264,11 +271,19 @@ mod tests {
         let say = |image: Image| {
             write(Box::new(move |tx| said(tx, worker, &image, UnixMillis(7)))).unwrap()
         };
-        let ask = || {
+        let ask_again = |another| {
             write(Box::new(move |tx| {
-                ask(tx, Authority::HostLocal, None, worker, UnixMillis(8))
+                ask(
+                    tx,
+                    Authority::HostLocal,
+                    None,
+                    worker,
+                    another,
+                    UnixMillis(8),
+                )
             }))
         };
+        let ask = || ask_again(false);
         let give = || {
             store
                 .writer()
@@ -337,6 +352,13 @@ mod tests {
             (None, vec![]),
             "nothing asks again by itself"
         );
+        let why = ask().unwrap_err().to_string();
+        assert!(why.contains("another activation of your key"), "{why}");
+        assert_eq!(asked(), None);
+        ask_again(true).unwrap();
+        assert!(give());
+        // Going on with a copy uses none.
+        say(image("a", Licence::kept()));
         ask().unwrap();
         // Another image is not the one somebody asked for.
         say(image("b", Licence::Trial { ends_ms: 100 }));

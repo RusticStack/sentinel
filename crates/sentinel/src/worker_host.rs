@@ -153,6 +153,7 @@ fn windows_image(
     }
     for (option, set) in [
         ("--build-tools", args.build_tools),
+        ("--discard-activation", args.discard_activation),
         ("--accept-microsoft-terms", args.accept_microsoft_terms),
     ] {
         if set {
@@ -305,6 +306,8 @@ mod tests {
         assert_eq!(again.rust, asked.rust);
         assert_eq!(again.config, asked.config);
         assert!(again.build_tools && again.accept_microsoft_terms);
+        let command = windows_image(&layout, &mut host, &words(&["--discard-activation"])).unwrap();
+        assert!(command.get_args().any(|arg| arg == "--discard-activation"));
     }
 
     #[test]

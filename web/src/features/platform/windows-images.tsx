@@ -35,6 +35,10 @@ function Image({ image, held, now }: { image: WindowsImage; held: Windows["key"]
   const [asking, setAsking] = useState(false);
   const { send } = useChange();
   const { activation, licence } = image;
+  const kept = licence.state === "refused" && licence.kept;
+  // Microsoft was asked for it before.
+  const another = licence.state === "refused" && !licence.kept;
+  const verb = kept ? "Go on" : another ? "Use another activation" : "Activate";
   return (
     <li className="flex flex-wrap items-center gap-x-6 gap-y-2.5 border-t px-(--gutter) py-3">
       <div className="min-w-0 flex-1 basis-72">
@@ -51,23 +55,30 @@ function Image({ image, held, now }: { image: WindowsImage; held: Windows["key"]
       </div>
       {licence.state !== "activated" && held && !activation ? (
         <Button size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
-          Activate
+          {kept ? "Go on" : another ? "Activate again" : "Activate"}
         </Button>
       ) : null}
       {asking && held ? (
         <Final
-          title={`Activate ${image.name} on ${image.worker_name}?`}
-          action="Activate"
+          title={kept ? `Go on with the activation of ${image.name} on ${image.worker_name}?` : another ? `Use another activation for ${image.name} on ${image.worker_name}?` : `Activate ${image.name} on ${image.worker_name}?`}
+          action={verb}
           name={KEY_NAME}
-          last="An activation that Microsoft has counted cannot be taken back."
+          last={kept ? "Microsoft is not asked again." : another ? "This may use another activation of your key. One that Microsoft has counted cannot be taken back." : "An activation that Microsoft has counted cannot be taken back."}
           leaves
           onConfirm={async (proof) => {
-            const result = await send("activate", `/api/v1/admin/windows/images/${image.worker}/activation`, { method: "POST", body: { proof } }, "The activation is asked for.");
+            const result = await send("activate", `/api/v1/admin/windows/images/${image.worker}/activation`, { method: "POST", body: another ? { proof, another_activation: true } : { proof } }, "The activation is asked for.");
             return result.ok ? null : result.error;
           }}
           onClose={() => setAsking(false)}
         >
-          The worker turns the image into {editionName(held.edition)} with the key that ends in {held.ends_in}. That takes up to an hour, happens once and is not tried again by itself. The image takes no jobs meanwhile, and none afterwards if Microsoft refuses. The activation is this image's alone: an image you build later needs another.
+          {another ? <span>Microsoft was asked for this image before. This may use another activation of your key.</span> : null}
+          {kept ? (
+            <span>Microsoft may have activated a copy of this image, and the worker keeps it. It now looks at what that Windows says and finishes the image, without a network. That takes a few minutes and uses no other activation.</span>
+          ) : (
+            <span>
+              The worker turns the image into {editionName(held.edition)} with the key that ends in {held.ends_in}. That takes up to an hour, happens once and is not tried again by itself. The image takes no jobs meanwhile, and none afterwards if Microsoft refuses. The activation is this image's alone: an image you build later needs another.
+            </span>
+          )}
         </Final>
       ) : null}
     </li>
