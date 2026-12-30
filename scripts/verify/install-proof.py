@@ -1024,7 +1024,7 @@ services:
         running = run(60)
         self.wait(running, ("running",))
         data = "/var/lib/sentinel-worker"
-        mine = self.retry(lambda: w.ok(f"sudo find {data}/workspaces -name mine | grep .").strip(), 30).removeprefix(data)
+        mine = self.retry(lambda: w.ok(f"sudo find {data} -path '*/workspaces/*' -name mine | grep .").strip(), 30).removeprefix(data)
 
         def reads(categories: str, path: str) -> bool:
             """Whether a container with everything of the worker's account in it, and only SELinux in its way, reads the file."""
