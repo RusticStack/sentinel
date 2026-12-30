@@ -409,7 +409,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if not self.args.tcg and (not self.args.only or "full" in self.args.only) else {"memory": 6144}))
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
+                    for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "full", "restart", "reboot", "weekly", "power", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -1018,6 +1018,29 @@ services:
             ended = self.wait(run)
             told = self.ended(ended)
             self.show(f"a microVM that is killed{', of a job that may run twice' if again else ''}", ended["state"] == "passed" if again else ended["state"] == "infra_failed" and "killed from outside" in told, told)
+
+    def restart(self):
+        """The controller stops and starts in order while a job runs, as an upgrade of a library makes it."""
+        count = json.dumps("for n in $(seq 60); do echo line $n of 60; sleep 1; done")
+        for kind in self.kinds():
+            run = self.push(self.pipeline(kind, "", count).replace("    steps:", self.SMALL + "    steps:"), f"a restart beside it, {kind}")
+            self.wait(run, ("running",))
+            before = self.retry(lambda: self.beginning(run), 60)
+            began = time.monotonic()
+            self.server.ok("sudo systemctl restart sentinel-server")
+            took = time.monotonic() - began
+            ended = self.wait(run, limit=180)
+            job, lines = ended["jobs"][0], re.findall(r"line (\d+) of 60", self.log(ended))
+            self.show(f"a job goes on while the controller restarts, and no line of it is lost, {kind}",
+                      ended["state"] == "passed" and lines == [str(n) for n in range(1, 61)] and job["attempt"] == before["attempt"],
+                      f"restarted in {took:.0f} s; {ended['state']}; {len(lines)} lines, {len(set(lines))} different; the same attempt: {job['attempt'] == before['attempt']}")
+
+    def beginning(self, run: str):
+        """The job of a run that has written its first lines and has more to write."""
+        seen = self.api.call("GET", f"/api/v1/runs/{run}")
+        if seen["state"] != "running" or "line 3 of" not in self.log(seen):
+            raise Failed(f"{run} is {seen['state']} and has not written yet")
+        return seen["jobs"][0]
 
     def reboot(self):
         s, w = self.server, self.worker
