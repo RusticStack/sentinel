@@ -20,7 +20,7 @@ mod waiting;
 
 pub use attempts::{
     Held, LOST_ELSEWHERE_MS, LOST_PAUSE_MS, LogState, MAX_LOST_RERUNS, SpecGate, acknowledge,
-    attempt_summary, decline, finish, free_unnamed, held_by, lapse, latest_attempt, log_ended,
+    attempt_summary, decline, finish, free_unnamed, held_by, lapse, latest_attempt, log_ended, over,
     refuse, report, settled, settling, spec_gate, unacknowledged, verdict,
 };
 pub(crate) use bound::admits_runner;

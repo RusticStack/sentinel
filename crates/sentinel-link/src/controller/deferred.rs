@@ -331,12 +331,21 @@ impl Inner {
     }
 
     fn stale(&self, m: &DeferredMessage, retried: bool) {
-        if matches!(m.what, Deferred::Report { .. } | Deferred::Verdict { .. }) {
+        let judges = matches!(m.what, Deferred::Report { .. } | Deferred::Verdict { .. });
+        if judges {
             self.stats.stale_reports.fetch_add(1, Ordering::Relaxed);
-            if retried {
-                self.released(m.worker, m.attempt);
-                self.wake();
-            }
+        }
+        // The first try may have been written although nobody heard of it, and then nothing has let go of the attempt yet.
+        // Only its own worker may bring that about, and only once it has ended.
+        if retried
+            && (judges || matches!(m.what, Deferred::Decline))
+            && self
+                .store
+                .read(|c| dispatch::over(c, m.worker, m.attempt, m.fence))
+                .unwrap_or(false)
+        {
+            self.released(m.worker, m.attempt);
+            self.wake();
         }
     }
 

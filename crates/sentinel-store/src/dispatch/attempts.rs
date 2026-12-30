@@ -218,6 +218,19 @@ pub fn spec_gate(conn: &Connection, worker: WorkerId, attempt: AttemptId) -> Res
     })
 }
 
+/// Whether the worker had the attempt under this fence, and it has ended.
+pub fn over(conn: &Connection, worker: WorkerId, attempt: AttemptId, fence: Fence) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM attempts
+                 WHERE id = ?1 AND worker_id = ?2 AND fence = ?3 AND released_ms IS NOT NULL)",
+        )?
+        .query_row(
+            params![attempt.as_bytes(), worker.as_bytes(), fence.0 as i64],
+            |r| r.get(0),
+        )?)
+}
+
 pub fn unacknowledged(conn: &Connection, now: UnixMillis) -> Result<Vec<AttemptId>> {
     let before = UnixMillis(now.0.saturating_sub(OFFER_ACK_MS));
     let mut stmt = conn.prepare_cached(

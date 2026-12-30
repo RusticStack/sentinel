@@ -2292,6 +2292,56 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
     process.stop().unwrap();
 }
 
+/// The writer gives no answer in time, writes the decline all the same, and finds nothing to do when it is told again.
+#[test]
+fn a_decline_that_was_written_unheard_lets_go_of_what_the_attempt_had_begun() {
+    let d = deployment();
+    let secret = d.enrollment(60_000);
+    let (recorder, offers) = Recorder::new();
+    let id = WorkerId::new();
+    let process = WorkerProcess::start(
+        &d,
+        Identity::generate("w").unwrap(),
+        id,
+        Some(secret),
+        Arc::clone(&recorder),
+    );
+    process.wait_for("Connected", 1);
+    d.objects.set_deployment(limits(8));
+    d.run(PAIR_PIPELINE);
+    let offer = offers.recv_timeout(Duration::from_secs(10)).unwrap().0;
+    let attempt = offer.attempt;
+    let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
+    eventually("the attempt is held", || {
+        let held = d.store.read(|c| dispatch::held_by(c, id)).unwrap();
+        held.iter().any(|h| h.acknowledged)
+    });
+    reporter.artifact_begin(attempt, "dist").unwrap();
+    eventually("grant", || granted(&recorder, attempt, "dist"));
+    offer_files(&reporter, attempt, "dist", &[("out/a.bin", 6, b"123")]);
+    reporter
+        .artifact_file(attempt, "out/a.bin", 6, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"123").unwrap();
+    eventually("the half-sent entry is staged", || staged_bytes(&d) == 3);
+
+    let store = Arc::clone(&d.store);
+    let (begun, begins) = std::sync::mpsc::channel();
+    let stalled = thread::spawn(move || {
+        // Longer than anyone waits for the writer.
+        let _ = store.writer().raw(move |_| {
+            let _ = begun.send(());
+            thread::sleep(Duration::from_secs(12));
+            Ok(())
+        });
+    });
+    begins.recv().unwrap();
+    reporter.decline(attempt, offer.fence).unwrap();
+    stalled.join().unwrap();
+    eventually("the staged bytes are gone", || staged_bytes(&d) == 0);
+    process.stop().unwrap();
+}
+
 /// Bytes under the objects store's staging directory: what an in-flight publication has written but not committed.
 fn staged_bytes(d: &Deployment) -> u64 {
     let tmp = d
