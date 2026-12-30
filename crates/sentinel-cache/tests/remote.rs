@@ -865,7 +865,7 @@ fn a_transfer_past_its_deadline_keeps_its_partial_for_the_next_attempt() {
         "attempt-1",
         Some(short),
     );
-    assert_eq!(late.outcome, Outcome::Miss(Miss::Unavailable));
+    assert_eq!(late.outcome, Outcome::Miss(Miss::TooSlow));
     let part = entry_of(&root_b, &scope)
         .join(scope::WRITING_NAME)
         .join("remote.stage");
@@ -908,7 +908,7 @@ fn a_spent_job_deadline_never_networks() {
 fn a_job_waits_for_copies_as_long_as_its_usual_time_is_worth() {
     let secs = Duration::from_secs;
     let budget = |usual| remote::Policy::budget(secs(3600), usual);
-    assert_eq!(budget(None), remote::BUDGET_MIN);
+    assert_eq!(budget(None), remote::BUDGET_UNKNOWN);
     assert_eq!(budget(Some(secs(20))), remote::BUDGET_MIN);
     assert_eq!(budget(Some(secs(170))), secs(17));
     assert_eq!(budget(Some(secs(3000))), remote::BUDGET_MAX);

@@ -66,7 +66,7 @@ Each machine keeps the caches of its own jobs. The first job of a repository on 
 
 The controller takes a copy when another machine lacks what was stored and has used the same cache within the last 7 days: the same repository, trust, class, name, image and architecture. A machine that is drained, removed or away for more than a day does not count. A `dependencies` cache is copied once for each key, any other at most once an hour, and of one organization at most 36 GiB an hour. Which machine uses what is kept in the controller's memory: after a restart it takes no copy for a machine until that machine has stored the cache or looked for it again, so one more job there may be cold.
 
-The controller writes copies at 20 MB a second, all together, so that other programs on its disk do not notice; the job that stored the cache is long done by then. A cache that takes longer than 10 minutes at that speed, more than 12 GB, is not copied. Fetching copies may take a tenth of the time the job usually takes, but at least 5 seconds and at most 60, and never more than a quarter of its timeout. After the first second the worker gives up a copy that will not be there by then, and the job starts without. What it has of the copy it keeps: a later job that needs the same one goes on from there. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
+The controller writes copies at 20 MB a second, all together, so that other programs on its disk do not notice; the job that stored the cache is long done by then. A cache that takes longer than 10 minutes at that speed, more than 12 GB, is not copied. Fetching copies may take a tenth of the time the job usually takes, or took lately when it has not passed often enough to say, but at least 5 seconds and at most 60; for a job that never ran it is 15. It is never more than a quarter of the job's timeout. After the first second the worker gives up a copy that will not be there by then, and the job starts without. What it has of the copy it keeps: a later job that needs the same one goes on from there. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
 
 ## Reuse the result of a whole job
 
@@ -94,7 +94,9 @@ The run's page and `sentinel cache show` list each cache of a job: whether it wa
 | `wrong_toolchain`, `wrong_platform` | Another image or architecture |
 | `wrong_trust` | It belongs to another of the three groups |
 | `corrupt`, `unsealed` | It was damaged or incomplete, and is replaced |
-| `unavailable` | It could not be read or fetched in time |
+| `too_slow` | The controller's copy would not have been there in time, see [above](#on-another-worker) |
+| `no_space` | The worker's disk had no room for the controller's copy |
+| `unavailable` | It could not be read, or the connection to the controller broke |
 
 A cache is stored after the job has its verdict. A job that `needs` that one on the same worker waits until its caches are stored, at most 10 minutes for all of them together; then it starts with what was stored before, or without. Any other job that finds no cache while the first is still being stored waits too, but no longer than a quarter of the time the steps of the storing job took: past that the wait could cost more than the cache saves.
 
