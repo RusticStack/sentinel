@@ -102,7 +102,13 @@ if ! mountpoint -q "$disk"; then
     [ $((free - size)) -ge "$keep" ] || { echo "nothing was started: ${free} GiB are free, and beside the $size for the tests $keep have to stay" >&2; exit 1; }
     (umask 077; fallocate -l "${size}G" "$disk.img.new")
     # The file reads as zeros, so the journal is not written. To discard would give the reserved space back.
-    mkfs.ext4 -q -m 0 -E nodiscard,lazy_journal_init=1 "$disk.img.new"
+    # A kernel mounts a file system read-only when it does not know verity, and ext4 lists what it knows once it is loaded.
+    modprobe -q ext4 || true
+    features=
+    [ ! -e /sys/fs/ext4/features/encryption ] || features=encrypt
+    [ ! -e /sys/fs/ext4/features/verity ] || features=${features:+$features,}verity
+    format=(mkfs.ext4 -q -m 0 -E nodiscard,lazy_journal_init=1)
+    { [ -n "$features" ] && "${format[@]}" -O "$features" "$disk.img.new"; } || "${format[@]}" "$disk.img.new"
     mv "$disk.img.new" "$disk.img"
   fi
   mkdir -p "$disk"
