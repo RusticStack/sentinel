@@ -6,19 +6,20 @@ A job runs in a fresh container, or in a virtual machine of its own (a microVM) 
 
 ## The image
 
-It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest. A job can write to `/workspace`, `/tmp` and its cache paths.
+It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest. A job can write wherever its user may, `$HOME` included, and the next job finds the image as it was.
 
 What a job may do to the system it runs in differs:
 
 | | Container | microVM |
 |---|---|---|
-| `apt-get install` and other changes to the image | Fails: "Read-only file system" | Works, for this job alone |
+| What a tool puts under `/root` or `/usr/local`: `npm install -g`, `corepack enable`, an installer script | Works | Works |
+| System packages | `apk add` works. `dnf` fails, and `apt-get` too, because they act as other users. With `-o APT::Sandbox::User=root`, `apt-get` installs what needs no account of its own | Works |
 | `chown` to another user, `mount` | Fails, although the user is root: it has no capabilities | Works |
 
 There are no hosted machines with everything on them, and no `sudo`. For a tool that the image lacks, in this order:
 
 1. Use an image that has it. Most tools publish one, and a job can have its own image.
-2. Unpack the tool's release into `/tmp` or a cache path and call it from there.
+2. Unpack the tool's release into `/usr/local/bin`, or into a cache path to keep it, and call it from there.
 3. Ask for a microVM with `runs_on: { isolation: microvm }` and install it there, which takes its time in every run.
 
 A step that fails because a package cannot be installed into a container is marked with that reason and the ways out, in the run and in `sentinel status`.
@@ -33,7 +34,7 @@ These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`,
 |---|---|---|
 | CPU | 2 | A microVM gets whole CPUs, rounded up |
 | Memory | 4 GiB | No swap. In a microVM `/tmp` is part of it |
-| Disk | 10 GiB, 1 to 1000 | The workspace, `/tmp`, outputs, restored caches and what [services](pipeline-schema.md#services-services) write together. No single file can be larger |
+| Disk | 10 GiB, 1 to 1000 | The workspace, `/tmp`, all that the job changes in the image, outputs, restored caches and what [services](pipeline-schema.md#services-services) write together. No single file can be larger |
 | Processes | 4096 in a container | |
 | Time of the job | 1 hour, at most 24 | A step's own timeout never goes past it |
 

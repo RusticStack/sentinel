@@ -15,8 +15,8 @@ use sentinel_protocol::{
     },
     logs::{Frame, Stream},
     negotiate::{
-        CACHE_CREDIT, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, MAX_PREFETCH_REFERENCE_BYTES,
-        Negotiated, Profile,
+        CACHE_CREDIT, FETCH_CREDIT, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES,
+        MAX_PREFETCH_REFERENCE_BYTES, Negotiated, Profile,
     },
     summary::MAX_SUMMARY_BYTES,
 };
@@ -153,6 +153,7 @@ pub fn connect(
                 handoffs: Router::default(),
                 artifacts: Mutex::default(),
                 copies: negotiated.protocol >= CACHE_CREDIT,
+                credits: negotiated.protocol >= FETCH_CREDIT,
             }),
             transport: None,
             load_source: None,
@@ -191,7 +192,8 @@ pub fn connect(
         | ServerMessage::SecretChunk { .. }
         | ServerMessage::Handoff { .. }
         | ServerMessage::Cancel { .. }
-        | ServerMessage::ContextOutputs { .. } => Err(Error::Protocol("message before welcome")),
+        | ServerMessage::ContextOutputs { .. }
+        | ServerMessage::ContextUsual { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
 
@@ -450,8 +452,17 @@ pub trait Executor: Send + Sync {
         true
     }
     /// What of the capabilities the worker was started with it cannot do now. A change ends the session as well.
-    fn withheld(&self) -> sentinel_protocol::negotiate::Capabilities {
+    fn unable(&self) -> sentinel_protocol::negotiate::Capabilities {
         sentinel_protocol::negotiate::Capabilities(0)
+    }
+    /// What jobs that the controller counts no longer still take of this machine. The session that begins states the rest
+    /// as its capacity.
+    fn withhold(&self) -> Capacity {
+        Capacity::default()
+    }
+    /// Whether [`Executor::withhold`] would answer something else now. It ends the session, and the next one states it.
+    fn withholds_otherwise(&self) -> bool {
+        false
     }
     fn accepted(&self, _attempt: AttemptId) {}
     fn offered(&self, offer: &Offer) -> bool;
@@ -964,6 +975,14 @@ fn handle_bulk_message(
                 .ok_or(Error::Protocol("outputs without context"))?;
             append_outputs(&mut context.outputs, outputs)?;
         }
+        ServerMessage::ContextUsual { attempt, ms } => {
+            let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+            let context = state
+                .contexts
+                .get_mut(&attempt)
+                .ok_or(Error::Protocol("usual time without context"))?;
+            context.usual = Some(Duration::from_millis(ms));
+        }
         ServerMessage::Handoff { attempt, part } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
             remote.handoffs.route(attempt, part);
@@ -1431,6 +1450,7 @@ mod tests {
             handoffs: Router::default(),
             artifacts: Mutex::default(),
             copies: true,
+            credits: true,
         };
         let attempt = AttemptId::new();
         let executor = Awaiting {

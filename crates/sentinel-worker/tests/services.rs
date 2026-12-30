@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sentinel_auth::storage::StorageKey;
 use sentinel_core::{AttemptId, FailureClass, Fence, JobId, RepoId, RunId, TenantId, WorkerId};
 use sentinel_link::session::JobContext;
 use sentinel_pipeline::{EventValues, PinnedSource, RunSpec, compile_str};
@@ -23,7 +24,7 @@ use sentinel_worker::{
     attempt::{self, Job, Output, Report, Verdict},
     images::{Images, prepare_anonymous_authfile},
     podman::{self, Container, Limits, Network, Store},
-    recovery,
+    recovery, sandbox,
     services::{self, Services, Setting, Wanted},
 };
 
@@ -35,7 +36,7 @@ const REDIS_8: &str = "docker.io/library/redis@sha256:1a83f8503a70bf0197c8a1dbf9
 /// Without an entry point.
 const BUSYBOX: &str = "docker.io/library/busybox@sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339";
 /// Both write beside the volumes of their image: the one its database, which has none, the other its configuration.
-const MEILISEARCH: &str = "docker.io/getmeili/meilisearch@sha256:f1bb81f1a6289a7d46be936666d330de67302787f15200796beda3a0e7d8373e";
+const MEILISEARCH: &str = "docker.io/getmeili/meilisearch@sha256:b157ba34b1b66bd0a9bfe88a67b50bcd75048a33eea23d5b3a421b42de9fcc64";
 const COUCHDB: &str = "docker.io/library/couchdb@sha256:5f8a06dd9abc87a90bebd86aee882d402314d68ebc3149b916f82677d63ade8e";
 
 fn require() {
@@ -58,7 +59,7 @@ impl Report for WhileStoring {
     fn event(&self, _: AttemptId, _: Fence, _: sentinel_core::Event) {}
     fn finish(&self, _: AttemptId, _: Fence, _: sentinel_core::Event, _: Vec<u8>) {}
     fn cache_note(&self, attempt: AttemptId, _: attempt::CacheNote) {
-        let output = Command::new("podman")
+        let output = podman::command()
             .args(["ps", "-a", "--format", "{{.Names}} {{.State}}", "--filter"])
             .arg(format!("name={attempt}"))
             .output()
@@ -154,6 +155,7 @@ fn run_told(image: &str, network: Network, job: &str, report: &dyn Report) -> Ra
             trust: sentinel_protocol::cache::Trust::Protected,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: Images::for_worker_data_dir(&root).unwrap(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
@@ -214,8 +216,10 @@ fn a_job_reaches_its_services_by_name_with_and_without_a_network() {
         ready: pg_isready -h localhost -U postgres
       cache:
         image: {REDIS}
-        ready: redis-cli ping
+        ready: redis-cli ping && ! grep -E 'overlay-containers/[^ ]* [^ ]* rw' /proc/self/mountinfo
     steps:
+      - id: system
+        run: \"! grep -E 'overlay-containers/[^ ]* [^ ]* rw' /proc/self/mountinfo\"
       - id: database
         env: {{PGPASSWORD: example}}
         run: psql -h database -U postgres -d app -tc 'create table t (n int); insert into t values (41); select n + 1 from t'
@@ -502,7 +506,7 @@ fn image_with(name: &str, more: &str) -> String {
     )
     .unwrap();
     let podman = |args: &[&str]| {
-        let output = Command::new("podman")
+        let output = sentinel_worker::podman::command()
             .args(args)
             .current_dir(dir.path())
             .output()
@@ -546,11 +550,167 @@ fn setting(
         authfile: prepare_anonymous_authfile(root).unwrap(),
         credential: [0; 32],
         hosts: services::hosts_mount(workspace, wanted).unwrap(),
+        system: podman::system_mounts(root, &Network::None).unwrap(),
+        logs: sentinel_worker::step_files::service_logs(root, attempt).unwrap(),
     }
 }
 
+/// A service of the busybox image and how it came up. `meanwhile` gets the worker it belongs to.
+fn comes_up(
+    store: &Store,
+    limits: Limits,
+    command: &str,
+    ready: &str,
+    meanwhile: impl FnOnce(WorkerId),
+) -> Result<(), services::Failed> {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let workspace = root.join("workspaces").join(attempt.to_string());
+    fs::create_dir_all(&workspace).unwrap();
+    let wanted = vec![Wanted {
+        name: "db".into(),
+        image: BUSYBOX.into(),
+        env: Vec::new(),
+        command: command.split(' ').map(str::to_owned).collect(),
+        ready: Some(ready.into()),
+        timeout: Duration::from_secs(60),
+    }];
+    let setting = Setting {
+        store: store.clone(),
+        limits,
+        ..setting(root, worker, attempt, &workspace, &wanted)
+    };
+    let started = Services::start(setting, wanted).unwrap();
+    meanwhile(worker);
+    let ready = started.ready(&AtomicBool::new(false));
+    remove(started, root, attempt, store);
+    assert_eq!(podman::pods_in(worker, store).unwrap(), [""; 0]);
+    ready
+}
+
+/// As the worker does it: Podman that is disturbed can fail to remove a pod, and is asked again.
+fn remove(services: Services, root: &Path, attempt: AttemptId, store: &Store) {
+    let Err(mut error) = services.destroy() else {
+        return;
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        eprintln!("the pod is still there: {error}");
+        assert!(Instant::now() < until, "{error}");
+        std::thread::sleep(Duration::from_secs(1));
+        match sandbox::remove(root, attempt, store, true) {
+            Ok(()) => return,
+            Err(again) => error = again,
+        }
+    }
+}
+
+/// Podman says of a limit that the machine refuses what it says of a command without the permission to be executed.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_limit_that_the_machine_refuses_is_not_the_fault_of_the_services_command() {
+    require();
+    comes_up(&Store::Shared, LIMITS, "sleep 60", "true", |_| {}).unwrap();
+    let hard = 1 << 30;
+    let limit = libc::rlimit {
+        rlim_cur: hard,
+        rlim_max: hard,
+    };
+    // SAFETY: a plain call with a valid structure. nextest runs each test in a process of its own.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
+    let limits = Limits {
+        disk_bytes: 2 * hard,
+        ..LIMITS
+    };
+    let failed = comes_up(&Store::Shared, limits, "sleep 60", "true", |_| {}).unwrap_err();
+    assert_eq!(failed.class, FailureClass::Preparation, "{}", failed.why);
+    assert!(
+        failed.why.contains("operation not permitted"),
+        "{}",
+        failed.why
+    );
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_health_check_that_podman_lost_is_not_the_fault_of_the_service() {
+    require();
+    let failed = comes_up(&Store::Shared, LIMITS, "sleep 60", "exit 1", |worker| {
+        let began = Instant::now();
+        loop {
+            let names = podman::names_in(worker, &Store::Shared).unwrap();
+            let service = names.iter().find(|name| name.contains("service"));
+            let id = service.map_or_default(|name| inspect(name, "{{.Id}}"));
+            // The monitor of the check is told where to attach; that of the container is not.
+            let monitor = fs::read_dir("/proc").unwrap().flatten().find(|entry| {
+                fs::read_to_string(entry.path().join("cmdline")).is_ok_and(|line| {
+                    id.len() == 64 && line.contains(&id) && line.contains("--exec-attach")
+                })
+            });
+            if let Some(monitor) = monitor {
+                std::thread::sleep(Duration::from_secs(1));
+                let pid = monitor.file_name().to_str().unwrap().parse().unwrap();
+                // SAFETY: a plain signal to a process of this account.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                return;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "no health check");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .unwrap_err();
+    assert_eq!(failed.class, FailureClass::Preparation, "{}", failed.why);
+    assert!(failed.why.contains("podman exec"), "{}", failed.why);
+}
+
+/// Seen with Podman 5.7: a call without the option unmounts what it does not know, and a second start fares no better while
+/// such calls go on.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_service_that_lost_its_image_as_it_started_is_not_told_that_its_command_is_missing() {
+    require();
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::private(temp.path(), &StorageKey::from_bytes([0x5f; 32])).unwrap();
+    comes_up(&store, LIMITS, "sleep 60", "true", |_| {}).unwrap();
+    let Store::Private { graph, run, .. } = &store else {
+        unreachable!("a private store")
+    };
+    let done = AtomicBool::new(false);
+    let failed: Vec<_> = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut plain = podman::command();
+                plain.arg("--root").arg(graph).arg("--runroot").arg(run);
+                let _ = plain.args(["--transient-store=false", "ps"]).output();
+            }
+        });
+        let _done = std::mem::DropGuard::new((), |()| {
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        (0..12)
+            .filter_map(|_| comes_up(&store, LIMITS, "sleep 60", "true", |_| {}).err())
+            .collect()
+    });
+    let absent = comes_up(&store, LIMITS, "/nowhere", "true", |_| {}).unwrap_err();
+    let _ = podman::command()
+        .args(["unshare", "rm", "-rf", "--"])
+        .args([graph, run])
+        .output();
+    assert!(
+        failed
+            .iter()
+            .any(|failed| failed.why.contains("without its image")),
+        "it never happened: {failed:?}"
+    );
+    for failed in failed {
+        assert_eq!(failed.class, FailureClass::Preparation, "{}", failed.why);
+    }
+    assert_eq!(absent.class, FailureClass::CommandFailed, "{}", absent.why);
+}
+
 fn inspect(container: &str, format: &str) -> String {
-    let output = Command::new("podman")
+    let output = sentinel_worker::podman::command()
         .args(["inspect", "--format", format, container])
         .output()
         .unwrap();
@@ -644,4 +804,71 @@ fn a_restarted_worker_removes_the_services_a_killed_one_left() {
     recovery::recover(root, worker).unwrap();
     assert_nothing_left(worker, root);
     assert!(began.elapsed() < Duration::from_secs(60));
+}
+
+/// What a machine without catatonit gets. Podman is told of it here, as it would find that program in a fixed place too.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn our_agent_holds_a_pod_until_it_is_told_to_end() {
+    require();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let agent = sentinel_worker::step_agent::program();
+    let conf = root.join("containers.conf");
+    // The suite may have named a cgroup manager in the file that this one replaces.
+    let given = std::env::var_os("CONTAINERS_CONF_OVERRIDE")
+        .map_or_default(|given| fs::read_to_string(given).unwrap());
+    fs::write(
+        &conf,
+        format!("{given}\n[containers]\ninit_path = {agent:?}\n"),
+    )
+    .unwrap();
+    // SAFETY: nextest gives this test a process, and no other thread of it runs yet.
+    unsafe { std::env::set_var("CONTAINERS_CONF_OVERRIDE", &conf) };
+    // A new store: Podman makes the image of the first process once for each.
+    let store = Store::private(root, &StorageKey::from_bytes([9; 32])).unwrap();
+    let Store::Private { graph, run, .. } = &store else {
+        panic!("a private store");
+    };
+    let _afterwards = std::mem::DropGuard::new((), |()| {
+        let _ = podman::command()
+            .args(["unshare", "rm", "-rf", "--"])
+            .args([graph, run])
+            .status();
+    });
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let workspace = root.join("workspaces").join(attempt.to_string());
+    fs::create_dir_all(&workspace).unwrap();
+    let setting = Setting {
+        store: store.clone(),
+        ..setting(root, worker, attempt, &workspace, &[])
+    };
+    let services = Services::start(setting, Vec::new()).unwrap();
+    services.pod(&AtomicBool::new(false)).unwrap();
+    let ours = fs::read(agent).unwrap();
+    let holds = |pid: &str| {
+        fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.ends_with(b"\0-P\0"))
+            && fs::read(format!("/proc/{pid}/exe")).is_ok_and(|program| program == ours)
+    };
+    // The runtime answers when it lets the first process go, which only then becomes our program.
+    let until = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        let mut all = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok());
+        if let Some(pid) = all.find(|pid| holds(pid)) {
+            break pid;
+        }
+        assert!(Instant::now() < until, "another program holds the pod");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // SAFETY: a plain signal to a process of this test's pod.
+    unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) };
+    let until = Instant::now() + Duration::from_secs(10);
+    while holds(&pid) {
+        assert!(Instant::now() < until, "it does not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    services.destroy().unwrap();
+    assert_eq!(podman::pods_in(worker, &store).unwrap(), [""; 0]);
 }

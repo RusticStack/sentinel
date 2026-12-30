@@ -4,9 +4,10 @@
 use rusqlite::Connection;
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    PoolId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, UserId, WorkerId,
+    PoolId, RepoId, RunId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions, Principal},
 };
+use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
 use sentinel_store::{
     auth::{self, NamespaceKind, provisioning},
@@ -14,6 +15,7 @@ use sentinel_store::{
     registration::Authority,
     runner::{self, JobState, Observed},
     runner_lease::{self, Compared, Lease, Placed},
+    runs,
     tenancy::{self, PoolKind},
     workers::{self, Presentation},
 };
@@ -35,7 +37,16 @@ struct Fixture {
 fn fixture() -> Fixture {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    // The store's own writer keeps leases beside the database; this connection has none.
+    conn.create_scalar_function(
+        "sentinel_lease",
+        4,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        |_| Ok(None::<i64>),
+    )
+    .unwrap();
     sentinel_store::migrate(&mut conn).unwrap();
+    sentinel_store::register_functions(&conn).unwrap();
     let owner = Principal::new(UserId::new(), Permissions::ALL, None, None);
     let (tenant, repo, pool) = (TenantId::new(), RepoId::new(), PoolId::new());
     let tx = conn.transaction().unwrap();
@@ -60,6 +71,7 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     tenancy::grant_pool(&tx, Authority::HostLocal, pool, tenant, NOW).unwrap();
+    tenancy::bound_pool(&tx, Authority::HostLocal, pool, 100).unwrap();
     tx.execute(
         "UPDATE tenants SET runner_mode = 1 WHERE id = ?1",
         [tenant.as_bytes()],
@@ -85,6 +97,24 @@ fn worker_on_host(
     labels: &[&str],
     host: Option<[u8; 16]>,
 ) -> WorkerId {
+    worker_with(
+        f,
+        cpu_millis,
+        memory_bytes,
+        labels,
+        host,
+        Capabilities::NONE,
+    )
+}
+
+fn worker_with(
+    f: &Fixture,
+    cpu_millis: i64,
+    memory_bytes: i64,
+    labels: &[&str],
+    host: Option<[u8; 16]>,
+    also: Capabilities,
+) -> WorkerId {
     let id = WorkerId::new();
     let fingerprint = Secret::generate().digest();
     let labels: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
@@ -101,7 +131,9 @@ fn worker_on_host(
             name: "w",
             negotiated: Negotiated {
                 protocol: ProtocolVersion(1),
-                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+                capabilities: Capabilities::REQUIRED
+                    .union(Capabilities::OS_LINUX)
+                    .union(also),
                 arch: Arch::X86_64,
             },
         },
@@ -136,6 +168,17 @@ fn worker_on_host(
 
 /// What GitHub says about a job, as a delivery or a reconciliation records it.
 fn job(f: &Fixture, repo: RepoId, id: u64, state: JobState, runner: Option<&str>) {
+    job_at(f, repo, id, state, runner, NOW);
+}
+
+fn job_at(
+    f: &Fixture,
+    repo: RepoId,
+    id: u64,
+    state: JobState,
+    runner: Option<&str>,
+    now: UnixMillis,
+) {
     let tx = f.conn.unchecked_transaction().unwrap();
     runner::observe(
         &tx,
@@ -149,7 +192,7 @@ fn job(f: &Fixture, repo: RepoId, id: u64, state: JobState, runner: Option<&str>
             runner,
             conclusion: (state == JobState::Completed).then_some("success"),
         },
-        NOW,
+        now,
     )
     .unwrap();
     tx.commit().unwrap();
@@ -252,6 +295,362 @@ fn a_worker_is_offered_only_what_it_names_and_has_room_for() {
     let failing = write(&f, |tx| runner_lease::place(tx, fitting, &[f.repo], NOW));
     assert!(failing.is_none(), "its registrations are failing");
     assert!(place(&f, fitting).is_some());
+}
+
+#[test]
+fn a_runner_in_a_microvm_holds_what_its_vm_takes_and_an_older_worker_is_counted_as_before() {
+    let f = fixture();
+    queued(&f, 1);
+    let class = 8_000 << 20;
+    let vm = sentinel_protocol::microvm::reserved_bytes(8_000 << 20) as i64;
+    let in_vms = |memory| {
+        let bit = Capabilities::MICROVM_RUNNERS;
+        worker_with(&f, 4_000, memory, &[CLASS], None, bit)
+    };
+    assert!(place(&f, in_vms(vm - 1)).is_none());
+    let fitting = in_vms(vm + 5);
+    let placed = place(&f, fitting).unwrap();
+    // The runner is offered what its class says, whatever is held for it.
+    assert_eq!(placed.memory_bytes, class);
+    let free = |worker| {
+        dispatch::free_capacity(&f.conn, worker)
+            .unwrap()
+            .memory_bytes
+    };
+    assert_eq!(free(fitting), 5);
+
+    // It does not say how its runners run.
+    queued(&f, 2);
+    let older = worker(&f, 4_000, class, &[CLASS]);
+    assert_eq!(place(&f, older).unwrap().memory_bytes, class);
+    assert_eq!(free(older), 0);
+}
+
+#[test]
+fn the_runners_of_a_repository_leave_room_for_whoever_comes_next() {
+    let f = fixture();
+    let bound = |percent| {
+        write(&f, |tx| {
+            tenancy::bound_pool(tx, Authority::HostLocal, f.pool, percent)
+        });
+    };
+    bound(67);
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 1..=3 {
+        queued(&f, id);
+    }
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_none(), "8 of its 8 cores");
+    bound(100);
+    assert!(place(&f, w).is_some());
+    let small = worker(&f, 4_000, 8 << 30, &[CLASS]);
+    bound(67);
+    queued(&f, 4);
+    assert!(place(&f, small).is_some(), "it holds nothing there");
+}
+
+/// A job of a pipeline that asks for `cpu` cores and is queued at `now`.
+fn pipeline_job(f: &Fixture, tenant: TenantId, repo: RepoId, cpu: u32, now: UnixMillis) {
+    let yaml = format!(
+        "schema: 1
+on: [push]
+jobs:
+  one:
+    image: alpine:3
+    resources: {{ cpu: {cpu}, memory: 1GiB, disk: 1GiB }}
+    steps: [{{ id: s, run: 'true' }}]
+"
+    );
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let spec = RunSpec::new(
+        PinnedSource::new("https://github.com/o/r.git", sha, Some("main")).unwrap(),
+        compile_str(&yaml).unwrap(),
+    )
+    .unwrap();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    write(f, |tx| {
+        for job in runs::create_run(tx, tenant, repo, RunId::new(), &spec, now)? {
+            runs::resolve_image(tx, tenant, job, &digest, "linux/amd64")?;
+        }
+        Ok(())
+    });
+}
+
+const MINUTE: i64 = 60_000;
+
+#[test]
+fn runners_leave_the_room_kept_for_an_older_job() {
+    let f = fixture();
+    let other = RepoId::new();
+    write(&f, |tx| {
+        sentinel_store::jobs::insert_repo(tx, f.tenant, other, "other", NOW)
+    });
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    let place = |minutes| {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, &[], at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    pipeline_job(&f, f.tenant, other, 8, NOW);
+    for id in 1..=4 {
+        job_at(&f, f.repo, id, JobState::Queued, None, at(NOW.0 + 1));
+    }
+    assert!(place(4), "beside it there is room for one");
+    assert!(!place(4), "the older job needs the other 8 cores");
+    assert!(place(5), "between two spells nothing is kept");
+    assert!(!place(7));
+}
+
+#[test]
+fn a_runner_whose_job_is_older_leaves_no_room() {
+    let f = fixture();
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 1..=2 {
+        queued(&f, id);
+    }
+    pipeline_job(&f, f.tenant, f.repo, 12, at(NOW.0 + 1));
+    job_at(&f, f.repo, 3, JobState::Queued, None, at(NOW.0 + 2));
+    let place = || {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+        })
+        .is_some()
+    };
+    assert!(place());
+    assert!(place());
+    assert!(!place(), "the third came after the job");
+}
+
+#[test]
+fn runners_leave_room_for_an_organization_that_holds_no_more_than_theirs() {
+    let f = fixture();
+    let (tenant, repo) = (TenantId::new(), RepoId::new());
+    let user = Principal::new(UserId::new(), Permissions::ALL, None, None);
+    write(&f, |tx| {
+        provisioning::insert_human(tx, user.user, "second", true, NOW)?;
+        auth::create_namespace(
+            tx,
+            user,
+            tenant,
+            Namespace::parse("umbrella").unwrap(),
+            NamespaceKind::Organization,
+            NOW,
+        )?;
+        auth::create_repo(tx, user, tenant, repo, "app", NOW)?;
+        tenancy::grant_pool(tx, Authority::HostLocal, f.pool, tenant, NOW)
+    });
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    let elsewhere = worker(&f, 8_000, 64 << 30, &[]);
+    pipeline_job(&f, tenant, repo, 8, NOW);
+    let offered = write(&f, |tx| dispatch::place(tx, elsewhere, f.pool, 60_000, NOW));
+    assert!(offered.is_some(), "it holds 8 cores");
+    pipeline_job(&f, tenant, repo, 12, NOW);
+    for id in 1..=4 {
+        job_at(&f, f.repo, id, JobState::Queued, None, at(NOW.0 + 1));
+    }
+    let place = || {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+        })
+        .is_some()
+    };
+    assert!(place(), "they hold nothing");
+    assert!(place(), "they hold 4 cores");
+    assert!(!place(), "they hold 8 cores, too");
+}
+
+#[test]
+fn jobs_leave_the_room_kept_for_an_older_runner() {
+    let f = fixture();
+    let other = RepoId::new();
+    write(&f, |tx| {
+        sentinel_store::jobs::insert_repo(tx, f.tenant, other, "other", NOW)
+    });
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    let runner = |minutes| {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, &[], at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    let job = |minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .map(|offer| offer.attempt)
+    };
+    pipeline_job(&f, f.tenant, other, 4, NOW);
+    assert!(job(0).is_some(), "it holds 4 of 6 cores");
+    queued(&f, 1);
+    for _ in 0..6 {
+        pipeline_job(&f, f.tenant, other, 1, at(NOW.0 + 1));
+    }
+    assert!(!runner(1));
+    assert!(job(1).is_some(), "the runner has not waited for 3 minutes");
+    assert!(!runner(4));
+    assert!(job(4).is_none(), "the last core is part of its room");
+    assert!(!runner(5));
+    assert!(job(5).is_some(), "between two spells nothing is kept");
+}
+
+#[test]
+fn jobs_leave_no_room_for_a_runner_that_came_later_or_cannot_start() {
+    let f = fixture();
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    let small = worker(&f, 2_000, 64 << 30, &[CLASS]);
+    let runner = |w, minutes, skip: &[RepoId]| {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, skip, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    let job = |w, minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    pipeline_job(&f, f.tenant, f.repo, 4, NOW);
+    assert!(job(w, 0));
+    pipeline_job(&f, f.tenant, f.repo, 1, NOW);
+    job_at(&f, f.repo, 1, JobState::Queued, None, at(NOW.0 + 1));
+    assert!(!runner(w, 4, &[]));
+    assert!(job(w, 4), "the job is older");
+    pipeline_job(&f, f.tenant, f.repo, 1, at(NOW.0 + 2));
+    assert!(!runner(small, 4, &[]));
+    assert!(job(small, 4), "it is larger than the machine");
+    pipeline_job(&f, f.tenant, f.repo, 1, at(NOW.0 + 2));
+    assert!(!runner(w, 4, &[f.repo]));
+    assert!(job(w, 4), "its registration fails");
+}
+
+#[test]
+fn an_organization_that_holds_less_leaves_no_room_for_the_runner_of_another() {
+    let f = fixture();
+    let (tenant, repo) = (TenantId::new(), RepoId::new());
+    let user = Principal::new(UserId::new(), Permissions::ALL, None, None);
+    write(&f, |tx| {
+        provisioning::insert_human(tx, user.user, "second", true, NOW)?;
+        auth::create_namespace(
+            tx,
+            user,
+            tenant,
+            Namespace::parse("umbrella").unwrap(),
+            NamespaceKind::Organization,
+            NOW,
+        )?;
+        auth::create_repo(tx, user, tenant, repo, "app", NOW)?;
+        tenancy::grant_pool(tx, Authority::HostLocal, f.pool, tenant, NOW)
+    });
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    let job = |minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    pipeline_job(&f, f.tenant, f.repo, 4, NOW);
+    assert!(job(0));
+    queued(&f, 1);
+    for _ in 0..2 {
+        pipeline_job(&f, tenant, repo, 1, at(NOW.0 + 1));
+    }
+    let waits = write(&f, |tx| {
+        runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+    });
+    assert!(waits.is_none());
+    assert!(
+        job(4),
+        "the runner's organization holds 4 cores, this one none"
+    );
+}
+
+#[test]
+fn an_organization_with_many_waiting_runners_does_not_hide_the_one_of_another() {
+    let f = fixture();
+    let (tenant, repo) = (TenantId::new(), RepoId::new());
+    let user = Principal::new(UserId::new(), Permissions::ALL, None, None);
+    write(&f, |tx| {
+        provisioning::insert_human(tx, user.user, "second", true, NOW)?;
+        auth::create_namespace(
+            tx,
+            user,
+            tenant,
+            Namespace::parse("umbrella").unwrap(),
+            NamespaceKind::Organization,
+            NOW,
+        )?;
+        auth::create_repo(tx, user, tenant, repo, "app", NOW)?;
+        tenancy::grant_pool(tx, Authority::HostLocal, f.pool, tenant, NOW)?;
+        tx.execute("UPDATE tenants SET runner_mode = 1", [])?;
+        Ok(())
+    });
+    let w = worker(&f, 6_000, 64 << 30, &[CLASS]);
+    pipeline_job(&f, f.tenant, f.repo, 4, NOW);
+    let starts = |minutes| {
+        write(&f, |tx| {
+            dispatch::place(tx, w, f.pool, 60_000, at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    assert!(starts(0));
+    for id in 1..=12 {
+        let many = RepoId::new();
+        write(&f, |tx| {
+            sentinel_store::jobs::insert_repo(tx, f.tenant, many, &format!("r{id}"), NOW)
+        });
+        job(&f, many, id, JobState::Queued, None);
+    }
+    write(&f, |tx| {
+        let class = RunnerClass::parse(CLASS).unwrap();
+        let seen = Observed {
+            job: 99,
+            run: 1_099,
+            class,
+            state: JobState::Queued,
+            runner: None,
+            conclusion: None,
+        };
+        runner::observe(tx, tenant, repo, &seen, at(NOW.0 + 1))
+    });
+    pipeline_job(&f, tenant, repo, 1, at(NOW.0 + 2));
+    let waits = write(&f, |tx| {
+        runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+    });
+    assert!(waits.is_none());
+    assert!(!starts(4), "its organization's own runner is older");
+}
+
+#[test]
+fn a_repository_that_runs_only_at_github_counts_as_one_that_needs_a_place() {
+    let f = fixture();
+    let owned = PoolId::new();
+    let busy = RepoId::new();
+    write(&f, |tx| {
+        let host = Authority::HostLocal;
+        tenancy::create_pool(tx, host, owned, "own", PoolKind::Dedicated(f.tenant), NOW)?;
+        sentinel_store::jobs::insert_repo(tx, f.tenant, busy, "busy", NOW)
+    });
+    let f = Fixture { pool: owned, ..f };
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 2..=4 {
+        job(&f, busy, id, JobState::Queued, None);
+    }
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_some());
+    let alone = write(&f, |tx| runner_lease::place(tx, w, &[], NOW));
+    assert!(alone.is_some(), "no other repository had work");
+    job(&f, f.repo, 1, JobState::Queued, None);
+    let second = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 5..=7 {
+        job(&f, busy, id, JobState::Queued, None);
+    }
+    let held = (0..4)
+        .filter_map(|_| write(&f, |tx| runner_lease::place(tx, second, &[], NOW)))
+        .collect::<Vec<_>>();
+    assert_eq!(held.iter().filter(|p| p.repo == busy).count(), 2);
 }
 
 #[test]

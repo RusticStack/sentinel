@@ -5,6 +5,7 @@
 //! from the image; its snapshots are those of [`snapshot`], one for each shape.
 
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -15,8 +16,8 @@ use sentinel_core::{AttemptId, UnixMillis};
 use sentinel_protocol::summary::GuestImageRecord;
 
 use super::{
-    DIR, GuestImage, ImageLease, Monitor, Mount, Network, Setup, System, Vm, canceled_start, door,
-    qcow2, snapshot, vm_dir,
+    DIR, GuestImage, ImageLease, Monitor, Mount, Network, SYSTEMCTL, Setup, System, Vm,
+    canceled_start, memory, qcow2, snapshot, undo_start, vm_dir,
 };
 use crate::{Error, Result, podman::Limits};
 
@@ -25,8 +26,6 @@ const DISK: &str = "disk.raw";
 const META: &str = "image.json";
 const META_FORMAT: u64 = 1;
 const MAX_META_BYTES: u64 = 64 << 10;
-/// What Windows itself needs beside the steps, which have the reservation for themselves.
-const OVERHEAD_MIB: u64 = 1024;
 /// An evaluation shuts machines down once it has ended, so an image stops taking jobs some time before.
 const TRIAL_MARGIN: Duration = Duration::from_secs(24 * 3600);
 
@@ -217,6 +216,11 @@ impl Windows {
         }
     }
 
+    /// Removes the snapshots of a former Cloud Hypervisor or firmware. The count removed.
+    pub fn remove_former(&self, root: &Path) -> io::Result<usize> {
+        self.setup().remove_former_snapshots(root, None)
+    }
+
     /// Whether this worker can take a Windows job now, or why not.
     pub fn check(&self, root: &Path, now: UnixMillis) -> std::result::Result<Image, String> {
         self.setup().check()?;
@@ -249,7 +253,7 @@ pub fn start(
     let shape = snapshot::Shape {
         system: System::Windows,
         vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
-        mib: (limits.memory_bytes >> 20) + OVERHEAD_MIB,
+        mib: memory::guest_bytes(System::Windows.counted(limits.memory_bytes)) >> 20,
         scratch_bytes: image.bytes.min(qcow2::MAX_BYTES),
         // Its agent is on it.
         net: true,
@@ -286,11 +290,7 @@ pub fn start(
         cancel,
         &dir,
     );
-    if started.is_err() {
-        door::close(&dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-    started
+    started.map_err(|error| undo_start(OsStr::new(SYSTEMCTL), root, attempt, error))
 }
 
 #[cfg(test)]

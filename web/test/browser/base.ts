@@ -50,6 +50,23 @@ export const test = base.extend<Fixtures, { origin: string }>({
         // Refused requests are part of the scenarios; a policy violation or a broken render never is.
         if (message.type() === "error" && !message.text().startsWith("Failed to load resource")) errors.push(`${page.url()}: ${message.text()}`);
       });
+      // React says only that a node was not where it had left it. This says which one, and where it is.
+      await page.addInitScript(() => {
+        const about = (node: unknown) => (node instanceof Element ? node.outerHTML : node instanceof Node ? `${node.nodeName} ${node.nodeValue}` : String(node)).slice(0, 300);
+        for (const name of ["removeChild", "insertBefore"] as const) {
+          const real = Node.prototype[name] as (...args: unknown[]) => unknown;
+          Object.assign(Node.prototype, {
+            [name](this: Node, ...args: unknown[]) {
+              try {
+                return real.apply(this, args);
+              } catch (error) {
+                console.error(`${name} of ${args.map((arg) => `${about(arg)}, which is in ${about(arg instanceof Node ? arg.parentNode : null)}`).join(" and ")}, asked of ${about(this)}`);
+                throw error;
+              }
+            },
+          });
+        }
+      });
       await use(errors);
       base.expect(errors).toEqual([]);
     },

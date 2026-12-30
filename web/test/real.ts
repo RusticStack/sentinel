@@ -7,6 +7,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { chromium, expect } from "@playwright/test";
+import { confirmed } from "./browser/final.ts";
 import { type Answer, events, json, judge } from "./contract.ts";
 import { totp } from "./totp.ts";
 
@@ -117,20 +118,31 @@ try {
     await expect(page.getByRole("row", { name: /WEB_TEST/ })).toContainText("beta");
     await page.getByRole("button", { name: "More about WEB_TEST" }).click();
     await page.getByRole("menuitem", { name: "Delete" }).click();
-    await page.getByRole("alertdialog").getByRole("button", { name: "Delete secret" }).click();
+    await confirmed(page, "WEB_TEST", "Delete secret", config.password);
     await expect(page.getByRole("button", { name: "More about WEB_TEST" })).toHaveCount(0);
   });
-  await step("a repository's limits are set and taken back", async () => {
-    await page.goto("/organizations/acme/storage");
-    for (const days of ["0.5", ""]) {
+  await step("a repository's limits are set and taken back, and a shorter time is called off", async () => {
+    const saved = async (fill: () => Promise<void>) => {
+      await page.goto("/organizations/acme/storage");
       await page.getByRole("link", { name: "Limits of app" }).click();
       // The page before it has the organization's form, with the same fields.
       await expect(page.getByRole("heading", { name: "Limits of app" })).toBeVisible();
-      await page.getByLabel("Keep logs", { exact: true }).fill(days);
+      await fill();
       await page.getByRole("button", { name: "Save limits" }).click();
-      await expect(page.getByText("The limits of app are saved.").first()).toBeVisible();
-      await page.goto("/organizations/acme/storage");
-    }
+    };
+    const choice = page.locator("[name=choice]");
+    await saved(async () => {
+      await choice.selectOption("own");
+      await page.getByLabel("Quota in GiB").fill("5");
+    });
+    await expect(page.getByText("The limits of app are saved.").first()).toBeVisible();
+    await saved(async () => void (await choice.selectOption("inherit")));
+    await expect(page.getByText("The limits of app are saved.").first()).toBeVisible();
+    await saved(() => page.getByLabel("Keep logs", { exact: true }).fill("0.5"));
+    await confirmed(page, "app", "Keep less", config.password);
+    const waits = page.getByRole("list", { name: "Shorter times of app" });
+    await waits.getByRole("button", { name: "Call off" }).click();
+    await expect(waits).toHaveCount(0);
   });
   await step("a password change is refused for what it is, and a new address waits for its link", async () => {
     await page.goto("/account");

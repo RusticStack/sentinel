@@ -90,7 +90,7 @@ impl Inner {
         let now = UnixMillis::steady();
         match self
             .store
-            .read(|c| dispatch::expired_scoped(c, now))
+            .read(|c| dispatch::expired_scoped(c, self.store.leases(), now))
             .map(|mut due| {
                 shield(&mut due, &self.deferred_attempts());
                 due
@@ -100,16 +100,15 @@ impl Inner {
                     .iter()
                     .map(|&(attempt, run, job)| (attempt, self.logs.has_end(run, job, attempt)))
                     .collect();
-                match self.write_store(move |tx| dispatch::expire_batch(tx, &ends, now)) {
+                let leases = Arc::clone(self.store.leases());
+                match self.write_store(move |tx| {
+                    dispatch::expire_batch(tx, &leases, &ends, UnixMillis::steady())
+                }) {
                     Ok(swept) => {
                         self.stats
                             .expired
                             .fetch_add(swept.done as u64, Ordering::Relaxed);
                         self.swept("expire", swept);
-                        for (attempt, _, _) in due {
-                            self.logs.forget(attempt);
-                            self.cancel_publication(attempt);
-                        }
                     }
                     Err(e) => self.failed(false, "expire", &e),
                 }

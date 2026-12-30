@@ -18,7 +18,10 @@ use std::{
 use sentinel_core::AttemptId;
 use sentinel_protocol::{
     limits::{MAX_LOG_FRAME_BYTES, MAX_UNACKED_LOG_FRAMES},
-    logs::{FRAME_HEADER_BYTES, Frame, MAX_GAPS, Record, RecordError, Stream, encode_frame},
+    logs::{
+        CHECKSUM_BYTES, FRAME_HEADER_BYTES, Frame, MAX_GAPS, Record, RecordError, Stream,
+        encode_frame,
+    },
 };
 
 use crate::{Error, Result, sync_dir};
@@ -32,7 +35,7 @@ pub const DEFAULT_SPOOL_QUOTA: u64 = 16 * MAX_SPOOL_BYTES;
 const GRANT_BYTES: u64 = 16 << 20;
 const PROBE_BACKOFF: Duration = Duration::from_secs(1);
 const SCAN_CHUNK: usize = 64 << 10;
-const MAX_RECORD: u64 = (FRAME_HEADER_BYTES + MAX_LOG_FRAME_BYTES) as u64;
+const MAX_RECORD: u64 = (FRAME_HEADER_BYTES + MAX_LOG_FRAME_BYTES + CHECKSUM_BYTES) as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -270,6 +273,8 @@ fn scan(file: &mut File, mut each: impl FnMut(Record, u64) -> bool) -> Result<(u
                 }
                 buf.extend_from_slice(&chunk[..got]);
             }
+            // Cut like a torn tail: what stands before it is known to be sound, and is still delivered.
+            Err(RecordError::Damaged) => return Ok((at, ScanEnd::Torn)),
             // A power cut can leave an unsynced tail reading as zeros: that is a torn tail, not corruption.
             Err(RecordError::Invalid) => {
                 let torn = !buf.iter().any(|b| *b != 0) && rest_is_zero(file)?;
@@ -317,6 +322,9 @@ pub struct Spool {
     acked_offset: Option<u64>,
     declared_synced: u64,
     dirs_synced: bool,
+    /// A sync of the file failed, or may have before a restart. The kernel reports that once: only a new file can be
+    /// proven to be on the disk.
+    doubtful: bool,
     end: Option<(u64, Vec<(u64, u64)>)>,
     scratch: Vec<u8>,
 }
@@ -403,6 +411,7 @@ impl Spool {
             acked_offset: None,
             declared_synced: declared,
             dirs_synced: false,
+            doubtful: at > 0,
             end,
             scratch: Vec::new(),
         };
@@ -611,12 +620,54 @@ impl Spool {
 
     pub fn sync(&mut self) -> Result<()> {
         self.persist_declared()?;
-        self.frames.sync_data()?;
+        self.doubtful = self.doubtful || self.frames.sync_data().is_err();
+        if self.doubtful {
+            self.renew()?;
+        }
         if !self.dirs_synced {
             sync_dir(&self.dir)?;
             self.sync_parents()?;
         }
         Ok(())
+    }
+
+    /// Writes the frames again, to a file that takes the place of this one once it is on the disk.
+    fn renew(&mut self) -> Result<()> {
+        let tmp = self.dir.join("frames.tmp");
+        let written = (|| {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tmp)?;
+            self.frames.seek(SeekFrom::Start(0))?;
+            // Not `io::copy`: on some file systems that shares the blocks that may never have reached the disk.
+            let mut buf = vec![0u8; 128 << 10];
+            let mut left = self.len;
+            while left > 0 {
+                let want = left.min(buf.len() as u64) as usize;
+                self.frames.read_exact(&mut buf[..want])?;
+                file.write_all(&buf[..want])?;
+                left -= want as u64;
+            }
+            file.sync_data()?;
+            fs::rename(&tmp, self.dir.join("frames"))?;
+            Ok::<_, std::io::Error>(file)
+        })();
+        match written {
+            Ok(file) => {
+                self.frames = file;
+                self.doubtful = false;
+                self.dirs_synced = false;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                self.frames.seek(SeekFrom::End(0))?;
+                Err(e.into())
+            }
+        }
     }
 
     pub fn acknowledged(&mut self, seq: u64) -> Result<()> {
@@ -968,6 +1019,33 @@ mod tests {
         assert_eq!(spool.unacked(0, 10).unwrap().len(), 1);
         assert_eq!(spool.append(0, Stream::Stdout, b"next").unwrap(), Some(2));
         assert!(Spool::open(temp.path(), garbled).is_err());
+    }
+
+    /// The records carry the checksums of zlib, as a later release writes them.
+    #[test]
+    fn a_spool_with_checksums_is_delivered_up_to_the_first_damaged_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let sound = [
+            &b"\x61\x01\0\0\0\0\0\0\0\0\0\0\0\x01\x04\0\0\0one\n\x80\x8a\x68\x28"[..],
+            b"\x61\x02\0\0\0\0\0\0\0\0\0\0\0\x01\x04\0\0\0two\n\x88\xa8\x76\x3d",
+            b"\x62\x04\0\0\0\0\0\0\0\x01\0\0\0\x03\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0\xd1\x29\xfd\xa9",
+        ]
+        .concat();
+        let mut damaged = sound.clone();
+        damaged[45] ^= 1;
+        for (bytes, lines, ended) in [
+            (sound, &[&b"one\n"[..], b"two\n"][..], true),
+            (damaged, &[b"one\n"], false),
+        ] {
+            let attempt = AttemptId::new();
+            let dir = temp.path().join(SPOOL_DIR).join(attempt.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("frames"), bytes).unwrap();
+            let mut spool = Spool::open(temp.path(), attempt).unwrap();
+            let sent = spool.send_next(10).unwrap();
+            assert!(sent.iter().map(|f| &f.bytes[..]).eq(lines.iter().copied()));
+            assert_eq!(spool.ended(), ended);
+        }
     }
 
     #[cfg(target_os = "linux")]

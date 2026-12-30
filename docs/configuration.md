@@ -54,7 +54,7 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `metrics_listen` | off | A loopback address for `GET /metrics` ([monitoring](operate.md#metrics)) |
 | `log_format`, `log_level` | `text`, `info` | As above |
 
-A worker offers all its cores, its memory less an eighth (512 MiB to 2 GiB), and the free space of its data directory less an eighth. In a container the container's memory limit counts. Several workers on one machine share it: what one of them runs counts against all. A CPU or memory [limit](workers.md#limits-and-priority) on such a worker therefore states what the **whole machine** may be used for, not this worker's share: two workers limited to 8 cores on one machine run 8 cores of jobs together. Caches take at most a fifth of the disk (1 to 50 GiB), Git mirrors a tenth and images a fifth ([retention](operate.md#storage)).
+A worker offers all its cores, its memory less an eighth (512 MiB to 2 GiB), and the free space of its data directory less an eighth. In a container the container's memory limit counts. Several workers on one machine share it: what one of them runs counts against all. Each needs a `data_dir` of its own: a worker whose directory another process still has waits up to 50 seconds for that one to end, and then stops with status 1. A CPU or memory [limit](workers.md#limits-and-priority) on such a worker therefore states what the **whole machine** may be used for, not this worker's share: two workers limited to 8 cores on one machine run 8 cores of jobs together. Caches take at most a fifth of the disk (1 to 50 GiB), Git mirrors a tenth and images a fifth ([retention](operate.md#storage)).
 
 ## Settings
 
@@ -67,7 +67,7 @@ sudo sentinel admin settings set source_destinations '["https://git.example.com"
 sudo sentinel admin settings reset storage.log_retention_secs
 ```
 
-A change is checked as a whole, recorded in the audit log and in force when the command returns. A setting nobody stated follows the default of the release.
+A change is checked as a whole, recorded in the audit log and in force when the command returns. In the web interface and the API a shorter time for logs or artifacts is [confirmed first and waits ten minutes](operate.md#storage). So is a smaller `backup.keep`, or a `backup.interval_secs` with which the backups reach back less far: that holds at once, and each new backup deletes those above the number. A setting nobody stated follows the default of the release.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -75,7 +75,7 @@ A change is checked as a whole, recorded in the audit log and in force when the 
 | `source_destinations` | none | The servers repositories may be fetched from, exactly: `https://host[:port]` or `ssh://user@host[:port]`, at most 128. A repository of the GitHub App needs no entry ([sources](sources.md#git-servers)). An `https` entry also lets the controller look up [image tags](pipeline-schema.md#images) at a registry inside your network |
 | `auto_join` | none | [Domain auto-join](#domain-auto-join) |
 | `runners.classes`, `runners.group_id` | none, 1 | [Runner classes](#runner-classes) |
-| `backup.interval_secs`, `backup.keep` | 3000, 24 | When the controller backs up to `[backup] dir`: every 300 to 604,800 seconds, the newest 1 to 1,000 kept |
+| `backup.interval_secs`, `backup.keep` | 3000, 24 | When the controller backs up to `[backup] dir`: every 300 to 604,800 seconds, the newest 1 to 1,000 kept. Those [made by hand](operate.md#back-up) are not counted |
 | `storage.quota_bytes` | 0 | What all organizations may store together; 0 is unlimited |
 | `storage.tenant_quota_bytes`, `storage.personal_quota_bytes` | from the disk | What an organization and a personal namespace inherit: a 20th of the disk (8 to 50 GiB) and a 100th (2 to 10 GiB); 0 is unlimited |
 | `storage.soft_percent`, `storage.hard_percent` | 80, 100 | Of a quota: where an organization is warned, and where its caches go and its artifacts are refused |

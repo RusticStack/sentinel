@@ -279,13 +279,29 @@ fn drill() {
     let target = temp.path().join("backups");
     let (stop, probe) = maintenance_probe(&objects);
     let t = Instant::now();
-    let full = backup::create(&store, &objects, &data, &target, "drill").unwrap();
+    let full = backup::create(
+        &store,
+        &objects,
+        &data,
+        &target,
+        "drill",
+        backup::Made::BySchedule,
+    )
+    .unwrap();
     let full_ms = t.elapsed().as_millis();
     let full_maintenance_blocked_ms = probe_ms(stop, probe);
     std::thread::sleep(std::time::Duration::from_millis(1_100));
     let (stop, probe) = maintenance_probe(&objects);
     let t = Instant::now();
-    let incremental = backup::create(&store, &objects, &data, &target, "drill").unwrap();
+    let incremental = backup::create(
+        &store,
+        &objects,
+        &data,
+        &target,
+        "drill",
+        backup::Made::BySchedule,
+    )
+    .unwrap();
     let incremental_ms = t.elapsed().as_millis();
     let incremental_maintenance_blocked_ms = probe_ms(stop, probe);
     let t = Instant::now();
@@ -313,7 +329,7 @@ fn drill() {
     // Keep only the incremental backup. Even when no shared object becomes collectable, prune must walk the kept
     // snapshot's object, manifest and log sets once; this times that maintenance pass on the full-scale dataset.
     let t = Instant::now();
-    let pruned = backup::prune(&target, 1).unwrap();
+    let pruned = backup::prune(&target, backup::Made::BySchedule, 1).unwrap();
     let prune_ms = t.elapsed().as_millis();
     assert_eq!(pruned.backups.len(), 1, "{pruned:?}");
 

@@ -1,23 +1,21 @@
 "use client";
 import { useEffect, useState } from "react";
 import type { CleanupPreview } from "@/api/administration";
-import { get } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
-import { BusyButton } from "@/components/form/busy-button";
 import { Choices } from "@/components/form/choices";
 import { Field } from "@/components/form/field";
-import { FormProblem } from "@/components/form/form-problem";
-import { useChange, why } from "@/components/form/use-change";
-import { useForm } from "@/components/form/use-form";
-import { useWholeProof, WithProof } from "@/components/form/whole-proof";
+import { LastStep } from "@/components/form/last-step";
+import { useChange } from "@/components/form/use-change";
 import { Load } from "@/components/page/load";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { bytes, count, timeOfDay, utc } from "@/lib/format";
+import { count, timeOfDay } from "@/lib/format";
 import { useZone } from "@/lib/zone";
+import { countGoes } from "./count";
+import { Goes, inRuns } from "./goes";
 
 interface CleanUpDialogProps {
   slug: string;
@@ -30,9 +28,6 @@ interface Chosen {
   repo: string;
   preview: CleanupPreview;
 }
-
-/** Repositories named in the first dialog. */
-const NAMED = 4;
 
 /** What would go, and then once more with the name and the proof. */
 export default function CleanUpDialog(props: CleanUpDialogProps) {
@@ -58,17 +53,12 @@ function First({ slug, path, repositories, onClose, onNext }: CleanUpDialogProps
     if (!query) return;
     const stop = new AbortController();
     // Not with every digit that is typed.
-    const ask = () => {
-      get<CleanupPreview>(`${path}?${query}`, stop.signal).then(
-        (preview) => {
-          // Somebody else's count of the same organization is still running.
-          if (!preview.ok && preview.error.status === 429 && !stop.signal.aborted) timer = setTimeout(ask, preview.error.retry_after_ms ?? 2000);
-          else setFound({ query, preview });
-        },
+    const timer = setTimeout(() => {
+      countGoes(`${path}?${query}`, stop.signal).then(
+        (preview) => setFound({ query, preview }),
         () => {},
       );
-    };
-    let timer = setTimeout(ask, 250);
+    }, 250);
     return () => {
       clearTimeout(timer);
       stop.abort();
@@ -136,92 +126,28 @@ function First({ slug, path, repositories, onClose, onNext }: CleanUpDialogProps
   );
 }
 
-const inRuns = ({ kind, bytes: size, runs }: CleanupPreview) => `${kind === "artifacts" ? "Up to " : ""}${bytes(size)} in ${count(runs, "run")}`;
-
-function Goes(preview: CleanupPreview) {
-  const { kind, items, pinned, oldest_ms, newest_ms, repos, more_repos } = preview;
-  const stays = pinned ? `${count(pinned, kind === "logs" ? "log" : "artifact")} ${pinned === 1 ? "stays" : "stay"}, because ${kind === "logs" ? "the run has a pinned artifact" : "of a pin"}.` : null;
-  if (!items) return <p className="text-muted-foreground">Nothing is that old. {stays}</p>;
-  const rest = more_repos + Math.max(0, repos.length - NAMED);
-  return (
-    <div className="flex flex-col gap-2">
-      <p className="text-xl">{inRuns(preview)}</p>
-      <p className="text-muted-foreground">
-        {count(items, kind === "logs" ? "log" : "artifact")}
-        {oldest_ms !== null && newest_ms !== null ? `, from ${utc(oldest_ms)} to ${utc(newest_ms)}` : ""}. {stays}
-      </p>
-      <ul aria-label="By repository" className="flex flex-col gap-1">
-        {repos.slice(0, NAMED).map(({ name, bytes: size }) => (
-          <li key={name} className="flex justify-between gap-6">
-            <span title={name} className="truncate">
-              {name}
-            </span>
-            <span className="shrink-0">{bytes(size)}</span>
-          </li>
-        ))}
-        {rest ? <li className="text-muted-foreground">And {count(rest, "more repository", "more repositories")}</li> : null}
-      </ul>
-    </div>
-  );
-}
-
 function Last({ slug, path, repo, preview, onBack, onClose }: CleanUpDialogProps & Chosen & { onBack: () => void }) {
-  return (
-    <WithProof onClose={onClose} form={({ password, code }) => <Proof {...{ slug, path, repo, preview, onBack, onClose, password, code }} />}>
-      <DialogHeader>
-        <DialogTitle>
-          Delete {count(preview.items, preview.kind === "logs" ? "log" : "artifact")} of {repo || slug} for good?
-        </DialogTitle>
-        <DialogDescription>
-          {inRuns(preview)}
-          {repo ? "" : ", of all its repositories"}. Nobody can bring them back. It begins in ten minutes; until then it can be called off here.
-          {preview.kind === "artifacts" ? " Their space comes free a day later." : ""}
-        </DialogDescription>
-      </DialogHeader>
-    </WithProof>
-  );
-}
-
-interface ProofProps extends Chosen {
-  slug: string;
-  path: string;
-  password: boolean;
-  code: boolean;
-  onBack: () => void;
-  onClose: () => void;
-}
-
-function Proof({ slug, path, repo, preview, password, code, onBack, onClose }: ProofProps) {
   const name = repo || slug;
   const zone = useZone();
   const { send } = useChange();
-  const proof = useWholeProof({ password, code });
-  const { form, busy, problems } = useForm(async (typed) => {
-    if (typed.confirm?.trim() !== name) return { confirm: `Type ${name}, exactly like that.` };
-    const missing = proof.missing(typed);
-    if (missing) return missing;
-    const body = { kind: preview.kind, repo: repo || undefined, before_ms: preview.before_ms, confirm: name, ...proof.body(typed) };
-    const result = await send<{ starts_ms: number }>("clean", path, { body }, ({ starts_ms }) => `The ${preview.kind} of ${name} are deleted from ${timeOfDay(starts_ms, zone)} on. Until then it can be called off.`);
-    if (result.ok) return onClose();
-    const { status, code: kind } = result.error;
-    if (status === 409 && kind === "conflict") return { form: `${slug} has too many clean-ups that have not ended. Wait for one, or call one off.` };
-    return proof.refused(result.error) ?? { form: why(result.error) };
-  });
-  // The dialog opened before it knew what to ask for.
-  useEffect(() => form.ref.current?.querySelector<HTMLInputElement>("[name=confirm]")?.focus(), [form.ref]);
   return (
-    <form {...form} className="flex flex-col gap-4">
-      <Field label={`Type ${name} to confirm`} error={problems.confirm}>
-        {(wiring) => <Input {...wiring} name="confirm" autoComplete="off" autoCapitalize="none" spellCheck={false} />}
-      </Field>
-      {proof.fields(problems)}
-      <FormProblem>{problems.form}</FormProblem>
-      <DialogFooter>
-        <Button onClick={onBack}>Back</Button>
-        <BusyButton type="submit" variant="danger" busy={busy}>
-          Delete them for good
-        </BusyButton>
-      </DialogFooter>
-    </form>
+    <LastStep
+      title={`Delete ${count(preview.items, preview.kind === "logs" ? "log" : "artifact")} of ${name} for good?`}
+      name={name}
+      action="Delete them for good"
+      onBack={onBack}
+      onClose={onClose}
+      onConfirm={async (proof) => {
+        const body = { kind: preview.kind, repo: repo || undefined, before_ms: preview.before_ms, proof };
+        const result = await send<{ starts_ms: number }>("clean", path, { body }, ({ starts_ms }) => `The ${preview.kind} of ${name} are deleted from ${timeOfDay(starts_ms, zone)} on. Until then it can be called off.`);
+        if (result.ok) return null;
+        const { status, code } = result.error;
+        return status === 409 && code === "conflict" ? `${slug} has too many clean-ups that have not ended. Wait for one, or call one off.` : result.error;
+      }}
+    >
+      {inRuns(preview)}
+      {repo ? "" : ", of all its repositories"}. Nobody can bring them back. It begins in ten minutes; until then it can be called off here.
+      {preview.kind === "artifacts" ? " Their space comes free a day later." : ""}
+    </LastStep>
   );
 }

@@ -7,7 +7,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use sentinel_cache::{
@@ -89,9 +89,9 @@ impl Bench {
             workspace: &ws,
             workspace_mount: podman::WORKSPACE_MOUNT,
             backend: Backend::Copy,
-            checkout_began: SystemTime::now(),
             compiled: &[],
             overlay: overlay.then_some(&scratch),
+            views: false,
         };
         let at = restore::restore(&env, &decl, Some(KEY.into()), self.scope.clone(), "attempt");
         assert_eq!(
@@ -255,7 +255,7 @@ fn a_job_waits_for_no_sync_behind_an_overlay_and_no_mount_outlasts_its_start() {
     let (.., mounted) = bench.job(true, "grep ' /deps overlay ' /proc/mounts");
     // Kernels write it as `volatile` or as `fsync=volatile`.
     assert!(mounted.contains("volatile"), "{mounted}");
-    let left = std::process::Command::new("podman")
+    let left = sentinel_worker::podman::command()
         .args(["unshare", "cat", "/proc/self/mountinfo"])
         .output()
         .unwrap();

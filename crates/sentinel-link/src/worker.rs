@@ -126,9 +126,10 @@ pub fn session(
     on_event: &dyn Fn(Event),
 ) -> Result<()> {
     let ready = executor.ready();
-    let withheld = executor.withheld();
+    let unable = executor.unable();
     let mut hello = config.hello.clone();
-    hello.capabilities = hello.capabilities.difference(withheld);
+    hello.capabilities = hello.capabilities.difference(unable);
+    let withheld = executor.withhold();
     let mut link: Link = session::connect(
         &config.controller,
         &config.dialed,
@@ -136,7 +137,16 @@ pub fn session(
         config.worker,
         hello,
         if ready {
-            config.capacity
+            Capacity {
+                cpu_millis: config
+                    .capacity
+                    .cpu_millis
+                    .saturating_sub(withheld.cpu_millis),
+                memory_bytes: config
+                    .capacity
+                    .memory_bytes
+                    .saturating_sub(withheld.memory_bytes),
+            }
         } else {
             Capacity::default()
         },
@@ -183,7 +193,10 @@ pub fn session(
             scope.spawn(move || serve_bulk(&dialer, bulk, executor, &gate, seed));
         }
         let outcome = link.run(executor, || {
-            handle.stopped() || executor.ready() != ready || executor.withheld() != withheld
+            handle.stopped()
+                || executor.ready() != ready
+                || executor.unable() != unable
+                || executor.withholds_otherwise()
         });
         stop_bulk.store(true, Ordering::Release);
         closer.close();

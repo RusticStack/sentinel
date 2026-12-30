@@ -1,13 +1,13 @@
 "use client";
 import { useState } from "react";
 import type { Windows } from "@/api/administration";
-import { useChange, why } from "@/components/form/use-change";
+import { useChange } from "@/components/form/use-change";
 import { Ago } from "@/components/time/elapsed";
 import { Button } from "@/components/ui/button";
 import { later } from "@/lib/later";
-import { editionName, KEY_PATH } from "./windows-editions";
+import { editionName, KEY_NAME, KEY_PATH } from "./windows-editions";
 
-const Confirm = later(() => import("@/components/form/confirm"));
+const Final = later(() => import("@/components/form/final"));
 const WindowsKeyDialog = later(() => import("./windows-key-dialog"));
 
 export function WindowsKey({ editions, held }: { editions: string[]; held: Windows["key"] }) {
@@ -40,18 +40,20 @@ export function WindowsKey({ editions, held }: { editions: string[]; held: Windo
       </div>
       {asking ? <WindowsKeyDialog editions={editions} onClose={() => setAsking(false)} /> : null}
       {removing ? (
-        <Confirm
+        <Final
           title="Remove the product key?"
           action="Remove key"
+          name={KEY_NAME}
+          last="It is gone from here for good."
           leaves
-          onConfirm={async () => {
-            const result = await send("remove", KEY_PATH, { method: "DELETE" }, "The key is removed.");
-            return result.ok ? null : why(result.error);
+          onConfirm={async (proof) => {
+            const result = await send("remove", KEY_PATH, { method: "DELETE", body: { proof } }, "The key is removed.");
+            return result.ok ? null : result.error;
           }}
           onClose={() => setRemoving(false)}
         >
           Nothing here can show it again: to store it once more, you need it from where you got it.
-        </Confirm>
+        </Final>
       ) : null}
     </div>
   );

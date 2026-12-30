@@ -1382,6 +1382,128 @@ fn the_checks_of_a_commit_are_bounded_and_go_when_it_gets_no_run() {
     assert_eq!(oldest, format!("{:040x}", 60 - commits));
 }
 
+/// The default branch was pushed to, or pull request `pull` moved.
+fn moved(f: &mut Fixture, pull: u64, closed: bool, head: &str, at: i64) {
+    let tx = f.conn.transaction().unwrap();
+    let ref_name = if pull == 0 { REF } else { "topic" };
+    let now = on_github::At {
+        pull,
+        closed,
+        head,
+        ref_name,
+        subject: Some("Sign the build"),
+        author: Some("dana"),
+        at: UnixMillis(at),
+    };
+    on_github::follow(&tx, f.repo, &now).unwrap();
+    tx.commit().unwrap();
+}
+
+fn told_of(f: &mut Fixture, head: &str, conclusion: Option<&str>) {
+    let check = on_github::Check {
+        head: head.into(),
+        ..github_check(5, 1, "macos", conclusion)
+    };
+    assert!(tell(f, &check, NOW));
+}
+
+/// The commits on the repository's page, by pull request and the first digit.
+fn only_on_github(f: &Fixture) -> Vec<(Option<u64>, String)> {
+    on_github::commits(&f.conn, f.tenant, f.repo)
+        .unwrap()
+        .into_iter()
+        .inspect(|commit| assert_eq!(commit.checks.len(), 1))
+        .map(|commit| (commit.pull, commit.head[..1].to_owned()))
+        .collect()
+}
+
+fn default_branch(f: &Fixture, name: &str) {
+    f.conn
+        .execute("UPDATE repos SET default_branch = ?1", [name])
+        .unwrap();
+}
+
+#[test]
+fn a_followed_commit_keeps_its_checks_without_a_run_until_another_takes_its_place() {
+    let mut f = fixture();
+    default_branch(&f, "main");
+    let [push, pull, newer, other] = ["1", "2", "3", "4"].map(|digit| digit.repeat(40));
+    for head in [&push, &pull, &newer, &other] {
+        told_of(&mut f, head, Some("success"));
+    }
+    moved(&mut f, 0, false, &push, 10);
+    moved(&mut f, 7, false, &pull, 20);
+    moved(&mut f, 0, false, &"0".repeat(40), 30);
+    let kept = [(Some(7), "2".to_owned()), (None, "1".to_owned())];
+    assert_eq!(only_on_github(&f), kept);
+
+    let late = UnixMillis(NOW.0 + 2 * 60 * 60 * 1000);
+    assert_eq!(purge_checks(&mut f, late), 2, "nobody follows those");
+    assert_eq!(purge_checks(&mut f, UnixMillis(i64::MAX)), 0);
+    assert_eq!(only_on_github(&f), kept);
+
+    // Events come in any order: what is older changes nothing.
+    told_of(&mut f, &newer, None);
+    moved(&mut f, 7, false, &newer, 40);
+    moved(&mut f, 7, false, &pull, 20);
+    moved(&mut f, 7, true, &pull, 21);
+    assert_eq!(only_on_github(&f)[0], (Some(7), "3".into()));
+    assert_eq!(purge_checks(&mut f, late), 1, "it moved on");
+    moved(&mut f, 7, true, &newer, 50);
+    assert_eq!(only_on_github(&f), [(None, "1".into())]);
+    assert_eq!(purge_checks(&mut f, late), 1, "it was closed");
+
+    default_branch(&f, "trunk");
+    assert_eq!(only_on_github(&f), []);
+}
+
+#[test]
+fn a_commit_with_a_run_is_not_on_the_repositorys_page_and_other_tenants_see_none() {
+    let mut f = fixture();
+    default_branch(&f, "main");
+    told_of(&mut f, SHA_B, Some("success"));
+    moved(&mut f, 0, false, SHA_B, 10);
+    assert_eq!(only_on_github(&f).len(), 1);
+    let stranger = TenantId::new();
+    assert_eq!(on_github::commits(&f.conn, stranger, f.repo).unwrap(), []);
+    create_run(&mut f, NOW);
+    assert_eq!(only_on_github(&f), []);
+}
+
+#[test]
+fn only_so_many_commits_of_a_repository_are_followed() {
+    let mut f = fixture();
+    default_branch(&f, "main");
+    for n in 1..=60i64 {
+        moved(&mut f, 0, false, &format!("{n:040x}"), n);
+        moved(&mut f, n.cast_unsigned(), false, &format!("{n:040x}"), n);
+    }
+    let count = |sql: &str| {
+        f.conn
+            .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    };
+    let pushes: (i64, i64) =
+        count("SELECT COUNT(*), MIN(at_ms) FROM github_commits WHERE pull = 0");
+    let pulls: (i64, i64) = count("SELECT COUNT(*), MIN(at_ms) FROM github_commits WHERE pull > 0");
+    assert_eq!((pushes, pulls), ((20, 41), (50, 11)));
+}
+
+#[test]
+fn the_commits_of_a_repository_are_an_index_range() {
+    let f = fixture();
+    let id = [0u8; 16];
+    let plan: Vec<String> = f
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", on_github::COMMITS_SQL))
+        .unwrap()
+        .query_map([id.as_slice(), id.as_slice()], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:?}");
+}
+
 #[test]
 fn a_check_is_kept_for_the_tenant_of_the_app_that_heard_of_it_and_not_for_its_own() {
     let f = fixture();

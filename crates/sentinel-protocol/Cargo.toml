@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 sentinel-core = { path = "../sentinel-core" }
 blake3 = { workspace = true, optional = true }
+crc32fast.workspace = true
 getrandom = { workspace = true, optional = true }
 postcard.workspace = true
 quick-xml.workspace = true

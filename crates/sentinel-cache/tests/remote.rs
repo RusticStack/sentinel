@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -63,9 +63,9 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         workspace: ws,
         workspace_mount: "/workspace",
         backend: Backend::Copy,
-        checkout_began: std::time::SystemTime::now(),
         compiled: &[],
         overlay: None,
+        views: false,
     }
 }
 
@@ -129,6 +129,7 @@ fn attached_for(scope: &Scope) -> Attached {
         refused: false,
         basis: Default::default(),
         at: None,
+        keeps: false,
         newest: None,
         targets: Vec::new(),
         finished: false,
@@ -137,12 +138,15 @@ fn attached_for(scope: &Scope) -> Attached {
     }
 }
 
+static NEVER: AtomicBool = AtomicBool::new(false);
+
 /// Deadline far past any run, so the wall-clock restore budget never aborts these behavior tests.
 fn policy<'a>(source: &'a dyn Remote) -> remote::Policy<'a> {
     remote::Policy {
         source,
         attempt: *AttemptId::new().as_bytes(),
         deadline: Instant::now() + Duration::from_secs(24 * 3600),
+        cancel: &NEVER,
         budget_bytes: remote::STORE_BUDGET_BYTES,
     }
 }
@@ -822,7 +826,7 @@ fn a_busy_answer_keeps_a_valid_partial() {
     assert!(partial > 0);
     *fake.busy.lock().unwrap() = true;
     let busy = hydrate(&root_b, &ws, &scope, &fake);
-    assert_eq!(busy.outcome, Outcome::Miss(Miss::Absent));
+    assert_eq!(busy.outcome, Outcome::Miss(Miss::TooSlow));
     assert_eq!(staged_bytes(&part), partial, "kept whole");
     let resumed = hydrate(&root_b, &ws, &scope, &fake);
     assert!(resumed.outcome.is_hit(), "{:?}", resumed.outcome);
@@ -851,6 +855,7 @@ fn a_transfer_past_its_deadline_keeps_its_partial_for_the_next_attempt() {
         source: &fake,
         attempt: *AttemptId::new().as_bytes(),
         deadline: Instant::now() + Duration::from_millis(200),
+        cancel: &NEVER,
         budget_bytes: remote::STORE_BUDGET_BYTES,
     };
     let late = restore::restore_remote(
@@ -861,7 +866,7 @@ fn a_transfer_past_its_deadline_keeps_its_partial_for_the_next_attempt() {
         "attempt-1",
         Some(short),
     );
-    assert_eq!(late.outcome, Outcome::Miss(Miss::Unavailable));
+    assert_eq!(late.outcome, Outcome::Miss(Miss::TooSlow));
     let part = entry_of(&root_b, &scope)
         .join(scope::WRITING_NAME)
         .join("remote.stage");
@@ -882,6 +887,7 @@ fn a_spent_job_deadline_never_networks() {
         source: &NeverCalled,
         attempt: *AttemptId::new().as_bytes(),
         deadline: Instant::now(),
+        cancel: &NEVER,
         budget_bytes: remote::STORE_BUDGET_BYTES,
     };
     let missed = restore::restore_remote(
@@ -894,13 +900,19 @@ fn a_spent_job_deadline_never_networks() {
     );
     assert_eq!(missed.outcome, Outcome::Miss(Miss::Absent));
     assert_eq!(
-        remote::Policy::budget(Duration::from_secs(8)),
+        remote::Policy::budget(Duration::from_secs(8), None),
         Duration::from_secs(2)
     );
-    assert_eq!(
-        remote::Policy::budget(Duration::from_secs(3600)),
-        remote::BUDGET_MAX
-    );
+}
+
+#[test]
+fn a_job_waits_for_copies_as_long_as_its_usual_time_is_worth() {
+    let secs = Duration::from_secs;
+    let budget = |usual| remote::Policy::budget(secs(3600), usual);
+    assert_eq!(budget(None), remote::BUDGET_UNKNOWN);
+    assert_eq!(budget(Some(secs(20))), remote::BUDGET_MIN);
+    assert_eq!(budget(Some(secs(170))), secs(17));
+    assert_eq!(budget(Some(secs(3000))), remote::BUDGET_MAX);
 }
 
 fn upload_for(scope: &Scope, stream: &[u8]) -> Upload {

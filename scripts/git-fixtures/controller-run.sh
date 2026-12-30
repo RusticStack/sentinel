@@ -173,7 +173,7 @@ python3 "$(dirname -- "$0")/netns-forward.py" host --unix "$WORK/forward.sock" \
     --connect-host 127.0.0.1 --connect-port "$API" --ready "$WORK/host-forward.ready" \
     --pid-file "$WORK/host-forward.pid" >"$WORK/host-forward.log" 2>&1 &
 PIDS="$PIDS $!"
-podman unshare nsenter --net="$NETNS" python3 "$(dirname -- "$0")/netns-forward.py" inside-netns \
+podman --transient-store unshare nsenter --net="$NETNS" python3 "$(dirname -- "$0")/netns-forward.py" inside-netns \
     --listen-host "$GATEWAY" --listen-port "$API" --unix "$WORK/forward.sock" \
     --ready "$WORK/inside-forward.ready" --pid-file "$WORK/inside-forward.pid" \
     >"$WORK/inside-forward.log" 2>&1 &

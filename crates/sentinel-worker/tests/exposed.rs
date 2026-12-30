@@ -19,8 +19,8 @@ use std::{
 use live::{DIGEST, IMAGE, Live, eventually};
 use sentinel_auth::sealed::Key;
 use sentinel_core::{JobId, JobState, Outcome, RunId, WorkerId};
-use sentinel_protocol::negotiate::Capabilities;
-use sentinel_store::{auth::Authority, workers};
+use sentinel_protocol::{negotiate::Capabilities, summary::AttemptSummary};
+use sentinel_store::{auth::Authority, dispatch, workers};
 use sentinel_worker::{executor::Executor, podman, tenants::Tenants};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -81,13 +81,24 @@ fn warm(live: &Live, executor: &Executor) -> bool {
     assert_eq!(live.job(job).state, JobState::Terminal(Outcome::Passed));
     let warm = live.printed(run, job, "it-was-warm");
     assert_ne!(warm, live.printed(run, job, "it-was-cold"));
+    let attempt = live.attempt(job).unwrap();
+    let summary = live
+        .store
+        .read(|c| dispatch::attempt_summary(c, live.tenant, attempt));
+    let detail = AttemptSummary::decode(&summary.unwrap().unwrap())
+        .unwrap()
+        .detail;
+    assert!(
+        !detail.contains("copied into the microVM"),
+        "a cache was not shown on its drive: {detail}"
+    );
     eventually("nothing held", MINUTE, || executor.state_is_idle());
     warm
 }
 
 /// The files on the worker that show the source or what the job cached. Some belong to users of the job's namespace.
 fn readable(worker_dir: &Path) -> Vec<String> {
-    let output = Command::new("podman")
+    let output = sentinel_worker::podman::command()
         // By zero bytes instead of lines: the disk of a microVM is mostly a hole, which is one line of gigabytes.
         .args([
             "unshare", "grep", "-rlazF", "-e", SOURCE, "-e", CACHED, "--",
@@ -109,7 +120,7 @@ fn readable(worker_dir: &Path) -> Vec<String> {
 
 /// Whether Podman's database still tells of a container that had something of this worker mounted.
 fn remembered(worker_dir: &Path) -> bool {
-    let database = podman::graph_root().unwrap().join("db.sql");
+    let database = podman::run_root().unwrap().join("db.sql");
     let dir = worker_dir.to_str().unwrap().as_bytes();
     fs::read(database).is_ok_and(|bytes| bytes.windows(dir.len()).any(|w| w == dir))
 }

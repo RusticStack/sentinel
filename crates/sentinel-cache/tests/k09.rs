@@ -83,6 +83,7 @@ fn attached(scope: Scope, d: &Cache, targets: Vec<Target>) -> Attached {
         refused: false,
         basis: Default::default(),
         at: None,
+        keeps: false,
         newest: None,
         targets,
         finished: false,
@@ -97,9 +98,9 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         workspace: ws,
         workspace_mount: "/workspace",
         backend: clone::detect(root),
-        checkout_began: std::time::SystemTime::now(),
         compiled: &[],
         overlay: None,
+        views: false,
     }
 }
 

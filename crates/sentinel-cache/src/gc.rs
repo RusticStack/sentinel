@@ -369,7 +369,10 @@ impl Gc {
                 continue;
             }
             let bytes = match manifest::read(&child.path()) {
-                crate::outcome::Outcome::Hit(hit) => hit.bytes,
+                crate::outcome::Outcome::Hit(hit) => {
+                    let copies = crate::settled::count_dated(&child.path()) as u64;
+                    hit.bytes.saturating_mul(copies + 1)
+                }
                 _ => 0,
             };
             gens.push(Candidate {
@@ -427,16 +430,17 @@ impl Gc {
         if !self.tick() || !self.removable(&stale.entry) {
             return false;
         }
-        // Rename aside, then judge again: a pin taken before the rename is seen and the entry goes back;
-        // one taken after lands in a fresh entry directory that this removal never touches.
+        // A pin taken before the rename holds it off, and one taken after lands in a fresh entry directory that this
+        // removal never touches. A writer without a pin is only seen afterwards: then the entry goes back.
         let Some(name) = stale.entry.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
         let aside = stale
             .entry
             .with_file_name(format!("{name}.gc-{:08x}", lease::rand_u32()));
-        match fs::rename(&stale.entry, &aside) {
-            Ok(()) => {}
+        match lease::set_aside(&stale.entry, 0, &stale.entry, &aside) {
+            Ok(true) => {}
+            Ok(false) => return false,
             Err(e) if e.kind() == ErrorKind::NotFound => return false,
             Err(_) => {
                 self.stats.errors += 1;

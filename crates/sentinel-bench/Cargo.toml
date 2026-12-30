@@ -13,6 +13,7 @@ rusqlite.workspace = true
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-cache = { path = "../sentinel-cache" }
 sentinel-core = { path = "../sentinel-core" }
+sentinel-link = { path = "../sentinel-link" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-protocol = { path = "../sentinel-protocol" }
 sentinel-store = { path = "../sentinel-store" }

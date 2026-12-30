@@ -191,7 +191,7 @@ export interface EarlierAttempt {
   finished_ms: number;
   /** Absent of the first one, and of one that followed a fault by itself. */
   started_by?: Actor;
-  /** Of the newest one, while the job runs again by itself because of it. It comes a moment after the end. */
+  /** Of one that a fault of the machines ended. It comes a moment after the end. */
   failure?: FailureReason;
 }
 
@@ -435,6 +435,8 @@ export type AttemptSteps =
       guest_image: unknown;
       /** The services that had ended by themselves before the job did, by name. */
       services_ended: string[];
+      /** The processes of the job that the kernel killed for lack of memory, also those of steps that passed. */
+      oom_kills: number;
       reuse: unknown;
       steps: StepRecord[];
       /** What `finalize` did, which never changes the result. */
@@ -446,7 +448,7 @@ export interface CacheUse {
   name: string;
   outcome: string;
   bytes?: number | null;
-  /** What storing it afterwards came to: "sealed", "unchanged", "too_slow" and others. */
+  /** What storing it afterwards came to: "sealed", "unchanged", "too_slow" and others (docs/cache.md). */
   publish?: string | null;
   [field: string]: unknown;
 }

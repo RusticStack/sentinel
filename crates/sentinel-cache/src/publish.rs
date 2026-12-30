@@ -15,7 +15,7 @@ use sentinel_protocol::cache::{Class, Trust};
 use crate::{
     attach::{Attached, Target, entry_key},
     confined::{Base, Kind, Meta, Node, take},
-    lease::{Lease, LeaseError, WriteLock, rand_u32},
+    lease::{self, Lease, LeaseError, WriteLock, rand_u32},
     manifest::{
         Basis, DirEntry, FileEntry, FilesBlob, MAX_FILE_ENTRIES, MAX_FILES_BLOB_BYTES, Manifest,
         read_files,
@@ -140,6 +140,19 @@ pub enum PublishError {
     NoSpace,
     Lock(LeaseError),
     Io(std::io::Error),
+}
+
+impl PublishError {
+    /// For the job's record.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::TimedOut => "too_slow",
+            Self::TooLarge => "too_large",
+            Self::TooManyFiles | Self::FileListTooLarge => "too_many_files",
+            Self::NoSpace => "no_space",
+            Self::TrustMismatch | Self::Lock(_) | Self::Io(_) => "failed",
+        }
+    }
 }
 
 impl std::fmt::Display for PublishError {
@@ -291,7 +304,24 @@ pub fn commit_profiled_with_budget(
     let (_pin, _lock) = loop {
         let pin = Lease::acquire(&entry, "publish", crate::lease::DEFAULT_TTL)?;
         let Some(lock) = WriteLock::acquire(&entry)? else {
-            return Ok(Published::Skipped(SkipReason::Busy));
+            // Compiler output names what it was built beside, and without that the next job builds all of it again. So
+            // whether the job left this cache as it was is found out also while another job writes to it.
+            let looked = stage(
+                &entry,
+                None,
+                attached,
+                "",
+                now,
+                deadline,
+                cancel,
+                phases,
+                budget_bytes,
+            );
+            return Ok(Published::Skipped(match looked {
+                Ok(Published::Skipped(SkipReason::Unchanged)) => SkipReason::Unchanged,
+                Err(Stop::Canceled) => SkipReason::Canceled,
+                _ => SkipReason::Busy,
+            }));
         };
         if pin.path().is_file() {
             break (pin, lock);
@@ -318,7 +348,7 @@ pub fn commit_profiled_with_budget(
     let staging = writing.join(&generation);
     let out = match stage(
         &entry,
-        &staging,
+        Some(&staging),
         attached,
         &generation,
         now,
@@ -427,10 +457,11 @@ impl Plan<'_> {
     }
 }
 
+/// Without `staging`, which takes the lock of the entry, it only tells whether the job changed anything.
 #[allow(clippy::too_many_arguments)]
 fn stage(
     entry: &Path,
-    staging: &Path,
+    staging: Option<&Path>,
     attached: &Attached,
     generation: &str,
     now: UnixMillis,
@@ -449,6 +480,13 @@ fn stage(
         .and_then(|name| {
             let dir = entry.join(name);
             read_files(&dir).ok().map(|blob| (dir, blob))
+        })
+        .map(|(dir, blob)| match attached.at {
+            // What the job saw below its own changes, and with which times.
+            Some(at) if attached.targets.iter().any(|t| t.overlay.is_some()) => {
+                (settled::dated(&dir, at), blob.at(at))
+            }
+            _ => (dir, blob),
         });
     let listed: HashMap<&str, &FileEntry> = source
         .as_ref()
@@ -484,11 +522,32 @@ fn stage(
         return Ok(Published::Skipped(SkipReason::Empty));
     }
     if plan.unchanged
-        && let Some((_, blob)) = &source
+        && let Some((dir, blob)) = &source
         && blob.entries.len() == plan.planned.len()
     {
+        if attached.finished
+            && attached.keeps
+            && let (Some(at), Some(staging)) = (attached.at, staging)
+        {
+            // Without it the next job only copies again.
+            let _ = keep_dated(
+                &mut plan,
+                entry,
+                staging,
+                dir,
+                &blob.at(at),
+                at,
+                1 + usize::from(attached.lease.is_some()),
+                deadline,
+                cancel,
+                phases,
+            );
+        }
         return Ok(Published::Skipped(SkipReason::Unchanged));
     }
+    let Some(staging) = staging else {
+        return Ok(Published::Skipped(SkipReason::Busy));
+    };
     plan.check(deadline, cancel)?;
     // Which files of a finished job have to be copied shows when each is taken, and the room for one is asked for then.
     if !attached.finished && short_of_space(free_bytes(entry), plan.copy_bytes()) {
@@ -531,7 +590,7 @@ fn stage(
     if encoded.len() as u64 > MAX_FILES_BLOB_BYTES {
         return Err(PublishError::FileListTooLarge.into());
     }
-    write_synced(&staging.join(scope::FILES_NAME), &encoded)?;
+    fs::write(staging.join(scope::FILES_NAME), &encoded)?;
     let mut manifest = Manifest::writing(
         &attached.scope,
         &attached.key,
@@ -542,7 +601,7 @@ fn stage(
     manifest.files = entries_len(&blob)?;
     manifest.files_digest = *blake3::hash(&encoded).as_bytes();
     manifest.seal(now);
-    write_synced(&staging.join(scope::MANIFEST_NAME), &manifest.encode())?;
+    fs::write(staging.join(scope::MANIFEST_NAME), manifest.encode())?;
     settled::mark(staging);
     install(entry, staging, generation)?;
     phases.seal_ns = ns_since(sealing);
@@ -556,15 +615,64 @@ fn stage(
     })
 }
 
-/// Puts a staged generation in place. `current` is swapped only after that, so readers see the old or the new one.
+/// The copies with other times a generation may have beside its own payload. Each is as large as that, and more than one
+/// takes several compiler caches that were built with different dependencies. The one not used for longest makes room.
+pub(crate) const MAX_DATED: usize = 2;
+
+/// Keeps the job's unchanged copy of the generation at `dir`, in which `blob` gives everything the time `at`. `pins` are
+/// the leases on the entry that are the job's own.
+#[allow(clippy::too_many_arguments)]
+fn keep_dated(
+    plan: &mut Plan<'_>,
+    entry: &Path,
+    staging: &Path,
+    dir: &Path,
+    blob: &FilesBlob,
+    at: i64,
+    pins: usize,
+    deadline: Deadline,
+    cancel: &dyn Fn() -> bool,
+    phases: &mut Phases,
+) -> Result<(), Stop> {
+    let place = settled::dated(dir, at);
+    let current = crate::restore::current(entry).is_ok_and(|(_, current)| current == dir);
+    if !current || plan.skipped > 0 || place.exists() {
+        return Ok(());
+    }
+    let full = settled::count_dated(dir) >= MAX_DATED;
+    // Spares the work below. What decides is the look right before the move.
+    if full && lease::sweep(entry).map_or(true, |found| found.active > pins) {
+        return Ok(());
+    }
+    plan.dirs.clone_from(&blob.dirs);
+    fs::create_dir_all(staging)?;
+    // Never by linking the generation's own files, which have to keep their times.
+    materialize(plan, staging, None, true, deadline, cancel, phases)?;
+    if plan.skipped > 0 {
+        return Ok(());
+    }
+    settled::date(staging, blob)?;
+    if let Some(beside) = place.parent() {
+        fs::create_dir_all(beside)?;
+    }
+    if full && let Some(old) = settled::oldest_dated(dir) {
+        let aside = staging.with_extension("old");
+        if !lease::set_aside(entry, pins, &old, &aside)? {
+            return Ok(());
+        }
+        fs::remove_dir_all(&aside)?;
+    }
+    fs::rename(staging, &place)?;
+    Ok(())
+}
+
+/// Puts a staged generation in place. `current` is swapped only after that, so readers see the old or the new one. Nothing
+/// is synced, see `settled`.
 pub(crate) fn install(entry: &Path, staging: &Path, generation: &str) -> std::io::Result<()> {
-    sync_dir(staging)?;
     fs::rename(staging, entry.join(generation))?;
-    sync_dir(entry)?;
     let tmp = entry.join(CURRENT_TMP);
-    write_synced(&tmp, generation.as_bytes())?;
-    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))?;
-    sync_dir(entry)
+    fs::write(&tmp, generation)?;
+    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))
 }
 
 fn slash_path(rel: &Path) -> Option<String> {

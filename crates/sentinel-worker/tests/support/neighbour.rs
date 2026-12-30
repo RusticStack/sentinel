@@ -1,11 +1,11 @@
 //! A machine on two private networks beside a sandbox, without touching the host: another container, joined to the
 //! sandbox's network namespace by a pair of virtual interfaces. Both networks answer; the sandbox's rules decide.
 
-use std::{path::Path, process::Command, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
-use sentinel_worker::podman::{Container, Limits, Network, Store};
+use sentinel_worker::podman::{self, Container, Limits, Network, Store};
 
 /// The network a test names to the operator's grant, and the neighbour's address in it.
 pub const NAMED: &str = "10.77.0.0/24";
@@ -53,7 +53,7 @@ impl Neighbour {
             nsenter --net=/proc/$neighbour/ns/net ip addr add 10.78.0.2/24 dev beside
             nsenter --net=/proc/$neighbour/ns/net ip link set beside up
         "#;
-        let joined = Command::new("podman")
+        let joined = podman::command()
             .args(["unshare", "sh", "-euc", script, "join"])
             .args([pid.to_string(), its_pid.to_string()])
             .output()
@@ -87,7 +87,7 @@ impl Neighbour {
 
 impl Drop for Neighbour {
     fn drop(&mut self) {
-        let _ = Command::new("podman")
+        let _ = podman::command()
             .args(["rm", "--force", "--time", "0", "--", &self.0])
             .output();
     }
@@ -95,7 +95,7 @@ impl Drop for Neighbour {
 
 /// The first process of a container.
 pub fn pid_of(name: &str) -> u32 {
-    let out = Command::new("podman")
+    let out = podman::command()
         .args(["inspect", "--format", "{{.State.Pid}}", "--", name])
         .output()
         .unwrap();

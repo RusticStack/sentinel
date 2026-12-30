@@ -429,22 +429,34 @@ fi
 # stay removed, and mkdir -p would make it again.
 mkdir "$dir/dev" "$dir/dev/net"
 while [ "$1" != -- ]; do
-	if [ "$1" = directory ]; then
-		mkdir "$dir/$3"
-	else
-		: > "$dir/$3"
-	fi
+	case $1 in
+	directory | sealed) mkdir "$dir/$3" ;;
+	*) : > "$dir/$3" ;;
+	esac
 	mount --bind "$2" "$dir/$3"
-	if [ "$1" != file ]; then
-		mount -o remount,bind,ro "$dir/$3" 2>/dev/null || true
-	fi
+	case $1 in
+	file) ;;
+	sealed)
+		# What is linked there is the sealed cache itself, which later jobs get, so there is no going on without this.
+		mount -o remount,bind,ro "$dir/$3"
+		# The VMM holds every cached file open.
+		ulimit -n "$(ulimit -Hn)"
+		;;
+	*) mount -o remount,bind,ro "$dir/$3" 2>/dev/null || true ;;
+	esac
 	shift 3
 done
 shift
 if [ -f "$dir/relay" ]; then
 	chroot "$dir" /relay relay /vsock.sock 10.211.0.2 &
 fi
-exec chroot "$dir" /vmm "$@"
+code=0
+chroot "$dir" /vmm "$@" || code=$?
+# How the VMM ended, and whether the kernel killed something in this scope for memory: the scope is gone with this shell.
+killed=$(sed -n 's/^oom_kill //p' "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.events") || killed=0
+echo "$code ${killed:-0}" > "$dir/ended.tmp"
+mv "$dir/ended.tmp" "$dir/ended"
+exit "$code"
 "#;
 
 /// The names of the VMM and of the way to the agent of a guest without vsock, in the chroot.
@@ -475,6 +487,12 @@ impl<'a> Bind<'a> {
         Bind { kind, from, name }
     }
 
+    /// A directory with files that others use as well: it is read-only, or the VMM does not start.
+    pub(super) fn sealed(from: &'a Path, name: &'static str) -> Self {
+        let kind = "sealed";
+        Bind { kind, from, name }
+    }
+
     pub(super) fn device(path: &'static str) -> Bind<'static> {
         Bind::file(Path::new(path), path.trim_prefix("/"))
     }
@@ -489,6 +507,8 @@ impl<'a> Bind<'a> {
 /// has an uplink attaches `pasta` to the new network namespace once its first process has said its pid.
 /// Everything it starts is in the scope, so stopping the scope ends the VMM and `pasta` together.
 ///
+/// What the machine unmounts goes from the VM's copy of the mounts too (`slave`), or every running VM would keep the disk.
+///
 /// Its input is locked while the VM is on its way into the scope; it lets go first, before anything it starts could
 /// keep the lock.
 const LAUNCH_SCRIPT: &str = r#"#!/bin/sh
@@ -496,9 +516,9 @@ exec </dev/null
 dir=$1
 shift
 if [ ! -f "$dir/uplink" ]; then
-	exec podman unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
+	exec podman --transient-store unshare unshare --mount --propagation slave --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
 fi
-podman unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
+podman --transient-store unshare unshare --mount --propagation slave --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
 inner=$!
 until [ -s "$dir/netns.pid" ]; do
 	if ! kill -0 "$inner" 2>/dev/null; then
@@ -579,6 +599,19 @@ mod tests {
         assert_eq!(complaint(said), "conflicting intervals specified");
         assert_eq!(complaint(b"10.20.0.0/16\n"), "nft refused them");
         assert!(NETNS_SCRIPT.contains("sed -n 's/^.*Error: /"));
+    }
+
+    #[test]
+    fn the_launcher_calls_podman_as_the_worker_does() {
+        let calls = LAUNCH_SCRIPT
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|words| words[0] == "podman")
+            .map(|words| words[1].to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["--transient-store"; 2]);
+        assert!(crate::podman::GLOBAL.contains(&"--transient-store"));
     }
 
     #[test]

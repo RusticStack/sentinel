@@ -169,7 +169,7 @@ fn stored(d: &Deployment, repo: Option<RepoId>, name: &'static str, version: u64
 const REPO: &str = "acme/app";
 
 #[test]
-fn stdin_values_rotate_and_delete_with_stable_exit_codes() {
+fn stdin_values_rotate_with_stable_exit_codes() {
     let d = deployment();
     let scope = ["--tenant", "acme", "--repo", REPO];
     let set = cli(
@@ -215,48 +215,12 @@ fn stdin_values_rotate_and_delete_with_stable_exit_codes() {
     assert_eq!(code(&stale), 5);
     assert!(!err(&stale).contains("stale-value"));
 
-    let deleted = cli(
-        &d,
-        &[
-            &[
-                "secret",
-                "--output",
-                "json",
-                "delete",
-                "TOKEN",
-                "--if-version",
-                "3",
-            ][..],
-            &scope,
-        ]
-        .concat(),
-        None,
-    );
-    assert_eq!(code(&deleted), 0, "{}", err(&deleted));
-    assert_eq!(json(&deleted)["active"], false);
     let missing = cli(
         &d,
         &[&["secret", "describe", "NOPE"][..], &scope].concat(),
         None,
     );
     assert_eq!(code(&missing), 4);
-    let gone = cli(
-        &d,
-        &[
-            &["secret", "rotate", "TOKEN", "--stdin", "--if-version", "3"][..],
-            &scope,
-        ]
-        .concat(),
-        Some(b"rotated"),
-    );
-    assert_eq!(code(&gone), 5, "a deleted secret is not rotated");
-    let reuse = cli(
-        &d,
-        &[&["secret", "set", "TOKEN", "--stdin"][..], &scope].concat(),
-        Some(b"again"),
-    );
-    assert_eq!(code(&reuse), 0, "{}", err(&reuse));
-    assert_eq!(stored(&d, Some(d.repo), "TOKEN", 4), b"again");
 }
 
 #[test]

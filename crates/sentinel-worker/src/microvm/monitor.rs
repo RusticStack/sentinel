@@ -8,13 +8,13 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    process::Child,
 };
 
 use super::{
-    CONTROL_TIMEOUT, CPU_CONFIG, GUEST_CID, JAIL_API, JAIL_CPU_CONFIG, JAIL_ENGINE, JAIL_IMAGE,
-    JAIL_INITRD, JAIL_KERNEL, JAIL_SCRATCH, JAIL_SNAPSHOT, JAIL_VSOCK, RESTORE_TIMEOUT,
-    SNAPSHOT_TIMEOUT, System, fcapi, net,
+    CONTROL_TIMEOUT, CPU_CONFIG, GUEST_CID, JAIL_API, JAIL_CPU_CONFIG, JAIL_EMPTY, JAIL_ENGINE,
+    JAIL_IMAGE, JAIL_INITRD, JAIL_KERNEL, JAIL_SCRATCH, JAIL_SNAPSHOT, JAIL_VSOCK, RESTORE_TIMEOUT,
+    SNAPSHOT_TIMEOUT, System, fcapi, net, saved,
     snapshot::{self, Shape},
 };
 use crate::Result;
@@ -40,8 +40,21 @@ impl Monitor {
 
     pub(super) fn name(&self) -> &'static str {
         match self {
-            Monitor::Firecracker(_) => "firecracker",
+            Monitor::Firecracker(_) => saved::VMM,
             Monitor::CloudHypervisor(_) => "cloud-hypervisor",
+        }
+    }
+
+    /// Whether a guest can be shown the cached files themselves, on a drive that is put into it while it runs.
+    pub(super) fn shares_caches(&self) -> bool {
+        matches!(self, Monitor::Firecracker(_))
+    }
+
+    /// About what a snapshot of a guest with this much memory takes.
+    pub(super) fn expected_bytes(&self, mib: u64) -> u64 {
+        match self {
+            Monitor::Firecracker(_) => saved::expected_bytes(mib),
+            Monitor::CloudHypervisor(_) => mib << 20,
         }
     }
 
@@ -57,8 +70,9 @@ impl Monitor {
     /// The kernel command line of a Linux guest.
     pub(super) fn boot_args(&self, shape: &Shape) -> String {
         let mut args = match self {
+            // A guest with memory above 4 GiB would set 64 MiB aside for devices that cannot reach there, and it has none.
             Monitor::Firecracker(_) => String::from(
-                "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd quiet",
+                "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd quiet swiotlb=noforce",
             ),
             // Its devices are on a PCI bus.
             Monitor::CloudHypervisor(_) => String::from("console=ttyS0 reboot=k panic=1 quiet"),
@@ -72,15 +86,19 @@ impl Monitor {
         args
     }
 
-    /// Prepares `dir`, the machine's chroot, for a cold boot, and returns the program's arguments.
-    pub(super) fn boot(&self, dir: &Path, shape: &Shape) -> Result<Vec<OsString>> {
+    /// Prepares `dir`, the machine's chroot, for a cold boot, and returns the program's arguments. A `template` is to be
+    /// saved.
+    pub(super) fn boot(&self, dir: &Path, shape: &Shape, template: bool) -> Result<Vec<OsString>> {
         let args = match self {
             Monitor::Firecracker(_) => {
+                let mut config = firecracker_config(shape, &self.boot_args(shape));
+                if template {
+                    saved::track(&mut config);
+                }
                 fs::write(dir.join("cpu.json"), CPU_CONFIG)?;
                 fs::write(
                     dir.join("vm.json"),
-                    serde_json::to_vec_pretty(&firecracker_config(shape, &self.boot_args(shape)))
-                        .map_err(io::Error::other)?,
+                    serde_json::to_vec_pretty(&config).map_err(io::Error::other)?,
                 )?;
                 strings(&["--api-sock", JAIL_API, "--config-file", JAIL_CONFIG])
             }
@@ -89,31 +107,24 @@ impl Monitor {
         Ok(args)
     }
 
-    /// Saves a machine and leaves it paused: the state and the memory, as files of the chroot `dir`.
-    /// Given up when `canceled` is set: the memory of a large machine takes a slow disk minutes.
-    pub(super) fn save(&self, dir: &Path, canceled: &AtomicBool) -> Result<()> {
-        let api = dir.join("api.sock");
-        let call = |method, path, body: Option<serde_json::Value>, timeout| {
-            fcapi::call_unless(canceled, &api, method, path, body.as_ref(), timeout).map(drop)
-        };
-        match self {
-            Monitor::Firecracker(_) => {
-                let paused = serde_json::json!({ "state": "Paused" });
-                call("PATCH", "/vm", Some(paused), CONTROL_TIMEOUT)?;
-                let files = serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": "/state",
-                    "mem_file_path": "/mem",
-                });
-                call("PUT", "/snapshot/create", Some(files), SNAPSHOT_TIMEOUT)
-            }
-            Monitor::CloudHypervisor(_) => {
-                fs::create_dir(dir.join("saved"))?;
-                call("PUT", "/api/v1/vm.pause", None, CONTROL_TIMEOUT)?;
-                let to = serde_json::json!({ "destination_url": format!("file://{JAIL_SAVED}") });
-                call("PUT", "/api/v1/vm.snapshot", Some(to), SNAPSHOT_TIMEOUT)
-            }
+    /// Saves the machine that `launched` runs and leaves it paused: the state and the memory, as files of the chroot `dir`.
+    /// Whoever wants it to end earlier ends the machine.
+    pub(super) fn save(&self, launched: &Child, dir: &Path) -> Result<()> {
+        if let Monitor::Firecracker(_) = self {
+            return saved::save(launched, dir);
         }
+        fs::create_dir(dir.join("saved"))?;
+        let api = dir.join("api.sock");
+        fcapi::call(&api, "PUT", "/api/v1/vm.pause", None, CONTROL_TIMEOUT)?;
+        let to = serde_json::json!({ "destination_url": format!("file://{JAIL_SAVED}") });
+        fcapi::call(
+            &api,
+            "PUT",
+            "/api/v1/vm.snapshot",
+            Some(&to),
+            SNAPSHOT_TIMEOUT,
+        )
+        .map(drop)
     }
 
     /// The files [`Self::save`] leaves, below the chroot. Their names in a snapshot are the last parts.
@@ -199,6 +210,13 @@ fn firecracker_config(shape: &Shape, boot_args: &str) -> serde_json::Value {
     {
         drives.push(serde_json::json!({
             "drive_id": "engine", "path_on_host": JAIL_ENGINE, "is_root_device": false, "is_read_only": true
+        }));
+    }
+    // The last one, where the agent looks for it.
+    if let Some(drives) = config["drives"].as_array_mut() {
+        drives.push(serde_json::json!({
+            "drive_id": "caches", "path_on_host": JAIL_EMPTY, "is_root_device": false, "is_read_only": true,
+            "image_format": "Vmdk"
         }));
     }
     if shape.net {
@@ -311,13 +329,15 @@ mod tests {
         assert!(!machine.contains_key("cpu_template"));
         assert!(!config.to_string().to_ascii_lowercase().contains("kvm"));
         let drives = config["drives"].as_array().unwrap();
-        assert_eq!(drives.len(), 2);
+        assert_eq!(drives.len(), 3);
         assert_eq!(
             drives[0]["is_read_only"], true,
             "the job image is read-only"
         );
         assert_eq!(drives[0]["path_on_host"], "/image.ext4");
         assert_eq!(drives[1]["path_on_host"], "/scratch.ext4");
+        assert_eq!(drives[2]["path_on_host"], "/empty.vmdk");
+        assert_eq!(drives[2]["is_read_only"], true, "sealed caches are");
         assert_eq!(config["machine-config"]["vcpu_count"], 2);
         assert_eq!(config["machine-config"]["mem_size_mib"], 512);
         assert!(

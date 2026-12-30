@@ -21,7 +21,8 @@ import { cn } from "@/lib/utils";
 import { ReasonText } from "./reason-text";
 import { pauseText } from "./reasons";
 import { Remedy } from "./remedy";
-import { reasonsOf, sentenceOf, type Waiting, waitingOf } from "./waiting";
+import { reasonsOf } from "./same-reason";
+import { sentenceOf, type Waiting, waitingOf } from "./waiting";
 
 const TOPICS: readonly Topic[] = ["queue"];
 /** Runs, because the queue knows their numbers only. */

@@ -188,7 +188,15 @@ export interface Cleanup {
   ended_ms: number | null;
 }
 
-/** What a clean-up would delete now. */
+/** A shorter time that is confirmed and does not hold yet. */
+export interface WaitingRetention {
+  kind: Cleanup["kind"];
+  /** Null for the time from above. */
+  retention_ms: number | null;
+  starts_ms: number;
+}
+
+/** What a clean-up or a shorter time would delete now. `repos` are organizations when it is about the whole platform. */
 export interface CleanupPreview {
   kind: Cleanup["kind"];
   before_ms: number;
@@ -207,6 +215,7 @@ export interface CleanupPreview {
 export interface Storage {
   /** The newest first. */
   cleanups: Cleanup[];
+  waiting: WaitingRetention[];
   usage: { object_bytes: number; log_bytes: number };
   classes: StorageClasses;
   policy: StoragePolicy;
@@ -225,6 +234,7 @@ export interface Storage {
     usage: { artifact_bytes: number; log_bytes: number; shared_cache_bytes: number | null };
     policy: StoragePolicy;
     effective: StorageLimits;
+    waiting: WaitingRetention[];
   }[];
 }
 
@@ -306,6 +316,7 @@ export interface PlatformSettings {
 }
 
 export interface Settings {
+  waiting: WaitingRetention[];
   settings: PlatformSettings;
   defaults: PlatformSettings;
   /** What a quota of null means on this disk. */
@@ -327,6 +338,8 @@ export interface Pool {
   grants: string[];
   /** By organization: everybody in `grants` has one, or nobody has. */
   shares: Record<string, Share>;
+  /** What the jobs of one repository may hold together of each worker; 100 is no bound. */
+  hold_percent: number;
   workers: number;
 }
 
@@ -377,6 +390,27 @@ export interface StorageOfRepositories {
   repos: { id: string; name: string; logs: number; artifacts: number; shared_cache: number | null }[];
 }
 
+/** What became of the backups of one kind since the controller started, without those the command made. */
+export interface PastBackups {
+  last_success_ms: number | null;
+  last_backup: {
+    id: string;
+    took_ms: number;
+    metadata_bytes: number;
+    objects: number;
+    objects_copied: number;
+    object_bytes_copied: number;
+    /** Objects that were damaged or gone on the controller, so this backup lacks them. */
+    objects_corrupt: number;
+    objects_missing: number;
+    log_bytes_copied: number;
+    /** Other accounts of that machine can read the directory. */
+    target_open_to_others: boolean;
+  } | null;
+  last_failure_ms: number | null;
+  last_failure: string | null;
+}
+
 export interface Backups {
   configured: boolean;
   scheduler?: {
@@ -386,26 +420,13 @@ export interface Backups {
     running: boolean;
     stored_bytes: number | null;
     same_disk: boolean | null;
-    last_success_ms: number | null;
-    last_backup: {
-      id: string;
-      took_ms: number;
-      metadata_bytes: number;
-      objects: number;
-      objects_copied: number;
-      object_bytes_copied: number;
-      /** Objects that were damaged or gone on the controller, so this backup lacks them. */
-      objects_corrupt: number;
-      objects_missing: number;
-      log_bytes_copied: number;
-      /** Other accounts of that machine can read the directory. */
-      target_open_to_others: boolean;
-    } | null;
-    last_failure_ms: number | null;
-    last_failure: string | null;
+    schedule: PastBackups;
+    by_hand: PastBackups;
   };
   backups: {
     id: string;
+    /** The newest 3 of these stay, beside those of the schedule. */
+    by_hand: boolean;
     started_ms: number;
     took_ms: number;
     schema: number;
@@ -416,6 +437,14 @@ export interface Backups {
     key_required: boolean;
     key_ids: number[];
   }[];
+}
+
+/** The last warnings and errors of the controller's process, the newest first. A start empties it. */
+export interface ServiceLog {
+  started_ms: number;
+  /** Entries it keeps. */
+  most: number;
+  entries: { level: "error" | "warning"; event: string; text: string; first_ms: number; last_ms: number; times: number }[];
 }
 
 export interface PlatformAudit {

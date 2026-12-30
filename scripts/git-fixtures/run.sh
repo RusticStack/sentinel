@@ -47,7 +47,7 @@ listener_start() { # the address a fixture's container can reach the listener on
         address=$(fx_rt network inspect podman --format '{{(index .Subnets 0).Gateway}}')
         local netns=${XDG_RUNTIME_DIR:-/run/user/$EUID}/containers/networks/rootless-netns/rootless-netns
         [ -e "$netns" ] || { fx_err "rootless podman network namespace is missing"; return 1; }
-        podman unshare nsenter --net="$netns" \
+        fx_rt unshare nsenter --net="$netns" \
             python3 "$HERE/listener.py" --out "$WORK/deliveries.jsonl" --port "$LISTEN_PORT" \
             --pid-file "$WORK/listener.pid" --bind "$address" >"$WORK/listener.log" 2>&1 &
     else

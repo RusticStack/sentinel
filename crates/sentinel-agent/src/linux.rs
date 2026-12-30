@@ -32,6 +32,8 @@ mod engine;
 
 /// The job's root: the image under the overlay. Steps are chrooted here.
 const JOB_ROOT: &str = "/job";
+/// How long the drive with the caches has to appear. The worker puts it there before it asks.
+const DRIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the Docker engine may take to answer after its start.
 const ENGINE_START: Duration = Duration::from_secs(60);
@@ -223,12 +225,14 @@ fn boot() -> io::Result<()> {
     mount("/dev/vdb", "/scratch", "ext4", libc::MS_NOATIME, "")?;
     std::fs::create_dir_all("/scratch/upper")?;
     std::fs::create_dir_all("/scratch/work")?;
+    // Two file systems lie below it. Without `xino` a file would name another device than its directory, which programs take
+    // for the edge of a mount.
     mount(
         "overlay",
         JOB_ROOT,
         "overlay",
         0,
-        "lowerdir=/lower,upperdir=/scratch/upper,workdir=/scratch/work",
+        "lowerdir=/lower,upperdir=/scratch/upper,workdir=/scratch/work,xino=on",
     )?;
     let nodev = libc::MS_NOSUID | libc::MS_NODEV;
     mount("proc", "/job/proc", "proc", nodev | libc::MS_NOEXEC, "")?;
@@ -247,6 +251,18 @@ fn boot() -> io::Result<()> {
         nodev,
         "mode=1777,size=64m",
     )?;
+    devices("/job/dev", tty_group(JOB_ROOT))?;
+    // Runtimes size themselves by the limits they find here. The engine mounts its own at this place, and the kernel
+    // refuses the same file system twice on one.
+    if JOB_PROCS.get().is_some() && !engine::wanted() {
+        mount(
+            "cgroup2",
+            &format!("{JOB_ROOT}{CGROUP_ROOT}"),
+            "cgroup2",
+            nodev | libc::MS_NOEXEC | libc::MS_RDONLY,
+            "",
+        )?;
+    }
     let tmp = tmp_size(scratch_capacity("/scratch")?, memory_capacity()?);
     mount(
         "tmpfs",
@@ -287,6 +303,99 @@ fn boot() -> io::Result<()> {
         engine::prepare()?;
     }
     Ok(())
+}
+
+/// Waits for the drive with the caches to take the place of the empty one and mounts each at its path, see
+/// [`Request::Caches`].
+fn show_caches(sectors: u64, paths: &[String], workspace: bool) -> io::Result<()> {
+    let drive = if engine::wanted() { "vdd" } else { "vdc" };
+    let size = format!("/sys/block/{drive}/size");
+    let until = std::time::Instant::now() + DRIVE_TIMEOUT;
+    while std::fs::read_to_string(&size)?.trim().parse() != Ok(sectors) {
+        if std::time::Instant::now() >= until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let read_only = libc::MS_RDONLY | libc::MS_NOATIME;
+    mount(&format!("/dev/{drive}"), "/caches", "ext4", read_only, "")?;
+    for (index, path) in paths.iter().enumerate() {
+        if !path.starts_with(&format!("{JOB_ROOT}/")) {
+            return Err(io::Error::other(format!("{path} is outside the job root")));
+        }
+        lay_over(&index.to_string(), path, "")?;
+    }
+    if workspace {
+        // One mount, so that a job can remove or replace a cached directory in it like any other. Giving the files to the
+        // user of a step copies none of them.
+        lay_over(
+            "workspace",
+            &format!("{JOB_ROOT}/workspace"),
+            ",metacopy=on",
+        )?;
+    }
+    Ok(())
+}
+
+/// Mounts the directory `name` of the drive at `path`, below a layer of its own on the guest's disk.
+fn lay_over(name: &str, path: &str, options: &str) -> io::Result<()> {
+    let (lower, own) = (format!("/caches/{name}"), format!("/scratch/caches/{name}"));
+    let (upper, work) = (format!("{own}/upper"), format!("{own}/work"));
+    std::fs::create_dir_all(&upper)?;
+    std::fs::create_dir(&work)?;
+    // The merged root is this directory, and has to look as the cache's own does.
+    let meta = std::fs::metadata(&lower)?;
+    std::fs::set_permissions(&upper, meta.permissions())?;
+    std::fs::set_times(
+        &upper,
+        std::fs::FileTimes::new().set_modified(meta.modified()?),
+    )?;
+    let layers = format!("lowerdir={lower},upperdir={upper},workdir={work},xino=on{options}");
+    mount("overlay", path, "overlay", 0, &layers)
+}
+
+/// Adds what a container's `/dev` has and the kernel's own lacks: terminals, message queues and the names of the standard
+/// streams.
+fn devices(dev: &str, tty: Option<u32>) -> io::Result<()> {
+    let group = tty.map_or_default(|gid| format!(",gid={gid}"));
+    mount(
+        "devpts",
+        &format!("{dev}/pts"),
+        "devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        &format!("newinstance,ptmxmode=0666,mode=0620{group}"),
+    )?;
+    for (name, target) in [
+        ("ptmx", "pts/ptmx"),
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        let path = format!("{dev}/{name}");
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => std::os::unix::fs::symlink(target, &path)?,
+        }
+    }
+    // A kernel can be built without them.
+    if let Err(e) = mount(
+        "mqueue",
+        &format!("{dev}/mqueue"),
+        "mqueue",
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        "",
+    ) {
+        console(&format!("sentinel-agent: no message queues: {e}"));
+    }
+    Ok(())
+}
+
+/// The group that terminals belong to in this image, when it has one.
+fn tty_group(root: &str) -> Option<u32> {
+    let groups = std::fs::read_to_string(format!("{root}/etc/group")).ok()?;
+    let tty = groups.lines().find_map(|line| line.strip_prefix("tty:"))?;
+    tty.split(':').nth(1)?.parse().ok()
 }
 
 fn cmdline_value(key: &str) -> Option<String> {
@@ -594,6 +703,19 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                 tell(&writer, &noted, &root, |before, out| {
                     before.pack_changes(Path::new(&root), out).map(drop)
                 })?;
+            }
+            Request::Caches {
+                sectors,
+                paths,
+                workspace,
+            } => {
+                let reply = match show_caches(sectors, &paths, workspace) {
+                    Ok(()) => Reply::Done,
+                    Err(e) => Reply::Failed {
+                        message: format!("caches: {e}"),
+                    },
+                };
+                send(&writer, &reply)?;
             }
             Request::Put { root } => {
                 let reply = match put(&mut reader, Ok(PathBuf::from(&root))) {
@@ -908,22 +1030,14 @@ fn resolve_identity(root: &str, spec: &str) -> io::Result<Option<Identity>> {
 }
 
 /// Gives `path` and everything below it (symlinks themselves, never their targets) to the step's user.
-fn chown_tree(
-    path: &Path,
-    identity: &Identity,
-    noted: &mut Option<(&String, &mut touched::Noted)>,
-) {
+fn chown_tree(path: &Path, identity: &Identity, noted: &mut [(&Path, &mut touched::Noted)]) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
     if (meta.uid(), meta.gid()) != (identity.uid, identity.gid) {
-        let change = || {
+        touched::unnoticed(noted, path, || {
             let _ = std::os::unix::fs::lchown(path, Some(identity.uid), Some(identity.gid));
-        };
-        match noted {
-            Some((root, noted)) => noted.through(Path::new(root), path, change),
-            None => change(),
-        }
+        });
     }
     if meta.is_dir()
         && let Ok(entries) = std::fs::read_dir(path)
@@ -951,7 +1065,11 @@ fn start(
     if let Some(identity) = &identity {
         // The workspace was unpacked by root; the step's user has to be able to write it.
         let workdir = PathBuf::from(format!("{}{}", exec.root, exec.workdir));
-        let mut noted = noted.iter_mut().find(|(root, _)| workdir.starts_with(root));
+        let mut noted: Vec<_> = noted
+            .iter_mut()
+            .map(|(root, noted)| (Path::new(root), noted))
+            .filter(|(root, _)| workdir.starts_with(root) || root.starts_with(&workdir))
+            .collect();
         chown_tree(&workdir, identity, &mut noted);
     }
     let mut command = Command::new(&resolved);
@@ -1284,6 +1402,71 @@ mod tests {
         assert_eq!(sin.sin_addr.s_addr.to_ne_bytes(), [10, 211, 0, 2]);
         assert_eq!(i32::from(sin.sin_family), libc::AF_INET);
     }
+    /// In the namespaces of a rootless Podman, where its account may mount the same file systems as the guest.
+    #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+    fn a_program_can_open_a_terminal_in_what_the_guest_adds_to_dev() {
+        const HERE: &str = "SENTINEL_TEST_DEV";
+        let Some(dev) = std::env::var_os(HERE) else {
+            let dir = tempfile::tempdir().unwrap();
+            // The kernel's own node, which gives way.
+            std::fs::write(dir.path().join("ptmx"), "").unwrap();
+            let name = std::thread::current().name().unwrap().to_owned();
+            let ran = Command::new("podman")
+                // Without the option it would take the store away from the containers of a worker beside it.
+                .args([
+                    "--transient-store",
+                    "unshare",
+                    "unshare",
+                    "--mount",
+                    "--ipc",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--ignored"])
+                .env(HERE, dir.path())
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{ran:?}");
+            assert!(String::from_utf8_lossy(&ran.stdout).contains("1 passed"));
+            return;
+        };
+        let dev = dev.into_string().unwrap();
+        devices(&dev, Some(0)).unwrap();
+        let ptmx = File::options()
+            .read(true)
+            .write(true)
+            .open(format!("{dev}/ptmx"))
+            .unwrap();
+        let (mut number, unlock) = (0, 0);
+        // SAFETY: the descriptor is open, and both calls get a pointer to a live integer.
+        unsafe {
+            assert_eq!(libc::ioctl(ptmx.as_raw_fd(), libc::TIOCSPTLCK, &unlock), 0);
+            assert_eq!(
+                libc::ioctl(ptmx.as_raw_fd(), libc::TIOCGPTN, &mut number),
+                0
+            );
+        }
+        let terminal = std::fs::metadata(format!("{dev}/pts/{number}")).unwrap();
+        assert_eq!((number, terminal.mode() & 0o777), (0, 0o620));
+        let ptmx = std::fs::metadata(format!("{dev}/ptmx")).unwrap();
+        assert_eq!(ptmx.mode() & 0o777, 0o666);
+        assert!(std::fs::metadata(format!("{dev}/mqueue")).unwrap().is_dir());
+        assert!(Path::new(&format!("{dev}/fd/0")).exists());
+    }
+
+    #[test]
+    fn terminals_get_the_group_of_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert_eq!(tty_group(root), None);
+        std::fs::create_dir(dir.path().join("etc")).unwrap();
+        let write = |text: &str| std::fs::write(dir.path().join("etc/group"), text).unwrap();
+        write("root:x:0:\nttyd:x:9:\ntty:x:5:build\n");
+        assert_eq!(tty_group(root), Some(5));
+        write("root:x:0:\n");
+        assert_eq!(tty_group(root), None);
+    }
+
     #[test]
     fn an_image_user_resolves_against_the_images_own_account_files() {
         let root = std::env::temp_dir().join(format!("sentinel-agent-user-{}", std::process::id()));

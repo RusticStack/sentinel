@@ -1,0 +1,218 @@
+schema: 1
+on:
+  push: { branches: [main] }
+  pull_request: {}
+concurrency:
+  group: "ci-${{ event.key }}-${{ event.name }}"
+  cancel_in_progress: false
+jobs:
+  checks:
+    image: "rust:1.101.0"
+    runs_on: { labels: [egress] }
+    resources: { cpu: 4, memory: "8GiB", disk: "20GiB" }
+    timeout: 40m
+    env:
+      HOME: /tmp
+      TAR_OPTIONS: "--no-same-owner"
+      CARGO_HOME: /cache/cargo
+      RUSTUP_HOME: /cache/rustup
+      RUSTUP_TOOLCHAIN: "1.101.0"
+      PATH: "/tmp/bin:/cache/cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    cache:
+      - name: crates
+        class: downloads
+        key: "crates-${{ hash_files('Cargo.lock') }}"
+        paths: [/cache/cargo]
+      - name: toolchain
+        key: rustup-1.101.0-clippy-rustfmt
+        paths: [/cache/rustup]
+    steps:
+      # The image has the compiler, but neither clippy nor rustfmt, and its own directories are read-only.
+      - id: toolchain
+        run: "rustup toolchain install 1.101.0 --profile minimal --no-self-update --component clippy,rustfmt"
+      - { id: fmt, run: cargo fmt --all -- --check }
+      - id: tools
+        run: |
+          mkdir -p /tmp/bin
+          curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /tmp/bin --strip-components 1
+          curl -fsSL https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /tmp/bin --strip-components 1
+          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.gz | tar -xz -C /tmp/bin --strip-components 1
+      - id: clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - id: clippy-portable
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - { id: inventory, run: scripts/release/check-inventory.sh }
+      - { id: links, run: scripts/check-doc-links.sh }
+      - id: shell
+        run: "git ls-files -z '*.sh' examples/hooks/post-receive | xargs -0 shellcheck --severity=error"
+      - { id: verifier, run: scripts/release/test-verify-manifest.sh }
+      - id: bench
+        run: python3 -m unittest discover -s bench -p 'test_*.py'
+      - { id: advisories, run: cargo deny --locked check advisories }
+  linux:
+    image: "rust:1.101.0"
+    # Its tests make a file of 1 TiB with holes and very deep directories, which the disk limit of a container refuses.
+    runs_on: { labels: [egress], isolation: microvm }
+    resources: { cpu: 4, memory: "8GiB", disk: "20GiB" }
+    timeout: 1h
+    env:
+      HOME: /tmp
+      # /tmp is memory in a microVM, and one test writes 4 GiB.
+      SENTINEL_TEST_DISK: /var/tmp
+      TAR_OPTIONS: "--no-same-owner"
+      CARGO_HOME: /cache/cargo
+      RUSTUP_TOOLCHAIN: "1.101.0"
+      PATH: "/tmp/bin:/cache/cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    cache:
+      - name: crates
+        class: downloads
+        key: "crates-${{ hash_files('Cargo.lock') }}"
+        paths: [/cache/cargo]
+    steps:
+      - id: nextest
+        run: "mkdir -p /tmp/bin && curl -fsSL https://get.nexte.st/0.9.154/linux | tar -xz -C /tmp/bin"
+      - id: git
+        run: |
+          git config --global user.name "sentinel ci"
+          git config --global user.email "ci@sentinel.invalid"
+          git config --global init.defaultBranch main
+      # Steps in a microVM are root, and a controller, which the tests start, refuses to be.
+      - id: user
+        run: |
+          useradd ci
+          printf '#!/bin/sh\nexec setpriv --reuid ci --regid ci --clear-groups "$@"\n' > /tmp/bin/user
+          chmod +x /tmp/bin/user
+          chown -R ci:ci . /cache/cargo /tmp/.gitconfig
+      - id: test
+        run: user cargo nextest run --locked --workspace --all-features --profile ci
+      - id: portable
+        run: user cargo test --locked -p sentinel --test cli unavailable_roles_fail_explicitly
+      - id: release
+        run: user cargo build --locked --workspace --release --all-features
+      - id: starts
+        run: |
+          ./target/release/sentinel --help > /dev/null
+          ./target/release/sentinel server --help > /dev/null
+          ./target/release/sentinel worker --help > /dev/null
+  node:
+    image: "node:26.15.1"
+    runs_on: { labels: [egress] }
+    resources: { cpu: 4, memory: "8GiB", disk: "20GiB" }
+    timeout: 20m
+    env:
+      HOME: /tmp
+      TAR_OPTIONS: "--no-same-owner"
+      PATH: "/tmp/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      npm_config_cache: /cache/npm
+      pnpm_config_store_dir: /cache/pnpm
+      GOPATH: /tmp/gopath
+      GOCACHE: /cache/build
+    cache:
+      - name: npm
+        class: downloads
+        key: "npm-${{ hash_files('pnpm-lock.yaml') }}"
+        paths: [/cache/npm]
+      - name: pnpm
+        class: downloads
+        key: "pnpm-${{ hash_files('pnpm-lock.yaml') }}"
+        paths: [/cache/pnpm]
+      - name: build
+        class: compiler
+        key: "build-${{ hash_files('web/go.mod') }}"
+        paths: [/cache/build]
+    steps:
+      - id: tools
+        run: npm install --silent --global --prefix /tmp pnpm@12.30.1
+      - id: go
+        run: |
+          version=$(sed -n 's/^go //p' web/go.mod)
+          curl -fsSL "https://go.dev/dl/go$version.linux-amd64.tar.gz" | tar -xz -C /tmp
+      - { id: install, run: pnpm -C web install --frozen-lockfile }
+      - { id: typecheck, run: pnpm -C web typecheck }
+      - { id: unit, run: "pnpm -C web test:unit" }
+      - { id: go-test, run: /tmp/go/bin/go -C web test ./internal/... }
+      - { id: build, run: "PATH=/tmp/go/bin:$PATH pnpm -C web build" }
+      - { id: budget, run: pnpm -C web budget }
+pipelines:
+  advisories:
+    on: { schedule: true, manual: true }
+    jobs:
+      advisories:
+        image: "rust:1.101.0"
+        runs_on: { labels: [egress] }
+        resources: { cpu: 4, memory: "8GiB", disk: "20GiB" }
+        timeout: 10m
+        env:
+          HOME: /tmp
+          TAR_OPTIONS: "--no-same-owner"
+          CARGO_HOME: /cache/cargo
+          RUSTUP_TOOLCHAIN: "1.101.0"
+          PATH: "/tmp/bin:/cache/cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        cache:
+          - name: crates
+            class: downloads
+            key: "crates-${{ hash_files('Cargo.lock') }}"
+            paths: [/cache/cargo]
+        steps:
+          - id: cargo-deny
+            run: |
+              mkdir -p /tmp/bin
+              curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /tmp/bin --strip-components 1
+          - { id: check, run: cargo deny --locked check advisories }
+  runner-image:
+    on:
+      pull_request: {}
+      schedule: true
+      manual: true
+    paths:
+      - examples/Containerfile.runner
+      - examples/Containerfile.runner-ubuntu-2404
+      - examples/runner/**
+      - scripts/release/publish-runner-image.sh
+      - scripts/release/check-runner-toolset.sh
+      - docs/runner-images.md
+      - .sentinel.yml
+    jobs:
+      subset:
+        image: "buildpack-deps:trixie-scm"
+        timeout: 5m
+        steps:
+          - { id: check, run: scripts/release/check-runner-toolset.sh }
+      ubuntu-2404:
+        image: "debian:13"
+        docker: true
+        runs_on: { labels: [egress] }
+        resources: { cpu: 4, memory: "8GiB", disk: "20GiB" }
+        timeout: 45m
+        env:
+          HOME: /tmp
+          PATH: "/tmp/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        steps:
+          # The script calls Podman; Docker knows the same commands, but not where Podman is to keep its containers.
+          - id: tools
+            run: |
+              mkdir -p /tmp/bin
+              printf '#!/bin/sh\n[ "$1" != --transient-store ] || shift\nexec docker "$@"\n' > /tmp/bin/podman
+              chmod +x /tmp/bin/podman
+              apt-get -qq update && apt-get -qq install -y --no-install-recommends git
+          - id: build
+            run: |
+              out=$(RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh localhost/sentinel-runner-ubuntu-2404)
+              # What it prints goes into release notes.
+              [ -z "$out" ] || { echo "the script printed more than the line a worker pins"; exit 1; }
+          - id: absent
+            run: |
+              version=$(sed -n 's/^ARG RUNNER_VERSION=\(.*\)$/\1/p' examples/Containerfile.runner)
+              image="localhost/sentinel-runner-ubuntu-2404:$version-$(uname -m)"
+              code=0
+              out=$(docker run --rm --entrypoint docker "$image" version 2>&1) || code=$?
+              echo "$out"
+              [ "$code" -eq 127 ]
+              case $out in *"Not in the Sentinel runner image"*"'docker'"*) ;; *) exit 1 ;; esac
+              docker run --rm --entrypoint sentinel-toolset "$image" list

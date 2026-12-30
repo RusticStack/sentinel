@@ -14,7 +14,6 @@ mod monitor;
 use std::{
     assert_matches, fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
@@ -47,7 +46,7 @@ fn image() -> Image {
     // `--pull never` is the plan's: a worker runs an image it already holds, so a suite that would
     // have to pull is not running the sandbox a worker runs.
     assert!(
-        Command::new("podman")
+        sentinel_worker::podman::command()
             .args(["image", "exists"])
             .arg(image.as_str())
             .status()
@@ -116,7 +115,7 @@ fn base64(bytes: &[u8]) -> String {
 /// does and 1 when it does not, and any other answer counts as present so a broken runtime is never
 /// read as a clean teardown.
 fn present(name: &str) -> bool {
-    !Command::new("podman")
+    !sentinel_worker::podman::command()
         .args(["container", "exists", name])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -125,7 +124,7 @@ fn present(name: &str) -> bool {
 }
 
 fn inspect(name: &str, format: &str) -> String {
-    let output = Command::new("podman")
+    let output = sentinel_worker::podman::command()
         .args(["inspect", "--format", format, "--", name])
         .output()
         .expect("podman inspect runs");
@@ -287,7 +286,10 @@ impl Scripted {
     fn tagged(build: &[&str], context: &Path) -> Scripted {
         let tag = format!("localhost/sentinel-test-runner:{}", RunnerLeaseId::new());
         let podman = |args: &[&str]| {
-            let out = Command::new("podman").args(args).output().unwrap();
+            let out = sentinel_worker::podman::command()
+                .args(args)
+                .output()
+                .unwrap();
             assert!(
                 out.status.success(),
                 "podman {args:?}: {}",
@@ -305,7 +307,7 @@ impl Scripted {
 
 impl Drop for Scripted {
     fn drop(&mut self) {
-        let _ = Command::new("podman")
+        let _ = sentinel_worker::podman::command()
             .args(["rmi", "-f", &self.tag])
             .output();
     }
@@ -352,7 +354,7 @@ fn the_generated_rules_are_accepted_by_nft() {
         let host = net::host_addresses().unwrap();
         let rules = temp.path().join("rules.nft");
         fs::write(&rules, net::Policy::new(&host, &guard).container_rules()).unwrap();
-        let out = Command::new("podman")
+        let out = sentinel_worker::podman::command()
             .args(["unshare", "unshare", "--net", "nft", "-c", "-f"])
             .arg(&rules)
             .output()
@@ -450,7 +452,8 @@ fn guest_setup() -> microvm::Setup {
         monitor: monitor::monitor(),
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
-        snapshots: true,
+        // One is made beside the job, and a test that ends before it would leave its VM.
+        snapshots: false,
     }
 }
 

@@ -126,8 +126,11 @@ pub enum Event {
     SignInAddressRenewed = 103,
     StorageCleanup = 104,
     StorageCleanupCalledOff = 105,
+    RetentionShortened = 106,
+    RetentionCalledOff = 107,
     WindowsKeySet = 108,
     WindowsKeyRemoved = 109,
+    PoolBounded = 110,
 }
 
 impl Event {
@@ -174,6 +177,7 @@ impl Event {
             Event::GrantChanged => "grant-changed",
             Event::PoolCreated => "pool-created",
             Event::PoolGranted => "pool-granted",
+            Event::PoolBounded => "pool-bounded",
             Event::PoolGrantRevoked => "pool-grant-revoked",
             Event::NamespaceCreated => "namespace-created",
             Event::WorkerEnrollmentIssued => "worker-enrollment-issued",
@@ -215,6 +219,8 @@ impl Event {
             Event::SignInAddressRenewed => "sign-in-address-renewed",
             Event::StorageCleanup => "storage-cleanup",
             Event::StorageCleanupCalledOff => "storage-cleanup-called-off",
+            Event::RetentionShortened => "retention-shortened",
+            Event::RetentionCalledOff => "retention-called-off",
             Event::WindowsKeySet => "windows-key-set",
             Event::WindowsKeyRemoved => "windows-key-removed",
         }
@@ -304,8 +310,11 @@ impl Event {
             103 => Event::SignInAddressRenewed,
             104 => Event::StorageCleanup,
             105 => Event::StorageCleanupCalledOff,
+            106 => Event::RetentionShortened,
+            107 => Event::RetentionCalledOff,
             108 => Event::WindowsKeySet,
             109 => Event::WindowsKeyRemoved,
+            110 => Event::PoolBounded,
             _ => return None,
         })
     }
@@ -1547,8 +1556,8 @@ mod tests {
                 assert!(names.insert(event.name()), "name {} reused", event.name());
             }
         }
-        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94, 98..=105, 108 and 109; a new event must be added to `from_code` too.
-        assert_eq!(known, 62 + 8 + 14, "an event is missing from from_code");
+        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94 and 98..=110; a new event must be added to `from_code` too.
+        assert_eq!(known, 62 + 8 + 17, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
     }
 

@@ -243,6 +243,11 @@ impl Place {
         self.temp.path().join("worker")
     }
 
+    /// Waits for the snapshots that the jobs so far have asked for.
+    fn settled(&self) {
+        microvm::settle_templates(&self.worker_dir());
+    }
+
     fn until(&self, what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + limit;
         while !done() {
@@ -319,6 +324,18 @@ impl Place {
             stderr: text(sentinel_protocol::logs::Stream::Stderr),
         }
     }
+}
+
+/// No Windows starts from its disk as fast as one comes back from a snapshot.
+const RESTORED_WITHIN: Duration = Duration::from_secs(20);
+
+fn assert_restored(ended: &Ended) {
+    assert_eq!(ended.summary.detail, "", "a failed restore says so");
+    let boot = ended.summary.container_start_ns.unwrap();
+    assert!(
+        u128::from(boot) < RESTORED_WITHIN.as_nanos(),
+        "{boot} ns are a cold start"
+    );
 }
 
 impl Drop for Place {
@@ -399,7 +416,6 @@ jobs:
 "#
     ));
     let at = |name: &str| jobs.iter().find(|(n, _)| n == name).unwrap().1;
-    // The first machine of its shape also makes the snapshot that the next ones start from.
     let limit = Duration::from_secs(600);
     let passes = place.ended(run, at("passes"), limit);
     println!("{passes}");
@@ -552,7 +568,10 @@ jobs:
         let ended = place.ended(run, jobs[0].1, Duration::from_secs(900));
         println!("===== {machine}: {ended}");
         assert_eq!(ended.outcome, Outcome::Passed);
-        assert_eq!(ended.summary.detail, "", "a cold start says so");
+        if machine == "restored" {
+            assert_restored(&ended);
+        }
+        place.settled();
     }
 }
 
@@ -582,12 +601,14 @@ jobs:
           if (!$client.ConnectAsync('github.com', 443).Wait(10000)) { 'no network'; exit 1 }
 "#,
         );
-        // The first writes the memory of a whole machine.
         let ended = place.ended(run, jobs[0].1, Duration::from_secs(900));
         let after = UnixMillis::now().0;
         println!("===== {n}, {:.1} s: {ended}", (after - before) as f64 / 1e3);
         assert_eq!(ended.outcome, Outcome::Passed);
-        assert_eq!(ended.summary.detail, "", "a cold start says so");
+        if n > 0 {
+            assert_restored(&ended);
+        }
+        place.settled();
         let said = |what: &str| {
             let line = ended.stdout.lines().find_map(|l| l.strip_prefix(what));
             line.unwrap().trim().to_owned()

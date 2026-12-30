@@ -8,6 +8,7 @@ use sentinel_core::{
 use super::{
     EXECUTION_GRACE_MS, QUEUE_TIMEOUT_MS, SWEEP_BATCH,
     attempts::{finish, free, lapse, log_ended, unacknowledged},
+    leases::Leases,
     release::release_dependents,
 };
 use crate::{
@@ -177,56 +178,54 @@ pub fn cancel_pending(conn: &Connection, worker: WorkerId) -> Result<Vec<Attempt
     Ok(out)
 }
 
-pub fn expired(conn: &Connection, now: UnixMillis) -> Result<Vec<AttemptId>> {
-    Ok(expired_scoped(conn, now)?
+pub fn expired(conn: &Connection, leases: &Leases, now: UnixMillis) -> Result<Vec<AttemptId>> {
+    Ok(expired_scoped(conn, leases, now)?
         .into_iter()
         .map(|(attempt, _, _)| attempt)
         .collect())
 }
 
+/// The attempts whose lease is over, and those that outlived the time limit of their job by more than the grace.
 pub fn expired_scoped(
     conn: &Connection,
+    leases: &Leases,
     now: UnixMillis,
 ) -> Result<Vec<(AttemptId, RunId, JobId)>> {
-    let decode = |r: &rusqlite::Row<'_>| -> Result<(AttemptId, RunId, JobId)> {
-        Ok((
-            AttemptId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("attempt_id"))?,
-            RunId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("run_id"))?,
-            JobId::from_bytes(r.get(2)?).map_err(|_| Error::Corrupt("job_id"))?,
-        ))
-    };
+    leases.tidy(now);
     let mut stmt = conn.prepare_cached(
-        "SELECT a.id, j.run_id, j.id FROM attempts a JOIN jobs j ON j.id = a.job_id
-         WHERE a.freed_ms IS NULL AND a.acked_ms IS NOT NULL AND a.lease_until_ms < ?1
+        "SELECT a.id, j.run_id, j.id, a.worker_id, a.lease_until_ms,
+                a.acked_ms + j.timeout_ms + ?2 < ?1
+         FROM attempts a JOIN jobs j ON j.id = a.job_id
+         WHERE a.freed_ms IS NULL AND a.acked_ms IS NOT NULL
          ORDER BY a.lease_until_ms",
     )?;
-    let rows = stmt.query([now.0])?;
-    let mut out = sweep::decoded(rows, SWEEP_BATCH, "attempts", decode)?;
-    let mut overrun = conn.prepare_cached(
-        "SELECT a.id, j.run_id, j.id FROM attempts a JOIN jobs j ON j.id = a.job_id
-         WHERE a.freed_ms IS NULL AND a.acked_ms IS NOT NULL
-           AND a.acked_ms + j.timeout_ms + ?2 < ?1",
-    )?;
-    let rows = overrun.query(params![now.0, EXECUTION_GRACE_MS])?;
-    for row in sweep::decoded(rows, SWEEP_BATCH, "attempts", decode)? {
-        if !out.iter().any(|(a, _, _)| *a == row.0) {
-            out.push(row);
+    let rows = stmt.query(params![now.0, EXECUTION_GRACE_MS])?;
+    sweep::decoded_where(rows, SWEEP_BATCH, "attempts", |r| {
+        let attempt = AttemptId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("attempt_id"))?;
+        let worker = WorkerId::from_bytes(r.get(3)?).map_err(|_| Error::Corrupt("worker_id"))?;
+        if !r.get::<_, bool>(5)? && !leases.looks_over(worker, attempt, r.get(4)?, now) {
+            return Ok(None);
         }
-    }
-    Ok(out)
+        Ok(Some((
+            attempt,
+            RunId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("run_id"))?,
+            JobId::from_bytes(r.get(2)?).map_err(|_| Error::Corrupt("job_id"))?,
+        )))
+    })
 }
 
 /// Ends the job; it is never queued again, because what the attempt already did is unknown.
 ///
-/// The deadline is re-checked here, in the same transaction as the transition, so a renewal
-/// that committed after the sweep read the lease as due wins.
+/// The lease is judged again here, for good, in the same transaction as the transition: a renewal since the sweep
+/// looked wins, and one after this finds the lease over.
 pub fn expire(
     tx: &Transaction<'_>,
+    leases: &Leases,
     attempt: AttemptId,
     now: UnixMillis,
     logs: Option<&LogStore>,
 ) -> Result<JobState> {
-    if !lease_over(tx, attempt, now)? {
+    if !lease_over(tx, leases, attempt, now)? {
         return Err(Error::Conflict);
     }
     finish(
@@ -239,27 +238,39 @@ pub fn expire(
     )
 }
 
-fn lease_over(conn: &Connection, attempt: AttemptId, now: UnixMillis) -> Result<bool> {
-    Ok(conn
+fn lease_over(
+    tx: &Transaction<'_>,
+    leases: &Leases,
+    attempt: AttemptId,
+    now: UnixMillis,
+) -> Result<bool> {
+    let held: Option<([u8; 16], i64, bool)> = tx
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id
-             WHERE a.id = ?1 AND a.freed_ms IS NULL AND a.acked_ms IS NOT NULL
-               AND (a.lease_until_ms < ?2 OR a.acked_ms + j.timeout_ms + ?3 < ?2))",
+            "SELECT a.worker_id, a.lease_until_ms, a.acked_ms + j.timeout_ms + ?3 < ?2
+             FROM attempts a JOIN jobs j ON j.id = a.job_id
+             WHERE a.id = ?1 AND a.freed_ms IS NULL AND a.acked_ms IS NOT NULL",
         )?
         .query_row(
             params![attempt.as_bytes(), now.0, EXECUTION_GRACE_MS],
-            |r| r.get(0),
-        )?)
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((worker, stored, overrun)) = held else {
+        return Ok(false);
+    };
+    let worker = WorkerId::from_bytes(worker).map_err(|_| Error::Corrupt("worker_id"))?;
+    Ok(leases.over(worker, attempt, stored, now) || overrun)
 }
 
 pub fn expire_batch(
     tx: &Transaction<'_>,
+    leases: &Leases,
     due: &[(AttemptId, bool)],
     now: UnixMillis,
 ) -> Result<Swept> {
     sweep::each(tx, due, |&(attempt, ended)| {
         // `due` was read before this transaction: an attempt renewed or finished since is no longer this pass's.
-        if !lease_over(tx, attempt, now)? {
+        if !lease_over(tx, leases, attempt, now)? {
             return Ok(false);
         }
         if free(tx, attempt, now)? {
@@ -350,14 +361,16 @@ pub struct Reconciled {
 }
 
 /// Settles what time alone decided while no controller ran. It has to run before any worker can connect. An attempt
-/// whose lease still holds is left alone: its worker may come back and go on.
+/// whose lease still holds is left alone: its worker may come back and go on. In a controller that is every one that did
+/// not outlive its job's time limit ([`Leases::suspend`]).
 pub fn reconcile_startup(
     tx: &Transaction<'_>,
+    leases: &Leases,
     now: UnixMillis,
     logs: Option<&LogStore>,
 ) -> Result<Reconciled> {
-    let mut total = sweep::each(tx, expired(tx, now)?, |attempt| {
-        expire(tx, attempt, now, logs).map(|_| true)
+    let mut total = sweep::each(tx, expired(tx, leases, now)?, |attempt| {
+        expire(tx, leases, attempt, now, logs).map(|_| true)
     })?;
     let expired = total.done;
     total.merge(lapse_due(tx, now, |_| false)?);

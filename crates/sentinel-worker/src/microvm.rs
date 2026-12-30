@@ -6,21 +6,24 @@
 //! caps CPU and memory and names the VM for cleanup, and Firecracker's own seccomp filters. The guest boots the
 //! pinned kernel with an initramfs whose `/init` is the agent; `/dev/vda` is the job image as a read-only
 //! ext4 file built once per image (cached under `microvm/images`) and `/dev/vdb` the attempt's scratch
-//! disk, sized to the job's disk reservation. Firecracker has no shared file system, so the workspace and
-//! mounts go in as tar streams over vsock and the paths the host reads afterwards (artifacts, writable
-//! caches) come back the same way.
+//! disk, sized to the job's disk reservation. Firecracker has no shared file system, so the workspace goes in
+//! as a tar stream over vsock and the paths the host reads afterwards (artifacts, writable caches) come back
+//! the same way. Sealed caches are on a read-only drive ([`drive`]), each under an overlay of the guest's own.
 //!
-//! A VM starts warm when it can: the first VM of a shape (image, vCPUs, memory, scratch size, network) builds
-//! a snapshot of its booted, idle guest ([`snapshot`]) and every VM of that shape, that one included, is
+//! A VM starts warm when it can: the first VM of a shape (image, vCPUs, memory, scratch size, network) boots cold and has
+//! a snapshot of a booted, idle guest made beside it ([`snapshot`], [`templates`]). The next ones of that shape are
 //! restored from it with a copy-on-write memory mapping and a clone of the snapshot's scratch disk. Anything
 //! that goes wrong with a warm start falls back to a cold boot of the same attempt.
 
 mod door;
+mod drive;
 mod fcapi;
 mod monitor;
 pub mod net;
 mod qcow2;
+mod saved;
 mod snapshot;
+mod templates;
 pub mod windows;
 
 use std::{
@@ -29,7 +32,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -47,7 +50,7 @@ use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::{SCRIPT_DIR, StepCommand};
 use sentinel_protocol::{
     agent::{self, Reply, Request},
-    archive,
+    archive, microvm as memory,
     summary::GuestImageRecord,
 };
 
@@ -55,10 +58,12 @@ pub use monitor::Monitor;
 
 use crate::{
     Error, Result,
+    memory::Relief,
     outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
-    sandbox::Caches,
+    sandbox::{Brought, Caches, NotCopied},
+    unwritten,
 };
 
 /// Under the worker's data root.
@@ -78,6 +83,9 @@ const JAIL_IMAGE: &str = "/image.ext4";
 pub const ENGINE_IMAGE: &str = "public.ecr.aws/docker/library/docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c";
 const JAIL_ENGINE: &str = "/engine.ext4";
 const JAIL_SCRATCH: &str = "/scratch.ext4";
+/// The drive a guest starts with in the place of the one with its caches, and that one.
+const JAIL_EMPTY: &str = "/empty.vmdk";
+const JAIL_CACHES: &str = "/caches";
 const JAIL_VSOCK: &str = "/vsock.sock";
 const JAIL_CPU_CONFIG: &str = "/cpu.json";
 const JAIL_API: &str = "/api.sock";
@@ -92,13 +100,6 @@ const ENGINE_TIMEOUT: Duration = Duration::from_secs(70);
 /// Bytes a guest has to stream for a second more of the worker's patience. A disk it can use streams many times that.
 const LEAST_STREAM_RATE: u64 = 256 << 10;
 const IMAGE_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
-/// Memory the VMM process needs beyond the guest's RAM, in the scope's cap.
-const VMM_OVERHEAD: u64 = 256 << 20;
-/// Memory a guest has beyond its job's reservation: the kernel, the agent and the file system caches they
-/// need. The steps share a memory cgroup capped at the reservation itself ([`Request::MemoryLimit`]), so a job
-/// that outgrows it is OOM-killed inside the guest and the agent stays able to say so, the way a container
-/// is, instead of the whole guest running out of memory with it.
-const GUEST_OVERHEAD_MIB: u64 = 64;
 /// How long a cancel waits for the guest agent to confirm a signal before it kills the VM instead. A healthy
 /// agent answers in milliseconds; the bound keeps cancel to VM gone under 2 s when it cannot.
 const CANCEL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -113,8 +114,8 @@ const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 const SYSTEMCTL: &str = "systemctl";
 /// How long a launcher has to get its VM into the scope, once somebody waits for it to remove the VM.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Saving a machine writes the guest's whole memory: 8 GiB ([`snapshot::MAX_MEMORY_MIB`]) to a disk that takes 30 MB/s. A
-/// cancel ends the wait, and other jobs of the shape boot cold meanwhile.
+/// Saving a guest writes all memory it has written to, or with Cloud Hypervisor its whole memory: 8 GiB to a disk that takes
+/// 30 MB/s. The shape of one that takes longer boots cold.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Until PowerShell has run once in a Windows that was just started.
 const WARM_UP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -163,6 +164,17 @@ impl Setup {
                 missing.join("; ")
             ))
         }
+    }
+
+    /// What the snapshots of this setup depend on.
+    fn basis(&self, initrd: Option<&Path>) -> io::Result<String> {
+        snapshot::basis(initrd, &self.kernel, self.monitor.program())
+    }
+
+    /// Removes the snapshots that its monitor made with something else.
+    fn remove_former_snapshots(&self, root: &Path, initrd: Option<&Path>) -> io::Result<usize> {
+        let basis = self.basis(initrd)?;
+        Ok(snapshot::keep_only(root, self.monitor.name(), &basis))
     }
 }
 
@@ -396,6 +408,8 @@ fn store_key(store: &Store) -> String {
 /// Removes every root file system and snapshot that was made from images of this store.
 pub(crate) fn remove_images_of(root: &Path, store: &Store) {
     let of = store_key(store);
+    // A build holds its image, which would stay.
+    templates::stop(root, |name| name.starts_with(&of));
     for image in guest_images(root) {
         if image.key.starts_with(&of) {
             remove_guest_image(root, &image.key);
@@ -423,6 +437,46 @@ fn pinned_digest(image: &str) -> Result<&str> {
 /// The image's root file system as a read-only ext4 file, built once per (store, pinned digest) and reused.
 pub fn guest_image(root: &Path, image: &str, store: &Store) -> Result<GuestImage> {
     guest_image_canceled(root, image, store, &AtomicBool::new(false))
+}
+
+/// Ends what is being made for later VMs of this worker, before the worker does.
+pub(crate) fn stop_templates(root: &Path) {
+    templates::stop(root, |_| true);
+}
+
+/// Waits until the snapshots that VMs of this worker have asked for are made.
+#[doc(hidden)]
+pub fn settle_templates(root: &Path) {
+    templates::settle(root);
+}
+
+/// Removes what a former agent, kernel or VMM left: its snapshots, which nothing will restore, and its
+/// initramfs. The count removed.
+pub fn remove_former(root: &Path, setup: &Setup) -> Result<usize> {
+    let own = initramfs(root, setup)?;
+    let mut removed = setup.remove_former_snapshots(root, Some(&own))?;
+    let writing = format!(".{}.", std::process::id());
+    for entry in fs::read_dir(root.join(DIR))?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let former = name.starts_with("initramfs-") && entry.path() != own
+            || name.starts_with(".initramfs-") && !name.contains(&writing);
+        removed += usize::from(former && fs::remove_file(entry.path()).is_ok());
+    }
+    Ok(removed)
+}
+
+/// The guest image of `image` if it is there, with a claim on it: as long as that is held, nobody needs the image itself.
+pub(crate) fn held_guest_image(root: &Path, image: &str, store: &Store) -> Option<GuestImage> {
+    let digest = pinned_digest(image).ok()?;
+    let rootfs = images_dir(root).join(format!("{}.ext4", image_key(store, image)));
+    // The claim comes first, as in [`ensure_image`].
+    let lease = ImageLease::take(&rootfs);
+    cached_image(&rootfs, &rootfs.with_extension("json"), digest, &lease)
+}
+
+/// Whether a cached guest image was made from the store that all tenants share.
+pub(crate) fn is_shared(image: &GuestEntry) -> bool {
+    image.key.starts_with(&store_key(&Store::Shared))
 }
 
 /// Whether the guest image of `image` is there, so that nobody needs the image itself.
@@ -474,6 +528,7 @@ fn ensure_image(
         // file system of another size): drop the marker so nothing counts or serves it while it is rebuilt.
         let _ = fs::remove_file(&meta_path);
         let started = Instant::now();
+        let _new = unwritten::note(&dir, &key)?;
         let meta = build(image, digest, store, &rootfs, &meta_path, cancel)?;
         // A rebuilt root file system is a new file: snapshots taken from the old one no longer describe its disk.
         snapshot::remove_for_image(root, &key);
@@ -1289,7 +1344,7 @@ impl Read for DataIn<'_> {
                         reply_kind(&other)
                     )));
                 }
-                Err(_) => return Err(io::Error::other("the guest agent stopped sending")),
+                Err(_) => return Err(io::Error::other(STOPPED_SENDING)),
             }
         }
         Ok(self.copy(out))
@@ -1365,6 +1420,7 @@ fn walk(
 }
 
 const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
+const STOPPED_SENDING: &str = "the guest agent stopped sending";
 
 /// A stream that ends with an error once `cancel` is set.
 struct Cancelable<'a, R> {
@@ -1423,6 +1479,41 @@ impl<R: Read> Read for Capped<R> {
     }
 }
 
+/// Why a cache did not come. Only words and the system's error number are taken from `error`: it can quote the guest.
+fn not_copied(error: &Error, late: bool) -> NotCopied {
+    if late {
+        return NotCopied::Late;
+    }
+    let error = match error {
+        // The guest agent says what its system told it at the end of its message.
+        Error::Runtime(message) => {
+            let number = message.rsplit_once("(os error ").and_then(|(_, rest)| {
+                let digits = rest.trim_end().strip_suffix(')')?;
+                digits.parse().ok()
+            });
+            return match message.starts_with(JOB_ROOT) {
+                true => NotCopied::Unread(number),
+                false => NotCopied::Lost,
+            };
+        }
+        Error::Io(error) => error,
+        _ => return NotCopied::Lost,
+    };
+    match error.kind() {
+        io::ErrorKind::FileTooLarge if error.to_string() == STREAM_EXCEEDED => {
+            return NotCopied::TooLarge;
+        }
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => return NotCopied::NoSpace,
+        _ => {}
+    }
+    let refused = error.get_ref().and_then(|e| e.downcast_ref());
+    match refused {
+        Some(archive::Refused { entry, .. }) => NotCopied::Refused(entry, error.kind()),
+        None if error.to_string() == STOPPED_SENDING => NotCopied::Lost,
+        None => NotCopied::Garbled,
+    }
+}
+
 /// Unpacks a tar stream into `host` and reads the stream to its end so the next request starts on a frame
 /// boundary, taking at most `*budget` bytes from it; the bytes taken are subtracted. Every entry costs at least
 /// its 512-byte header, so the budget bounds the entry count and the length of the names as well as the data
@@ -1471,17 +1562,30 @@ pub enum System {
     Windows,
 }
 
+impl System {
+    /// What a job that asked for `memory` bytes is counted as when its VM is sized.
+    pub(crate) fn counted(self, memory: u64) -> u64 {
+        match self {
+            System::Linux => memory,
+            System::Windows => memory.saturating_add(memory::WINDOWS),
+        }
+    }
+}
+
 /// What the start of a VM decided and measured, for diagnostics and for the warm-start measurements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartReport {
     pub mode: Start,
     /// Monotonic time from the start of the VMM until the guest agent was ready for the workspace (for a restore:
-    /// clone, load, connect and resume; for the VM that builds the snapshot: the build is in it).
+    /// clone, load, connect and resume).
     pub ready_ns: u64,
-    /// This start built the snapshot it was restored from.
-    pub snapshot_built: bool,
-    /// Why a warm start was not used when one was wanted: a snapshot that failed to build or to restore.
+    /// Why a warm start was not used and the next one will not be either, or why it failed. Absent when the snapshot
+    /// just was not there yet.
     pub fallback: Option<String>,
+    /// The memory bounds the VM's scope really has, when they are not the worker's.
+    pub other_bounds: Option<String>,
+    /// Why the caches were copied into the guest instead of shown to it on a drive.
+    pub caches_copied: Option<String>,
 }
 
 /// Connections that a copy into a guest may use. More than this were no faster.
@@ -1498,8 +1602,13 @@ struct Writable {
     /// Where the copy is.
     root: String,
     host: PathBuf,
-    /// `host` takes only what the job changes, over the sealed tree that was copied.
-    layer: bool,
+    /// The sealed tree the guest has it from, when `host` takes only what the job changes.
+    lower: Option<PathBuf>,
+}
+
+/// Where a directory of the job lies in its workspace.
+fn in_workspace(container: &str) -> Option<&str> {
+    container.strip_prefix(WORKSPACE_MOUNT)?.strip_prefix('/')
 }
 
 /// A running job VM; the counterpart of [`crate::podman::Container`].
@@ -1513,6 +1622,7 @@ pub struct Vm {
     guest: GuestImageRecord,
     start: StartReport,
     child: Mutex<Child>,
+    _relief: Option<Relief>,
     console: Console,
     client: Client,
     env: Vec<(String, String)>,
@@ -1522,6 +1632,8 @@ pub struct Vm {
     writable: Vec<Writable>,
     /// What one sync may take from the guest's stream ([`stream_budget`]).
     stream_budget: u64,
+    /// The drive with the caches the guest is shown.
+    drive: Option<drive::Drive>,
     /// Keeps image GC off this VM's root file system until the VM is gone.
     _images: [Option<Arc<ImageLease>>; 2],
     /// Set once the scope is confirmed stopped.
@@ -1553,6 +1665,8 @@ struct Plan<'a> {
     /// What the job may reach. A Windows guest has a network without egress too, for its agent.
     network: Network,
     shape: snapshot::Shape,
+    /// Where the drive with the caches is made, when there is to be one.
+    caches: Option<&'a Path>,
     /// The attempt's VM directory and the scope its VMM runs in.
     dir: &'a Path,
     unit: &'a str,
@@ -1560,17 +1674,18 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    /// The nftables rules of a VM with a network. A template never runs a job, so its rules name nothing of the host's.
-    fn rules(&self, template: bool) -> Result<Option<String>> {
+    /// The nftables rules of a VM with a network.
+    fn rules(&self) -> Result<Option<String>> {
         if !self.shape.net {
             return Ok(None);
         }
         let mut policy = match &self.network {
-            Network::Egress(guard) if !template => {
+            Network::Egress(guard) => {
                 let host = net::host_addresses()
                     .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
                 net::Policy::new(&host, guard)
             }
+            // A template never runs a job either.
             _ => net::Policy::new(&[], &net::Guard::default()),
         };
         if self.shape.system == System::Windows {
@@ -1616,17 +1731,22 @@ impl Plan<'_> {
     }
 
     /// Starts the VMM in its scope, in a chroot that is `dir` with the kernel, the initramfs, the guest image and
-    /// (for a restore) the directory `snapshot` bound in; `tap` is the rules of a VM with a tap and whether it
-    /// also gets an uplink.
+    /// (for a restore) the directory `snapshot` bound in, and that of the drive with its `caches`; `tap` is the rules of
+    /// a VM with a tap and whether it also gets an uplink.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &self,
         dir: &Path,
         unit: &str,
         limits: Limits,
         snapshot: Option<&Path>,
+        caches: Option<&Path>,
         tap: Option<(&str, bool)>,
         args: &[OsString],
     ) -> Result<Vmm> {
+        if self.setup.monitor.shares_caches() {
+            fs::write(dir.join("empty.vmdk"), drive::empty())?;
+        }
         net::install(
             dir,
             tap.map(|(rules, _)| rules),
@@ -1653,6 +1773,9 @@ impl Plan<'_> {
         if let Some(snapshot) = snapshot {
             binds.push(net::Bind::directory(snapshot, "snap"));
         }
+        if let Some(caches) = caches {
+            binds.push(net::Bind::sealed(caches, "caches"));
+        }
         if self.shape.system == System::Windows {
             binds.push(net::Bind::file(&self.setup.agent, net::RELAY));
         }
@@ -1661,15 +1784,19 @@ impl Plan<'_> {
         // that, this worker leaves a process no scope names yet ([`stop_vm`]).
         let launching = fs::File::open(net::launch_script(dir))?;
         launching.lock_shared()?;
+        // The steps share a cgroup in the guest that is capped at what the job asked for ([`Request::MemoryLimit`]), so a
+        // job that outgrows it is OOM-killed there and the agent stays able to say so. Out here only the files the
+        // guest's disk is written to can fill the scope: Firecracker writes them through the page cache, which counts
+        // to it. `MemoryHigh` makes the VMM wait for the disk instead of the kernel ending it.
+        let job = self.shape.system.counted(self.limits.memory_bytes);
+        let (high, max) = (memory::high_bytes(job), memory::reserved_bytes(job));
         let mut command = systemd_user("systemd-run");
         command
             .args(["--scope", "--quiet", "--collect", "--unit"])
             .arg(unit)
             .arg(format!("-pCPUQuota={}%", (limits.cpu_millis / 10).max(1)))
-            .arg(format!(
-                "-pMemoryMax={}",
-                limits.memory_bytes.saturating_add(VMM_OVERHEAD)
-            ))
+            .arg(format!("-pMemoryMax={max}"))
+            .arg(format!("-pMemoryHigh={high}"))
             .args(["--", "/bin/sh"])
             .arg(net::launch_script(dir))
             .arg(dir)
@@ -1718,13 +1845,14 @@ impl Plan<'_> {
     fn cold(&self) -> Result<(Vmm, Client)> {
         self.new_scratch(self.dir)?;
         self.open_door(self.dir, true)?;
-        let args = self.setup.monitor.boot(self.dir, &self.shape)?;
-        let rules = self.rules(false)?;
+        let args = self.setup.monitor.boot(self.dir, &self.shape, false)?;
+        let rules = self.rules()?;
         let mut vmm = self.spawn(
             self.dir,
             self.unit,
             self.limits,
             None,
+            self.caches,
             rules.as_deref().map(|r| (r, self.network.is_egress())),
             &args,
         )?;
@@ -1736,28 +1864,48 @@ impl Plan<'_> {
         Ok((vmm, client))
     }
 
-    /// The warm start. `Ok(None)` when no snapshot is usable right now and the VM should boot cold without
-    /// it being a failure (another attempt is building the snapshot, or a build failed lately).
-    fn warm(&self, report: &mut StartReport) -> Result<Option<(Vmm, Client)>> {
+    /// The warm start. `Ok(None)` when there is no snapshot and the VM should boot cold; `wanted` is then the snapshot to
+    /// make for the next one, unless a build of it failed lately or the disk has no room.
+    fn warm(
+        &self,
+        report: &mut StartReport,
+        wanted: &mut Option<templates::Template>,
+    ) -> Result<Option<(Vmm, Client)>> {
         let mut rootfs_id = snapshot::file_identity(&self.guest.rootfs)?;
         if let Some(engine) = self.engine {
             rootfs_id = format!("{rootfs_id}+{}", snapshot::file_identity(&engine.rootfs)?);
         }
+        let basis = self.setup.basis(self.initrd)?;
         let name = snapshot::name(
             self.image_key,
             &rootfs_id,
-            self.initrd.unwrap_or(Path::new("")),
-            &self.setup.kernel,
-            self.setup.monitor.program(),
+            &basis,
             &self.shape,
             &self.setup.monitor.boot_args(&self.shape),
-        )?;
-        let snap = match snapshot::open(self.root, &name) {
-            Some(snap) => snap,
-            None => match self.ensure_snapshot(&name, report)? {
-                Some(snap) => snap,
-                None => return Ok(None),
-            },
+        );
+        let Some(snap) = snapshot::open(self.root, &name) else {
+            if let Some(why) = snapshot::recently_failed(&name) {
+                report.fallback = Some(format!("building the snapshot failed lately: {why}"));
+            } else if !snapshot::leaves_room(
+                crate::spool::free_bytes(self.root),
+                self.setup.monitor.expected_bytes(self.shape.mib),
+            ) {
+                report.fallback = Some("a snapshot would take the disk space jobs need".into());
+            } else {
+                *wanted = Some(templates::Template {
+                    root: self.root.to_owned(),
+                    setup: self.setup.clone(),
+                    guest: self.guest.clone(),
+                    image_key: self.image_key.to_owned(),
+                    engine: self.engine.cloned(),
+                    initrd: self.initrd.map(Path::to_owned),
+                    limits: self.limits,
+                    shape: self.shape,
+                    name,
+                    basis,
+                });
+            }
+            return Ok(None);
         };
         match self.restore(&snap) {
             Ok(started) => Ok(Some(started)),
@@ -1771,89 +1919,36 @@ impl Plan<'_> {
         }
     }
 
-    /// The snapshot `name`, built now when it does not exist, nobody else is building it and a build of it
-    /// has not failed lately.
-    fn ensure_snapshot(
-        &self,
-        name: &str,
-        report: &mut StartReport,
-    ) -> Result<Option<snapshot::Snapshot>> {
-        if snapshot::recently_failed(name) {
-            report.fallback = Some("building a snapshot of this shape failed lately".into());
-            return Ok(None);
-        }
-        let lock = snapshot::build_lock(name);
-        let outcome = match lock.try_lock() {
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Ok(_held) => self.build_if_missing(name, report),
-            Err(TryLockError::Poisoned(held)) => {
-                let _held = held.into_inner();
-                self.build_if_missing(name, report)
-            }
-        };
-        drop(lock);
-        snapshot::release_build_lock(name);
-        outcome
-    }
-
-    fn build_if_missing(
-        &self,
-        name: &str,
-        report: &mut StartReport,
-    ) -> Result<Option<snapshot::Snapshot>> {
-        if let Some(snap) = snapshot::open(self.root, name) {
-            return Ok(Some(snap));
-        }
-        if !snapshot::leaves_room(crate::spool::free_bytes(self.root), self.shape.mib) {
-            report.fallback = Some("a snapshot would take the disk space jobs need".into());
-            return Ok(None);
-        }
-        match self.build_snapshot(name) {
-            Ok(()) => {
-                report.snapshot_built = true;
-                Ok(snapshot::open(self.root, name))
-            }
-            Err(_) if self.cancel.load(Ordering::Acquire) => Err(canceled_start()),
-            Err(e) => {
-                snapshot::note_failure(name);
-                report.fallback = Some(format!("building the snapshot failed: {e}"));
-                Ok(None)
-            }
-        }
-    }
-
     /// Boots a template VM of the shape in a VM directory of its own (so a crash leaves it to startup
     /// reconciliation like any VM), waits for its agent, pauses it and saves its state, memory and scratch disk.
-    fn build_snapshot(&self, name: &str) -> Result<()> {
-        let builder = AttemptId::new();
-        let dir = vm_dir(self.root, builder);
-        fs::create_dir_all(&dir)?;
-        let unit = unit_name(self.root, builder);
-        let built = self.build_in(&dir, &unit, name, builder);
-        door::close(&dir);
+    fn build_snapshot(&self, name: &str, basis: &str, builder: AttemptId) -> Result<()> {
+        fs::create_dir_all(self.dir)?;
+        let built = self.build_in(name, basis, builder);
+        door::close(self.dir);
         // The template VM never outlives the build; its directory stays while its scope could still be running.
-        if stop_unit(OsStr::new(SYSTEMCTL), &unit).is_ok() {
-            let _ = fs::remove_dir_all(&dir);
+        if stop_unit(OsStr::new(SYSTEMCTL), self.unit).is_ok() {
+            let _ = fs::remove_dir_all(self.dir);
         }
         built
     }
 
-    fn build_in(&self, dir: &Path, unit: &str, name: &str, builder: AttemptId) -> Result<()> {
+    fn build_in(&self, name: &str, basis: &str, builder: AttemptId) -> Result<()> {
+        let (dir, unit) = (self.dir, self.unit);
         self.new_scratch(dir)?;
         // Each machine of the snapshot is claimed by its own attempt.
         self.open_door(dir, false)?;
-        let args = self.setup.monitor.boot(dir, &self.shape)?;
+        let args = self.setup.monitor.boot(dir, &self.shape, true)?;
         // The template has the tap and the rules a VM of its shape has, but no uplink: it never runs a job.
-        let rules = self.rules(true)?;
+        let rules = self.rules()?;
         let limits = Limits {
             cpu_millis: u32::try_from(self.shape.vcpus * 1000).unwrap_or(u32::MAX),
-            memory_bytes: self.shape.mib << 20,
             ..self.limits
         };
         let mut vmm = self.spawn(
             dir,
             unit,
             limits,
+            None,
             None,
             rules.as_deref().map(|r| (r, false)),
             &args,
@@ -1868,15 +1963,20 @@ impl Plan<'_> {
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
-            self.setup.monitor.save(dir, self.cancel)
+            self.setup.monitor.save(&vmm.child, dir)
         })();
         kill_vmm(&mut vmm.child, unit);
         saved?;
         stop_unit(OsStr::new(SYSTEMCTL), unit)?;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(canceled_start());
+        }
         let staged = snapshot::staging(self.root, name, &builder.to_string())?;
+        let _new = unwritten::note(&images_dir(self.root), name)?;
         let moved = (|| -> Result<()> {
             monitor::stage(&self.setup.monitor, dir, &staged)?;
-            snapshot::publish(self.root, name, &staged)?;
+            let vmm = self.setup.monitor.name();
+            snapshot::publish(self.root, name, vmm, basis, &staged)?;
             Ok(())
         })();
         if moved.is_err() {
@@ -1932,12 +2032,13 @@ impl Plan<'_> {
         self.copy_scratch(snap)?;
         self.open_door(self.dir, true)?;
         let args = self.setup.monitor.wait();
-        let rules = self.rules(false)?;
+        let rules = self.rules()?;
         let mut vmm = self.spawn(
             self.dir,
             self.unit,
             self.limits,
             Some(&snap.dir),
+            self.caches,
             rules.as_deref().map(|r| (r, self.network.is_egress())),
             &args,
         )?;
@@ -1968,6 +2069,33 @@ impl Plan<'_> {
         }
     }
 
+    /// Starts the VM from a snapshot where there is one, else cold, and `wanted` is then the snapshot to make.
+    fn launch(
+        &self,
+        report: &mut StartReport,
+        wanted: &mut Option<templates::Template>,
+    ) -> Result<(Vmm, Client)> {
+        if self.setup.snapshots {
+            match self.warm(report, wanted) {
+                Ok(Some(started)) => {
+                    report.mode = Start::Restored;
+                    return Ok(started);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Err(canceled_start());
+                    }
+                    // The same attempt boots cold in the same directory.
+                    report.fallback = Some(format!("restoring the snapshot failed: {e}"));
+                    stop_unit(OsStr::new(SYSTEMCTL), self.unit)?;
+                    clear_dir(self.dir)?;
+                }
+            }
+        }
+        self.cold()
+    }
+
     /// Waits for the restored VMM's API socket to accept a connection.
     fn await_api(&self, vmm: &mut Vmm) -> Result<()> {
         let api = self.dir.join("api.sock");
@@ -1989,6 +2117,68 @@ impl Plan<'_> {
                 return Err(Error::Timeout("the API of the VMM"));
             }
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// A drop-in for the scopes of the account goes before what `systemd-run` was told, and nothing else says so.
+fn other_bounds(job: u64, high: &str, max: &str) -> Option<String> {
+    // The kernel keeps whole pages.
+    let same = |bound: u64, found: &str| {
+        found
+            .parse::<u64>()
+            .is_ok_and(|found| found.abs_diff(bound) <= 64 << 10)
+    };
+    let (own_high, own_max) = (memory::high_bytes(job), memory::reserved_bytes(job));
+    (!same(own_high, high) || !same(own_max, max)).then(|| {
+        format!("memory.high {high} instead of {own_high}, memory.max {max} instead of {own_max}")
+    })
+}
+
+/// What the launch script says of a VMM that ended: its exit code and how many processes of its scope the kernel killed
+/// for memory.
+fn lost_by(ended: &str) -> Option<&'static str> {
+    let (code, killed) = ended.trim().split_once(' ')?;
+    match (code, killed) {
+        ("137", "0") => Some(
+            "the virtual machine around the job was killed from outside. This is not the job's fault: run it again if it may run twice",
+        ),
+        ("137", _) => Some(
+            "Linux ended the virtual machine around the job because memory ran out on the worker. This is Sentinel's fault and not the job's, which can only fill the memory inside: run it again if it may run twice",
+        ),
+        _ => None,
+    }
+}
+
+/// How the end of a VMM is told: from outside, or with the last it said.
+fn end_of(dir: &Path, console: &Console) -> String {
+    let lost = fs::read_to_string(dir.join("ended"))
+        .ok()
+        .and_then(|ended| lost_by(&ended));
+    lost.map_or_else(
+        || {
+            format!(
+                "the virtual machine around the job ended by itself; console: {}",
+                console.tail()
+            )
+        },
+        str::to_owned,
+    )
+}
+
+/// What went wrong over a connection to the guest. One that broke because the VMM ended says nothing of that, so its end
+/// is told instead.
+fn blamed(error: Error, vmm: &Mutex<Child>, dir: &Path, console: &Console) -> Error {
+    if !matches!(error, Error::Io(_) | Error::Runtime(_)) {
+        return error;
+    }
+    // The connection ends before the process does.
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        match vmm.lock().map(|mut vmm| vmm.try_wait()) {
+            Ok(Ok(Some(_))) => return Error::Runtime(end_of(dir, console)),
+            Ok(Ok(None)) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
+            _ => return error,
         }
     }
 }
@@ -2065,7 +2255,7 @@ impl Vm {
             let shape = snapshot::Shape {
                 system: System::Linux,
                 vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
-                mib: ((limits.memory_bytes >> 20) + GUEST_OVERHEAD_MIB).max(128),
+                mib: (memory::guest_bytes(limits.memory_bytes) >> 20).max(128),
                 scratch_bytes: limits.disk_bytes.max(1 << 30),
                 net: network.is_egress(),
                 engine: engine.is_some(),
@@ -2087,11 +2277,7 @@ impl Vm {
                 &dir,
             )
         })();
-        if started.is_err() {
-            door::close(&dir);
-            let _ = fs::remove_dir_all(&dir);
-        }
-        started
+        started.map_err(|error| undo_start(OsStr::new(SYSTEMCTL), root, attempt, error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2115,6 +2301,20 @@ impl Vm {
             return Err(canceled_start());
         }
         let unit = unit_name(root, attempt);
+        // The data of a Docker engine cannot lie on an overlay, and a job with one may keep it in a cache.
+        let (shown, copied): (Vec<&Mount>, Vec<&Mount>) = mounts.iter().partition(|mount| {
+            mount.overlay.is_some() && engine.is_none() && setup.monitor.shares_caches()
+        });
+        // Beside the workspace, because it links to the cached files, and gone with it.
+        let links =
+            (!shown.is_empty()).then(|| crate::workspace::overlays_beside(workspace).join("drive"));
+        if let Some(links) = &links {
+            crate::workspace::remove_tree(links)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(links)?;
+        }
         let plan = Plan {
             root,
             setup,
@@ -2125,6 +2325,7 @@ impl Vm {
             limits,
             shape,
             network,
+            caches: links.as_deref(),
             dir,
             unit: &unit,
             cancel,
@@ -2133,33 +2334,52 @@ impl Vm {
         let mut report = StartReport {
             mode: Start::Cold,
             ready_ns: 0,
-            snapshot_built: false,
             fallback: None,
+            other_bounds: None,
+            caches_copied: None,
         };
-        let mut launched = None;
-        if setup.snapshots && plan.shape.mib <= snapshot::MAX_MEMORY_MIB {
-            match plan.warm(&mut report) {
-                Ok(Some(started)) => {
-                    report.mode = Start::Restored;
-                    launched = Some(started);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(canceled_start());
-                    }
-                    // The same attempt boots cold in the same directory.
-                    report.fallback = Some(format!("restoring the snapshot failed: {e}"));
-                    stop_unit(OsStr::new(SYSTEMCTL), &unit)?;
-                    clear_dir(dir)?;
-                }
+        let (views, own): (Vec<&Mount>, Vec<&Mount>) = shown
+            .iter()
+            .partition(|mount| in_workspace(&mount.container).is_some());
+        let lay = || {
+            let mut places: Vec<drive::Place<'_>> = Vec::with_capacity(shown.len());
+            for (index, mount) in own.iter().enumerate() {
+                places.push((index.to_string(), &mount.overlay.as_ref()?.lower));
             }
-        }
-        let (vmm, client) = match launched {
-            Some(started) => started,
-            None => plan.cold()?,
+            for mount in &views {
+                let name = format!("workspace/{}", in_workspace(&mount.container)?);
+                places.push((name, &mount.overlay.as_ref()?.lower));
+            }
+            let room = plan.limits.disk_bytes;
+            Some(drive::lay(links.as_deref()?, &places, room, cancel))
+        };
+        let mut wanted = None;
+        // Beside the boot, which does not need it yet.
+        let (started, laid) = thread::scope(|scope| {
+            let laid = scope.spawn(lay);
+            let started = plan.launch(&mut report, &mut wanted);
+            let failed = |_| Some(Err(io::Error::other("the drive could not be made")));
+            (started, laid.join().unwrap_or_else(failed))
+        });
+        let (vmm, client) = started?;
+        let (drive, copied) = match laid {
+            Some(Err(e)) => {
+                report.caches_copied = Some(e.to_string());
+                (None, mounts.iter().collect())
+            }
+            Some(Ok(drive)) => (Some(drive), copied),
+            None => (None, copied),
         };
         report.ready_ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let mut relief = None;
+        if let Some(scope) = crate::podman::cgroup_of(vmm.child.id() as i32) {
+            let bound = |name| fs::read_to_string(scope.join(name)).unwrap_or_default();
+            let job = shape.system.counted(limits.memory_bytes);
+            report.other_bounds =
+                other_bounds(job, bound("memory.high").trim(), bound("memory.max").trim());
+            // Best effort: only a VMM that holds more than it ever should has any use for it.
+            relief = Relief::start(&scope, memory::high_bytes(job)).ok();
+        }
         let mut vm = Vm {
             attempt,
             system: shape.system,
@@ -2168,6 +2388,7 @@ impl Vm {
             guest: guest.record,
             start: report,
             child: Mutex::new(vmm.child),
+            _relief: relief,
             console: vmm.console,
             client,
             env: guest.env,
@@ -2175,6 +2396,7 @@ impl Vm {
             next_id: AtomicU32::new(1),
             writable: Vec::new(),
             stream_budget: stream_budget(limits.disk_bytes.max(1 << 30)),
+            drive,
             _images: [Some(guest.lease), engine.map(|engine| engine.lease)],
             stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -2184,27 +2406,29 @@ impl Vm {
                 bytes: limits.memory_bytes,
             })?;
             vm.client.expect_done("memory limit")?;
+            if let Some(drive) = &vm.drive {
+                vm.put_drive(drive, &own, !views.is_empty())?;
+            }
             vm.client.put_dir(
                 workspace,
                 &guest_path(WORKSPACE_MOUNT),
                 &[sentinel_cache::attach::PRIVATE_DIR],
             )?;
-            let trees = mounts.iter().map(|mount| {
+            let trees = copied.iter().map(|mount| {
                 let host = mount.overlay.as_ref().map_or(&mount.host, |o| &o.lower);
                 (guest_path(&mount.container), host.as_path())
             });
             vm.put_trees(&trees.collect::<Vec<_>>(), limits.cpu_millis.div_ceil(1000))?;
             for mount in mounts {
                 let root = guest_path(&mount.container);
-                let layer = mount.overlay.is_some();
-                if layer {
+                if mount.overlay.is_some() {
                     vm.client.note(&root)?;
                 }
                 if !mount.read_only {
                     vm.writable.push(Writable {
                         root,
                         host: mount.host.clone(),
-                        layer,
+                        lower: mount.overlay.as_ref().map(|overlay| overlay.lower.clone()),
                     });
                 }
             }
@@ -2214,10 +2438,46 @@ impl Vm {
             Ok(())
         })();
         if let Err(e) = prepared {
-            let _ = vm.remove();
+            let e = match cancel.load(Ordering::Acquire) {
+                true => e,
+                false => vm.blamed(e),
+            };
             return Err(e);
         }
+        // Only now, so that this VM's own start does not share the disk and the processors with it.
+        if let Some(template) = wanted {
+            templates::order(template);
+        }
         Ok(vm)
+    }
+
+    /// Has the guest find `drive` where the empty one was and show the caches `shown` from it, and with `workspace` those that
+    /// lie there.
+    fn put_drive(&self, drive: &drive::Drive, shown: &[&Mount], workspace: bool) -> Result<()> {
+        fcapi::call(
+            &self.dir.join("api.sock"),
+            "PATCH",
+            "/drives/caches",
+            Some(&serde_json::json!({
+                "drive_id": "caches",
+                "path_on_host": format!("{JAIL_CACHES}/{}", drive::DESCRIPTOR),
+            })),
+            CONTROL_TIMEOUT,
+        )?;
+        self.client.send(&Request::Caches {
+            sectors: drive.sectors,
+            paths: shown
+                .iter()
+                .map(|mount| guest_path(&mount.container))
+                .collect(),
+            workspace,
+        })?;
+        self.client.expect_done("caches")
+    }
+
+    /// Whether what the guest was shown of its caches is still what was sealed.
+    pub fn caches_are_sound(&self) -> bool {
+        self.drive.as_ref().is_none_or(drive::Drive::is_sound)
     }
 
     /// Copies each directory of the host below its guest path. One connection keeps one processor busy at each end, so
@@ -2420,6 +2680,29 @@ impl Vm {
         }
     }
 
+    /// See the function of this name. A VM that this worker stopped is not to blame for anything.
+    fn blamed(&self, error: Error) -> Error {
+        if self.stopped.load(Ordering::Acquire) {
+            return error;
+        }
+        blamed(error, &self.child, &self.dir, &self.console)
+    }
+
+    /// Why the VM is gone when nobody here ended it: somebody or the kernel killed the VMM, which nothing inside the
+    /// guest can do. `None` for a VM that runs or that ended by itself. For a step that could not be run.
+    pub fn lost(&self) -> Option<&'static str> {
+        // The guest's connection ends before the scope has said how.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let ended = loop {
+            match fs::read_to_string(self.dir.join("ended")) {
+                Ok(ended) => break ended,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Err(_) => return None,
+            }
+        };
+        lost_by(&ended)
+    }
+
     pub fn oom_kills(&self) -> Result<u64> {
         self.client.send(&Request::OomKills)?;
         match self.client.control(CONTROL_TIMEOUT)? {
@@ -2565,16 +2848,65 @@ impl Vm {
         );
     }
 
-    /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.
+    /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone. Stops at the
+    /// first that does not come whole before `until`.
     pub fn bring_caches(
         &self,
         workspace: &Path,
+        caches: &[Caches],
+        cancel: &AtomicBool,
+        until: Instant,
+    ) -> Brought {
+        let brought = self.bring_each(workspace, caches, cancel, until);
+        // A file that only got another name or owner is still read from the drive now, after the job was judged.
+        match self.caches_are_sound() {
+            true => brought,
+            false => Brought {
+                whole: 0,
+                stopped: Some(NotCopied::Changed),
+            },
+        }
+    }
+
+    fn bring_each(
+        &self,
+        workspace: &Path,
+        caches: &[Caches],
+        cancel: &AtomicBool,
+        until: Instant,
+    ) -> Brought {
+        // One budget for all: they come off the guest's one disk.
+        let mut left = self.stream_budget;
+        for (whole, one) in caches.iter().enumerate() {
+            let why = if Instant::now() >= until {
+                NotCopied::Late
+            } else if let Err(error) = self.bring(workspace, one, &mut left, cancel, until) {
+                match cancel.load(Ordering::Acquire) {
+                    true => NotCopied::Canceled,
+                    false => not_copied(&error, Instant::now() >= until),
+                }
+            } else {
+                continue;
+            };
+            return Brought {
+                whole,
+                stopped: Some(why),
+            };
+        }
+        Brought {
+            whole: caches.len(),
+            stopped: None,
+        }
+    }
+
+    fn bring(
+        &self,
+        workspace: &Path,
         caches: &Caches,
+        left: &mut u64,
         cancel: &AtomicBool,
         until: Instant,
     ) -> Result<()> {
-        // One budget for all: they come off the guest's one disk.
-        let mut left = self.stream_budget;
         let mut bring = |root: &str, path: &str, host: &Path, layer: bool| {
             let root = root.to_owned();
             let request = if layer {
@@ -2586,29 +2918,45 @@ impl Vm {
                     links: true,
                 }
             };
-            self.client.receive(&root, &request, |stream| {
-                let stream = Cancelable {
-                    stream,
-                    cancel,
-                    until,
-                };
-                unpack_bounded(stream, host, &mut left, layer)
-            })
+            self.client
+                .receive(&root, &request, |stream| {
+                    let stream = Cancelable {
+                        stream,
+                        cancel,
+                        until,
+                    };
+                    unpack_bounded(stream, host, &mut *left, layer)
+                })
+                .map_err(|error| match cancel.load(Ordering::Acquire) {
+                    true => error,
+                    false => self.blamed(error),
+                })
         };
         for rel in &caches.views {
             // Only a real directory is replaced: a path the job's checkout made a link or a file, or one that
             // lies behind such a link, is left to publication, which resolves it without following links.
-            if clear_view(workspace, rel)? {
-                bring(&guest_path(WORKSPACE_MOUNT), rel, workspace, false)?;
+            if !clear_view(workspace, rel)? {
+                continue;
+            }
+            let host = workspace.join(rel);
+            let shown = self.writable.iter().find(|one| one.host == host);
+            match shown.and_then(|one| Some((one, one.lower.as_ref()?))) {
+                Some((one, lower)) => {
+                    // As for a mount below, but an artifact may have come here, and gone again.
+                    let time = fs::metadata(lower)?.modified()?;
+                    fs::File::open(&host)?.set_modified(time)?;
+                    bring(&one.root, ".", &host, true)?;
+                }
+                None => bring(&guest_path(WORKSPACE_MOUNT), rel, workspace, false)?,
             }
         }
-        for Writable { root, host, layer } in &self.writable {
+        for Writable { root, host, lower } in &self.writable {
             if caches.mounts.contains(host) {
                 // The layer's own time stands for the tree below it, until the guest says that the job changed it.
-                if !layer {
+                if lower.is_none() {
                     clear_dir(host)?;
                 }
-                bring(root, ".", host, *layer)?;
+                bring(root, ".", host, lower.is_some())?;
             }
         }
         Ok(())
@@ -2628,6 +2976,7 @@ impl Vm {
         }
         self.client
             .get_into(&guest_path(WORKSPACE_MOUNT), roots, workspace, &mut left)
+            .map_err(|error| self.blamed(error))
     }
 
     pub fn destroy(self) -> Result<()> {
@@ -2671,7 +3020,7 @@ impl Vm {
         Ok(())
     }
 
-    fn remove(&self) -> Result<()> {
+    pub(crate) fn remove(&self) -> Result<()> {
         if self.gone.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2691,10 +3040,25 @@ impl Vm {
 
 /// A handle that goes away without `destroy` (an attempt thread that panics, an early return) must not leave
 /// its VM running: the scope is killed and the directory removed, as `destroy` does. A worker that dies
-/// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead.
+/// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead. After a
+/// failure here the directory is still there, and whoever holds the attempt removes the VM by it.
 impl Drop for Vm {
     fn drop(&mut self) {
         let _ = self.remove();
+    }
+}
+
+/// Removes what a failed start left. A machine that does not stop keeps its directory, by which it is found.
+fn undo_start(systemctl: &OsStr, root: &Path, attempt: AttemptId, error: Error) -> Error {
+    let dir = vm_dir(root, attempt);
+    // Nothing asks for the scope before the script is there, so without it systemd is not needed to say so.
+    let removed = match net::launch_script(&dir).try_exists() {
+        Ok(false) => remove_dir(&dir),
+        _ => remove_named_with(systemctl, root, attempt),
+    };
+    match removed {
+        Ok(()) => error,
+        Err(left) => Error::Unremoved(format!("{error}; its microVM is left: {left}")),
     }
 }
 
@@ -2977,25 +3341,24 @@ fn last_lines(text: &[u8]) -> String {
     }
 }
 
-/// Whether `systemctl is-active` said the unit is up (or coming up or going down).
-fn unit_running(output: &std::process::Output) -> bool {
-    matches!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "active" | "activating" | "deactivating" | "reloading"
-    )
-}
-
 /// Kills and stops the VM's scope, then checks it is gone: a VM that may still be running must not have its
-/// files removed or its attempt abandoned. A `systemctl` that cannot run at all means no scope can exist.
+/// files removed or its attempt abandoned. A machine without `systemctl` has no scopes; one whose `systemctl` cannot
+/// say how the scope is may still run it.
 fn stop_unit(systemctl: &OsStr, unit: &str) -> Result<()> {
     let scope = format!("{unit}.scope");
     let _ = systemctl_user(systemctl, &["kill", "--signal=SIGKILL", &scope]);
     let _ = systemctl_user(systemctl, &["stop", &scope]);
-    match systemctl_user(systemctl, &["is-active", &scope]) {
-        Ok(status) if unit_running(&status) => {
-            Err(Error::Runtime("the VM's scope is still running".into()))
-        }
-        _ => Ok(()),
+    let answer = match systemctl_user(systemctl, &["is-active", &scope]) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        answer => answer?,
+    };
+    match answer.stdout.trim_ascii() {
+        b"inactive" | b"failed" | b"unknown" => Ok(()),
+        b"" => Err(Error::Runtime(format!(
+            "whether the VM's scope still runs is not known: {}",
+            String::from_utf8_lossy(&answer.stderr).trim()
+        ))),
+        _ => Err(Error::Runtime("the VM's scope is still running".into())),
     }
 }
 
@@ -3115,10 +3478,20 @@ pub fn remove_named(root: &Path, attempt: AttemptId) -> Result<()> {
     remove_named_with(OsStr::new(SYSTEMCTL), root, attempt)
 }
 
+/// Stops the VM's scope and keeps its directory.
+pub(crate) fn stop_named(root: &Path, attempt: AttemptId) -> Result<()> {
+    let dir = vm_dir(root, attempt);
+    stop_vm(OsStr::new(SYSTEMCTL), &dir, &unit_name(root, attempt))
+}
+
 fn remove_named_with(systemctl: &OsStr, root: &Path, attempt: AttemptId) -> Result<()> {
     let dir = vm_dir(root, attempt);
     stop_vm(systemctl, &dir, &unit_name(root, attempt))?;
-    door::close(&dir);
+    remove_dir(&dir)
+}
+
+fn remove_dir(dir: &Path) -> Result<()> {
+    door::close(dir);
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::Io(e)),
         _ => Ok(()),
@@ -3128,6 +3501,17 @@ fn remove_named_with(systemctl: &OsStr, root: &Path, attempt: AttemptId) -> Resu
 /// Whether the attempt runs in a VM here (its directory exists from the start of its start to destroy).
 pub fn exists(root: &Path, attempt: AttemptId) -> bool {
     vm_dir(root, attempt).is_dir()
+}
+
+/// What the VM of an attempt that asked for `memory` bytes takes of this machine, if it is there.
+pub(crate) fn reserved(root: &Path, attempt: AttemptId, memory: u64) -> Option<u64> {
+    let dir = vm_dir(root, attempt);
+    let system = match door::of(&dir) {
+        Some(_) => System::Windows,
+        None => System::Linux,
+    };
+    dir.is_dir()
+        .then(|| memory::reserved_bytes(system.counted(memory)))
 }
 
 /// The attempts whose VM directories remain, for startup reconciliation.
@@ -3197,6 +3581,13 @@ pub fn reconcile(root: &Path) -> Result<usize> {
 }
 
 fn reconcile_with(systemctl: &OsStr, root: &Path) -> Result<usize> {
+    for (note, new) in unwritten::damaged(&images_dir(root))? {
+        // An image takes its snapshots with it.
+        remove_guest_image(root, &new);
+        snapshot::remove(root, &new);
+        fs::remove_file(note)?;
+    }
+    snapshot::remove_unfinished(root);
     let mut leftover = owned(root);
     if root.join(DIR).is_dir() {
         for attempt in listed_units(systemctl, root)? {
@@ -3853,7 +4244,7 @@ mod tests {
         for file in ["state", "mem", "scratch.ext4"] {
             fs::write(staged.join(file), vec![9u8; bytes]).unwrap();
         }
-        snapshot::publish(root, &name, &staged).unwrap();
+        snapshot::publish(root, &name, saved::VMM, "0123456789abcdef", &staged).unwrap();
         name
     }
 
@@ -3878,6 +4269,54 @@ mod tests {
             "a snapshot is useless without its root file system"
         );
         assert!(snapshot::open(root.path(), &other).is_some());
+    }
+
+    #[test]
+    fn a_start_after_a_power_cut_removes_the_guest_images_and_snapshots_that_were_new() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let systemctl = FakeSystemctl::new(temp.path(), "inactive", "", 0);
+        let (new, old) = (image_ref(DIGEST), image_ref(OTHER));
+        plant_image(&root, &new, DIGEST, 1000);
+        plant_image(&root, &old, OTHER, 1000);
+        let new = image_key(&Store::Shared, &new);
+        let old = image_key(&Store::Shared, &old);
+        let of_new = plant_snapshot(&root, &new, "aaaaaaaaaaaaaaaa", 16);
+        let new_of_old = plant_snapshot(&root, &old, "bbbbbbbbbbbbbbbb", 16);
+        let old_of_old = plant_snapshot(&root, &old, "cccccccccccccccc", 16);
+        let dir = images_dir(&root);
+        for name in [&new, &new_of_old] {
+            drop(unwritten::note(&dir, name).unwrap());
+        }
+        let start = || {
+            reconcile_with(systemctl.program.as_os_str(), &root).unwrap();
+            let there = [&of_new, &new_of_old, &old_of_old]
+                .map(|name| snapshot::open(&root, name).is_some());
+            (guest_images(&root).len(), there)
+        };
+        assert_eq!(start(), (2, [true; 3]), "the same boot");
+
+        for note in fs::read_dir(dir.join("sentinel-unwritten")).unwrap() {
+            let note = note.unwrap().path();
+            let text = fs::read_to_string(&note).unwrap();
+            let (_, name) = text.split_once('\n').unwrap();
+            fs::write(&note, format!("the-boot-before\n{name}")).unwrap();
+        }
+        assert_eq!(start(), (1, [false, false, true]));
+        assert!(unwritten::damaged(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_start_removes_the_snapshot_a_killed_worker_was_about_to_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let systemctl = FakeSystemctl::new(temp.path(), "inactive", "", 0);
+        let name = plant_snapshot(&root, &"f".repeat(32), "aaaaaaaaaaaaaaaa", 16);
+        let staged = snapshot::staging(&root, &name, "dead").unwrap();
+        fs::write(staged.join("mem"), b"of a private image").unwrap();
+        reconcile_with(systemctl.program.as_os_str(), &root).unwrap();
+        assert!(!staged.exists());
+        assert!(snapshot::open(&root, &name).is_some());
     }
 
     #[test]
@@ -3908,6 +4347,59 @@ mod tests {
         let young = plant_snapshot(root.path(), &lost_key, "dddddddddddddddd", 16);
         assert_eq!(sweep_guest_orphans(root.path()), 0);
         assert!(snapshot::open(root.path(), &young).is_some());
+    }
+
+    #[test]
+    fn a_start_removes_what_former_agents_left_and_nothing_of_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = root.path().join(name);
+            fs::write(&path, name).unwrap();
+            path
+        };
+        let setup = Setup {
+            monitor: Monitor::Firecracker(file("firecracker")),
+            kernel: file("vmlinux"),
+            agent: file("agent"),
+            snapshots: true,
+        };
+        let own = initramfs(root.path(), &setup).unwrap();
+        let dir = own.parent().unwrap();
+        for name in [
+            "initramfs-0000000000000000.cpio",
+            ".initramfs-0000000000000000.0.1",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let key = "f".repeat(32);
+        let former = plant_snapshot(root.path(), &key, "aaaaaaaaaaaaaaaa", 16);
+        assert_eq!(remove_former(root.path(), &setup).unwrap(), 3);
+        assert!(own.exists());
+        assert!(snapshot::open(root.path(), &former).is_none());
+        assert_eq!(remove_former(root.path(), &setup).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_job_whose_guest_image_is_there_needs_no_image_unless_the_registry_has_to_be_asked() {
+        let root = tempfile::tempdir().unwrap();
+        let image = image_ref(DIGEST);
+        let images = crate::images::Images::with_download(|_, _, _, _, _| panic!("not needed"));
+        let ready =
+            |credential| images.ready_guest(root.path(), &image, credential, &Store::Shared);
+        assert!(ready([0; 32]).is_none());
+        let (rootfs, _) = plant_image(root.path(), &image, DIGEST, 1000);
+        assert!(ready([1; 32]).is_none(), "a tenant's own access is checked");
+        assert!(!images.holds(DIGEST));
+        let held = ready([0; 32]).unwrap();
+        assert_eq!(held.rootfs, rootfs);
+        assert!(images.holds(DIGEST), "it counts as used");
+        let key = image_key(&Store::Shared, &image);
+        assert!(
+            !remove_guest_image(root.path(), &key),
+            "until the VM has it"
+        );
+        drop(held);
+        assert!(remove_guest_image(root.path(), &key));
     }
 
     #[test]
@@ -4067,6 +4559,60 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_that_broke_with_its_vm_is_told_as_the_end_of_the_vm() {
+        let broken = || Error::Io(io::ErrorKind::BrokenPipe.into());
+        let told = |script: &str, error: Error| {
+            let dir = tempfile::tempdir().unwrap();
+            let (console, output) = Console::open().unwrap();
+            let vmm = Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(output)
+                .spawn()
+                .unwrap();
+            let vmm = Mutex::new(vmm);
+            let told = blamed(error, &vmm, dir.path(), &console).to_string();
+            let mut vmm = vmm.into_inner().unwrap();
+            let _ = vmm.kill();
+            vmm.wait().unwrap();
+            told
+        };
+        let killed = told("sleep 0.1; echo 137 1 >ended", broken());
+        assert!(killed.contains("memory ran out"), "{killed}");
+        let crashed = told("echo 'Kernel panic - not syncing'", broken());
+        assert!(crashed.contains("Kernel panic"), "{crashed}");
+        let closed = || Error::Runtime("the guest agent closed the connection".into());
+        assert!(told("echo 137 1 >ended", closed()).contains("memory ran out"));
+        // One that still runs, and an error that no end of it can make.
+        assert_eq!(told("read -r _", broken()), broken().to_string());
+        let canceled = canceled_start().to_string();
+        assert_eq!(told("echo 137 1 >ended", canceled_start()), canceled);
+    }
+
+    #[test]
+    fn bounds_that_a_drop_in_changed_are_noticed() {
+        let job = (1 << 30) + 1_000;
+        let page = |bytes: u64| (bytes / 4096 * 4096).to_string();
+        let high = page(memory::high_bytes(job));
+        let max = page(memory::reserved_bytes(job));
+        assert_eq!(other_bounds(job, &high, &max), None);
+        let told = other_bounds(job, &high, "max").unwrap();
+        assert!(told.contains("memory.max max instead of"), "{told}");
+        assert!(other_bounds(job, "max", &max).is_some());
+    }
+
+    #[test]
+    fn only_a_vmm_that_was_killed_is_one_that_was_lost() {
+        assert!(lost_by("137 1\n").unwrap().contains("memory ran out"));
+        assert!(lost_by("137 0\n").unwrap().contains("from outside"));
+        // Shut down by the guest, ended by an error of its own, and stopped.
+        for own in ["0 0", "1 0", "148 0", "143 0", "0 2", ""] {
+            assert_eq!(lost_by(own), None, "{own}");
+        }
+    }
+
+    #[test]
     fn scopes_are_named_per_data_root() {
         let attempt = AttemptId::new();
         let (a, b) = (Path::new("/data/worker-a"), Path::new("/data/worker-b"));
@@ -4169,7 +4715,20 @@ mod tests {
         let running = FakeSystemctl::new(temp.path(), "active", "", 0);
         assert!(remove_named_with(running.program.as_os_str(), &root, attempt).is_err());
         assert!(dir.exists(), "the VM is still found by name");
+        net::install(&dir, None, false).unwrap();
+        let failed = undo_start(
+            running.program.as_os_str(),
+            &root,
+            attempt,
+            canceled_start(),
+        );
+        std::assert_matches!(failed, Error::Unremoved(_));
+        assert!(dir.exists(), "and after a failed start too");
         assert!(reconcile_with(running.program.as_os_str(), &root).is_err());
+        // Without the user's bus it answers nothing on its output.
+        let silent = FakeSystemctl::new(temp.path(), "", "", 0);
+        assert!(remove_named_with(silent.program.as_os_str(), &root, attempt).is_err());
+        assert!(dir.exists(), "nobody knows whether it still runs");
         let stopped = FakeSystemctl::new(temp.path(), "inactive", "", 0);
         remove_named_with(stopped.program.as_os_str(), &root, attempt).unwrap();
         assert!(!dir.exists());
@@ -4472,6 +5031,40 @@ mod tests {
         assert!(workspace.join("kept/old").exists());
         clear_path(&workspace, ".").unwrap();
         assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn what_kept_a_cache_from_coming_is_said_without_the_guests_words() {
+        let host = tempfile::tempdir().unwrap();
+        let unpacked = |kind, name: &str, target: &str| {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(0o644);
+            builder.append_link(&mut header, name, target).unwrap();
+            let archive = builder.into_inner().unwrap();
+            let mut left = 1 << 20;
+            unpack_bounded(archive.as_slice(), host.path(), &mut left, false)
+        };
+        let missing = unpacked(tar::EntryType::Link, "s3cret", "nowhere").unwrap_err();
+        let missing = not_copied(&Error::Io(missing), false);
+        assert_eq!(
+            missing.to_string(),
+            "not copied out of the microVM: the worker could not make a hard link (entity not found)"
+        );
+        let guest = |message: &str| not_copied(&Error::Runtime(message.into()), false);
+        let unread = guest("/job/cache/c: get /job/cache/c: s3cret: no (os error 5)");
+        assert_eq!(unread, NotCopied::Unread(Some(5)));
+        assert!(!unread.to_string().contains("s3cret"));
+        assert_eq!(guest("firecracker exited: s3cret"), NotCopied::Lost);
+        let io = |error| not_copied(&Error::Io(error), false);
+        assert_eq!(io(io::ErrorKind::StorageFull.into()), NotCopied::NoSpace);
+        let exceeded = io::Error::new(io::ErrorKind::FileTooLarge, STREAM_EXCEEDED);
+        assert_eq!(io(exceeded), NotCopied::TooLarge);
+        assert_eq!(io(io::Error::other(STOPPED_SENDING)), NotCopied::Lost);
+        assert_eq!(io(io::Error::other("s3cret")), NotCopied::Garbled);
+        assert_eq!(not_copied(&Error::Timeout("copy"), true), NotCopied::Late);
     }
 
     #[test]

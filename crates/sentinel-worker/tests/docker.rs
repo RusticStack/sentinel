@@ -29,7 +29,7 @@ struct Job {
 }
 
 fn pull(image: &str) {
-    let present = std::process::Command::new("podman")
+    let present = sentinel_worker::podman::command()
         .args(["image", "exists", image])
         .status()
         .is_ok_and(|status| status.success());
@@ -72,7 +72,7 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
     };
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("source"), "checked out").unwrap();
-    Vm::start_canceled(
+    let vm = Vm::start_canceled(
         root,
         &setup,
         WorkerId::new(),
@@ -92,7 +92,9 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
         Network::Egress(Default::default()),
         &AtomicBool::new(false),
     )
-    .unwrap()
+    .unwrap();
+    sentinel_worker::microvm::settle_templates(root);
+    vm
 }
 
 impl Job {
@@ -229,12 +231,12 @@ docker compose pull -q"#,
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn testcontainers_finds_the_engine_without_being_told() {
-    let python = std::process::Command::new("podman")
+    let python = sentinel_worker::podman::command()
         .args(["pull", "-q", &format!("{M}/python:3.13-slim")])
         .status()
         .unwrap();
     assert!(python.success());
-    let digest = std::process::Command::new("podman")
+    let digest = sentinel_worker::podman::command()
         .args(["image", "inspect", "--format", "{{index .RepoDigests 0}}"])
         .arg(format!("{M}/python:3.13-slim"))
         .output()

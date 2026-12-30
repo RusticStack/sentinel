@@ -11,8 +11,16 @@ use std::{
     time::Duration,
 };
 
-use tracing::Dispatch;
-use tracing_subscriber::fmt::MakeWriter;
+use sentinel_core::{UnixMillis, service_log::ServiceLog};
+use tracing::{
+    Dispatch, Event, Level, Subscriber,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{
+    Layer,
+    fmt::MakeWriter,
+    layer::{Context, SubscriberExt},
+};
 
 use crate::{LogFormat, LogLevel};
 
@@ -119,6 +127,59 @@ impl<'a> MakeWriter<'a> for QueueWriter {
     }
 }
 
+/// Hands the warnings and errors that the level lets through to the [`ServiceLog`] too.
+struct Keep(Option<Arc<ServiceLog>>);
+
+impl<S: Subscriber> Layer<S> for Keep {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let level = *event.metadata().level();
+        let Some(log) = self.0.as_ref().filter(|_| level <= Level::WARN) else {
+            return;
+        };
+        let mut said = Said::default();
+        event.record(&mut said);
+        let text = match (said.message.is_empty(), said.fields.is_empty()) {
+            (false, false) => format!("{} ({})", said.message, said.fields),
+            (true, _) => said.fields,
+            (false, true) => said.message,
+        };
+        let error = level == Level::ERROR;
+        log.keep(error, &said.event, &text, UnixMillis::now());
+    }
+}
+
+#[derive(Default)]
+struct Said {
+    event: String,
+    message: String,
+    fields: String,
+}
+
+impl Said {
+    fn add(&mut self, name: &str, value: &str) {
+        let value = value.replace(char::is_control, " ");
+        match name {
+            "event" => self.event = value,
+            "message" => self.message = value,
+            // The setup token: whoever has the machine may read it, this log also goes over the network.
+            "token" => {}
+            _ => {
+                let space = if self.fields.is_empty() { "" } else { " " };
+                self.fields.push_str(&format!("{space}{name}={value}"));
+            }
+        }
+    }
+}
+
+impl Visit for Said {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.add(field.name(), value);
+    }
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.add(field.name(), &format!("{value:?}"));
+    }
+}
+
 pub struct Diagnostics {
     dispatch: Dispatch,
     writer: QueueWriter,
@@ -127,14 +188,20 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
-    pub fn stderr(format: LogFormat, level: LogLevel) -> io::Result<Self> {
-        Self::with_sink(format, level, io::stderr())
+    pub fn stderr(
+        format: LogFormat,
+        level: LogLevel,
+        kept: Option<Arc<ServiceLog>>,
+    ) -> io::Result<Self> {
+        Self::with_sink(format, level, io::stderr(), kept)
     }
 
+    /// `kept` gets the warnings and errors as well.
     pub fn with_sink(
         format: LogFormat,
         level: LogLevel,
         mut sink: impl Write + Send + 'static,
+        kept: Option<Arc<ServiceLog>>,
     ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE_CAPACITY);
         let (done_sender, done) = mpsc::sync_channel(1);
@@ -168,13 +235,14 @@ impl Diagnostics {
             .with_max_level(level)
             .with_ansi(false);
         let dispatch = match format {
-            LogFormat::Text => Dispatch::new(subscriber.finish()),
+            LogFormat::Text => Dispatch::new(subscriber.finish().with(Keep(kept))),
             LogFormat::Json => Dispatch::new(
                 subscriber
                     .json()
                     .with_current_span(false)
                     .with_span_list(false)
-                    .finish(),
+                    .finish()
+                    .with(Keep(kept)),
             ),
         };
         Ok(Self {
@@ -240,7 +308,7 @@ mod tests {
     fn events_below_the_level_are_left_out_and_oversized_records_are_dropped_whole() {
         let capture = Capture::default();
         let mut logs =
-            Diagnostics::with_sink(LogFormat::Json, LogLevel::Warn, capture.clone()).unwrap();
+            Diagnostics::with_sink(LogFormat::Json, LogLevel::Warn, capture.clone(), None).unwrap();
         tracing::dispatcher::with_default(logs.dispatch(), || {
             tracing::info!("filtered");
             tracing::warn!("retained");
@@ -253,6 +321,43 @@ mod tests {
         assert_eq!(lines.lines().count(), 1);
         let record: serde_json::Value = serde_json::from_str(lines.trim()).unwrap();
         assert_eq!(record["fields"]["message"], "retained");
+    }
+
+    #[test]
+    fn warnings_and_errors_are_kept_without_the_setup_token() {
+        let kept = Arc::new(ServiceLog::new(UnixMillis(0)));
+        let log = |level| {
+            let kept = Some(Arc::clone(&kept));
+            Diagnostics::with_sink(LogFormat::Text, level, io::sink(), kept).unwrap()
+        };
+        tracing::dispatcher::with_default(log(LogLevel::Info).dispatch(), || {
+            tracing::info!(event = "api_listening", "not a fault");
+            tracing::warn!(event = "setup_required", token = %"sntl_secret", file = %"/a", "setup is open");
+            tracing::error!(event = "service_failed", error = "one\ntwo");
+        });
+        tracing::dispatcher::with_default(log(LogLevel::Error).dispatch(), || {
+            tracing::warn!(event = "poll_failed", "the level leaves it out");
+        });
+        let said: Vec<_> = kept
+            .entries()
+            .into_iter()
+            .map(|each| (each.error, each.event, each.text))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    true,
+                    "service_failed".to_owned(),
+                    "error=one two".to_owned()
+                ),
+                (
+                    false,
+                    "setup_required".to_owned(),
+                    "setup is open (file=/a)".to_owned()
+                ),
+            ]
+        );
     }
 
     struct StalledSink {
@@ -281,6 +386,7 @@ mod tests {
                 started: started_tx,
                 release: release_rx,
             },
+            None,
         )
         .unwrap();
         tracing::dispatcher::with_default(logs.dispatch(), || tracing::info!("first"));
@@ -309,7 +415,8 @@ mod tests {
                 Ok(())
             }
         }
-        let mut logs = Diagnostics::with_sink(LogFormat::Json, LogLevel::Info, BrokenSink).unwrap();
+        let mut logs =
+            Diagnostics::with_sink(LogFormat::Json, LogLevel::Info, BrokenSink, None).unwrap();
         tracing::dispatcher::with_default(logs.dispatch(), || tracing::info!("lost"));
         assert!(logs.shutdown(LIMIT));
         assert_eq!(logs.losses().io_errors, 1);

@@ -629,11 +629,14 @@ jobs:
         .writer()
         .write(move |tx| dispatch::acknowledge(tx, w, offer.attempt, offer.fence, at(2_500)))
         .unwrap();
-    let lapsed = at(2_400 + dispatch::DEFAULT_LEASE_MS + 1);
+    let lapsed = at(2_500 + dispatch::DEFAULT_LEASE_MS + 1);
     let logs = Arc::clone(&f.logs);
     f.store
         .writer()
-        .write(move |tx| dispatch::expire(tx, offer.attempt, lapsed, Some(&logs)))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::expire(tx, &leases, offer.attempt, lapsed, Some(&logs))
+        })
         .unwrap();
     assert_eq!(state(&f, extra), JobState::Terminal(Outcome::InfraFailed));
     let names: Vec<String> = artifact_states(&f, run)

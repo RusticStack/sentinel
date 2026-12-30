@@ -79,6 +79,10 @@ const DAY: &str = "0, 8, {row}.repo_id";
 const UNSTARTED: &str =
     "0, CASE WHEN {row}.state = 3 OR ({row}.state < 2 AND {row}.detail IS NOT NULL)
     THEN 8 ELSE 0 END, {row}.repo_id";
+/// A commit without a run is on the page of its repository. One with a run tells whoever watches the run.
+const FOLLOWED: &str =
+    "0, CASE WHEN EXISTS(SELECT 1 FROM github_commits g WHERE g.repo_id = {row}.repo_id
+        AND g.head_sha = {row}.head_sha) THEN 8 ELSE 0 END, {row}.repo_id";
 const MACHINE: &str = "1, 6, {row}.id";
 /// On a machine others use too, their jobs may have brought it about: then it is the platform administrators' to know.
 const HELD_OFF: &str = "(SELECT CASE WHEN p.owner_tenant_id IS NOT NULL AND NOT EXISTS(
@@ -148,6 +152,12 @@ const RULES: &[Rule] = &[
     rule("attempt_failures", On::Insert, FAILURE),
     rule("attempt_failures", On::Delete, FAILURE),
     rule("attempt_failures", On::Update(&["body"]), FAILURE),
+    rule("github_checks", On::Insert, FOLLOWED),
+    rule(
+        "github_checks",
+        On::Update(&["check_id", "status", "conclusion"]),
+        FOLLOWED,
+    ),
     rule("repo_days", On::Insert, DAY),
     rule(
         "repo_days",

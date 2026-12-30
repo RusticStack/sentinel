@@ -21,13 +21,15 @@ For whoever keeps Sentinel running: is it healthy, what to watch, how much it st
 | Code | Meaning | Do |
 |---|---|---|
 | `disk_below_watermark` | Too little free space: no new jobs, uploads or artifacts until it recovers | [Free space](#storage) |
-| `backup_failing` | The last scheduled backup failed | Read the backups page, or the log |
+| `backup_failing` | The schedule's last backup failed, even if one by hand has worked since | Read the backups page, or the log |
 | `backup_incomplete` | The last backup is usable, but some stored files were missing or damaged and are not in it | `sudo sentinel admin objects verify` names them |
 | `no_workers_connected` | No machine is connected | [Workers](workers.md) |
 
 ## Logs
 
 Both services write to the journal: `journalctl -u sentinel-server`, `journalctl -u sentinel-worker`. Every line has an `event` that does not change with the wording. `log_format = "json"` and `log_level` are in the [configuration](configuration.md). The log names no secret, no address of a person and no output of a job; job output is on the run's page.
+
+**Platform > Service log** shows the last 256 warnings and errors of the controller without a login on the machine. It is held in memory, so a restart empties it, and it has no lines of the web interface or the workers. It leaves out what `log_level` leaves out, and the setup token.
 
 | Event | Meaning | Do |
 |---|---|---|
@@ -42,7 +44,9 @@ Both services write to the journal: `journalctl -u sentinel-server`, `journalctl
 | `executor_unavailable` | A worker cannot run jobs; the reason follows. It tries again by itself | Usually Podman or cgroup v2 ([workers](workers.md)) |
 | `image_pull_failed` | A worker could not fetch an image. The line has Podman's whole error with the mirrors and proxies of that machine, which the run's page leaves out, and does not name the image | That machine's `registries.conf`, proxy and network |
 | `offer_refused_low_disk` | A worker has too little free space for a job | Free space on that machine |
-| `attempt_cleanup_failed` | A worker could not remove what a job left; it tries again every 30 seconds | If it repeats, look at that machine's Podman |
+| `attempt_cleanup_failed` | A worker could not remove what a job left. It tries again, at least once a minute. What the job reserved stays taken while something of it may still use memory | Nothing yet |
+| `container_unseen` | The worker did not find the cgroup of a job's container. The job runs as usual, but if its lease is lost, only Podman can end it | If it comes with every job, that machine's Podman |
+| `sandbox_stuck` | The container or microVM of a job could not be removed for ten minutes; said once | That machine's Podman, for a microVM its `systemctl --user`. A restart of the worker removes what is left before it takes jobs |
 
 ## Metrics
 
@@ -72,7 +76,8 @@ A token lasts at most 90 days, so plan to replace it. No metric names an organiz
 | `sentinel_storage_free_bytes`, `_reserve_bytes`, `_metadata_bytes`, `_stored_bytes`, `_inflight_bytes`, `_admission_open` | The disk; `_admission_open` is 0 when new work waits for space |
 | `sentinel_storage_class_bytes{class}` | `artifacts`, `uploads`, `logs`, `remote_cache`, `worker_cache` |
 | `sentinel_storage_tenants{state}` | Organizations that are `ok`, `soft` or `hard` against their quota |
-| `sentinel_backup_last_success_seconds`, `_last_failed`, `_last_objects_lost` | Backups, when configured |
+| `sentinel_backup_last_success_seconds`, `_last_failed` | Backups of the schedule, when configured. Those by hand do not count |
+| `sentinel_backup_last_objects_lost` | What the newest backup lacks, whoever asked for it |
 | `sentinel_github_check_publications{state}`, `sentinel_github_oldest_pending_seconds` | Results on their way to GitHub |
 | `sentinel_mail_outbox{state}`, `sentinel_mail_oldest_pending_seconds` | Mail, when configured |
 | `sentinel_http_requests_total{class}`, `_request_duration_seconds`, `_rate_limited_total`, `_streams`, `_parked_polls` | The API |
@@ -122,7 +127,7 @@ Artifact classes: `debug` is kept at most 7 days, `standard` 30, `evidence` and 
 
 **The disk.** The controller holds back a reserve for its database: a 64th of the disk (1 to 16 GiB), or twice the size of the database if that is more. When free space falls to a 32nd of the disk (2 to 32 GiB) above the reserve, new jobs, uploads and artifacts wait until there is twice that. The controller keeps the free space of each hour for a week. When at that rate the disk is full within 7 days, the pages of the platform say so, the journal has `disk_filling`, and its administrators get a mail where [mail](configuration.md#email-delivery) is set up, at most once a week. It takes a day of figures first. To make room, clean up, lower a retention or a quota, or use a larger disk. Do not delete files in the data directory yourself: they count as damage.
 
-A changed retention also applies to what is stored: logs follow it in both directions, artifacts only get shorter. Expired content goes within minutes. The storage page shows what was removed.
+A changed retention also applies to what is stored: logs follow it in both directions, artifacts only get shorter. A shorter time deletes, so the page first counts what would go, then asks for the name and the password, as for a clean-up below, and holds ten minutes later. Until then the page shows it with a button that calls it off, and the audit has both. `sentinel admin settings set` on the controller's machine asks nothing and holds at once. Expired content goes within minutes after that. The storage page shows what was removed.
 
 **Who takes it.** The page Storage and backups of the platform lists the organizations by what they take, the largest first, and each opens its repositories: artifacts, logs and shared cache. An organization's administrators see their own repositories on its storage page. The size of the database and of the backups stands beside it; backups are measured each time one is made.
 
@@ -157,6 +162,8 @@ sudo sentinel admin backup create --to /mnt/backup/sentinel     # now; the stora
 sudo sentinel admin backup list --dir /mnt/backup/sentinel
 sudo sentinel admin backup verify --dir /mnt/backup/sentinel    # reads everything; exit status 2 when something is wrong
 ```
+
+Backups made by hand are counted apart: in the controller's directory the newest 3 of them stay. They delete none that the schedule made, the schedule deletes none of them, and it does not wait longer because of one. In any other directory, and while the controller is stopped, `backup create` deletes nothing.
 
 Run `verify` every week and after every problem with a disk. Copy the directory off the machine with a tool of your choice.
 

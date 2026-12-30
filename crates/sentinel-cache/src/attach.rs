@@ -73,6 +73,8 @@ pub struct Attached {
     pub basis: Basis,
     /// The one time every restored file was given, when that is not the time its listing records.
     pub at: Option<i64>,
+    /// Whether the files were copied only to give them that time, and the next job could be shown this copy instead.
+    pub keeps: bool,
     /// The latest time of anything restored. Every source that is not known to be unchanged has to be newer.
     pub newest: Option<i64>,
     pub targets: Vec<Target>,
@@ -107,7 +109,8 @@ pub enum Committed {
         reused_bytes: u64,
     },
     Skipped(SkipReason),
-    Failed,
+    /// Why, in one word of ours for the job's record.
+    Failed(&'static str),
 }
 
 impl Attached {
@@ -119,6 +122,18 @@ impl Attached {
     pub fn entry_dir(&self, cache_root: &std::path::Path) -> PathBuf {
         self.scope
             .entry_dir(cache_root, entry_key(self.scope.class, &self.key))
+    }
+
+    /// Has no other job find the generation this one was given, once its files are known to have changed. Jobs that have it
+    /// keep it. Another that takes its place this instant may be lost with it, which costs a cache and nothing else.
+    pub fn withdraw(&self, cache_root: &std::path::Path) -> std::io::Result<()> {
+        let entry = self.entry_dir(cache_root);
+        match crate::restore::current(&entry) {
+            Ok((name, _)) if self.generation.as_ref() == Some(&name) => {
+                std::fs::remove_file(entry.join(crate::scope::CURRENT_NAME))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// What the restore paid before the job could start: waiting for the entry plus the clone.
@@ -240,6 +255,7 @@ mod tests {
             refused: false,
             basis: Basis::default(),
             at: None,
+            keeps: false,
             newest: None,
             targets: Vec::new(),
             finished: false,

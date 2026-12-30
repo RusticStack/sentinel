@@ -37,7 +37,11 @@ use crate::{
     State,
     auth::{Identity, Via},
     http::Request,
-    routes::{Route, body_limit, err, identify, ok, parse, store_error},
+    routes::{
+        Route, body_limit, err, identify, ok, parse,
+        proof::{Final, last_step},
+        store_error,
+    },
 };
 
 const MAX_BODY_BYTES: usize = 4 << 10;
@@ -489,7 +493,25 @@ fn remove(state: &State, request: &mut Request, slug: Option<&str>) -> Route {
             Scopes::PLATFORM_ADMIN
         },
     )?;
-    let body = reason_body(request)?;
+    let app = state
+        .store
+        .read(|c| {
+            let tenant = match slug {
+                Some(slug) => {
+                    let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+                    authz::require_tenant_admin(c, who.principal, tenant)?;
+                    Some(tenant)
+                }
+                None => {
+                    who.authority().require_platform(c)?;
+                    None
+                }
+            };
+            stored::owned(c, tenant)?.ok_or(StoreError::NotFound)
+        })
+        .map_err(store_error)?;
+    let body = Final::read(request)?;
+    last_step(state, request, &who, body.proof.as_ref(), &app.name)?;
     let (authority, principal, slug, now) = (
         who.authority(),
         who.principal,

@@ -3,7 +3,7 @@
 //! so the controller knows every artifact's fate when the attempt ends.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -25,7 +25,8 @@ use sentinel_protocol::{
     negotiate::Arch,
     step_summary,
     summary::{
-        AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, Settlement, StepOutcome, StepRecord,
+        AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, SettlePhases, Settlement, StepOutcome,
+        StepRecord,
     },
 };
 
@@ -42,6 +43,7 @@ use crate::{
     Error, Result, artifacts,
     checkout::{self, CHECKOUT_TIMEOUT},
     context::WorkerContext,
+    executor::Stuck,
     host::Isolation,
     images::Images,
     job_token::JobToken,
@@ -49,7 +51,7 @@ use crate::{
     outputs::Unread,
     podman::{self, Container, DEFAULT_PIDS_LIMIT, Limits},
     recovery,
-    sandbox::{Caches, Sandbox},
+    sandbox::{Caches, NotCopied, Sandbox},
     seals::Seals,
     services::{Services, State},
     sources::Checkout,
@@ -562,13 +564,30 @@ pub trait Report: Send + Sync {
     fn remote(&self) -> Option<Arc<dyn sentinel_cache::remote::Remote>> {
         None
     }
+    /// A job's sandbox has other memory bounds than this worker gave it.
+    fn other_bounds(&self, _found: &str) {}
     /// The worker's measured restore and rebuild costs; without one the fixed default rule applies.
     fn cost_book(&self) -> Option<&sentinel_cache::CostBook> {
         None
     }
-    /// A tree the attempt left could not be removed: `what` names it (`workspace`, `sandbox`). The executor
-    /// retries the removal while the process lives (`executor::Inner::reap_leftovers`).
+    /// What the attempt left could not be removed: `what` names it (`workspace`, `sandbox`). The executor
+    /// retries the removal of a workspace while the process lives (`executor::Inner::reap_leftovers`).
     fn cleanup_failed(&self, _attempt: AttemptId, _what: &'static str, _error: &str) {}
+    /// Has the attempt's sandbox removed. The executor returns once it is gone, or once it takes no memory any more
+    /// (`spent`), so that the attempt is held until then; what is left then it finds by `stuck`.
+    fn remove(
+        &self,
+        attempt: AttemptId,
+        _stuck: Stuck,
+        remove: &mut dyn FnMut() -> Result<()>,
+        _spent: &dyn Fn() -> bool,
+    ) {
+        if let Err(error) = remove() {
+            self.cleanup_failed(attempt, "sandbox", &error.to_string());
+        }
+    }
+    /// The attempt's container has started. Without a footprint only Podman can end it and say that it is gone.
+    fn runs_in(&self, _attempt: AttemptId, _footprint: Option<podman::Footprint>) {}
     /// The storage guard did not see all of the attempt's storage: part of it was unreadable, or a sample ran
     /// out of its time budget. The figures it acted on were lower bounds.
     fn storage_unmeasured(&self, _attempt: AttemptId, _unreadable: bool, _timed_out: bool) {}
@@ -646,6 +665,7 @@ pub fn run(
         network: Some(job.network.is_egress()),
         ..AttemptSummary::default()
     };
+    let doing = Cell::new("making its workspace");
     let prepared = prepare(
         root,
         job,
@@ -654,7 +674,13 @@ pub fn run(
         cancel,
         &mut summary,
         remote.as_deref(),
-    );
+        &doing,
+    )
+    // What the system says alone leaves open what it was asked for.
+    .map_err(|error| match &error {
+        Error::Io(said) => Error::Preparation(format!("{}: {said}", doing.get())),
+        _ => error,
+    });
     // Judged once, before publication rewrites the carrier's stats, so the notice and the summary agree.
     let costly: Vec<Option<sentinel_cache::Costly>> = job
         .caches
@@ -682,7 +708,7 @@ pub fn run(
                 // Not the job's doing, and no step ran: it ends as any other preparation that failed, with nothing left,
                 // so that it can run again.
                 Some((_, why)) => {
-                    executed.discard(report, job.attempt);
+                    executed.discard(report, job.attempt, &job.store);
                     Err(Error::Runtime(why))
                 }
                 None => Ok(Prepared::Executed(executed)),
@@ -795,6 +821,7 @@ pub fn run(
             // the sandbox teardown can move what it is reading.
             let mut running = false;
             let mut lost_caches = false;
+            let mut unsound = false;
             let step_failure = publications.settle(
                 declared,
                 &job.spec.pipeline.jobs[job.job_index].spec.steps,
@@ -819,6 +846,11 @@ pub fn run(
                             &format!("copying results out of the microVM: {e}"),
                         );
                     }
+                }
+                // After the copy, which reads the caches too.
+                unsound = !sandbox.caches_are_sound();
+                if unsound {
+                    withdraw(job, &job.cache_root(root));
                 }
                 // From here nothing of the job runs: what is published is what its last step left, and a verdict
                 // never overtakes a process that could still act for the job. A VM that has caches to hand over is
@@ -871,6 +903,10 @@ pub fn run(
                     "log frames were not acknowledged in time".into(),
                 ),
                 (_, _, Some((class, why))) => Verdict::Failed(class, why),
+                (_, _, None) if unsound => Verdict::Failed(
+                    FailureClass::Runtime,
+                    "a cache changed on the worker while the job read it".into(),
+                ),
                 (_, _, None) if running => Verdict::Failed(
                     FailureClass::Runtime,
                     "the job's processes could not be stopped".into(),
@@ -933,9 +969,10 @@ pub fn run(
     });
     report.verdict(job.attempt, job.fence, event, encoded.ok());
     let started = Instant::now();
-    let sealed = settle(root, job, &verdict, report, remains, cancel);
+    let (sealed, phases) = settle(root, job, &verdict, report, remains, cancel);
     drop(sealing);
     summary.settle_ns = ns(started);
+    summary.settle_phases = phases;
     summary.caches = cache_figures(job, &costly);
     if !summary.caches.is_empty() {
         report.cache_records(job.attempt, &summary.caches);
@@ -946,6 +983,7 @@ pub fn run(
         Settlement {
             caches: summary.caches.clone(),
             settle_ns: summary.settle_ns,
+            phases,
         },
     );
     offer_caches(root, job, &sealed, remote.as_deref(), cancel);
@@ -981,6 +1019,7 @@ fn failure_detail(why: &str, notes: &str) -> String {
 #[cfg(test)]
 static CHECKOUTS_STARTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     root: &Path,
     job: &mut Job,
@@ -989,6 +1028,7 @@ fn prepare(
     cancel: &Cancel,
     summary: &mut AttemptSummary,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
+    doing: &Cell<&'static str>,
 ) -> Result<Prepared> {
     let _preparing = podman::preparing();
     let compiled = job
@@ -1022,6 +1062,13 @@ fn prepare(
         None => image,
     };
     let docker = compiled.spec.docker;
+    let engine = docker.then_some(microvm::ENGINE_IMAGE);
+    let _named = job.images.name(
+        &[Some(image.as_str()), engine]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+    );
     let workspace = Workspace::create(job.home(root), job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
         None
@@ -1075,6 +1122,7 @@ fn prepare(
             lifetime_secs: timeout_secs.max(1),
         };
         let wanted = wanted_services(job)?;
+        doing.set("starting its services");
         if !wanted.is_empty() {
             let hosts = crate::services::hosts_mount(workspace.path(), &wanted)?;
             let setting = crate::services::Setting {
@@ -1088,9 +1136,12 @@ fn prepare(
                 authfile: authfile.clone(),
                 credential,
                 hosts: hosts.clone(),
+                system: podman::system_mounts(root, &job.network)?,
+                logs: crate::step_files::service_logs(root, job.attempt)?,
             };
             services = Some((Services::start(setting, wanted)?, hosts));
         }
+        doing.set("checking out its source");
         let checkout_began = SystemTime::now();
         let spawned = std::thread::Builder::new()
             .name(format!("sentinel-checkout-{}", job.attempt))
@@ -1218,10 +1269,14 @@ fn prepare(
             drop(podman::turn(&job.store, cancel, &waits)?);
         }
         let started = Instant::now();
-        let pulled = if windows.is_some() {
-            Ok(true)
-        } else {
-            job.images.pull_for_tenant(
+        // Held until the guest runs, so that it cannot go in between.
+        let guest = matches!(isolation, Isolation::Microvm)
+            .then(|| (job.images).ready_guest(root, &image, credential, &job.store))
+            .flatten();
+        let pulled = match &guest {
+            _ if windows.is_some() => Ok(true),
+            Some(_) => Ok(true),
+            None => job.images.pull_for_tenant(
                 &image,
                 *job.context.tenant.as_bytes(),
                 credential,
@@ -1229,7 +1284,7 @@ fn prepare(
                 &job.store,
                 podman::IMAGE_PULL_TIMEOUT,
                 cancel,
-            )
+            ),
         };
         let services_pulled = match &services {
             Some((services, _)) if has_registry_auth => services.pulled(cancel),
@@ -1249,8 +1304,11 @@ fn prepare(
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Preparation("canceled".into()));
         }
-        checked_out.and(pulled)?;
+        checked_out?;
+        doing.set("fetching its image");
+        pulled?;
         services_pulled?;
+        doing.set("fetching the artifacts it takes");
         take_handoffs(job, report, workspace.path(), cancel)?;
         if services.is_some() && !matches!(isolation, Isolation::Container) {
             return Err(Error::Preparation(
@@ -1258,6 +1316,7 @@ fn prepare(
             ));
         }
         let platform = platform_of(&job.spec, job.job_index);
+        doing.set("restoring its caches");
         // The result decision comes before a cache is restored or a container exists: a served result runs
         // nothing at all, and the job's own caches have nothing to feed it.
         match crate::reuse::prepare(root, job, workspace.path(), &image, isolation, platform)? {
@@ -1280,7 +1339,6 @@ fn prepare(
             job,
             &declared,
             workspace.path(),
-            checkout_began,
             &image,
             remote,
             report.seals(),
@@ -1325,6 +1383,7 @@ fn prepare(
                 });
             }
         }
+        doing.set("making the files of its steps");
         let outputs = match isolation {
             _ if !exchanges_outputs => None,
             Isolation::Container => {
@@ -1356,23 +1415,30 @@ fn prepare(
             Some((services, _)) => Some(services.pod(cancel)?),
             None => None,
         };
+        doing.set("starting its sandbox");
         // A guest does not start in the store, and building its image first can take minutes.
         let turn = podman::turn(&store, cancel, &waits)?;
         let _turn = matches!(isolation, Isolation::Container).then_some(turn);
         let sandbox = match isolation {
-            Isolation::Container => Sandbox::Container(Container::start_canceled(
-                root,
-                job.worker,
-                job.attempt,
-                &image,
-                limits,
-                workspace.path(),
-                &mounts,
-                &store,
-                job.network.clone(),
-                pod,
-                cancel,
-            )?),
+            Isolation::Container => {
+                let container = Container::start_canceled(
+                    root,
+                    job.worker,
+                    job.attempt,
+                    &image,
+                    limits,
+                    workspace.path(),
+                    &mounts,
+                    &store,
+                    job.network.clone(),
+                    pod,
+                    cancel,
+                )?;
+                if let Some(bounds) = &container.other_bounds {
+                    report.other_bounds(bounds);
+                }
+                Sandbox::Container(Box::new(container))
+            }
             Isolation::Microvm if let Some(windows) = &windows => {
                 let vm = microvm::windows::start(
                     root,
@@ -1401,7 +1467,7 @@ fn prepare(
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
                 })?;
-                if docker {
+                if engine.is_some() {
                     job.images.pull_engine(root, cancel)?;
                 }
                 let vm = microvm::Vm::start_canceled(
@@ -1410,7 +1476,7 @@ fn prepare(
                     job.worker,
                     job.attempt,
                     &image,
-                    docker.then_some(microvm::ENGINE_IMAGE),
+                    engine,
                     limits,
                     workspace.path(),
                     &mounts,
@@ -1418,6 +1484,17 @@ fn prepare(
                     job.network.clone(),
                     cancel,
                 )?;
+                if let Some(bounds) = &vm.start_report().other_bounds {
+                    report.other_bounds(bounds);
+                }
+                if let Some(why) = &vm.start_report().caches_copied {
+                    add_note(
+                        &mut summary.detail,
+                        &format!(
+                            "its caches were copied into the microVM, which takes longer: {why}"
+                        ),
+                    );
+                }
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
                 if let Some(why) = &vm.start_report().fallback {
@@ -1433,6 +1510,9 @@ fn prepare(
                 Sandbox::Vm(Box::new(vm))
             }
         };
+        if matches!(sandbox, Sandbox::Container(_)) {
+            report.runs_in(job.attempt, sandbox.footprint().cloned());
+        }
         summary.container_start_ns = ns(started);
         Ok(Some(Started {
             sandbox,
@@ -1458,11 +1538,15 @@ fn prepare(
             }
         },
         Err(e) => {
-            if matches!(e, Error::Unremoved(_)) {
-                report.cleanup_failed(job.attempt, "sandbox", &e.to_string());
-            }
             if let Some((services, _)) = services {
-                remove_services(report, job.attempt, services);
+                remove_services(report, job.attempt, &job.store, services, None);
+            } else if matches!(e, Error::Unremoved(_)) || microvm::exists(root, job.attempt) {
+                report.remove(
+                    job.attempt,
+                    Stuck::new(job.store.clone(), false),
+                    &mut || crate::sandbox::remove(root, job.attempt, &job.store, false),
+                    &|| crate::sandbox::spent(root, job.attempt, None),
+                );
             }
             discard_workspace(report, job.attempt, workspace);
             Err(e)
@@ -1565,7 +1649,6 @@ fn restore_caches(
     job: &mut Job,
     declared: &[sentinel_pipeline::schema::Cache],
     workspace: &Path,
-    checkout_began: SystemTime,
     image: &str,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
     seals: Option<&Seals>,
@@ -1585,20 +1668,25 @@ fn restore_caches(
     let remote = remote.map(|source| sentinel_cache::remote::Policy {
         source,
         attempt: *job.attempt.as_bytes(),
-        deadline: sentinel_cache::remote::Policy::deadline_for(job_timeout),
+        deadline: sentinel_cache::remote::Policy::deadline_for(job_timeout, job.context.usual),
+        cancel,
         budget_bytes: job.cache_budget_bytes,
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
     let cache_root = job.cache_root(root);
-    let overlay = overlays.then(|| crate::workspace::overlays_beside(workspace));
+    // A guest mounts what it is shown itself. A Docker engine could not keep its data there.
+    let views = job.spec.pipeline.jobs.get(job.job_index).is_some_and(|j| {
+        !j.spec.docker && matches!(job.runtime.for_job(&j.spec.runs_on), Ok(Isolation::Microvm))
+    });
+    let overlay = (overlays || views).then(|| crate::workspace::overlays_beside(workspace));
     let env = sentinel_cache::restore::Context {
         cache_root: &cache_root,
         workspace,
         workspace_mount: podman::WORKSPACE_MOUNT,
         backend: sentinel_cache::clone::detect(&cache_root),
-        checkout_began,
         compiled: &[],
         overlay: overlay.as_deref(),
+        views,
     };
     let tenant = job.context.tenant;
     let platform = platform_of(&job.spec, job.job_index);
@@ -1607,6 +1695,9 @@ fn restore_caches(
     let began = Instant::now();
     let restore = |env: &sentinel_cache::restore::Context<'_>,
                    decl: &sentinel_pipeline::schema::Cache| {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let scope = sentinel_cache::Scope::new(
             tenant,
             job.context.repo,
@@ -1666,7 +1757,7 @@ fn restore_caches(
     job.caches
         .iter()
         .flat_map(|a| a.targets.iter())
-        .filter(|t| t.mount)
+        .filter(|t| t.mount || t.overlay.is_some())
         .map(|t| podman::Mount {
             host: t.dir.clone(),
             container: t.container.clone(),
@@ -1811,7 +1902,7 @@ fn execute(
     let own_guard;
     let guard = match services {
         // Its services were being measured already.
-        Some(services) => Some(services.guard_with(crate::sandbox::storage_of(workspace, outputs))),
+        Some(services) => Some(services.guard_with(container.storage(workspace, outputs))),
         None => {
             let limit = compiled.resources.disk_bytes;
             own_guard = container.guard_storage_with(workspace, limit, outputs);
@@ -2059,18 +2150,32 @@ fn execute(
                 }
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
-                course.end((FailureClass::Runtime, format!("step {index}: {e}")));
+                let lost = container.lost();
+                summary.machine_lost = lost.is_some();
+                let why = lost.map_or_else(|| format!("step {index}: {e}"), str::to_owned);
+                course.end((FailureClass::Runtime, why));
                 continue;
             }
         };
         record.duration_ns = ns(started);
         // Read whatever the step's end was: a kill it survived, or that a timeout followed, is reported too, and is
         // never counted against a later step. A canceled attempt's sandbox may be gone.
-        let oom = !cancel.load(Ordering::Acquire) && {
+        let killed = if cancel.load(Ordering::Acquire) {
+            0
+        } else {
             let before = oom_seen;
             oom_seen = container.oom_kills().unwrap_or(before);
-            oom_seen > before
+            // More than any count: the container went with it.
+            if oom_seen == u64::MAX {
+                u64::from(before != oom_seen)
+            } else {
+                oom_seen.saturating_sub(before)
+            }
         };
+        summary.oom_kills = summary
+            .oom_kills
+            .saturating_add(u32::try_from(killed).unwrap_or(u32::MAX));
+        let oom = killed > 0;
         let (mut outcome, mut why) = if cancel.load(Ordering::Acquire) {
             (
                 StepOutcome::Signaled {
@@ -2119,17 +2224,31 @@ fn execute(
             (StepOutcome::Passed, None)
         };
         if oom && outcome != StepOutcome::OutOfMemory {
+            let killed = match killed {
+                1 => "a process".to_owned(),
+                n => format!("{n} processes"),
+            };
             match &mut why {
                 Some((_, why)) => {
-                    why.push_str("; before that the kernel killed a process of it for memory")
+                    why.push_str(&format!(
+                        "; before that the kernel killed {killed} of it for memory"
+                    ));
                 }
                 None => add_note(
                     &mut summary.detail,
                     &format!(
-                        "the kernel killed a process of step {index} for memory, and the step went on"
+                        "the kernel killed {killed} of step {index} for memory, and the step went on"
                     ),
                 ),
             }
+            // Whoever reads a green step has to see it too: what it printed may lack what that process had to say.
+            output.write(
+                index as u32,
+                Stream::Stderr,
+                format!("--- the kernel killed {killed} of this step for lack of memory\n")
+                    .as_bytes(),
+            );
+            output.step_done(index as u32);
         }
         // What the step declared and wrote is read as soon as it ends, so the steps after it see it. A value is
         // plain text and public within the tenant, so one that repeats a delivered secret fails the step instead.
@@ -2537,11 +2656,9 @@ fn view(target: &sentinel_cache::attach::Target) -> Option<String> {
     (!target.mount).then(|| rel.to_owned())
 }
 
-/// Whether this verdict stores the cache.
+/// Whether this verdict stores the cache, and nothing has kept it from that yet.
 fn stores(verdict: &Verdict, attached: &sentinel_cache::attach::Attached) -> bool {
-    use sentinel_cache::{Committed, publish::SkipReason};
-    cache_worthy(verdict, attached.scope.class)
-        && attached.stats.committed != Some(Committed::Skipped(SkipReason::TooSlow))
+    cache_worthy(verdict, attached.scope.class) && attached.stats.committed.is_none()
 }
 
 /// Leaves out the caches that took too long not long ago, before anything of them is copied.
@@ -2580,17 +2697,53 @@ fn yield_thread() {
 /// What this verdict stores.
 fn stored_caches(job: &Job, verdict: &Verdict) -> Caches {
     let mut stored = Caches::default();
-    for target in attached(job)
+    for one in attached(job)
         .filter(|attached| stores(verdict, attached))
-        .flat_map(|attached| &attached.targets)
+        .map(trees)
     {
-        if target.mount {
-            stored.mounts.push(target.dir.clone());
-        } else {
-            stored.views.extend(view(target));
-        }
+        stored.views.extend(one.views);
+        stored.mounts.extend(one.mounts);
     }
     stored
+}
+
+fn trees(attached: &sentinel_cache::attach::Attached) -> Caches {
+    let mut trees = Caches::default();
+    for target in &attached.targets {
+        if target.mount {
+            trees.mounts.push(target.dir.clone());
+        } else {
+            trees.views.extend(view(target));
+        }
+    }
+    trees
+}
+
+/// The caches this verdict stores in the order in which they leave a microVM: the small ones first, so that a huge one
+/// costs only itself when the time runs out. How large a cache is that was not restored is unknown until it is copied;
+/// compiler output is mostly the largest.
+fn smallest_first(job: &Job, verdict: &Verdict) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..job.caches.len())
+        .filter(|index| stores(verdict, &job.caches[*index]))
+        .collect();
+    order.sort_by_key(|index| {
+        let attached = &job.caches[*index];
+        (
+            attached.stats.bytes == 0,
+            attached.stats.bytes,
+            attached.scope.class == Class::Compiler,
+        )
+    });
+    order
+}
+
+/// Has no other job get what this one was given: which of its caches changed is not known, and within a boot nobody reads
+/// them against their digests again.
+fn withdraw(job: &Job, cache_root: &Path) {
+    for attached in &job.caches {
+        // One that stays because the disk refuses is found out again by the next job that is shown it.
+        let _ = attached.withdraw(cache_root);
+    }
 }
 
 /// How what a job left is put away.
@@ -2601,8 +2754,8 @@ struct PutAway<'a> {
     until: Instant,
 }
 
-/// Brings the caches this verdict stores out of a sandbox that still has them, and stops it. They come whole or not at
-/// all: a cache of half a tree would pass for a whole one.
+/// Brings the caches this verdict stores out of a sandbox that still has them, and stops it. Each comes whole or is not
+/// stored: a cache of half a tree would pass for a whole one. Returns whether the trees of the job's result came too.
 fn bring_caches(
     job: &mut Job,
     verdict: &Verdict,
@@ -2610,39 +2763,58 @@ fn bring_caches(
     workspace: &Path,
     cache_root: &Path,
     away: &PutAway,
+    phases: &mut SettlePhases,
 ) -> bool {
-    let PutAway {
-        report,
-        cancel,
-        until,
-    } = *away;
-    let brought = sandbox.bring_caches(workspace, &stored_caches(job, verdict), cancel, until);
+    let order = smallest_first(job, verdict);
+    let mut wanted: Vec<Caches> = order
+        .iter()
+        .map(|index| trees(&job.caches[*index]))
+        .collect();
+    let result = job.reuse_seal.as_deref();
+    wanted.extend(result.filter(|result| stores(verdict, result)).map(trees));
+    let started = Instant::now();
+    let brought = sandbox.bring_caches(workspace, &wanted, away.cancel, away.until);
+    phases.copy_out_ns = ns(started);
+    let started = Instant::now();
     // The copy was all it was up for. A failure is reported when the sandbox is removed.
     let _ = sandbox.halt();
-    if brought.is_ok() {
-        return true;
-    }
-    let late = Instant::now() >= until;
-    for attached in &mut job.caches {
-        if !stores(verdict, attached) {
-            continue;
+    phases.halt_ns = ns(started);
+    if let Some(why) = brought.stopped {
+        if why == NotCopied::Changed {
+            withdraw(job, cache_root);
         }
-        if late {
+        let left = order.get(brought.whole..).unwrap_or_default();
+        leave_behind(job, left, why, cache_root, away.report);
+    }
+    brought.whole == wanted.len()
+}
+
+/// Notes of `left` that they were not copied out of the microVM. Only the first was being copied: when the time was too
+/// short for it, the others may well fit next time, when that one is left out.
+fn leave_behind(
+    job: &mut Job,
+    left: &[usize],
+    stopped: NotCopied,
+    cache_root: &Path,
+    report: &dyn Report,
+) {
+    for (at, index) in left.iter().enumerate() {
+        let attached = &mut job.caches[*index];
+        let why = if at == 0 { stopped } else { NotCopied::Behind };
+        if why == NotCopied::Late {
             sentinel_cache::publish::note_too_slow(&attached.entry_dir(cache_root));
             too_slow(job.attempt, attached, report);
-        } else {
-            attached.stats.committed = Some(sentinel_cache::Committed::Failed);
-            report.cache_note(
-                job.attempt,
-                CacheNote {
-                    name: attached.name.clone(),
-                    // Without the error, which can quote the guest and passes no redaction here.
-                    outcome: CacheOutcome::Failed("not copied out of the microVM".into()),
-                },
-            );
+            continue;
         }
+        attached.stats.committed = Some(sentinel_cache::Committed::Failed(why.as_str()));
+        report.cache_note(
+            job.attempt,
+            CacheNote {
+                name: attached.name.clone(),
+                outcome: CacheOutcome::Failed(why.to_string()),
+            },
+        );
     }
-    false
 }
 
 fn cache_record(attached: &sentinel_cache::attach::Attached, costly_hit: bool) -> CacheRecord {
@@ -2660,7 +2832,7 @@ fn cache_record(attached: &sentinel_cache::attach::Attached, costly_hit: bool) -
         Some(sentinel_cache::Committed::Skipped(why)) => {
             (None, None, None, Some(why.as_str().to_owned()))
         }
-        Some(sentinel_cache::Committed::Failed) => (None, None, None, Some("failed".to_owned())),
+        Some(sentinel_cache::Committed::Failed(why)) => (None, None, None, Some(why.to_owned())),
         None => (None, None, None, None),
     };
     CacheRecord {
@@ -2783,7 +2955,7 @@ fn publish_caches(
                 continue;
             }
             Err(e) => {
-                attached.stats.committed = Some(sentinel_cache::Committed::Failed);
+                attached.stats.committed = Some(sentinel_cache::Committed::Failed(e.as_str()));
                 CacheOutcome::Failed(e.to_string())
             }
         };
@@ -2812,8 +2984,8 @@ struct PreparedExecution {
 
 impl PreparedExecution {
     /// Removes everything again before a step ran.
-    fn discard(self, report: &dyn Report, attempt: AttemptId) {
-        remove_sandbox(report, attempt, Some(self.sandbox), self.services);
+    fn discard(self, report: &dyn Report, attempt: AttemptId, store: &podman::Store) {
+        remove_sandbox(report, attempt, store, Some(self.sandbox), self.services);
         discard_workspace(report, attempt, self.workspace);
     }
 }
@@ -2858,7 +3030,7 @@ fn settle(
     report: &dyn Report,
     remains: Remains,
     cancel: &Cancel,
-) -> Vec<SealedCache> {
+) -> (Vec<SealedCache>, SettlePhases) {
     let Remains {
         workspace,
         sandbox,
@@ -2868,6 +3040,7 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
+    let mut phases = SettlePhases::default();
     let cache_root = job.cache_root(root);
     let until = Instant::now() + sentinel_cache::publish::PUT_AWAY_TIMEOUT;
     // The controller has given the job's cores to others with the verdict.
@@ -2875,11 +3048,12 @@ fn settle(
     if let Some(sandbox) = sandbox.as_ref().filter(|_| keeps_caches) {
         sandbox.yield_cpu();
     }
-    if let Some(services) = &services
-        && (!job.caches.is_empty() || job.reuse_seal.is_some())
-    {
+    let stores = !job.caches.is_empty() || job.reuse_seal.is_some();
+    if let Some(services) = services.as_ref().filter(|_| stores) {
         // Nobody uses them any more, and storing can take long. A failure is reported when they are removed.
+        let started = Instant::now();
         let _ = services.halt();
+        phases.services_ns = ns(started);
     }
     let away = PutAway {
         report,
@@ -2891,64 +3065,100 @@ fn settle(
     let sources = sources
         .filter(|_| (synced || keeps_caches) && cache_worthy(verdict, Class::Compiler))
         .and_then(|mut checkout| {
+            let started = Instant::now();
             let told = sandbox
                 .as_ref()
                 .filter(|_| keeps_caches)
                 .and_then(|sandbox| sandbox.touched_sources(&mut |name| checkout.touched(name)));
-            match told {
+            let sources = match told {
                 None => Some(checkout.finish(workspace.path())),
                 Some(told) => told.is_ok().then(|| checkout.into_sources()),
-            }
+            };
+            phases.sources_ns = ns(started);
+            sources
         });
-    let synced = match &sandbox {
+    // What did not come out of a guest is marked, and left out below.
+    let (synced, result_synced) = match &sandbox {
         Some(sandbox) if keeps_caches => {
             let workspace = workspace.path();
-            bring_caches(job, verdict, sandbox, workspace, &cache_root, &away)
+            let result = bring_caches(
+                job,
+                verdict,
+                sandbox,
+                workspace,
+                &cache_root,
+                &away,
+                &mut phases,
+            );
+            (true, result)
         }
-        _ => synced,
+        _ => (synced, synced),
     };
     // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
     // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
     // reads it.
+    let storing = Instant::now();
     let sealed = if synced {
-        // A job can hand an open file to a service, which still runs.
-        let finished = services.is_none();
+        // A job can hand an open file to a service, which still runs. What came out of a guest is the worker's alone.
+        let finished = services.is_none() || keeps_caches;
         publish_caches(root, job, verdict, sources, finished, &away)
     } else {
         Vec::new()
     };
     // A result that ran is sealed here, over the declared trees, for the next run. A failed attempt seals none, so
     // it leaves nothing a later run could mistake for a passing result.
-    if synced && !served && cache_worthy(verdict, Class::Results) {
+    if result_synced && !served && cache_worthy(verdict, Class::Results) {
         publish_result(root, job, &away);
     } else {
         job.reuse_seal = None;
     }
-    remove_sandbox(report, job.attempt, sandbox, services);
+    phases.store_ns = ns(storing).filter(|_| stores);
+    let started = Instant::now();
+    remove_sandbox(report, job.attempt, &job.store, sandbox, services);
+    phases.remove_sandbox_ns = ns(started);
+    let started = Instant::now();
     discard_workspace(report, job.attempt, workspace);
-    sealed
+    phases.remove_workspace_ns = ns(started);
+    (sealed, phases)
 }
 
 /// The job's container is in the pod of its services and goes with it.
 fn remove_sandbox(
     report: &dyn Report,
     attempt: AttemptId,
+    store: &podman::Store,
     sandbox: Option<Sandbox>,
     services: Option<Services>,
 ) {
     if let Some(services) = services {
-        remove_services(report, attempt, services);
-    } else if let Some(sandbox) = sandbox
-        && let Err(error) = sandbox.destroy()
-    {
-        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+        remove_services(report, attempt, store, services, sandbox.as_ref());
+    } else if let Some(sandbox) = sandbox {
+        report.remove(
+            attempt,
+            Stuck::new(store.clone(), false),
+            &mut || sandbox.remove(),
+            &|| sandbox.spent(),
+        );
     }
 }
 
-fn remove_services(report: &dyn Report, attempt: AttemptId, services: Services) {
-    if let Err(error) = services.destroy() {
-        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+fn remove_services(
+    report: &dyn Report,
+    attempt: AttemptId,
+    store: &podman::Store,
+    mut services: Services,
+    sandbox: Option<&Sandbox>,
+) {
+    // Its cgroup may be gone before a removal fails, and with it the names of services that started last.
+    if let Some(footprint) = sandbox.and_then(Sandbox::footprint) {
+        footprint.ids();
     }
+    report.remove(
+        attempt,
+        Stuck::new(store.clone(), true),
+        &mut || services.remove(),
+        &|| sandbox.is_some_and(Sandbox::spent),
+    );
 }
 
 /// Seals this attempt's task result, so the next run of the same task serves it instead of running.
@@ -3346,6 +3556,7 @@ mod tests {
                 outputs: Vec::new(),
                 reuse_fresh: false,
                 storage: Default::default(),
+                usual: None,
             },
             images: Images::with_download(|_, _, _, _, _| Ok(false)),
             caches: Vec::new(),
@@ -3376,7 +3587,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3439,10 +3649,7 @@ mod tests {
         let restore = |job: &mut Job, seals: Option<&Seals>| {
             let began = Instant::now();
             let cancel = Cancel::default();
-            let now = SystemTime::now();
-            restore_caches(
-                &root, job, &declared, &ws, now, "i", None, seals, false, &cancel,
-            );
+            restore_caches(&root, job, &declared, &ws, "i", None, seals, false, &cancel);
             began.elapsed()
         };
         restore(&mut job, None);
@@ -3500,6 +3707,7 @@ mod tests {
             &cancel,
             &mut summary,
             None,
+            &Cell::new(""),
         );
         assert!(prepared.is_err());
         assert!(
@@ -3511,6 +3719,72 @@ mod tests {
         );
         assert!(Workspace::leftovers(&root).unwrap().is_empty());
         assert!(!secret_root(&root).join(attempt.to_string()).exists());
+    }
+
+    #[test]
+    fn the_image_of_an_attempt_stays_as_long_as_it_is_being_prepared() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worker");
+        fs::create_dir_all(&root).unwrap();
+        let mut job = job(spec());
+        let stored = crate::podman::Stored {
+            images: vec![crate::podman::StoredImage {
+                id: "i".into(),
+                containers: 0,
+                digests: vec![job.digest.clone()],
+                arrived: SystemTime::now() - crate::images::IMAGE_KEEP * 2,
+                layers: vec![0],
+            }],
+            layers: vec![1],
+        };
+        let images = job.images.clone();
+        let next = move || images.reclaimable(&stored, 0, &Default::default(), || None);
+        assert_eq!(next().as_deref(), Some("i"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Cancel::default();
+        job.prepare_hold = Some(Arc::new({
+            let (next, seen, cancel) = (next.clone(), Arc::clone(&seen), Arc::clone(&cancel));
+            move |_| {
+                seen.lock().unwrap().push(next());
+                // Before the pull, which counts as a use.
+                cancel.store(true, Ordering::Release);
+                false
+            }
+        }));
+        let _ = prepare(
+            &root,
+            &mut job,
+            &Notes::default(),
+            &NoOutput,
+            &cancel,
+            &mut AttemptSummary::default(),
+            None,
+            &Cell::new(""),
+        );
+        assert_eq!(*seen.lock().unwrap(), [None]);
+        assert_eq!(next().as_deref(), Some("i"));
+    }
+
+    #[test]
+    fn a_fault_of_the_machine_says_what_was_being_done() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worker");
+        fs::write(&root, "").unwrap();
+        let (verdict, _) = run(
+            &root,
+            &mut job(spec()),
+            &Notes::default(),
+            Arc::new(NoOutput),
+            Arc::new(artifacts::NoSink),
+            &Cancel::default(),
+        );
+        let Verdict::Failed(FailureClass::Preparation, why) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert!(
+            why.starts_with("preparation: making its workspace: "),
+            "{why}"
+        );
     }
 
     #[test]
@@ -3628,7 +3902,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3688,7 +3961,6 @@ mod tests {
                 job,
                 &declared,
                 ws,
-                SystemTime::now(),
                 &image,
                 None,
                 Some(&notes.seals),
@@ -3743,7 +4015,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3766,7 +4037,7 @@ mod tests {
         assert!(sealed.is_empty());
         assert!(matches!(
             job.caches[0].stats.committed,
-            Some(sentinel_cache::Committed::Failed)
+            Some(sentinel_cache::Committed::Failed(_))
         ));
         assert!(matches!(
             notes.cache_notes.lock().unwrap().as_slice(),
@@ -3791,7 +4062,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3821,6 +4091,54 @@ mod tests {
         assert!(sealed.is_empty());
         let record = cache_record(&job.caches[0], false);
         assert_eq!(record.publish.as_deref(), Some("too_slow"));
+    }
+
+    #[test]
+    fn a_huge_cache_leaves_a_microvm_last_and_costs_only_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = job(spec());
+        let mut other = job_caches(&temp);
+        let mut third = job_caches(&temp);
+        let mut first = job_caches(&temp);
+        (first.name, first.stats.bytes) = ("huge".into(), 1 << 34);
+        first.key = "huge".into();
+        (other.name, other.stats.bytes) = ("small".into(), 1 << 20);
+        third.name = "new".into();
+        job.caches = vec![third, first, other];
+        assert_eq!(smallest_first(&job, &Verdict::Passed), [2, 1, 0]);
+
+        let notes = Notes::default();
+        leave_behind(&mut job, &[1, 0], NotCopied::Late, temp.path(), &notes);
+        let publish = |at: usize| cache_record(&job.caches[at], false).publish;
+        assert_eq!(publish(1).as_deref(), Some("too_slow"));
+        assert_eq!(publish(0).as_deref(), Some("behind_another"));
+        assert_eq!(publish(2), None);
+        let paused =
+            |at: usize| sentinel_cache::publish::too_slow(&job.caches[at].entry_dir(temp.path()));
+        assert!(paused(1) && !paused(0) && !paused(2));
+        assert_eq!(smallest_first(&job, &Verdict::Passed), [2]);
+    }
+
+    /// A cache as a job has it that found none.
+    fn job_caches(temp: &tempfile::TempDir) -> sentinel_cache::attach::Attached {
+        let (root, ws) = (temp.path().join("worker"), temp.path().join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("f.lock"), b"locked").unwrap();
+        let mut job = job(spec());
+        let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+        let image = format!("example.test/i@{}", job.digest);
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            &image,
+            None,
+            None,
+            false,
+            &Cancel::default(),
+        );
+        job.caches.remove(0)
     }
 
     /// Grants a total and moves nothing: only the size gate in front of the transfer is under test.
@@ -3880,7 +4198,6 @@ mod tests {
                 &mut job,
                 &declared,
                 &ws,
-                SystemTime::now(),
                 &image,
                 Some(&source),
                 None,
@@ -3889,6 +4206,58 @@ mod tests {
             );
             assert_eq!(job.caches[0].outcome, want, "budget {budget}");
         }
+    }
+
+    /// The job is canceled while its first cache is on the way.
+    struct Canceling<'a>(&'a AtomicBool, std::sync::atomic::AtomicU32);
+
+    impl sentinel_cache::remote::Remote for Canceling<'_> {
+        fn fetch(
+            &self,
+            _: &sentinel_cache::remote::Need,
+            _: Instant,
+            sink: &mut dyn sentinel_cache::remote::Sink,
+        ) -> std::result::Result<(), sentinel_cache::remote::Refusal> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            assert!(!sink.canceled());
+            self.0.store(true, Ordering::Release);
+            assert!(sink.canceled());
+            Err(sentinel_cache::remote::Refusal::Aborted)
+        }
+        fn offer(
+            &self,
+            _: &sentinel_cache::remote::Upload,
+            _: Instant,
+            _: &mut dyn std::io::Read,
+        ) -> std::result::Result<[u8; 32], sentinel_cache::remote::Refusal> {
+            Err(sentinel_cache::remote::Refusal::Store)
+        }
+    }
+
+    #[test]
+    fn a_canceled_job_fetches_no_further_cache() {
+        let yaml = "schema: 1\non: [push]\njobs:\n  main:\n    image: example.test/i:1\n    cache:\n      - {name: one, key: one, paths: [one]}\n      - {name: two, key: two, paths: [two]}\n    steps: [{id: build, run: make}]\n";
+        let source = PinnedSource::new("file:///nowhere", &"a".repeat(40), Some("main")).unwrap();
+        let mut job = job(RunSpec::new(source, compile_str(yaml).unwrap()).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("worker"), temp.path().join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+        let cancel = Cancel::default();
+        let source = Canceling(&cancel, 0.into());
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            "i",
+            Some(&source),
+            None,
+            false,
+            &cancel,
+        );
+        assert_eq!(source.1.load(Ordering::Relaxed), 1);
+        assert_eq!(job.caches.len(), 1);
     }
 
     #[test]
@@ -3905,7 +4274,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -4004,7 +4372,6 @@ mod tests {
                 &mut job,
                 &declared,
                 &ws,
-                began,
                 &image,
                 None,
                 None,
@@ -4079,9 +4446,7 @@ mod tests {
                 let image = format!("example.test/i@{}", job.digest);
                 let (notes, flag) = (Notes::default(), Cancel::default());
                 let restore = |job: &mut Job, ws: &Path, began| {
-                    restore_caches(
-                        &root, job, &declared, ws, began, &image, None, None, false, &flag,
-                    );
+                    restore_caches(&root, job, &declared, ws, &image, None, None, false, &flag);
                     let mut checkout = date_sources(&job.caches, ws);
                     renew_sources(&job.caches, ws, checkout.as_mut(), began).unwrap();
                     checkout
@@ -4153,7 +4518,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             "example.test/i",
             None,
             None,
@@ -4185,13 +4549,11 @@ mod tests {
         let mut job = job(spec());
         let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
         let image = format!("example.test/i@{}", job.digest);
-        let now = SystemTime::now();
         restore_caches(
             &root,
             &mut job,
             &declared,
             &ws,
-            now,
             &image,
             None,
             None,
@@ -4209,7 +4571,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            now,
             &image,
             None,
             None,
@@ -4236,7 +4597,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -4394,6 +4754,7 @@ mod tests {
             refused: false,
             basis: Default::default(),
             at: None,
+            keeps: false,
             newest: None,
             targets: Vec::new(),
             finished: false,
@@ -4473,7 +4834,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,

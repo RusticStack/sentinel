@@ -1,6 +1,7 @@
 import { APP, GITHUB_STATE, NO_APP, OWN, PASSWORD } from "../fake/account.ts";
 import { audit } from "./audit.ts";
 import { expect, test } from "./base.ts";
+import { confirmed } from "./final.ts";
 
 const linked = { password: true, mfa: { enrolled: false, pending: false, recovery_codes_remaining: 0 }, identities: [{ provider: "github", organization: null, linked_ms: 1 }], github_links: [{ organization: null }], organization: null };
 
@@ -61,10 +62,10 @@ test("an organization gets an App of its own, installs it, and removes it knowin
   await page.getByRole("alertdialog", { name: "Renew the sign-in address?" }).getByRole("button", { name: "Renew", exact: true }).click();
   await expect(address).toContainText(`organization=${"6f".repeat(16)}`);
   await page.getByRole("button", { name: "Remove the App" }).click();
-  const question = page.getByRole("alertdialog", { name: "Remove Acme CI 7f3a?" });
+  const question = page.getByRole("dialog", { name: "Remove Acme CI 7f3a?" });
   await expect(question).toContainText("The repositories of dana that came through it stop building at once");
   await expect(question.getByRole("link", { name: "delete it there" })).toHaveAttribute("href", OWN.app!.html_url);
-  await question.getByRole("button", { name: "Remove", exact: true }).click();
+  await confirmed(page, "Acme CI 7f3a", "Remove");
   await expect(page.getByRole("heading", { name: "dana has no GitHub App yet" })).toBeVisible();
 });
 

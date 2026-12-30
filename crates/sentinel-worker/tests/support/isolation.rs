@@ -10,7 +10,7 @@
 #[path = "monitor.rs"]
 mod monitor;
 
-use std::{path::Path, process::Command, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_worker::{
@@ -57,7 +57,8 @@ fn setup() -> Option<Arc<Setup>> {
         monitor: monitor::monitor(),
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
-        snapshots: true,
+        // One is made beside the job, and a test that ends before it would leave its VM.
+        snapshots: false,
     };
     setup.check().unwrap();
     Some(Arc::new(setup))
@@ -71,6 +72,24 @@ pub fn runtime() -> Option<Runtime> {
         microvm: Some(setup()?),
         overlays: false,
     })
+}
+
+/// As [`runtime`], where microVMs also start from snapshots: the first of a shape cold, the later ones restored. One is made
+/// beside its job, so a test calls [`settle`] after every job, or waits until no VM is left.
+pub fn warm_runtime() -> Option<Runtime> {
+    let mut runtime = runtime()?;
+    Arc::make_mut(runtime.microvm.as_mut()?).snapshots = true;
+    Some(runtime)
+}
+
+/// Waits for the snapshot that a job had made, so that the next one starts from it.
+pub fn settle(worker_dir: &Path) {
+    if !microvm() {
+        return;
+    }
+    microvm::settle_templates(worker_dir);
+    let made = std::fs::read_dir(worker_dir.join(microvm::DIR).join("snapshots"));
+    assert!(made.unwrap().count() > 0, "the next job would start cold");
 }
 
 /// Puts an executor under this run's isolation.
@@ -100,7 +119,7 @@ pub fn sandbox_exists(worker: WorkerId, worker_dir: &Path, attempt: AttemptId) -
         return microvm::exists(worker_dir, attempt);
     }
     let _ = worker;
-    Command::new("podman")
+    podman::command()
         .args(["container", "exists", &format!("sentinel-{attempt}")])
         .status()
         .unwrap()
@@ -134,7 +153,7 @@ pub fn start_sandbox(
             )
             .unwrap(),
         )),
-        None => Sandbox::Container(
+        None => Sandbox::Container(Box::new(
             podman::Container::start(
                 worker_dir,
                 worker,
@@ -147,6 +166,6 @@ pub fn start_sandbox(
                 Network::None,
             )
             .unwrap(),
-        ),
+        )),
     }
 }

@@ -47,7 +47,7 @@ impl Kind {
             .find(|kind| kind.as_str() == text)
     }
 
-    fn from_code(code: i64) -> Result<Kind> {
+    pub(crate) fn from_code(code: i64) -> Result<Kind> {
         [Kind::Logs, Kind::Artifacts]
             .into_iter()
             .find(|kind| *kind as i64 == code)
@@ -85,17 +85,22 @@ macro_rules! ended_before {
 }
 
 /// Every statement here that reads what grows with the use, for the test that none walks a whole table.
-pub fn statements() -> [(&'static str, String); 4] {
+pub fn statements() -> [(&'static str, String); 6] {
     [
-        ("preview_logs", preview_sql(Kind::Logs)),
-        ("preview_artifacts", preview_sql(Kind::Artifacts)),
+        ("preview_logs", preview_sql(Kind::Logs, true)),
+        ("preview_artifacts", preview_sql(Kind::Artifacts, true)),
+        ("aged_logs", preview_sql(Kind::Logs, false)),
+        ("aged_artifacts", preview_sql(Kind::Artifacts, false)),
         ("due_logs", LOGS.to_owned()),
         ("due_artifacts", ARTIFACTS.to_owned()),
     ]
 }
 
 /// A log's own row says whose it is, which spares those of other repositories the way to their run. NULL is asked there.
-fn preview_sql(kind: Kind) -> String {
+///
+/// `ended` leaves out what belongs to a run that had not ended by the date.
+fn preview_sql(kind: Kind, ended: bool) -> String {
+    let ended = if ended { ended_before!("?2") } else { "1" };
     match kind {
         Kind::Logs => format!(
             "SELECT r.repo_id, o.name, {PINNED_RUN} AS stays, COUNT(*), SUM(a.log_bytes), COUNT(DISTINCT r.id),
@@ -106,7 +111,7 @@ fn preview_sql(kind: Kind) -> String {
                AND a.log_bytes > 0 AND a.released_ms < ?2 AND {}
                AND (?3 IS NULL OR r.repo_id = ?3) AND (?3 IS NULL OR a.repo_id IS NULL OR a.repo_id = ?3)
              GROUP BY 1, 3",
-            ended_before!("?2")
+            ended
         ),
         Kind::Artifacts => format!(
             "SELECT r.repo_id, o.name, a.pinned_ms IS NOT NULL AS stays, COUNT(*), SUM(a.bytes),
@@ -116,7 +121,7 @@ fn preview_sql(kind: Kind) -> String {
              WHERE a.tenant_id = ?1 AND a.state_code = 0 AND a.created_ms < ?2 AND {}
                AND a.name != '{}' AND (?3 IS NULL OR r.repo_id = ?3)
              GROUP BY 1, 3",
-            ended_before!("?2"),
+            ended,
             step_summary::ARTIFACT
         ),
     }
@@ -138,8 +143,18 @@ pub struct Preview {
 
 /// What a request would delete now. It walks what the organization has stored of that kind.
 pub fn preview(conn: &Connection, scope: &Scope) -> Result<Preview> {
+    counted(conn, scope, true)
+}
+
+/// What a retention that reaches back to the date would delete: it goes by the age of each log and artifact, also of a run
+/// that goes on or was run again.
+pub(crate) fn preview_by_age(conn: &Connection, scope: &Scope) -> Result<Preview> {
+    counted(conn, scope, false)
+}
+
+fn counted(conn: &Connection, scope: &Scope, ended: bool) -> Result<Preview> {
     type Group = (String, bool, u64, u64, u64, i64, i64);
-    let mut stmt = conn.prepare_cached(&preview_sql(scope.kind))?;
+    let mut stmt = conn.prepare_cached(&preview_sql(scope.kind, ended))?;
     let count = |r: &Row<'_>, at| r.get::<_, i64>(at).map(|n| n.max(0) as u64);
     let groups = stmt
         .query_map(

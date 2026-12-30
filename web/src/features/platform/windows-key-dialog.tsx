@@ -1,56 +1,76 @@
 "use client";
-import { useEffect } from "react";
-import { BusyButton } from "@/components/form/busy-button";
+import { useState } from "react";
 import { Field } from "@/components/form/field";
-import { FormProblem } from "@/components/form/form-problem";
-import { useChange, why } from "@/components/form/use-change";
+import { LastStep } from "@/components/form/last-step";
+import { useChange } from "@/components/form/use-change";
 import { useForm } from "@/components/form/use-form";
-import { useWholeProof, WithProof } from "@/components/form/whole-proof";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
-import { editionName, isKey, KEY_PATH } from "./windows-editions";
+import { editionName, isKey, KEY_NAME, KEY_PATH } from "./windows-editions";
 
 interface WindowsKeyDialogProps {
   editions: string[];
   onClose: () => void;
 }
 
+interface Typed {
+  edition: string;
+  key: string;
+}
+
 export default function WindowsKeyDialog({ editions, onClose }: WindowsKeyDialogProps) {
+  const [typed, setTyped] = useState<Typed>({ edition: editions[0] ?? "", key: "" });
+  const [last, setLast] = useState(false);
+  const { send } = useChange();
   return (
     <Dialog open onOpenChange={(open) => open || onClose()}>
-      <DialogContent>
-        <WithProof onClose={onClose} form={(needs) => <KeyForm {...needs} editions={editions} onClose={onClose} />}>
-          <DialogHeader>
-            <DialogTitle>Enter a product key</DialogTitle>
-            <DialogDescription>It is stored sealed and replaces the one before. Afterwards only its last group is shown.</DialogDescription>
-          </DialogHeader>
-        </WithProof>
+      <DialogContent key={last ? "last" : "first"}>
+        {last ? (
+          <LastStep
+            title="Store this product key?"
+            name={KEY_NAME}
+            action="Store key"
+            onBack={() => setLast(false)}
+            onClose={onClose}
+            onConfirm={async (proof) => {
+              const result = await send("key", KEY_PATH, { method: "PUT", body: { ...typed, proof } }, "The key is stored.");
+              return result.ok ? null : result.error;
+            }}
+          >
+            It is for {editionName(typed.edition)} and replaces the one before, which nothing here can show again.
+          </LastStep>
+        ) : (
+          <KeyForm
+            editions={editions}
+            typed={typed}
+            onClose={onClose}
+            onTyped={(typed) => {
+              setTyped(typed);
+              setLast(true);
+            }}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );
 }
 
-function KeyForm({ editions, password, code, onClose }: WindowsKeyDialogProps & { password: boolean; code: boolean }) {
-  const { send } = useChange();
-  const proof = useWholeProof({ password, code });
-  const { form, busy, problems } = useForm(async (typed) => {
-    if (!isKey(typed.key ?? "")) return { key: "Enter five groups of five letters and digits, with a dash between them." };
-    const missing = proof.missing(typed);
-    if (missing) return missing;
-    const body = { edition: typed.edition, key: typed.key!.trim(), ...proof.body(typed) };
-    const result = await send("key", KEY_PATH, { method: "PUT", body }, "The key is stored.");
-    if (result.ok) return onClose();
-    return proof.refused(result.error) ?? { form: why(result.error) };
+function KeyForm({ editions, typed, onClose, onTyped }: WindowsKeyDialogProps & { typed: Typed; onTyped: (typed: Typed) => void }) {
+  const { form, problems } = useForm(async ({ edition, key }) => {
+    if (!isKey(key ?? "")) return { key: "Enter five groups of five letters and digits, with a dash between them." };
+    onTyped({ edition: edition ?? "", key: key!.trim() });
   });
-  // The dialog opened before it knew what to ask for.
-  useEffect(() => form.ref.current?.querySelector<HTMLSelectElement>("[name=edition]")?.focus(), [form.ref]);
   return (
     <form {...form} className="flex flex-col gap-4">
+      <DialogHeader>
+        <DialogTitle>Enter a product key</DialogTitle>
+        <DialogDescription>It is stored sealed. Afterwards only its last group is shown.</DialogDescription>
+      </DialogHeader>
       <Field label="Edition">
         {(wiring) => (
-          <NativeSelect {...wiring} name="edition" className="w-full [&>select]:w-full">
+          <NativeSelect {...wiring} name="edition" defaultValue={typed.edition} className="w-full [&>select]:w-full">
             {editions.map((edition) => (
               <option key={edition} value={edition}>
                 {editionName(edition)}
@@ -60,15 +80,13 @@ function KeyForm({ editions, password, code, onClose }: WindowsKeyDialogProps & 
         )}
       </Field>
       <Field label="Product key" error={problems.key}>
-        {(wiring) => <Input {...wiring} name="key" autoComplete="off" autoCapitalize="characters" spellCheck={false} placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" className="font-mono" />}
+        {(wiring) => <Input {...wiring} name="key" defaultValue={typed.key} autoComplete="off" autoCapitalize="characters" spellCheck={false} placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" className="font-mono" />}
       </Field>
-      {proof.fields(problems)}
-      <FormProblem>{problems.form}</FormProblem>
       <DialogFooter>
         <Button onClick={onClose}>Cancel</Button>
-        <BusyButton type="submit" variant="primary" busy={busy}>
-          Store key
-        </BusyButton>
+        <Button type="submit" variant="primary">
+          Continue
+        </Button>
       </DialogFooter>
     </form>
   );

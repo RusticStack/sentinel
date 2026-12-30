@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { BOT, NEWCOMER, RUI } from "../fake/office.ts";
 import { expect, test } from "./base.ts";
+import { confirmed } from "./final.ts";
 
 const org = (section = "") => `/organizations/acme${section}`;
 /** The page as it is seen: what a server streams stands outside of it until it is put in its place. */
@@ -461,7 +462,7 @@ test.describe("as an administrator", () => {
     await dialog.getByRole("button", { name: "Add secret" }).click();
     await page.getByRole("button", { name: "More about SENTRY_DSN" }).click();
     await page.getByRole("menuitem", { name: "Delete" }).click();
-    await page.getByRole("alertdialog").getByRole("button", { name: "Delete secret" }).click();
+    await confirmed(page, "SENTRY_DSN", "Delete secret");
     await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toHaveCount(1);
     await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toContainText("deploy still expects it");
   });
@@ -482,9 +483,8 @@ test.describe("as an administrator", () => {
     await page.goto(org("/secrets"));
     await page.getByRole("button", { name: "More about NPM_TOKEN" }).click();
     await page.getByRole("menuitem", { name: "Delete" }).click();
-    const dialog = page.getByRole("alertdialog");
-    await expect(dialog).toContainText("Every version of its value is destroyed and cannot be brought back.");
-    await dialog.getByRole("button", { name: "Delete secret" }).click();
+    await expect(page.getByRole("dialog")).toContainText("Every version of its value is destroyed and cannot be brought back.");
+    await confirmed(page, "NPM_TOKEN", "Delete secret");
     await expect(page.getByRole("row", { name: /^Deleted/ })).toContainText("The values are destroyed.");
     await expect(page.getByRole("button", { name: "More about NPM_TOKEN" })).toHaveCount(0);
   });
@@ -613,10 +613,18 @@ test.describe("as an administrator", () => {
     expect(await fake("changes")).toEqual([]);
     await quota.fill("25");
     await page.getByLabel("Keep logs", { exact: true }).fill("7");
-    await expect(page.getByText("Logs older than 7 days are deleted for good within minutes.")).toBeVisible();
+    await expect(page.getByText("Logs older than 7 days are deleted for good, ten minutes after you have confirmed it.")).toBeVisible();
     await page.getByRole("button", { name: "Save limits" }).click();
-    await expect(page.getByText("The limits of app are saved.")).toBeVisible();
-    expect((await fake("changes"))[0].body).toEqual({ quota_bytes: 25 * 2 ** 30, log_retention_secs: 7 * 86_400, artifact_retention_secs: null });
+    await expect(page.getByRole("dialog", { name: "Keep less for app?" })).toContainText(/GiB in \d+ runs/);
+    expect(await fake("changes")).toEqual([]);
+    await confirmed(page, "app", "Keep less");
+    await expect(page.getByText(/The limits of app are saved\. What is too old goes from \d\d:\d\d on/)).toBeVisible();
+    expect((await fake("changes"))[0].body).toEqual({ quota_bytes: 25 * 2 ** 30, log_retention_secs: 7 * 86_400, artifact_retention_secs: null, proof: { confirm: "app", password: "correct horse" } });
+    const waiting = page.getByRole("list", { name: "Shorter times of app" });
+    await expect(waiting).toContainText(/Logs will be kept 7 days\. What is older is deleted at \d\d:\d\d\./);
+    await expect(page.getByLabel("Keep logs", { exact: true })).toHaveValue("");
+    await waiting.getByRole("button", { name: "Call off" }).click();
+    await expect(waiting).toHaveCount(0);
   });
 
   test("old logs are deleted after a preview, the typed name and the password, and can be called off", async ({ page, fake }) => {
@@ -650,7 +658,7 @@ test.describe("as an administrator", () => {
     await last.getByLabel("Your password").fill("correct horse");
     await go.click();
     await expect(page.getByText(/The logs of app are deleted from \d\d:\d\d on/)).toBeVisible();
-    expect((await fake("changes")).at(-1).body).toMatchObject({ kind: "logs", repo: "app", confirm: "app", password: "correct horse" });
+    expect((await fake("changes")).at(-1).body).toMatchObject({ kind: "logs", repo: "app", proof: { confirm: "app", password: "correct horse" } });
     const list = page.getByRole("list", { name: "Clean-ups of acme" });
     await expect(list.getByRole("listitem").first()).toContainText(/Begins at/);
     await list.getByRole("button", { name: "Call off" }).click();
@@ -760,4 +768,12 @@ test("a platform administrator who is a member is not offered to join", async ({
   await page.goto(org("/members"));
   await expect(page.getByRole("button", { name: "Add people" })).toBeVisible();
   await expect(page.getByRole("button", { name: /^Join/ })).toHaveCount(0);
+});
+
+test("nobody joins with the button where GitHub names the members", async ({ page, fake }) => {
+  await fake("office", { platform: true, outside: true, set: { settings: { acme: { slug: "acme", kind: "organization", membership: "github", github_installation: true, created_ms: 1 } } } });
+  await page.goto(org(""));
+  await expect(page.getByText("You see it as a platform administrator, and are not a member.")).toBeVisible();
+  await expect(page.getByRole("list", { name: "What is in acme" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Join acme" })).toHaveCount(0);
 });

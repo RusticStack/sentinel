@@ -240,6 +240,12 @@ impl Peer {
         self.stated.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(super) fn unstated(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<(Profile, session::Capacity)>> {
+        self.unstated.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn size(&self) -> dispatch::Capacity {
         dispatch::Capacity {
             cpu_millis: self.cpu_millis,
@@ -408,7 +414,7 @@ impl Inner {
         // waited on by [`session::offer`], which bounds the wait.
         let mut peers: Vec<(WorkerId, Arc<Peer>)> = fleet
             .iter()
-            .filter(|(_, p)| p.ranked())
+            .filter(|(_, p)| p.ranked() && !p.declined.load(Ordering::Acquire))
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {

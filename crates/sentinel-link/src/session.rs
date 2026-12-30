@@ -30,7 +30,9 @@
 use std::time::Duration;
 
 mod copies;
+mod fetches;
 mod handoff;
+mod inbox;
 mod link;
 mod messages;
 mod remote;
@@ -53,8 +55,9 @@ pub use messages::{
 pub use remote::{HandoffError, HandoffSink, LinkRemote, Route};
 pub use serve::{
     Accepted, Admission, Admitted, ArtifactOfferReply, ArtifactReply, Beat, BulkSession,
-    DISPATCH_WRITE_BOUND, HANDSHAKE_DEADLINE, LogVerdict, SessionHandler, WorkerSession, accept,
-    accept_within, cancel, exposed, listen, offer, prefetch, push, send_context,
+    CacheSource, DISPATCH_WRITE_BOUND, HANDSHAKE_DEADLINE, LogVerdict, SessionHandler,
+    WorkerSession, accept, accept_within, cancel, exposed, listen, offer, prefetch, push,
+    send_context,
 };
 pub use transport::{BUSY, Receiver, Sender, is_busy};
 
@@ -161,6 +164,7 @@ mod tests {
             trust,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         }
     }
 

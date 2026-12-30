@@ -83,7 +83,7 @@ impl SessionHandler for Scripted {
         Ok(Beat {
             lease_until: UnixMillis(UnixMillis::now().0 + 30_000),
             stop: Vec::new(),
-            cancel: Vec::new(),
+            unnamed: Vec::new(),
         })
     }
     fn acknowledged(&self, _: WorkerId, _: AttemptId, _: Fence) {}
@@ -126,7 +126,7 @@ impl SessionHandler for Scripted {
             script.remove(0)
         }
     }
-    fn log_sync(&self, _: WorkerId, _: AttemptId) -> bool {
+    fn log_sync(&self, _: WorkerId, _: AttemptId, _: u64) -> bool {
         self.syncs.fetch_add(1, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(self.sync_ms.load(Ordering::SeqCst)));
         !self.sync_fails.load(Ordering::SeqCst)
@@ -547,6 +547,7 @@ fn a_context_reaches_the_worker_whatever_its_dependencies_declared() {
         outputs,
         reuse_fresh: true,
         storage: Default::default(),
+        usual: Some(Duration::from_secs(90)),
     };
     let handler = Arc::new(Scripted {
         spec: Mutex::new(Some(context.clone())),
@@ -687,12 +688,26 @@ fn a_refusal_the_operator_has_to_resolve_is_returned_at_once() {
 #[derive(Default)]
 struct Preparing {
     ready: AtomicBool,
+    /// The cores of a job that does not end, and what the session was told of them.
+    stuck: AtomicU64,
+    told: AtomicU64,
     quiet: Quiet,
 }
 
 impl Executor for Preparing {
     fn ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
+    }
+    fn withhold(&self) -> Capacity {
+        let cpu_millis = self.stuck.load(Ordering::SeqCst);
+        self.told.store(cpu_millis, Ordering::SeqCst);
+        Capacity {
+            cpu_millis,
+            memory_bytes: 0,
+        }
+    }
+    fn withholds_otherwise(&self) -> bool {
+        self.stuck.load(Ordering::SeqCst) != self.told.load(Ordering::SeqCst)
     }
     fn offered(&self, offer: &Offer) -> bool {
         self.quiet.offered(offer)
@@ -712,7 +727,7 @@ impl Executor for Preparing {
 }
 
 #[test]
-fn a_worker_states_no_capacity_until_it_can_run_and_then_all_of_it() {
+fn a_worker_states_no_capacity_until_it_can_run_and_then_all_but_what_a_stuck_job_holds() {
     let admission = Arc::new(ScriptedAdmission {
         answers: Mutex::default(),
         asked: AtomicUsize::new(0),
@@ -750,6 +765,18 @@ fn a_worker_states_no_capacity_until_it_can_run_and_then_all_of_it() {
         Duration::from_secs(20),
         || *admission.stated.lock().unwrap() == [Capacity::default(), capacity()],
     );
+    executor.stuck.store(500, Ordering::SeqCst);
+    let rest = Capacity {
+        cpu_millis: capacity().cpu_millis - 500,
+        ..capacity()
+    };
+    eventually("a session with the rest", Duration::from_secs(20), || {
+        admission.stated.lock().unwrap().last() == Some(&rest)
+    });
+    executor.stuck.store(0, Ordering::SeqCst);
+    eventually("all of it again", Duration::from_secs(20), || {
+        admission.stated.lock().unwrap().last() == Some(&capacity())
+    });
     handle.stop();
     assert!(running.join().unwrap().is_ok());
 }
@@ -761,7 +788,7 @@ struct Withholding {
 }
 
 impl Executor for Withholding {
-    fn withheld(&self) -> Capabilities {
+    fn unable(&self) -> Capabilities {
         if self.withholds.load(Ordering::SeqCst) {
             Capabilities::OS_WINDOWS
         } else {

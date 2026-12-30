@@ -1443,11 +1443,12 @@
   },
   {
     "answer": {
-      "attempt": "att_3321a534-a9a4-47e1-b4de-39f036c0776b",
+      "attempt": "att_0971d094-f36c-4abb-969b-0ee5cea7303e",
       "detail": "step unit exited 1",
       "finalizer": null,
       "guest_image": null,
       "image_present": null,
+      "oom_kills": 0,
       "present": true,
       "reuse": null,
       "services_ended": [],
@@ -2474,19 +2475,19 @@
       },
       "cleanups": [
         {
-          "before_ms": 1798372452994,
+          "before_ms": 1798380625417,
           "by": {
             "name": null,
             "platform": true
           },
           "bytes": 0,
-          "created_ms": 1798545252994,
+          "created_ms": 1798553425417,
           "ended_ms": null,
-          "id": "cln_cc3617bb-09e2-4011-8689-2c67974f2815",
+          "id": "cln_fbb90c5c-33bc-4fe2-9642-7c387c42b03d",
           "items": 0,
           "kind": "logs",
           "repo": "web",
-          "starts_ms": 1798545852994,
+          "starts_ms": 1798554025417,
           "state": "open"
         }
       ],
@@ -2507,8 +2508,8 @@
           {
             "bytes": 1049285,
             "class": "evidence",
-            "expires_ms": 1798631652964,
-            "id": "arf_4218d354-786a-4d9f-a063-da8a76d80f4a",
+            "expires_ms": 1798639825334,
+            "id": "arf_b5ff82ce-3811-4cfa-bcd9-c39a660c7e91",
             "name": "reports",
             "pinned": false,
             "repo": "app"
@@ -2520,8 +2521,8 @@
         {
           "bytes": 1049285,
           "class": "evidence",
-          "expires_ms": 1798631652964,
-          "id": "arf_4218d354-786a-4d9f-a063-da8a76d80f4a",
+          "expires_ms": 1798639825334,
+          "id": "arf_b5ff82ce-3811-4cfa-bcd9-c39a660c7e91",
           "name": "reports",
           "pinned": false,
           "repo": "app"
@@ -2545,7 +2546,7 @@
             "soft_percent": 80,
             "tenant_quota_bytes": 53687091200
           },
-          "id": "rep_aa3344ec-1911-4fd7-b412-657279cfcafa",
+          "id": "rep_1a692799-cbc4-4c2c-987c-94ba46dcc2e9",
           "name": "app",
           "policy": {
             "artifact_retention_ms": null,
@@ -2558,7 +2559,8 @@
             "artifact_bytes": 1049368,
             "log_bytes": 0,
             "shared_cache_bytes": null
-          }
+          },
+          "waiting": []
         }
       ],
       "thresholds": {
@@ -2570,7 +2572,8 @@
       "usage": {
         "log_bytes": 0,
         "object_bytes": 1049368
-      }
+      },
+      "waiting": []
     },
     "module": "administration",
     "request": "/tenants/acme/storage",
@@ -2679,6 +2682,7 @@
       "pools": [
         {
           "grants": [],
+          "hold_percent": 67,
           "id": "pol_badab21f-c643-4e5d-867d-0051717ccd5e",
           "kind": "dedicated",
           "name": "builders",
@@ -2965,6 +2969,25 @@
   },
   {
     "answer": {
+      "entries": [
+        {
+          "event": "poll_failed",
+          "first_ms": 2,
+          "last_ms": 3,
+          "level": "warning",
+          "text": "outcome=refused",
+          "times": 2
+        }
+      ],
+      "most": 256,
+      "started_ms": 1
+    },
+    "module": "administration",
+    "request": "/admin/service-log",
+    "type": "ServiceLog"
+  },
+  {
+    "answer": {
       "allowed_refs": [
         "refs/heads/*"
       ],
@@ -2985,6 +3008,20 @@
     "module": "sources",
     "request": "/tenants/acme/repos/{repository}/source",
     "type": "Source"
+  },
+  {
+    "answer": {
+      "percent": null,
+      "pools": [
+        {
+          "name": "builders",
+          "percent": 67
+        }
+      ]
+    },
+    "module": "sources",
+    "request": "/tenants/acme/repos/{repository}/bound",
+    "type": "RepositoryBound"
   },
   {
     "answer": {
@@ -3009,5 +3046,33 @@
     "module": "sources",
     "request": "/tenants/acme/repos/{repository}/deliveries?limit=5",
     "type": "Deliveries"
+  },
+  {
+    "answer": {
+      "commits": [
+        {
+          "at_ms": 1798547453530,
+          "author": "dana",
+          "on_github": [
+            {
+              "app": "GitHub Actions",
+              "completed_ms": 1798547453530,
+              "conclusion": "success",
+              "name": "macos",
+              "started_ms": 1798547393530,
+              "status": "completed",
+              "url": "https://github.com/account/widget/actions/runs/1/job/3"
+            }
+          ],
+          "pr": 7,
+          "ref": "signing",
+          "sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "subject": "Sign the build"
+        }
+      ]
+    },
+    "module": "sources",
+    "request": "/tenants/acme/repos/{repository}/on-github",
+    "type": "OnlyOnGithub"
   }
 ]

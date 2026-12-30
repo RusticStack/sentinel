@@ -63,6 +63,7 @@ fn attached(scope: Scope, targets: Vec<Target>) -> Attached {
         refused: false,
         basis: Default::default(),
         at: None,
+        keeps: false,
         newest: None,
         targets,
         finished: false,
@@ -685,11 +686,107 @@ fn restored_over(
         workspace: ws,
         workspace_mount: "/workspace",
         backend: sentinel_cache::clone::Backend::Copy,
-        checkout_began: std::time::SystemTime::now(),
         compiled: &[],
         overlay,
+        views: false,
     };
     sentinel_cache::restore::restore(&env, &decl, Some(key.to_owned()), scope, "attempt-1")
+}
+
+/// Nothing of a generation is synced, so any of its files can be empty or full of zeros after a power loss.
+#[cfg(unix)]
+#[test]
+fn what_a_power_loss_leaves_of_a_generation_is_a_miss_and_is_replaced() {
+    for damaged in [
+        scope::CURRENT_NAME,
+        scope::MANIFEST_NAME,
+        scope::FILES_NAME,
+        "payload/0/a",
+    ] {
+        for zeros in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));
+            let scope = test_scope(Trust::PullRequest);
+            let job = |ms: i64| {
+                let _ = fs::remove_dir_all(&ws);
+                fs::create_dir(&ws).unwrap();
+                let a = restored_in(scope.clone(), &root, &ws, &["deps"], "k");
+                let hit = matches!(a.outcome, Outcome::Hit(_));
+                put(&a.targets[0].dir, "a", b"content");
+                (hit, commit(&root, &a, ms).unwrap(), entry_of(&root, &a))
+            };
+            let (hit, first, entry) = job(1_000);
+            let Published::Sealed { generation, .. } = first else {
+                panic!("{first:?}");
+            };
+            assert!(!hit);
+            let generation = entry.join(generation);
+            let path = match damaged {
+                scope::CURRENT_NAME => entry.join(damaged),
+                _ => generation.join(damaged),
+            };
+            let size = fs::metadata(&path).unwrap().len() as usize;
+            fs::write(&path, vec![0; if zeros { size } else { 0 }]).unwrap();
+            fs::write(generation.join("boot"), "another").unwrap();
+
+            let (hit, second, _) = job(2_000);
+            assert!(!hit, "{damaged} {zeros}");
+            assert_matches!(second, Published::Sealed { .. }, "{damaged} {zeros}");
+            assert!(job(3_000).0, "{damaged} {zeros}");
+        }
+    }
+}
+
+/// The limit on the size of a file stops a write as a full disk does. It is the whole process's, which nextest starts for this
+/// test alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disk_that_fills_up_while_a_cache_is_stored_leaves_the_one_before() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));
+    let scope = test_scope(Trust::PullRequest);
+    let job = || {
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir(&ws).unwrap();
+        restored_in(scope.clone(), &root, &ws, &["deps"], "k")
+    };
+    let first = job();
+    put(&first.targets[0].dir, "0", b"0");
+    assert_matches!(
+        commit(&root, &first, 1_000).unwrap(),
+        Published::Sealed { .. }
+    );
+    let entry = entry_of(&root, &first);
+    let kept = current_gen(&entry);
+
+    let second = job();
+    // Its listing is larger than any of the files in it.
+    for name in 1..100 {
+        put(&second.targets[0].dir, &name.to_string(), b"new");
+    }
+    let limit = |bytes| {
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: the limit is read during the call only.
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit) },
+            0
+        );
+    };
+    // SAFETY: ignoring a signal runs no code of ours.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    for bytes in [1_000, 10] {
+        limit(bytes);
+        let out = commit(&root, &second, 2_000);
+        limit(libc::RLIM_INFINITY);
+        assert_matches!(out, Err(_), "with {bytes} bytes");
+        assert_eq!(current_gen(&entry), kept);
+    }
+    let third = job();
+    assert_matches!(third.outcome, Outcome::Hit(_));
+    assert_eq!(fs::read(third.targets[0].dir.join("0")).unwrap(), b"0");
 }
 
 #[cfg(unix)]
@@ -1222,6 +1319,34 @@ fn an_overlay_the_job_did_not_change_is_not_sealed_again() {
         commit(&l.root, &l.at, 3).unwrap(),
         Published::Skipped(SkipReason::Unchanged)
     );
+}
+
+/// The umask of a worker decided the modes of the sealed directories, and an overlay shows them as they are.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_user_of_a_job_gets_into_an_overlay_over_what_a_closed_umask_sealed() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let l = Layered::new(&["a", "d/e/b"]);
+    let lower = l.at.targets[0].overlay.as_ref().unwrap().lower.clone();
+    let dirs = ["", "d", "d/e", "empty"].map(|rel| lower.join(rel));
+    let times = || {
+        dirs.each_ref()
+            .map(|dir| fs::metadata(dir).unwrap().mtime())
+    };
+    let before = times();
+    for dir in &dirs {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (scratch, ws) = (l.tmp.path().join("scratch-2"), l.tmp.path().join("ws-2"));
+    fs::create_dir(&ws).unwrap();
+    let scope = l.at.scope.clone();
+    let at = restored_over(Some(&scratch), scope, &l.root, &ws, &["/deps"], "k");
+    assert!(at.targets[0].overlay.is_some());
+    for dir in &dirs {
+        let mode = fs::metadata(dir).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o755, "{}", dir.display());
+    }
+    assert_eq!(times(), before);
 }
 
 #[cfg(target_os = "linux")]

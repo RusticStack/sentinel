@@ -281,6 +281,7 @@ mod tests {
                 refused: false,
                 basis: Default::default(),
                 at: None,
+                keeps: false,
                 newest: None,
                 targets: Vec::new(),
                 finished: false,

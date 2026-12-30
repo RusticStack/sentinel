@@ -132,6 +132,10 @@ impl World {
             resolve::Config::default(),
         )
         .unwrap();
+        let service_log = sentinel_core::service_log::ServiceLog::new(UnixMillis(1));
+        for at in [2, 3] {
+            service_log.keep(false, "poll_failed", "outcome=refused", UnixMillis(at));
+        }
         let server = sentinel_api::Server::start_with(
             sentinel_api::Config {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -147,6 +151,7 @@ impl World {
             },
             sentinel_api::Options {
                 sources: Some(sentinel_api::Sources(Arc::new(resolver))),
+                service_log: Some(Arc::new(service_log)),
                 ..sentinel_api::Options::default()
             },
         )
@@ -672,6 +677,18 @@ fn a_failure_nobody_recognises_gives_the_step_and_where_its_output_ends() {
     assert_eq!(over["step"]["exit_code"], Value::Null);
     assert_eq!(over["log_line"], Value::Null);
     assert!(over["end_line"].is_u64(), "{over}");
+
+    // The worker could not run it to its end.
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let gone = w.lease(run, ids[0]);
+    let written = w.write(&gone, &[(Stream::Stdout, b"compiling\n")]);
+    let told = "Linux ended the virtual machine around the job";
+    w.end_with(&gone, written, StepOutcome::Runtime, None, told);
+    let gone = w.explained(run)["jobs"][0]["failure"].clone();
+    assert_eq!(
+        (&gone["kind"], &gone["message"]),
+        (&json!("message"), &json!(told))
+    );
 
     // Equal failures are equal; an exit code alone tells two others apart.
     let (_, again) = of(&[(Stream::Stdout, b"x\n")], StepOutcome::Failed { code: 3 });
@@ -1599,4 +1616,21 @@ fn access_token(f: &Fixture, scopes: Scopes) -> String {
     )
     .unwrap();
     sentinel_auth::oauth::format(sentinel_auth::oauth::Kind::Access, &granted.access)
+}
+
+#[test]
+fn the_last_faults_of_the_controller_are_for_the_administrators_of_the_platform() {
+    let w = World::new();
+    let path = "/admin/service-log";
+    let (status, body) = w.get(&w.f.auth, path);
+    assert_eq!(status, 200, "{body}");
+    let said = json!({
+        "level": "warning", "event": "poll_failed", "text": "outcome=refused", "first_ms": 2, "last_ms": 3, "times": 2,
+    });
+    assert_eq!(
+        body,
+        json!({ "started_ms": 1, "most": 256, "entries": [said] })
+    );
+    let dana = w.f.member(w.f.dana);
+    assert_eq!(w.get(&dana, path).0, 403);
 }

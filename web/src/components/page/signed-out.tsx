@@ -1,6 +1,5 @@
-import type { ComponentProps, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Mark } from "@/components/shell/mark";
-import { Link } from "@/components/ui/link";
 
 interface SignedOutProps {
   /** Left out where the page moves on by itself: its `Phase` brings the heading. */
@@ -44,10 +43,3 @@ export function SignedOut({ title, lead, note, help, wide, children }: SignedOut
     </div>
   );
 }
-
-/** A way to another signed-out page, in the line under the form. */
-export const HelpLink = ({ href, children }: Pick<ComponentProps<typeof Link>, "href" | "children">) => (
-  <Link href={href} className="flex min-h-8 items-center transition-colors hover:text-foreground hover:underline">
-    {children}
-  </Link>
-);

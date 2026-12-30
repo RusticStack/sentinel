@@ -75,7 +75,7 @@ All of it belongs to the 10 minutes of the checkout.
 
 ## Checkout on the worker
 
-The worker fetches with Git into the workspace, usually through a local [mirror](architecture.md#caches) of the repository. A checkout has 10 minutes. Git uses no configuration, credential helper or SSH agent of the machine, follows no redirect, and speaks only the source's own protocol.
+The worker fetches with Git into the workspace, usually through a local [mirror](architecture.md#caches) of the repository. A checkout has 10 minutes. Git uses no configuration, credential helper or SSH agent of the machine, follows no redirect, and speaks only the source's own protocol. Files and directories have the modes they have on GitHub's machines: 644, and 755 for directories and for what the repository marks as executable.
 
 ## Runs without a source
 

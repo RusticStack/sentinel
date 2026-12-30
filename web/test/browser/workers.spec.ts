@@ -1,6 +1,7 @@
 import { ARM_WORKER, DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "../fake/office.ts";
 import type { Page } from "@playwright/test";
 import { expect, test } from "./base.ts";
+import { confirmed } from "./final.ts";
 
 /** An answer to one of the questions about a machine that is added. */
 const question = (page: Page, about: "network" | "root", answer: "Yes" | "No") => page.getByRole("group", { name: about === "network" ? /use the network/ : /get root/ }).getByRole("radio", { name: new RegExp(`^${answer}`) });
@@ -177,9 +178,8 @@ test.describe("as a platform administrator", () => {
     await page.goto(`/workers/${REMOTE_WORKER}`);
     await page.getByRole("button", { name: "Actions for build-1" }).click();
     await page.getByRole("menuitem", { name: "Remove" }).click();
-    const dialog = page.getByRole("alertdialog");
-    await expect(dialog).toContainText("The 2 jobs it has are finished first. Then its identity is revoked for good");
-    await dialog.getByRole("button", { name: "Remove worker" }).click();
+    await expect(page.getByRole("dialog")).toContainText("The 2 jobs it has are finished first. Then its identity is revoked for good");
+    await confirmed(page, "build-1", "Remove worker");
     await expect(page.getByText("This worker is being removed")).toBeVisible();
     await expect(page.getByRole("button", { name: "Drain" })).toHaveCount(0);
   });

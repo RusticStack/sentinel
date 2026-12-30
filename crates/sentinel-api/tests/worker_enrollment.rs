@@ -774,10 +774,12 @@ fn an_administrator_reads_and_replaces_a_workers_host_policy_and_requests_its_un
     // An uninstall request is accepted and audited; the controller settles it once the work has drained.
     let uninstall = format!("/api/v1/admin/workers/{worker}/uninstall");
     assert_eq!(
-        send(&d, "POST", &uninstall, None, &unsure.headers()).status,
-        403
+        send(&d, "POST", &uninstall, None, &session.headers()).status,
+        400,
+        "a proof of some minutes ago is not enough"
     );
-    let accepted = send(&d, "POST", &uninstall, None, &session.headers());
+    let proof = json!({ "proof": { "confirm": "builder-1", "password": PASSWORD } });
+    let accepted = send(&d, "POST", &uninstall, Some(&proof), &session.headers());
     assert_eq!(accepted.status, 202, "{}", accepted.text);
     assert_eq!(accepted.json()["uninstall"], "requested");
     assert!(audit_events(&d, &session).contains(&"worker-uninstall-requested".to_owned()));
@@ -1035,7 +1037,7 @@ fn listings_show_terms_and_host_policy_and_never_a_secret() {
         &d,
         "POST",
         &format!("/api/v1/admin/workers/{worker}/uninstall"),
-        None,
+        Some(&json!({ "proof": { "confirm": "builder-1", "password": PASSWORD } })),
         &admin.headers(),
     );
     assert_eq!(uninstall.status, 202, "{}", uninstall.text);

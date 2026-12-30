@@ -318,6 +318,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
     };
     let summary = AttemptSummary::decode(&bytes)
         .map_err(|_| err(ErrorCode::Internal, "stored summary unreadable"))?;
+    let phases = summary.settle_phases;
     let mut timings = serde_json::Map::new();
     for (name, value) in [
         ("checkout", summary.checkout_ns),
@@ -329,6 +330,13 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         ("steps", summary.steps_ns),
         ("finalize", summary.finalize_ns),
         ("settle", summary.settle_ns),
+        ("settle_services", phases.services_ns),
+        ("settle_sources", phases.sources_ns),
+        ("settle_copy_out", phases.copy_out_ns),
+        ("settle_halt", phases.halt_ns),
+        ("settle_store", phases.store_ns),
+        ("settle_remove_sandbox", phases.remove_sandbox_ns),
+        ("settle_remove_workspace", phases.remove_workspace_ns),
     ] {
         if let Some(ns) = value {
             timings.insert(name.to_owned(), json!(ns));
@@ -341,6 +349,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         "image_present": summary.image_present,
         "guest_image": summary.guest_image,
         "services_ended": summary.services_ended,
+        "oom_kills": summary.oom_kills,
         "reuse": summary.reuse.map(|reuse| json!({
             "entry": reuse.entry,
             "key": reuse.key,

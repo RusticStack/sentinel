@@ -2,6 +2,8 @@
 
 #[path = "support/neighbour.rs"]
 mod neighbour;
+#[path = "support/slow_runtime.rs"]
+mod slow_runtime;
 
 use std::{fs, time::Duration};
 
@@ -71,7 +73,7 @@ fn sh(script: &str, timeout_secs: u64) -> StepCommand {
 
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
-fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
+fn a_container_is_limited_unprivileged_offline_and_owned() {
     require_podman();
     let runtime = podman::probe().unwrap();
     assert_eq!(runtime.cgroup_version, "v2");
@@ -125,9 +127,8 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     let exit = container
         .exec(
             &sh(
-                "cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/pids.max; \
+                "cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/memory.high; cat /sys/fs/cgroup/pids.max; \
                  grep CapEff /proc/self/status; ls /sys/class/net; \
-                 (touch /etc/x && echo ROOT_WRITABLE) || echo ROOT_RO; \
                  touch /tmp/x && echo TMP_OK; echo hello > /workspace/out.txt && echo WS_OK; \
                  echo $SENTINEL_ATTEMPT; pwd",
                 30,
@@ -144,15 +145,16 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     );
     let mut lines = text.lines();
     assert_eq!(lines.next().unwrap(), "50000 100000", "cpu.max");
-    assert_eq!(
-        lines.next().unwrap(),
-        (64u64 << 20).to_string(),
-        "memory.max"
-    );
+    let memory = [lines.next().unwrap(), lines.next().unwrap()];
+    // Older crun shows the container a cgroup below the one that was given `memory.high`.
+    let (asked, above) = ((64 << 20).to_string(), (128 << 20).to_string());
+    assert_eq!(memory[0], above, "memory.max");
+    assert!(["max", &*asked].contains(&memory[1]), "{memory:?}");
+    let high = fs::read_to_string(memory_high(container.name())).unwrap();
+    assert_eq!(high.trim(), asked);
     assert_eq!(lines.next().unwrap(), "32", "pids.max");
     assert_eq!(lines.next().unwrap().trim(), "CapEff:\t0000000000000000");
     assert_eq!(lines.next().unwrap(), "lo");
-    assert_eq!(lines.next().unwrap(), "ROOT_RO");
     assert_eq!(lines.next().unwrap(), "TMP_OK");
     assert_eq!(lines.next().unwrap(), "WS_OK");
     assert_eq!(lines.next().unwrap(), attempt.to_string());
@@ -264,7 +266,7 @@ fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
     let _job = RemoveOnFailure(job.name().to_owned());
     let runner = format!("sentinel-runner-{}", attempt.to_string().replace('_', "-"));
     let _runner = RemoveOnFailure(runner.clone());
-    let started = std::process::Command::new("podman")
+    let started = podman::command()
         .args(["run", "--detach", "--rm", "--network", "none", "--name"])
         .arg(&runner)
         .arg("--label")
@@ -284,8 +286,113 @@ fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
     );
 }
 
+/// Podman notes that a container exists once the runtime made it. Ended before that, by a cancel or with the worker, it does
+/// not know that there is a process to end.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_that_podman_had_no_time_to_note_leaves_no_process() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    // SAFETY: nextest gives this test a process, and no other thread of it runs yet.
+    let made = unsafe { slow_runtime::install(temp.path()) };
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            slow_runtime::wait_for(&made);
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = Container::start_canceled(
+            temp.path(),
+            worker,
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 500,
+                memory_bytes: 64 << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            podman::Network::None,
+            None,
+            &cancel,
+        );
+        let error = started.expect_err("a canceled start");
+        eprintln!("canceled: {error}");
+    });
+    let none: [String; 0] = [];
+    assert_eq!(slow_runtime::left(&attempt.to_string()), none, "a cancel");
+
+    // With services a job's container is in their pod, whose cgroup is elsewhere.
+    for in_pod in [false, true] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let label = format!("{}={worker}", podman::LABEL_WORKER);
+        let pod = format!("sentinel-{attempt}-pod");
+        let place = if in_pod {
+            for args in [
+                &[
+                    "create",
+                    "--network",
+                    "none",
+                    "--label",
+                    &label,
+                    "--name",
+                    &pod,
+                ][..],
+                &["start", &pod],
+            ] {
+                let made = podman::command().arg("pod").args(args).status().unwrap();
+                assert!(made.success(), "{args:?}");
+            }
+            ["--pod", &pod]
+        } else {
+            ["--network", "none"]
+        };
+        fs::remove_file(&made).unwrap();
+        let mut podman = podman::command()
+            .args(["run", "--detach", "--name"])
+            .arg(format!("sentinel-{attempt}"))
+            .args(place)
+            .args(["--label", &label, "--volume"])
+            .arg(format!("{}:/workspace", ws.path().display()))
+            .args([IMAGE, "sleep", "300"])
+            .spawn()
+            .unwrap();
+        slow_runtime::wait_for(&made);
+        podman.kill().unwrap();
+        podman.wait().unwrap();
+        sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+        assert_eq!(
+            slow_runtime::left(&attempt.to_string()),
+            none,
+            "a crash, in a pod: {in_pod}"
+        );
+    }
+}
+
+fn memory_high(name: &str) -> std::path::PathBuf {
+    let inner = host_cgroup(name);
+    // Older crun runs the container in a cgroup below the one with the bounds.
+    let bounded = inner.ancestors().find(|dir| !dir.ends_with("container"));
+    bounded.unwrap().join("memory.high")
+}
+
 fn host_cgroup(name: &str) -> std::path::PathBuf {
-    let output = std::process::Command::new("podman")
+    let output = podman::command()
         .args(["inspect", "--format", "{{.State.CgroupPath}}", "--", name])
         .output()
         .unwrap();
@@ -313,6 +420,233 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
         .lines()
         .map(|l| l.trim().parse().unwrap())
         .collect()
+}
+
+/// The harder case: what a job writes is still on its way to the disk when it needs the memory for something else.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let (mib, held) = (256, 192);
+    for _ in 0..3 {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let container = Container::start(
+            temp.path(),
+            WorkerId::new(),
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 2_000,
+                memory_bytes: mib << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            sentinel_worker::podman::Network::None,
+        )
+        .unwrap();
+        let _outer = RemoveOnFailure(container.name().to_owned());
+        let exit = container
+            .exec(
+                &sh(
+                    &format!(
+                        "dd if=/dev/zero bs={held}M count=1 | {{ for n in 1 2 3; do \
+                         dd if=/dev/zero of=file$n bs=1M count=64; done; wc -c; }}"
+                    ),
+                    300,
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&exit.stdout).trim(),
+                container.oom_kills().unwrap()
+            ),
+            (&*(held << 20_u64).to_string(), 0),
+            "{mib} MiB: {}",
+            String::from_utf8_lossy(&exit.stderr)
+        );
+        container.destroy().unwrap();
+        ws.destroy().unwrap();
+    }
+}
+
+/// The bytes this machine leaves all containers of the account together, if it bounds them.
+fn left_for_containers() -> Option<u64> {
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap());
+    let manager = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
+    std::path::Path::new(&manager)
+        .ancestors()
+        .flat_map(|dir| ["memory.high", "memory.max"].map(|file| dir.join(file)))
+        .filter_map(|file| fs::read_to_string(file).ok()?.trim().parse().ok())
+        .min()
+}
+
+/// Below its `memory.max` the kernel would slow it down for minutes.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_needs_more_than_its_memory_ends_soon() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    // Where the containers together are held to less, that bound would slow the job down, and nothing lifts it.
+    let most = left_for_containers().map_or(2048, |bytes| (bytes >> 21).min(2048));
+    // No job may ask for less than 128 MiB.
+    let least = (most / 8).max(128);
+    for (mib, held) in [(least, 0), (most / 2, 0), (most, most - 148)] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let container = Container::start(
+            temp.path(),
+            WorkerId::new(),
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 2_000,
+                memory_bytes: mib << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            sentinel_worker::podman::Network::None,
+        )
+        .unwrap();
+        let _outer = RemoveOnFailure(container.name().to_owned());
+        // Written out before the time counts: until then the kernel cannot take the memory back, however slow the disk.
+        let files = container
+            .exec(
+                &sh(
+                    &format!(
+                        "dd if=/dev/zero of=file bs=1M count={} conv=fsync",
+                        mib.min(512)
+                    ),
+                    300,
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(files.code, Some(0));
+        let began = std::time::Instant::now();
+        let exit = container
+            .exec(
+                &sh(
+                    &format!("dd if=/dev/zero of=/tmp/held bs=1M count={held}; tail /dev/zero"),
+                    60,
+                ),
+                &[],
+            )
+            .unwrap();
+        let took = began.elapsed();
+        assert!(!exit.timed_out, "{mib} MiB: still running after {took:?}");
+        assert_ne!(exit.code, Some(0));
+        assert!(container.oom_kills().unwrap() > 0, "{exit:?}");
+        assert!(took < Duration::from_secs(20), "{mib} MiB: {took:?}");
+        eprintln!("{mib} MiB: {took:?}");
+        // The next step has the bound again.
+        let exit = container
+            .exec(&sh("rm -f /tmp/held; sleep 3", 30), &[])
+            .unwrap();
+        assert_eq!(exit.code, Some(0));
+        let high = fs::read_to_string(memory_high(container.name())).unwrap();
+        assert_eq!(high.trim(), (mib << 20).to_string());
+        container.destroy().unwrap();
+        ws.destroy().unwrap();
+    }
+}
+
+/// Linux 7 did so before the job had a `memory.high`: files it had not written out yet filled the limit.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_uses_most_of_its_memory_can_write_files_larger_than_the_rest() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let attempt = AttemptId::new();
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let container = Container::start(
+        temp.path(),
+        WorkerId::new(),
+        attempt,
+        IMAGE,
+        Limits {
+            cpu_millis: 2_000,
+            memory_bytes: 256 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        sentinel_worker::podman::Network::None,
+    )
+    .unwrap();
+    let _outer = RemoveOnFailure(container.name().to_owned());
+    let exit = container
+        .exec(
+            // Without a directory of the caller `/tmp` is memory.
+            &sh(
+                "dd if=/dev/zero of=/tmp/held bs=1M count=200; \
+                 for n in 1 2 3; do dd if=/dev/zero of=file$n bs=1M count=64; done",
+                300,
+            ),
+            &[],
+        )
+        .unwrap();
+    let kills = container.oom_kills().unwrap();
+    assert_eq!(
+        (exit.code, kills),
+        (Some(0), 0),
+        "{}",
+        String::from_utf8_lossy(&exit.stderr)
+    );
+    // What `systemctl daemon-reload` does: systemd knows of no such bound.
+    let high = memory_high(container.name());
+    fs::write(&high, "max").unwrap();
+    let exit = container
+        .exec(
+            &sh(
+                "for n in 1 2 3; do dd if=/dev/zero of=file$n bs=1M count=64; done; sleep 2",
+                300,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!((exit.code, container.oom_kills().unwrap()), (Some(0), 0));
+    let high = fs::read_to_string(high).unwrap();
+    assert_eq!(high.trim(), (256 << 20).to_string());
+    container.destroy().unwrap();
 }
 
 /// The kernel compares what processes use, and a step's shell uses little more than the agent.
@@ -587,7 +921,7 @@ fn an_image_a_container_holds_stays_and_a_layer_of_two_counts_once() {
         unreachable!("a private store")
     };
     let in_store = |args: &[&str]| {
-        std::process::Command::new("podman")
+        podman::command()
             .arg("--root")
             .arg(graph)
             .arg("--runroot")
@@ -651,11 +985,360 @@ fn an_image_a_container_holds_stays_and_a_layer_of_two_counts_once() {
     assert!(podman::remove_image(&store, &image.id));
     assert_eq!(look(), podman::Stored::default());
     for dir in [graph, run] {
-        let _ = std::process::Command::new("podman")
+        let _ = sentinel_worker::podman::command()
             .args(["unshare", "rm", "-rf"])
             .arg(dir)
             .output();
     }
+}
+
+/// A private store with the image, below a worker's data directory; removed in the end.
+fn store_of_its_own(
+    root: &std::path::Path,
+) -> std::mem::DropGuard<podman::Store, fn(podman::Store)> {
+    let store = podman::Store::private(root, &StorageKey::from_bytes([0x5f; 32])).unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(root),
+        &store,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    std::mem::DropGuard::new(store, |store| {
+        let podman::Store::Private { graph, run, .. } = store else {
+            return;
+        };
+        let _ = podman::command()
+            .args(["unshare", "rm", "-rf", "--"])
+            .args([graph, run])
+            .output();
+    })
+}
+
+fn said(command: &mut std::process::Command) -> String {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{command:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_changes_nothing_podman_keeps_on_the_disk_and_its_layer_goes_after_a_reboot() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, run, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let image = store.image(IMAGE).into_owned();
+    let layers = || fs::read(graph.join("overlay-layers/layers.json")).unwrap();
+    let before = layers();
+    let in_store = || {
+        let mut cmd = podman::command();
+        cmd.arg("--root").arg(graph).arg("--runroot").arg(run);
+        cmd
+    };
+    let id = said(in_store().args(["create", &image, "true"]));
+    let layer =
+        said(in_store().args(["inspect", "--format", "{{.GraphDriver.Data.UpperDir}}", &id]));
+    let layer = std::path::PathBuf::from(layer);
+    assert!(layer.starts_with(graph) && layer.exists());
+    assert!(layers() == before, "the list of layers");
+    assert!(!graph.join("db.sql").exists());
+    for list in ["containers.json", "volatile-containers.json"] {
+        let list = fs::read_to_string(graph.join("overlay-containers").join(list));
+        assert!(!list.unwrap_or_default().contains(&id));
+    }
+
+    // A worker that starts again in the same boot takes no layer from a container.
+    let worker = WorkerId::new();
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert!(layer.exists());
+    said(
+        podman::command()
+            .args(["unshare", "rm", "-rf", "--"])
+            .arg(run),
+    );
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert!(
+        layer.exists(),
+        "a layer of this boot can be one that is just being made"
+    );
+    // Before the boot, which is the first use of the runtime directory.
+    let old = std::time::SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60);
+    let old = fs::FileTimes::new().set_modified(old);
+    let dir = layer.parent().unwrap();
+    let link = graph
+        .join("overlay/l")
+        .join(fs::read_to_string(dir.join("link")).unwrap());
+    fs::set_times_nofollow(&link, old).unwrap();
+    // A power cut leaves files that were just written empty.
+    fs::write(dir.join("link"), "").unwrap();
+    fs::set_times(dir, old).unwrap();
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert!(!dir.exists());
+    assert!(fs::symlink_metadata(link).is_err());
+    assert_eq!(
+        said(in_store().args(["run", "--rm", "--network=none", &image, "echo", "whole"])),
+        "whole"
+    );
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_shares() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, run, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let image = store.image(IMAGE).into_owned();
+    let in_store = || {
+        let mut cmd = podman::command();
+        cmd.arg("--root").arg(graph).arg("--runroot").arg(run);
+        cmd
+    };
+    let worker = WorkerId::new();
+    let images = || podman::stored(&store, graph).unwrap().images.len();
+    // Empties what the image runs, and lets its pull be one of the boot before.
+    let power_cut = || {
+        let mut emptied = 0;
+        for layer in fs::read_dir(graph.join("overlay")).unwrap() {
+            let program = layer.unwrap().path().join("diff/bin/busybox");
+            if program.exists() {
+                fs::write(program, "").unwrap();
+                emptied += 1;
+            }
+        }
+        assert!(emptied > 0);
+        let notes = Vec::from_iter(fs::read_dir(graph.join("sentinel-unwritten")).unwrap());
+        assert!(!notes.is_empty());
+        for note in notes {
+            let note = note.unwrap().path();
+            let text = fs::read_to_string(&note).unwrap();
+            let (_, known) = text.split_once('\n').unwrap();
+            fs::write(&note, format!("the-boot-before\n{known}")).unwrap();
+        }
+    };
+    let pull_and_run = || {
+        podman::pull(
+            IMAGE,
+            &authfile(temp.path()),
+            &store,
+            Duration::from_secs(600),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            said(in_store().args(["run", "--rm", "--network=none", &image, "echo", "whole"])),
+            "whole"
+        );
+    };
+
+    // Another image shares its layer, and no pull noted that one.
+    let holder = said(in_store().args(["create", &image, "true"]));
+    said(in_store().args(["commit", "--quiet", &holder, "localhost/shares"]));
+    said(in_store().args(["rm", &holder]));
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(images(), 2, "a restart of the worker removes nothing");
+
+    power_cut();
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(images(), 0);
+    pull_and_run();
+
+    // The pull was cut before the image was listed, so only its layers are there.
+    power_cut();
+    fs::write(graph.join("overlay-images/images.json"), "[]").unwrap();
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    pull_and_run();
+
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(images(), 1, "what was pulled since stays");
+}
+
+/// Seen with Podman 4.9.3 and 5.7: a call without the option unmounts what it does not know.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_that_lost_its_image_as_it_started_is_a_fault_of_the_machine_and_runs_no_step() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, run, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let layers = || -> std::collections::BTreeSet<_> {
+        fs::read_dir(graph.join("overlay"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            // Podman keeps directories of its own beside them.
+            .filter(|name| name.len() == 64)
+            .collect()
+    };
+    let before = layers();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let mut lost = 0;
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut plain = podman::command();
+                plain.arg("--root").arg(graph).arg("--runroot").arg(run);
+                let _ = plain.args(["--transient-store=false", "ps"]).output();
+            }
+        });
+        let _done = std::mem::DropGuard::new((), |()| {
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        for _ in 0..60 {
+            let attempt = AttemptId::new();
+            let ws = Workspace::create(temp.path(), attempt).unwrap();
+            let started = Container::start(
+                temp.path(),
+                WorkerId::new(),
+                attempt,
+                IMAGE,
+                Limits {
+                    cpu_millis: 500,
+                    memory_bytes: 64 << 20,
+                    pids: 32,
+                    disk_bytes: 0,
+                    lifetime_secs: 0,
+                },
+                ws.path(),
+                &[],
+                &store,
+                podman::Network::None,
+            );
+            match started {
+                Ok(container) => {
+                    let ended = container.exec(&sh("echo whole", 60), &[]).unwrap();
+                    assert_eq!(ended.stdout, b"whole\n", "{:?}", ended.code);
+                    container.destroy().unwrap();
+                }
+                Err(sentinel_worker::Error::Preparation(ref why))
+                    if why.contains("without its image") =>
+                {
+                    lost += 1;
+                }
+                Err(error) => panic!("{error}"),
+            }
+            if lost == 3 {
+                break;
+            }
+        }
+    });
+    assert!(lost > 0, "it never happened");
+    assert_eq!(layers(), before, "left on the disk");
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn an_image_loaded_by_hand_is_noted_until_it_is_on_the_disk() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let by_hand = |args: &[&str]| {
+        let args = Vec::from_iter(args.iter().map(std::ffi::OsString::from));
+        podman::run_by_hand(&store, &args).unwrap().success()
+    };
+    let image = store.image(IMAGE).into_owned();
+    let saved = temp.path().join("image.tar");
+    let saved = saved.to_str().unwrap();
+    assert!(by_hand(&["save", "--quiet", "--output", saved, &image]));
+    assert!(by_hand(&["rmi", "--all", "--force"]));
+    // The note of the pull would be there as well.
+    let notes = graph.join("sentinel-unwritten");
+    fs::remove_dir_all(&notes).unwrap();
+
+    let noted = format!("[ -n \"$(ls {})\" ]", notes.display());
+    assert!(by_hand(&["unshare", "sh", "-c", &noted]), "noted meanwhile");
+    assert!(by_hand(&["load", "--quiet", "--input", saved]));
+    assert_eq!(podman::stored(&store, graph).unwrap().images.len(), 1);
+    assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
+    assert!(!by_hand(&["load", "--input", "/nothing/here"]));
+    assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_containers_left_that_cannot_be_removed_is_said_and_stops_no_start() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let recover = || {
+        sentinel_worker::recovery::recover(temp.path(), WorkerId::new())
+            .unwrap()
+            .0
+    };
+    assert_eq!(recover().layers_kept, None);
+    // Older than this boot, and the list that says whose it is cannot be read.
+    let lost = graph.join("overlay-containers").join("a".repeat(64));
+    fs::create_dir_all(&lost).unwrap();
+    let list = graph.join("overlay-containers/volatile-containers.json");
+    let _ = fs::remove_file(&list);
+    fs::create_dir(&list).unwrap();
+    fs::set_times(
+        &lost,
+        fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH),
+    )
+    .unwrap();
+    assert!(recover().layers_kept.is_some());
+    assert!(lost.exists());
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_a_worker_from_before_left_in_the_database_on_the_disk_is_removed_and_the_owners_stays() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, run, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let image = store.image(IMAGE).into_owned();
+    let worker = WorkerId::new();
+    let label = format!("{}={worker}", podman::LABEL_WORKER);
+    let as_before = || {
+        let mut cmd = std::process::Command::new("podman");
+        cmd.arg("--root").arg(graph).arg("--runroot").arg(run);
+        cmd
+    };
+    let ours = said(as_before().args([
+        "run",
+        "-d",
+        "--network=none",
+        "--label",
+        &label,
+        &image,
+        "sleep",
+        "300",
+    ]));
+    said(as_before().args(["pod", "create", "--network=none", "--label", &label]));
+    let owners = said(as_before().args(["create", "--network=none", &image, "true"]));
+    assert!(graph.join("db.sql").exists());
+
+    let (recovered, _) = sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert_eq!(recovered.containers_removed, 2);
+    assert_eq!(
+        said(as_before().args(["ps", "-aq", "--no-trunc"])),
+        owners,
+        "not {ours}"
+    );
+    let start = said(as_before().args(["start", "--attach", &owners]));
+    assert_eq!(start, "", "its layer is there");
+
+    said(as_before().args(["rm", &owners]));
+    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    assert!(!graph.join("db.sql").exists());
+    assert_eq!(podman::stored(&store, graph).unwrap().images.len(), 1);
 }
 
 #[test]
@@ -875,7 +1558,10 @@ fn started_sandbox(
         podman::Network::None,
     )
     .unwrap();
-    (sentinel_worker::sandbox::Sandbox::Container(container), ws)
+    (
+        sentinel_worker::sandbox::Sandbox::Container(Box::new(container)),
+        ws,
+    )
 }
 
 fn start_with_tmp(
@@ -978,6 +1664,89 @@ fn stopped_at(limit: u64, script: &str) -> Option<u64> {
     let _ = sandbox.destroy();
     ws.destroy().unwrap();
     used
+}
+
+/// What tools do first in a job: npm makes `/root/.npm`, Maven and Gradle go to the home that `/etc/passwd` names.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_may_change_its_system_and_the_next_one_finds_the_images() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let (first, _ws) = started_sandbox(temp.path(), 0);
+    let layer = |sandbox: &sentinel_worker::sandbox::Sandbox| match sandbox {
+        sentinel_worker::sandbox::Sandbox::Container(container) => {
+            container.layer().unwrap().to_owned()
+        }
+        _ => unreachable!("started as a container"),
+    };
+    let gone = layer(&first);
+    let exit = first
+        .exec(
+            &sh(
+                "mkdir -p ~/.npm /usr/local/lib/new && echo mine > ~/.npm/a && echo mine >> /etc/passwd && rm /etc/group \
+                 && cat ~/.npm/a && echo $HOME",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(exit.code, Some(0), "{}", exit.stderr_excerpt());
+    assert_eq!(String::from_utf8_lossy(&exit.stdout), "mine\n/root\n");
+    assert!(gone.join("root/.npm/a").is_file());
+    let (second, _ws) = started_sandbox(temp.path(), 0);
+    let exit = second
+        .exec(
+            &sh(
+                "test ! -e ~/.npm && test ! -e /usr/local/lib/new && test -s /etc/group && ! grep mine /etc/passwd",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(exit.code, Some(0), "{}", exit.stderr_excerpt());
+    for sandbox in [first, second] {
+        let layer = layer(&sandbox);
+        sandbox.destroy().unwrap();
+        assert!(!layer.exists());
+    }
+}
+
+/// Podman's runtime directory is in memory that all jobs share, and nothing measures what a job writes there.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_can_write_to_nothing_that_podman_keeps_in_its_runtime_directory() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let (sandbox, _ws) = started_sandbox(temp.path(), 0);
+    let exit = sandbox
+        .exec(
+            &sh(
+                "awk '$4 ~ /overlay-containers/ && $6 ~ /^rw/ {print $5}' /proc/self/mountinfo; ls /run/secrets; \
+                 hostname; cat /etc/hostname; test -e /run/.containerenv && echo x > /run/secrets/mine && echo a container",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&exit.stdout),
+        "sentinel\nsentinel\na container\n",
+        "{}",
+        exit.stderr_excerpt()
+    );
+    sandbox.destroy().unwrap();
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_a_job_changes_in_its_system_counts_against_the_declared_disk() {
+    let limit = 64 << 20;
+    let used = stopped_at(
+        limit,
+        "i=0; while [ $i -lt 4 ]; do dd if=/dev/zero of=/root/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
+         i=$((i+1)); done; sleep 50",
+    );
+    assert!(used.is_some_and(|used| used > limit), "{used:?}");
 }
 
 #[test]
@@ -1107,7 +1876,7 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let limit: u64 = 64 << 20;
     let (container, worker) = start_with_tmp(temp.path(), &ws, 512 << 20, limit);
-    let sandbox = sentinel_worker::sandbox::Sandbox::Container(container);
+    let sandbox = sentinel_worker::sandbox::Sandbox::Container(Box::new(container));
     let guard = sandbox
         .guard_storage(ws.path(), limit)
         .expect("a container's workspace and /tmp are guarded");
@@ -1142,7 +1911,7 @@ fn a_tree_another_in_namespace_user_owns_is_counted_by_the_guard_and_removed_wit
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     // What a job running as another in-namespace user leaves: owned by a subordinate id on the host, sealed so
     // the worker account can neither enter, chmod nor unlink it.
-    let made = std::process::Command::new("podman")
+    let made = sentinel_worker::podman::command()
         .args(["unshare", "sh", "-e", "-c"])
         .arg(
             "mkdir -p \"$1/foreign/inner\"; \
@@ -1200,7 +1969,7 @@ fn a_tree_another_in_namespace_user_owns_is_counted_by_the_guard_and_removed_wit
 /// Whether `needle` is in a file below one of `dirs`, read with the rights of the user namespace: what a job or
 /// Podman wrote there can belong to an account the test is not.
 fn found_below(needle: &str, dirs: &[&std::path::Path]) -> String {
-    let output = std::process::Command::new("podman")
+    let output = sentinel_worker::podman::command()
         .args(["unshare", "grep", "-rlaF", "-e", needle, "--"])
         .args(dirs.iter().filter(|dir| dir.exists()))
         .output()
@@ -1324,12 +2093,13 @@ fn what_a_step_runs_is_in_no_process_argument_and_nothing_podman_keeps() {
     let address = IMAGE.split_once('@').unwrap().0;
     assert_eq!(found_below(address, &[temp.path()]), "", "of its image");
     let events = std::process::Command::new("podman")
-        .args(["events", "--stream=false", "--since", "10m"])
+        .args(["--transient-store", "events", "--stream=false"])
+        .args(["--since", "10m"])
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&events.stdout).contains(&attempt.to_string()));
     // Its layers belong to the user namespace, which the temporary directory's own removal is not in.
-    let _ = std::process::Command::new("podman")
+    let _ = sentinel_worker::podman::command()
         .args(["unshare", "rm", "-rf", "--"])
         .args([graph, run])
         .status();
@@ -1543,10 +2313,7 @@ fn a_step_of_an_image_with_a_user_runs_as_that_user_and_can_open_its_output_by_n
     pulled(temp.path());
     let tag = format!("localhost/sentinel-user-{}", std::process::id());
     let podman = |args: &[&str]| {
-        let out = std::process::Command::new("podman")
-            .args(args)
-            .output()
-            .unwrap();
+        let out = podman::command().args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
@@ -1563,7 +2330,7 @@ fn a_step_of_an_image_with_a_user_runs_as_that_user_and_can_open_its_output_by_n
     ]);
     podman(&["rm", &base]);
     let _image = std::mem::DropGuard::new(tag.clone(), |tag| {
-        let _ = std::process::Command::new("podman")
+        let _ = sentinel_worker::podman::command()
             .args(["rmi", "-f", &tag])
             .output();
     });

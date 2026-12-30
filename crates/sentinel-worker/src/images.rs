@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    mem::DropGuard,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -22,7 +23,7 @@ use crate::{
 /// proves that an image is there.
 pub const MAX_HELD: usize = 1024;
 
-/// Recently pulled digests are never reclaimed: an attempt may be about to create its container.
+/// Images used or pulled this recently are never reclaimed: the next job is likely to want them.
 pub const IMAGE_KEEP: Duration = Duration::from_secs(600);
 pub const MAX_IMAGE_REMOVALS: usize = 16;
 
@@ -80,8 +81,12 @@ pub fn prepare_anonymous_authfile(root: &Path) -> Result<PathBuf> {
     match options.open(&path) {
         Ok(mut file) => {
             restrict_file(&path)?;
-            file.write_all(EMPTY)?;
-            file.sync_data()?;
+            // Left behind after a failure, the file would be taken for good from memory by the next start.
+            file.write_all(EMPTY)
+                .and_then(|()| file.sync_data())
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&path);
+                })?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let metadata = std::fs::symlink_metadata(&path)?;
@@ -196,8 +201,27 @@ struct State {
     version: u64,
     prefetching: HashSet<PullKey>,
     used: HashMap<Box<str>, Instant>,
+    /// The digests that attempts being prepared name, with how many do.
+    named: HashMap<Box<str>, usize>,
     /// Images this worker needs beside those that jobs name, and could not fetch or prepare at its last try.
     missing: BTreeSet<Box<str>>,
+}
+
+impl State {
+    fn hold(&mut self, digest: &str) {
+        if self.held.contains(digest) {
+            return;
+        }
+        if self.held.len() >= MAX_HELD
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.held.remove(&oldest);
+        }
+        let digest: Box<str> = digest.into();
+        self.order.push_back(digest.clone());
+        self.held.insert(digest);
+        self.version += 1;
+    }
 }
 
 struct Inner {
@@ -265,6 +289,7 @@ impl Images {
                     version: 0,
                     prefetching: HashSet::new(),
                     used: HashMap::new(),
+                    named: HashMap::new(),
                     missing: BTreeSet::new(),
                 }),
                 download: Arc::new(download),
@@ -465,6 +490,44 @@ impl Images {
         held
     }
 
+    /// Learns after a start what the shared store and the disks of guests hold already: `stored` and `guests`. Otherwise
+    /// the images of before would be fetched ahead of jobs once more, and this worker would rank last for the jobs
+    /// that use them.
+    pub fn know(&self, stored: &podman::Stored, guests: &[GuestEntry]) {
+        let now = SystemTime::now();
+        let age = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+        let stored = (stored.images.iter())
+            .flat_map(|image| image.digests.iter().map(|d| (age(image.arrived), d, false)));
+        let guests = guests.iter().map(|g| (age(g.used), &g.digest, true));
+        let mut known: Vec<(Duration, &String, bool)> = stored.chain(guests).collect();
+        known.sort_unstable_by_key(|(age, ..)| std::cmp::Reverse(*age));
+        let mut state = self.state();
+        for (age, digest, used) in known {
+            if used && let Some(at) = Instant::now().checked_sub(age) {
+                let last = state.used.entry(digest.as_str().into()).or_insert(at);
+                *last = (*last).max(at);
+            }
+            state.hold(digest);
+        }
+    }
+
+    /// The guest image of a job's image, when it is there and the job may have it without asking the registry again: then
+    /// the image itself is not needed. It counts as used.
+    pub fn ready_guest(
+        &self,
+        root: &Path,
+        image: &str,
+        credential: [u8; 32],
+        store: &podman::Store,
+    ) -> Option<microvm::GuestImage> {
+        if podman::registry_check_needed(credential == [0; 32], store) {
+            return None;
+        }
+        let guest = microvm::held_guest_image(root, image, store)?;
+        self.record(image, store);
+        Some(guest)
+    }
+
     /// Gets the image of the Docker engine into the shared store, unless a guest can already boot with it.
     pub fn pull_engine(&self, root: &Path, cancel: &Cancel) -> Result<()> {
         let image = microvm::ENGINE_IMAGE;
@@ -524,6 +587,34 @@ impl Images {
         self.state().pulling.len()
     }
 
+    /// Keeps these images from being reclaimed until the guard is dropped. An attempt holds what it names from before it looks
+    /// for it until its container or its guest exists: what comes between, a slow checkout or a large cache, can take longer
+    /// than `IMAGE_KEEP`.
+    #[must_use]
+    pub fn name(&self, images: &[&str]) -> impl Sized + use<> {
+        let digests: Vec<Box<str>> = images
+            .iter()
+            .filter_map(|image| Some(image.split_once('@')?.1.into()))
+            .collect();
+        let mut state = self.state();
+        for digest in &digests {
+            *state.named.entry(digest.clone()).or_default() += 1;
+        }
+        drop(state);
+        let images = self.clone();
+        DropGuard::new(digests, move |digests| {
+            let mut state = images.state();
+            for digest in &digests {
+                if let Some(count) = state.named.get_mut(digest) {
+                    *count -= 1;
+                    if *count == 0 {
+                        state.named.remove(digest);
+                    }
+                }
+            }
+        })
+    }
+
     /// That a job is about to use the image. Only what the shared store has is told to the controller.
     fn record(&self, image: &str, store: &podman::Store) {
         let Some((_, digest)) = image.split_once('@') else {
@@ -542,25 +633,17 @@ impl Images {
             }
             state.used.insert(digest.into(), now);
         }
-        if *store != podman::Store::Shared || state.held.contains(digest) {
-            return;
+        if *store == podman::Store::Shared {
+            state.hold(digest);
         }
-        if state.held.len() >= MAX_HELD
-            && let Some(oldest) = state.order.pop_front()
-        {
-            state.held.remove(&oldest);
-        }
-        let digest: Box<str> = digest.into();
-        state.order.push_back(digest.clone());
-        state.held.insert(digest);
-        state.version += 1;
     }
 
     /// The next image to remove from a Podman store to bring it back under `budget`: the least recently used, where one
     /// that no job used counts from when it came. Never one a container uses, one used or come within `IMAGE_KEEP`, one
-    /// being pulled, one in `tried`, one whose removal would free nothing because the images that stay have all its layers,
-    /// or `pinned`, the id of the image this worker is configured to run (asked for only when something has to go: no job
-    /// names it, so its last use is not known here, and pulling it again costs the next runner a minute).
+    /// an attempt names or that is being pulled, one in `tried`, one whose removal would free nothing because the images
+    /// that stay have all its layers, or `pinned`, the id of the image this worker is configured to run (asked for only
+    /// when something has to go: no job names it, so its last use is not known here, and pulling it again costs the next
+    /// runner a minute).
     pub fn reclaimable(
         &self,
         stored: &podman::Stored,
@@ -590,7 +673,10 @@ impl Images {
             .partition(|(image, idle)| {
                 image.containers == 0
                     && *idle >= IMAGE_KEEP
-                    && !image.digests.iter().any(|d| pulling.contains(&**d))
+                    && !image
+                        .digests
+                        .iter()
+                        .any(|d| pulling.contains(&**d) || state.named.contains_key(&**d))
                     && !tried.contains(&image.id)
                     && pinned.as_ref() != Some(&image.id)
             });
@@ -610,8 +696,8 @@ impl Images {
 
     /// Cached microVM root file systems to remove to bring the guest images back under their share of the
     /// image budget (`over` bytes, see [`guest_overage`]): least recently used first, never one a live attempt
-    /// holds (`in_use`), one used within `IMAGE_KEEP` (an attempt may be about to boot from it), one whose
-    /// digest is being pulled or the `pinned` digest, the image this worker's runners boot from.
+    /// holds (`in_use`), one used within `IMAGE_KEEP`, one whose digest an attempt names or that is being
+    /// pulled or the `pinned` digest, the image this worker's runners boot from.
     pub fn reclaimable_guests(
         &self,
         guests: &[GuestEntry],
@@ -623,6 +709,7 @@ impl Images {
             .pulling
             .keys()
             .filter_map(|k| k.image.split_once('@').map(|(_, d)| d))
+            .chain(state.named.keys().map(|digest| &**digest))
             .chain(pinned)
             .collect();
         plan_guest_reclaim(guests, &kept, over, SystemTime::now())
@@ -796,6 +883,26 @@ mod tests {
         assert_eq!(next.as_deref(), Some("old"));
         last_used(&images, "old", Duration::ZERO);
         assert_eq!(reclaimed(&images, &store, 300), ["never-used"]);
+    }
+
+    #[test]
+    fn an_image_that_an_attempt_names_stays_however_long_ago_it_was_used() {
+        let images = Images::new(PathBuf::new());
+        let store = podman::Stored {
+            images: vec![stored("a", HOUR * 9, &[0]), stored("b", HOUR, &[1])],
+            layers: vec![100, 100],
+        };
+        let guests = [guest("a", "sha256:a", 100, HOUR * 9)];
+        let first = images.name(&["r@sha256:a", "r@sha256:b"]);
+        let second = images.name(&["other@sha256:a"]);
+        assert!(reclaimed(&images, &store, 0).is_empty());
+        drop(first);
+        assert_eq!(reclaimed(&images, &store, 0), ["b"]);
+        assert!(images.reclaimable_guests(&guests, 100, None).is_empty());
+        drop(second);
+        assert_eq!(reclaimed(&images, &store, 0), ["a", "b"]);
+        assert_eq!(images.reclaimable_guests(&guests, 100, None), ["a"]);
+        assert!(images.state().named.is_empty());
     }
 
     #[test]
@@ -1323,6 +1430,45 @@ mod tests {
         assert_eq!(images.in_flight(), 0);
         assert_eq!(images.held(), vec![DIGEST.to_string()]);
         assert!(!images.holds("sha256:never-pulled"));
+    }
+
+    #[test]
+    fn after_a_start_the_images_of_before_are_known_and_not_fetched_ahead_again() {
+        let images = Images::with_download(|_, _, _, _, _| panic!("it is there"));
+        let digest = |c: char| format!("sha256:{}", String::from(c).repeat(64));
+        let mut python = stored("python", HOUR, &[0]);
+        python.digests = vec![digest('a'), digest('b')];
+        let store = podman::Stored {
+            images: vec![python],
+            layers: vec![10],
+        };
+        let guest = |digest: String, age: Duration| GuestEntry {
+            key: "0".repeat(32),
+            digest,
+            bytes: 1,
+            used: SystemTime::now() - age,
+            in_use: false,
+        };
+        let guests = [guest(DIGEST.into(), Duration::from_secs(60))];
+        let before = images.version();
+        images.know(&store, &guests);
+        assert!(images.version() > before, "the controller is told");
+        for digest in [&digest('a'), &digest('b'), &DIGEST.to_owned()] {
+            assert!(images.holds(digest), "{digest}");
+        }
+        let told = images.held_keys(8);
+        assert_eq!(told.len(), 3);
+        assert_eq!(told[0], [0; 8], "the last used first");
+        let ahead = images.prefetch(IMAGE, Duration::from_secs(1), &cancel());
+        assert!(ahead.is_none(), "{ahead:?}");
+        // The image of a guest that ran a minute ago is not removed either.
+        let mut same = stored("same", HOUR, &[0]);
+        same.digests = vec![DIGEST.into()];
+        let full = podman::Stored {
+            images: vec![same],
+            layers: vec![10],
+        };
+        assert_eq!(images.reclaimable(&full, 0, &HashSet::new(), || None), None);
     }
 
     #[test]

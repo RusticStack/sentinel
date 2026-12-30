@@ -513,8 +513,14 @@ fn secret_http_writes_are_versioned_idempotent_and_metadata_only() {
         ("if-match", "2"),
         ("idempotency-key", "delete-access-token"),
     ];
-    let (status, deleted) = call_bytes(&d, "DELETE", path, b"", &auth, &delete_headers);
-    assert_eq!(status, 200);
+    let (cookie, csrf) = session_cookie(&d);
+    let mut headers = vec![("cookie", cookie.as_str()), ("x-sentinel-csrf", &csrf)];
+    headers.extend(delete_headers);
+    let proof =
+        br#"{"proof":{"confirm":"ACCESS_TOKEN","password":"correct horse battery staple"}}"#;
+    let (status, deleted, _) = raw(&d, "DELETE", path, Some(proof), None, &headers);
+    let deleted: serde_json::Value = serde_json::from_slice(&deleted).unwrap();
+    assert_eq!(status, 200, "{deleted}");
     assert_eq!(deleted["secret"]["active"], false);
 
     let (root, tenant) = (d.root, d.tenant);

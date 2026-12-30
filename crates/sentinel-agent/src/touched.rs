@@ -89,23 +89,6 @@ impl Noted {
         Ok(Self(noted))
     }
 
-    /// Makes a change to a file that is not the job's, such as of its owner: what was as noted before stays so.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn through(&mut self, root: &Path, path: &Path, change: impl FnOnce()) {
-        let same = path
-            .strip_prefix(root)
-            .ok()
-            .and_then(|name| self.0.get_mut(name))
-            .filter(|then| Stamp::of(path).is_ok_and(|now| now == **then));
-        change();
-        if let Some(then) = same
-            && let Ok(now) = Stamp::of(path)
-        {
-            // Only this, so that a write in the meantime still shows.
-            then.ctime = now.ctime;
-        }
-    }
-
     pub(crate) fn write_touched(&self, root: &Path, out: &mut impl Write) -> io::Result<()> {
         for (path, then) in &self.0 {
             // What cannot be looked at any more is not known to be the same.
@@ -187,6 +170,26 @@ fn write_name(path: &Path, out: &mut impl Write) -> io::Result<()> {
     cfg_select! {
         windows => { out.write_all(path.to_string_lossy().replace('\\', "/").as_bytes()) }
         _ => { out.write_all(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) }
+    }
+}
+
+/// Makes a change to the file at `path` that is not the job's, such as of its owner: what was as noted before, in any of
+/// `noted` with the directory each is of, stays so.
+#[cfg(target_os = "linux")]
+pub(crate) fn unnoticed(noted: &mut [(&Path, &mut Noted)], path: &Path, change: impl FnOnce()) {
+    let before = Stamp::of(path).ok();
+    change();
+    let (Some(before), Ok(now)) = (before, Stamp::of(path)) else {
+        return;
+    };
+    for (root, noted) in noted {
+        if let Ok(name) = path.strip_prefix(root)
+            && let Some(then) = noted.0.get_mut(name)
+            && *then == before
+        {
+            // Only this, so that a write in the meantime still shows.
+            then.ctime = now.ctime;
+        }
     }
 }
 
@@ -320,21 +323,29 @@ mod tests {
     fn a_change_that_is_not_the_jobs_is_not_told_and_hides_none_that_is() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        for name in ["same", "edited"] {
+        fs::create_dir(root.join("cache")).unwrap();
+        for name in ["same", "edited", "cache/same"] {
             fs::write(root.join(name), "one").unwrap();
         }
         let mut noted = Noted::take(root).unwrap();
+        // A cache in the workspace is noted by itself too.
+        let cache = root.join("cache");
+        let mut inner = Noted::take(&cache).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         fs::write(root.join("edited"), "two").unwrap();
-        for name in ["same", "edited"] {
+        for name in ["same", "edited", "cache/same"] {
             let path = root.join(name);
-            noted.through(root, &path, || {
+            let both = &mut [(root, &mut noted), (&*cache, &mut inner)];
+            unnoticed(both, &path, || {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             });
         }
         let mut out = Vec::new();
         noted.write_touched(root, &mut out).unwrap();
         assert_eq!(out, b"edited\0");
+        out.clear();
+        inner.write_touched(&cache, &mut out).unwrap();
+        assert_eq!(out, b"");
     }
 
     #[test]

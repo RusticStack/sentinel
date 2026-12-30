@@ -48,7 +48,7 @@ impl SessionHandler for FakeController {
         Ok(Beat {
             lease_until: UnixMillis(i64::MAX / 2),
             stop: Vec::new(),
-            cancel: Vec::new(),
+            unnamed: Vec::new(),
         })
     }
     fn acknowledged(&self, _: WorkerId, attempt: AttemptId, fence: Fence) {

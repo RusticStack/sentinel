@@ -48,9 +48,16 @@ impl Answer for sentinel_protocol::handoff::Part {
     }
 }
 
-const ANSWER_QUEUE: usize = 64;
+/// The pieces of a cache a worker holds room for: the controller sends this many before the first credit arrives, and
+/// each half that was written is granted again, so a disk slower than the line slows the transfer instead of ending it.
+pub(super) const FETCH_WINDOW: u32 = 64;
+/// The grant and the last frame come without credit.
+const ANSWER_QUEUE: usize = FETCH_WINDOW as usize + 2;
 /// A controller that takes copies gives credit many times a second, and the attempt's place on the worker waits for it.
 const CREDIT_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a job that was canceled may go on waiting for the next piece of a cache.
+const CANCEL_LOOK: Duration = Duration::from_millis(200);
 
 /// The transfers in flight, one per attempt, each on the connection it was asked for on.
 pub(super) struct Router<A>(Mutex<Transfers<A>>);
@@ -153,6 +160,8 @@ pub struct LinkRemote {
     pub(super) artifacts: Mutex<Pins>,
     /// Whether the controller gives credit for copies of caches. One that does not gets none.
     pub(super) copies: bool,
+    /// Whether the controller waits for credit while it sends a cache.
+    pub(super) credits: bool,
 }
 
 /// The connection each artifact in flight was begun on. The controller keeps an artifact's state with its
@@ -466,21 +475,29 @@ impl sentinel_cache::remote::Remote for LinkRemote {
         sink: &mut dyn sentinel_cache::remote::Sink,
     ) -> std::result::Result<(), Refusal> {
         let attempt = AttemptId::from_bytes(need.attempt).map_err(|_| Refusal::Denied)?;
-        let (mut claim, answers) = Claim::register(self, attempt)?;
+        // A cache that was given up is in the way of the job's next one until the controller's last word about it.
+        let (mut claim, answers) = loop {
+            match Claim::register(self, attempt) {
+                Err(Refusal::Busy) if Instant::now() < deadline && !sink.canceled() => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                claimed => break claimed?,
+            }
+        };
         claim
             .via
             .send(&ClientMessage::CacheNeed(need.clone()))
             .map_err(|_| Refusal::Aborted)?;
         let mut planned = false;
+        let mut taken = 0;
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
+            if wait.is_zero() || sink.canceled() {
                 return Err(Refusal::Aborted);
             }
-            match answers.recv_timeout(wait) {
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                    return Err(Refusal::Aborted);
-                }
+            match answers.recv_timeout(wait.min(CANCEL_LOOK)) {
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(Refusal::Aborted),
                 Ok(CacheAnswer::Refused(refused)) => {
                     claim.terminal = true;
                     return Err(Refusal::from_code(refused.code).unwrap_or(Refusal::Denied));
@@ -498,6 +515,15 @@ impl sentinel_cache::remote::Remote for LinkRemote {
                         return Err(Refusal::Store);
                     }
                     sink.chunk(&chunk)?;
+                    taken += 1;
+                    if self.credits && taken == FETCH_WINDOW / 2 {
+                        let credit = ClientMessage::CacheTaken {
+                            attempt: need.attempt,
+                            frames: taken,
+                        };
+                        claim.via.send(&credit).map_err(|_| Refusal::Aborted)?;
+                        taken = 0;
+                    }
                 }
                 Ok(CacheAnswer::End) => {
                     claim.terminal = true;
@@ -667,13 +693,13 @@ impl Drop for Claim<'_> {
 
 #[cfg(test)]
 mod tests {
+    use sentinel_cache::remote::Remote;
+
     use super::*;
     use crate::session::tests::tls_pair;
 
-    #[test]
-    fn transport_bytes_count_every_bulk_connection_of_the_session() {
-        let (control, _control_peer) = tls_pair();
-        let remote = LinkRemote {
+    fn over(control: Sender) -> LinkRemote {
+        LinkRemote {
             control,
             bulk: Mutex::new(BulkSlot::default()),
             fences: Mutex::new(HashMap::new()),
@@ -681,7 +707,97 @@ mod tests {
             handoffs: Router::default(),
             artifacts: Mutex::default(),
             copies: true,
+            credits: true,
+        }
+    }
+
+    #[test]
+    fn a_canceled_job_does_not_wait_for_the_next_piece_of_a_cache() {
+        struct Canceled(Instant);
+        impl sentinel_cache::remote::Sink for Canceled {
+            fn plan(&mut self, _: &Grant) -> std::result::Result<(), Refusal> {
+                Ok(())
+            }
+            fn chunk(&mut self, _: &Chunk) -> std::result::Result<(), Refusal> {
+                Ok(())
+            }
+            fn canceled(&self) -> bool {
+                Instant::now() >= self.0
+            }
+        }
+        // The other end takes the question and never answers.
+        let (control, _peer) = tls_pair();
+        let need = Need {
+            attempt: *AttemptId::new().as_bytes(),
+            tenant: [1; 16],
+            repo: [1; 16],
+            class: 0,
+            trust: 0,
+            os: 0,
+            arch: 0,
+            toolchain: [0; 32],
+            name: "deps".into(),
+            key: "k".into(),
+            offset: 0,
+            have: [0; 32],
         };
+        let began = Instant::now();
+        let mut sink = Canceled(began + Duration::from_millis(100));
+        let fetched = over(control).fetch(&need, began + Duration::from_secs(30), &mut sink);
+        assert_eq!(fetched, Err(Refusal::Aborted));
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_log_line_never_waits_behind_a_megabyte_of_a_copy() {
+        let (control, mut peer) = tls_pair();
+        let remote = over(control);
+        let attempt = AttemptId::new();
+        let upload = Upload {
+            attempt: *attempt.as_bytes(),
+            tenant: [1; 16],
+            repo: [1; 16],
+            class: 0,
+            trust: 0,
+            os: sentinel_cache::remote::OS_LINUX,
+            arch: sentinel_cache::remote::ARCH_X86_64,
+            toolchain: [0; 32],
+            name: "deps".into(),
+            key: "key".into(),
+            total: 8 << 20,
+        };
+        std::thread::scope(|scope| {
+            let copy = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                remote.offer(&upload, deadline, &mut std::io::repeat(7))
+            });
+            let ClientMessage::CacheOffer(_) = peer.recv(Duration::from_secs(10)).unwrap() else {
+                panic!("no offer");
+            };
+            remote.router.route(
+                attempt,
+                CacheAnswer::Grant(sentinel_cache::remote::Grant {
+                    attempt: upload.attempt,
+                    total: upload.total,
+                    offset: 0,
+                    prefix: [0; 32],
+                    digest: [0; 32],
+                }),
+            );
+            let mut ahead = 0;
+            while let Ok(ClientMessage::CachePush(push)) = peer.recv(Duration::from_millis(500)) {
+                ahead += push.bytes.len();
+            }
+            assert!((1..1 << 20).contains(&ahead), "{ahead} bytes");
+            remote.router.fail(None);
+            copy.join().unwrap().unwrap_err();
+        });
+    }
+
+    #[test]
+    fn transport_bytes_count_every_bulk_connection_of_the_session() {
+        let (control, _control_peer) = tls_pair();
+        let remote = over(control);
         let cancel = ClientMessage::CacheCancel { attempt: [3; 16] };
         let (first, _first_peer) = tls_pair();
         remote.attach_bulk(first.clone());

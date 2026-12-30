@@ -1,5 +1,6 @@
 import { sources } from "../fake/sources.ts";
 import { expect, test } from "./base.ts";
+import { confirmed } from "./final.ts";
 
 const LIST = "/organizations/acme/repositories";
 /** Whoever knows only its name is led to the page with its id. */
@@ -196,12 +197,28 @@ test.describe("as an administrator", () => {
     await expect(page.getByText("Nowhere", { exact: true })).toBeVisible();
   });
 
+  test("a repository gets a bound of its own, and gives it back", async ({ page, fake }) => {
+    await page.goto(settings("app"));
+    const change = page.getByRole("button", { name: "Change what app may use" });
+    await expect(page.getByText("67% of each worker", { exact: true })).toBeVisible();
+    await change.click();
+    const dialog = page.getByRole("dialog", { name: "What app may use" });
+    await dialog.getByLabel("At most").fill("40");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("40% of each worker", { exact: true })).toBeVisible();
+    await change.click();
+    await dialog.getByLabel("At most").fill("");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("67% of each worker", { exact: true })).toBeVisible();
+    expect((await fake("changes")).map(({ body }: { body: unknown }) => body)).toEqual([{ percent: 40 }, { percent: null }]);
+  });
+
   test("one that cannot be read says so, and a removed one stays readable", async ({ page }) => {
     await page.goto(settings("storefront-web"));
     await expect(page.getByText("The last 3 tries failed: the server did not accept the deploy key.")).toBeVisible();
     await page.getByRole("button", { name: "Remove", exact: true }).click();
-    await expect(page.getByRole("alertdialog")).toContainText("Its runs, secrets and settings stay.");
-    await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+    await expect(page.getByRole("dialog")).toContainText("Its runs, secrets and settings stay.");
+    await confirmed(page, "storefront-web", "Remove");
     await expect(page.getByText("This repository was removed.")).toBeVisible();
     await page.getByRole("button", { name: "Connect again" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Connect" }).click();

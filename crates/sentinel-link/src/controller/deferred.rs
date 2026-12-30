@@ -1,8 +1,9 @@
 //! Reports the store could not take yet: they wait in order, protect their attempt, and are tried again.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     sync::{Arc, Mutex, atomic::Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -14,6 +15,7 @@ use super::Inner;
 #[derive(Clone)]
 pub(super) enum Deferred {
     Ack,
+    Decline,
     Report {
         event: Event,
         summary: Option<Arc<Vec<u8>>>,
@@ -32,7 +34,7 @@ impl Deferred {
     /// already holds adds nothing, while the phase after it has to wait its turn behind it.
     fn same(&self, other: &Deferred) -> bool {
         match (self, other) {
-            (Deferred::Ack, Deferred::Ack) => true,
+            (Deferred::Ack, Deferred::Ack) | (Deferred::Decline, Deferred::Decline) => true,
             (Deferred::Report { event: mine, .. }, Deferred::Report { event: theirs, .. }) => {
                 mine == theirs
             }
@@ -56,6 +58,8 @@ struct DeferredMessage {
 #[derive(Default)]
 pub(super) struct DeferredQueue {
     items: VecDeque<DeferredMessage>,
+    /// How many messages of an attempt have arrived and are not handled yet.
+    arriving: HashMap<AttemptId, u32>,
 }
 
 impl DeferredQueue {
@@ -64,7 +68,8 @@ impl DeferredQueue {
     }
 
     fn push(&mut self, message: DeferredMessage) -> bool {
-        if self.items.len() >= MAX_DEFERRED {
+        let own = self.items.iter().filter(|m| m.worker == message.worker);
+        if self.items.len() >= MAX_DEFERRED || own.count() >= MAX_DEFERRED_OF_ONE {
             return false;
         }
         self.items.push_back(message);
@@ -88,11 +93,28 @@ impl DeferredQueue {
     }
 
     fn attempts(&self) -> HashSet<AttemptId> {
-        self.items.iter().map(|m| m.attempt).collect()
+        let items = self.items.iter().map(|m| m.attempt);
+        items.chain(self.arriving.keys().copied()).collect()
+    }
+
+    pub(super) fn arrived(&mut self, attempt: AttemptId) {
+        *self.arriving.entry(attempt).or_insert(0) += 1;
+    }
+
+    pub(super) fn handled(&mut self, attempt: AttemptId) {
+        if let Entry::Occupied(mut left) = self.arriving.entry(attempt) {
+            *left.get_mut() -= 1;
+            if *left.get() == 0 {
+                left.remove();
+            }
+        }
     }
 }
 
-const MAX_DEFERRED: usize = 256;
+const MAX_DEFERRED: usize = 2048;
+const MAX_DEFERRED_OF_ONE: usize = 256;
+/// How long a message without room waits before it is tried again.
+const NO_ROOM_PAUSE: Duration = Duration::from_millis(100);
 const DEFERRED_MAX_AGE: Duration = Duration::from_secs(300);
 
 enum Received {
@@ -184,14 +206,13 @@ pub(super) fn shield(due: &mut Vec<(AttemptId, RunId, JobId)>, waiting: &HashSet
     }
 }
 
-pub(super) fn shield_stop(stop: &mut Vec<AttemptId>, waiting: &HashSet<AttemptId>) {
-    if !waiting.is_empty() {
-        stop.retain(|attempt| !waiting.contains(attempt));
-    }
-}
-
 impl Inner {
-    /// Only a transient failure is kept: the worker sent its verdict once, so dropping it would lose the outcome.
+    pub(super) fn arrivals(&self, f: impl FnOnce(&mut DeferredQueue)) {
+        f(&mut self.deferred.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+
+    /// Only a transient failure is kept. Without room for it, this worker's messages wait here until there is some, or
+    /// until the store takes them; its beats and the other workers go on.
     pub(super) fn receive(
         &self,
         worker: WorkerId,
@@ -207,14 +228,24 @@ impl Inner {
             what,
             since: Instant::now(),
         };
-        match receive_with(&self.deferred, &message, |m| self.apply(m)) {
-            Received::Applied | Received::Copy => {}
-            Received::Queued { kept } => self.counted(kept),
-            Received::Transient { error, kept } => {
-                self.failed(false, "worker_message", &error);
-                self.counted(kept);
+        loop {
+            let kept = match receive_with(&self.deferred, &message, |m| self.apply(m)) {
+                Received::Applied | Received::Copy => return,
+                Received::Queued { kept } => kept,
+                Received::Transient { error, kept } => {
+                    self.failed(false, "worker_message", &error);
+                    kept
+                }
+                Received::Stale => return self.stale(&message),
+            };
+            // A controller that stops drops it: the worker keeps it until the next one confirms it.
+            if kept
+                || message.since.elapsed() >= DEFERRED_MAX_AGE
+                || self.stop.load(Ordering::Acquire)
+            {
+                return self.counted(kept);
             }
-            Received::Stale => self.stale(&message, false),
+            thread::sleep(NO_ROOM_PAUSE);
         }
     }
 
@@ -226,6 +257,14 @@ impl Inner {
                     dispatch::acknowledge(tx, worker, attempt, fence, UnixMillis::steady())
                 })?;
                 self.stats.acknowledged.fetch_add(1, Ordering::Relaxed);
+            }
+            Deferred::Decline => {
+                self.write_store(move |tx| {
+                    dispatch::decline(tx, worker, attempt, fence, UnixMillis::steady())
+                })?;
+                self.stats.lapsed.fetch_add(1, Ordering::Relaxed);
+                self.stats.handed_back.fetch_add(1, Ordering::Relaxed);
+                self.wake();
             }
             Deferred::Report { event, summary } => {
                 let event = *event;
@@ -254,7 +293,6 @@ impl Inner {
                 self.stats.reports.fetch_add(1, Ordering::Relaxed);
                 // A job that runs again is back in the queue.
                 if state.is_terminal() || state == sentinel_core::JobState::Queued {
-                    self.released(worker, attempt);
                     self.wake();
                 }
             }
@@ -271,7 +309,6 @@ impl Inner {
                     Ok(())
                 })?;
                 self.stats.reports.fetch_add(1, Ordering::Relaxed);
-                self.released(worker, attempt);
                 // For the jobs that waited for this one, and for its cores; memory and disk come with `Settled`.
                 self.wake();
             }
@@ -290,13 +327,9 @@ impl Inner {
         Ok(())
     }
 
-    fn stale(&self, m: &DeferredMessage, retried: bool) {
+    fn stale(&self, m: &DeferredMessage) {
         if matches!(m.what, Deferred::Report { .. } | Deferred::Verdict { .. }) {
             self.stats.stale_reports.fetch_add(1, Ordering::Relaxed);
-            if retried {
-                self.released(m.worker, m.attempt);
-                self.wake();
-            }
         }
     }
 
@@ -320,7 +353,7 @@ impl Inner {
                 Retried::Aged => {
                     self.stats.deferred_dropped.fetch_add(1, Ordering::Relaxed);
                 }
-                Retried::Stale => self.stale(message, true),
+                Retried::Stale => self.stale(message),
                 Retried::Transient(e) => self.failed(false, "worker_message", e),
             },
         );
@@ -522,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_ack_is_shielded_from_lapse_and_stop_confirmation() {
+    fn a_deferred_ack_is_shielded_from_lapse() {
         let q = queue();
         let (a, other) = (AttemptId::new(), AttemptId::new());
         let got = receive_with(&q, &message(1, a, Deferred::Ack), |_| {
@@ -536,9 +569,29 @@ mod tests {
         shield(&mut due, &q.lock().unwrap().attempts());
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0, other);
-        let mut stop = vec![a, other];
-        shield_stop(&mut stop, &q.lock().unwrap().attempts());
-        assert_eq!(stop, vec![other]);
+    }
+
+    #[test]
+    fn an_attempt_is_shielded_from_the_arrival_of_a_message_until_the_last_one_is_handled() {
+        let mut q = DeferredQueue::default();
+        let a = AttemptId::new();
+        q.arrived(a);
+        q.arrived(a);
+        q.handled(a);
+        assert_eq!(q.attempts(), HashSet::from([a]));
+        q.handled(a);
+        assert!(q.attempts().is_empty() && q.arriving.is_empty());
+    }
+
+    #[test]
+    fn one_worker_does_not_take_the_room_of_the_others() {
+        let mut q = DeferredQueue::default();
+        let one = message(0, AttemptId::new(), report());
+        for _ in 0..MAX_DEFERRED_OF_ONE {
+            assert!(q.push(one.clone()));
+        }
+        assert!(!q.push(one));
+        assert!(q.push(message(1, AttemptId::new(), report())));
     }
 
     #[test]

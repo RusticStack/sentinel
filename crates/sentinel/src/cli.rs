@@ -393,6 +393,14 @@ pub enum SourceCommand {
         #[arg(long)]
         expected: u64,
     },
+    /// How much of each worker the repository's jobs may hold together, instead of what the pool says
+    Bound {
+        #[arg(long)]
+        repo: String,
+        /// Of a worker's cores and memory; 100 is no bound. Without it, what the pool says
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..=100))]
+        percent: Option<i64>,
+    },
     /// Issue (or rotate) the repository's intake hook secret; only the secret goes to stdout
     HookToken {
         #[arg(long)]
@@ -534,6 +542,9 @@ pub struct BackupArgs {
 #[derive(Subcommand)]
 pub enum BackupCommand {
     /// Back up now; a running controller also does it on its own schedule
+    ///
+    /// In the directory of a running controller the newest 3 made by hand stay, beside those of the schedule. In any other
+    /// nothing is deleted.
     Create {
         /// Directory to hold the backups (outside the data directory)
         #[arg(long, value_name = "DIR")]
@@ -649,6 +660,15 @@ pub enum PoolCommand {
         name: String,
         #[arg(long, value_name = "SLUG")]
         tenant: Option<String>,
+    },
+    /// How much of each worker the jobs of one repository may hold together. In a pool that organizations share without
+    /// shares it bounds each organization too
+    Bound {
+        #[arg(long)]
+        name: String,
+        /// Of a worker's cores and memory; 100 is no bound
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..=100))]
+        percent: i64,
     },
 }
 
@@ -1125,6 +1145,15 @@ pub enum WorkerHostCommand {
     Uninstall(UninstallArgs),
     /// Enroll without installing a service, for a worker that runs in a container
     Enroll(EnrollArgs),
+    /// Run Podman as the worker does, to look at the containers and images of its jobs
+    Podman(PodmanArgs),
+}
+
+#[derive(Args)]
+pub struct PodmanArgs {
+    /// What to ask Podman, for example `ps` or `logs NAME`
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<std::ffi::OsString>,
 }
 
 /// The enrollment secret is read from standard input.

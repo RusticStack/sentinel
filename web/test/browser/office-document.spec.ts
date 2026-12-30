@@ -22,7 +22,7 @@ const PAGES = [
   ...["app", "app&tab=insights", "app&tab=settings", "infrastructure&tab=settings", "storefront-web&tab=settings"].map((page) => `/repositories?open=acme/${page}`),
   "/organizations",
   ...["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/runner?repo=app", "/activity"].map((section) => `/organizations/acme${section}`),
-  ...["", "/applications", "/registration", "/pools", "/storage", "/servers", "/audit"].map((section) => `/platform${section}`),
+  ...["", "/applications", "/registration", "/pools", "/storage", "/servers", "/audit", "/log"].map((section) => `/platform${section}`),
 ];
 
 const RULES = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"];
@@ -60,6 +60,7 @@ for (const [address, opener, entry] of [
   ["/organizations/acme/members", "Add people"],
   ["/repositories?open=acme/app&tab=settings", "Set access"],
   ["/repositories?open=acme/storefront-web&tab=settings", "Change"],
+  ["/repositories?open=acme/storefront-web&tab=settings", "Change what storefront-web may use"],
   ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
   ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that get it"],
   ["/organizations/acme/secrets?repo=app", "Add a secret"],
@@ -74,13 +75,25 @@ for (const [address, opener, entry] of [
     await fake("office", { admin: true, platform: true, proven: false });
     await page.setViewportSize({ width: 360, height: 740 });
     await page.goto(address);
-    await page.getByRole("button", { name: opener }).click();
+    await page.getByRole("button", { name: opener, exact: true }).click();
     if (entry) await page.getByRole("menuitem", { name: entry }).click();
     await expect(page.locator(DIALOG)).toBeVisible();
     await page.waitForTimeout(300);
     expect(await judge(page, opener, DIALOG)).toEqual([]);
   });
 }
+
+test("so does the last step before something final", async ({ page, fake }) => {
+  await fake("office", { admin: true, platform: true, proven: false });
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto("/organizations/acme/secrets");
+  await page.getByRole("button", { name: "More about NPM_TOKEN" }).click();
+  await page.getByRole("menuitem", { name: "Delete" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByLabel("Your password")).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await judge(page, "the last step", DIALOG)).toEqual([]);
+});
 
 test("nothing on them moves while they load", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true });

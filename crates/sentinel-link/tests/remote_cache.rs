@@ -315,6 +315,9 @@ struct Collect {
 }
 
 impl Sink for Collect {
+    fn canceled(&self) -> bool {
+        false
+    }
     fn plan(&mut self, grant: &Grant) -> Result<(), Refusal> {
         self.grant = Some(*grant);
         Ok(())
@@ -434,22 +437,15 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
         ),
         Err(Refusal::Aborted)
     );
-    let started = Instant::now();
-    let clean = loop {
-        let mut again = Collect::default();
-        match remote.fetch(
+    // At once, while the controller may still be sending the one that was given up.
+    let mut clean = Collect::default();
+    remote
+        .fetch(
             &need(&offered, second),
             Instant::now() + Duration::from_secs(20),
-            &mut again,
-        ) {
-            Ok(()) => break again,
-            Err(Refusal::Busy) => {
-                assert!(started.elapsed() < Duration::from_secs(10), "never drained");
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(other) => panic!("a clean fetch after a cancel failed: {other}"),
-        }
-    };
+            &mut clean,
+        )
+        .unwrap();
     assert_eq!(clean.bytes, stream);
 
     let denied_before = d
@@ -501,7 +497,7 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
 }
 
 #[test]
-fn a_copy_is_made_only_for_a_worker_that_looked_for_the_cache_and_once_each_time() {
+fn a_copy_is_made_only_for_a_worker_that_lacks_the_cache_and_once() {
     let d = deployment();
     let stream = b"what the job built".to_vec();
     another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
@@ -522,7 +518,11 @@ fn a_copy_is_made_only_for_a_worker_that_looked_for_the_cache_and_once_each_time
         name: "own".into(),
         ..upload(&d, attempt, &stream)
     };
-    assert_eq!(offer(&own), Err(Refusal::Denied), "nobody asked");
+    assert_eq!(
+        offer(&own),
+        Err(Refusal::Denied),
+        "no other machine uses it"
+    );
     assert_eq!(fetch(&own), Err(Refusal::NoBundle));
     assert_eq!(
         offer(&own),
@@ -532,8 +532,175 @@ fn a_copy_is_made_only_for_a_worker_that_looked_for_the_cache_and_once_each_time
 
     let wanted = upload(&d, attempt, &stream);
     offer(&wanted).unwrap();
-    assert_eq!(offer(&wanted), Err(Refusal::Denied), "asked for once");
+    assert_eq!(
+        offer(&wanted),
+        Err(Refusal::Denied),
+        "the controller has it"
+    );
     fetch(&wanted).unwrap();
+}
+
+#[test]
+fn what_another_machine_will_miss_is_copied_before_it_asks() {
+    let d = deployment();
+    let stream = b"what the job built".to_vec();
+    let with = |attempt, key: &str| Upload {
+        key: key.into(),
+        ..upload(&d, attempt, &stream)
+    };
+    let (theirs, their_offers) = Holder::new();
+    let other = WorkerId::new();
+    let _other = WorkerProcess::start(&d, other, Arc::clone(&theirs));
+    let their_attempt = next_attempt(&d, &their_offers).attempt;
+    let (holder, offers) = Holder::new();
+    theirs.held.lock().unwrap().clear();
+    d.store
+        .writer()
+        .write(move |tx| workers::drain(tx, Authority::HostLocal, other, UnixMillis::now()))
+        .unwrap();
+    let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
+    let attempt = next_attempt(&d, &offers).attempt;
+    let (their_remote, remote) = (
+        theirs.reporter().remote_cache().unwrap(),
+        holder.reporter().remote_cache().unwrap(),
+    );
+    let soon = || Instant::now() + Duration::from_secs(20);
+    let offer = |remote: &dyn sentinel_cache::remote::Remote, cache: &Upload| {
+        remote
+            .offer(cache, soon(), &mut Cursor::new(stream.clone()))
+            .map(|_| ())
+    };
+
+    let cold = with(their_attempt, "lock-1");
+    assert_eq!(
+        their_remote.fetch(&need(&cold, their_attempt), soon(), &mut Collect::default()),
+        Err(Refusal::NoBundle)
+    );
+    assert_eq!(offer(&*their_remote, &cold), Err(Refusal::Denied));
+    assert_eq!(
+        offer(&*remote, &with(attempt, "lock-1")),
+        Err(Refusal::Denied),
+        "the other machine built it as well"
+    );
+    assert_eq!(
+        offer(&*remote, &with(attempt, "lock-2")),
+        Err(Refusal::Denied),
+        "a machine that takes no jobs needs none"
+    );
+
+    d.store
+        .writer()
+        .write(move |tx| workers::undrain(tx, Authority::HostLocal, other))
+        .unwrap();
+    let huge = Upload {
+        total: 1 << 40,
+        ..with(attempt, "lock-3")
+    };
+    assert_eq!(offer(&*remote, &huge), Err(Refusal::TooLarge));
+    offer(&*remote, &with(attempt, "lock-3")).expect("nothing of it was copied yet");
+    offer(&*remote, &with(attempt, "lock-4")).unwrap();
+    let mut got = Collect::default();
+    their_remote
+        .fetch(
+            &need(&with(their_attempt, "lock-4"), their_attempt),
+            soon(),
+            &mut got,
+        )
+        .unwrap();
+    assert_eq!(got.bytes, stream);
+}
+
+/// A disk that stands still for a moment and then takes everything.
+struct Stalling<'a> {
+    bytes: Vec<u8>,
+    stall: &'a dyn Fn(),
+}
+
+impl Sink for Stalling<'_> {
+    fn canceled(&self) -> bool {
+        false
+    }
+    fn plan(&mut self, _: &Grant) -> Result<(), Refusal> {
+        Ok(())
+    }
+    fn chunk(&mut self, chunk: &Chunk) -> Result<(), Refusal> {
+        if self.bytes.is_empty() {
+            (self.stall)();
+        }
+        self.bytes.extend_from_slice(&chunk.bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_disk_slower_than_the_line_slows_a_fetch_and_does_not_end_it() {
+    let d = deployment();
+    let stream: Vec<u8> = (0..12u32 << 20).map(|i| (i % 251) as u8).collect();
+    another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
+    let (holder, offers) = Holder::new();
+    let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
+    let attempt = next_attempt(&d, &offers).attempt;
+    let reporter = holder.reporter();
+    let remote = reporter.remote_cache().unwrap();
+    let cache = upload(&d, attempt, &stream);
+    let soon = || Instant::now() + Duration::from_secs(20);
+    remote
+        .offer(&cache, soon(), &mut Cursor::new(&stream))
+        .unwrap();
+    let mut slow = Stalling {
+        bytes: Vec::new(),
+        stall: &|| {
+            thread::sleep(Duration::from_secs(1));
+            reporter
+                .log(
+                    attempt,
+                    &sentinel_protocol::logs::Frame {
+                        seq: 1,
+                        step: 0,
+                        stream: sentinel_protocol::logs::Stream::Stdout,
+                        bytes: b"still here\n".to_vec(),
+                    },
+                )
+                .unwrap();
+            eventually("the log line stored", || {
+                holder.logged.load(std::sync::atomic::Ordering::Acquire)
+            });
+        },
+    };
+    remote
+        .fetch(&need(&cache, attempt), soon(), &mut slow)
+        .unwrap();
+    assert!(slow.bytes == stream);
+}
+
+#[test]
+fn a_worker_that_gives_no_credit_is_sent_the_whole_cache() {
+    let d = deployment();
+    // More pieces than the window, and few enough that they wait in the worker's queue and the socket.
+    let stream = vec![7u8; 70 * sentinel_protocol::limits::MAX_CACHE_CHUNK_BYTES];
+    another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
+    let (holder, offers) = Holder::new();
+    let _worker = WorkerProcess::start_with(
+        &d,
+        WorkerId::new(),
+        Arc::clone(&holder),
+        ProtocolVersion(sentinel_protocol::negotiate::FETCH_CREDIT.0 - 1),
+    );
+    let attempt = next_attempt(&d, &offers).attempt;
+    let remote = holder.reporter().remote_cache().unwrap();
+    let cache = upload(&d, attempt, &stream);
+    let soon = || Instant::now() + Duration::from_secs(20);
+    remote
+        .offer(&cache, soon(), &mut Cursor::new(&stream))
+        .unwrap();
+    let mut quick = Stalling {
+        bytes: Vec::new(),
+        stall: &|| {},
+    };
+    remote
+        .fetch(&need(&cache, attempt), soon(), &mut quick)
+        .unwrap();
+    assert!(quick.bytes == stream);
 }
 
 #[test]
@@ -572,7 +739,8 @@ fn a_copy_is_written_slowly_and_holds_up_no_log() {
         eventually("the log line stored", || {
             holder.logged.load(std::sync::atomic::Ordering::Acquire)
         });
-        assert!(logged.elapsed() < Duration::from_millis(500));
+        let waited = logged.elapsed();
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
         assert!(!copy.is_finished());
         copy.join().unwrap().unwrap();
     });

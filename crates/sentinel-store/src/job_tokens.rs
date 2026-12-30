@@ -209,13 +209,8 @@ pub struct Wanted {
 
 /// What the attempt's job declares, `None` for no token. [`Error::Forbidden`] where the run may not have it, for which
 /// [`crate::secrets::refuse_delivery`] has the words.
-pub fn wanted(
-    conn: &Connection,
-    worker: WorkerId,
-    attempt: AttemptId,
-    now: UnixMillis,
-) -> Result<Option<Wanted>> {
-    let (tenant, repo) = sources::attempt_repo(conn, worker, attempt, now)?;
+pub fn wanted(conn: &Connection, worker: WorkerId, attempt: AttemptId) -> Result<Option<Wanted>> {
+    let (tenant, repo) = sources::attempt_repo(conn, worker, attempt)?;
     let (_, run, _, job) = dispatch::attempt_scope(conn, worker, attempt)?;
     let spec = dispatch::spec_bytes(conn, worker, attempt)?;
     let spec = sentinel_pipeline::RunSpec::decode(&spec).map_err(|_| Error::Corrupt("run spec"))?;

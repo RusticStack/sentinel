@@ -475,7 +475,7 @@ impl Fixture {
         merge: Option<&str>,
     ) -> DeliveryId {
         let (id, merge) = (id.to_owned(), merge.map(str::to_owned));
-        let head_sha = "c".repeat(40);
+        let head_sha = if id.contains("moved") { "f" } else { "c" }.repeat(40);
         let base_sha = "d".repeat(40);
         let (repo, head_sha, base_sha) = (self.github_repo, head_sha, base_sha);
         self.store
@@ -1828,13 +1828,14 @@ struct Pull {
     answers: Vec<Told>,
     asked: usize,
     made: bool,
+    head: String,
 }
 
 impl Pull {
     fn answer(&mut self, number: &str) -> (u16, Option<u32>, String) {
         let told = self.answers[self.asked.min(self.answers.len() - 1)];
         self.asked += 1;
-        let (mut head, mut state, mut mergeable) = ("c".repeat(40), "open", None);
+        let (mut head, mut state, mut mergeable) = (self.head.clone(), "open", None);
         let (mut updated, mut base) = ("2026-01-01T00:00:00Z", "main");
         match told {
             Told::Null => {}
@@ -1940,6 +1941,7 @@ impl GithubStub {
             answers: vec![Told::Mergeable],
             asked: 0,
             made: false,
+            head: "c".repeat(40),
         }));
         let thread = {
             let (stop, pull) = (Arc::clone(&stop), Arc::clone(&pull));
@@ -3596,6 +3598,33 @@ fn what_a_job_pushes_starts_no_run_when_polling_finds_it() {
         }
     );
     assert_eq!(f.runs(), 0);
+}
+
+/// From a recorded delivery: a push to a pull request, whose event still named the merge of the head before it. GitHub makes
+/// the new one only after it told of the push.
+#[test]
+fn a_push_to_a_pull_request_is_no_duplicate_though_its_event_names_the_merge_from_before() {
+    prerequisites();
+    let f = fixture();
+    let before = "e".repeat(40);
+    for (id, action, head, runs) in [
+        ("opened", "opened", "c", 1),
+        ("moved", "synchronize", "f", 2),
+        ("moved-reopened", "reopened", "f", 2),
+    ] {
+        let fetch = Arc::new(FakeFetch {
+            pipeline: pipeline("[pull_request]"),
+            merge: if head == "c" { "e" } else { "1" }.repeat(40),
+            head: head.repeat(40),
+            base: None,
+        });
+        let (resolver, stub) = app_resolver(&f, id, fetch);
+        stub.pull.lock().unwrap().head = head.repeat(40);
+        let accepted = f.accept_pr_as(id, action, GITHUB_REPO_ID, Some(&before));
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        assert_eq!(f.runs(), runs, "{id}: {outcome:?}");
+    }
 }
 
 /// Two pull requests can have one head and one base. Each has a merge and a verdict of its own.

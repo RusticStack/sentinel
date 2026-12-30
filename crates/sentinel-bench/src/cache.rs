@@ -42,9 +42,9 @@ impl Bench {
             workspace,
             workspace_mount: "/workspace",
             backend: self.backend,
-            checkout_began: SystemTime::now(),
             compiled: &[],
             overlay: None,
+            views: false,
         };
         restore::restore(
             &env,

@@ -31,6 +31,8 @@ pub const CONNECTED: &str = "connected";
 /// How long running jobs have to be handed back when the service stops, and how long everything has.
 const JOBS_LIMIT: Duration = Duration::from_secs(20);
 const STOP_LIMIT: Duration = Duration::from_secs(45);
+/// How long a start waits for a worker process before it, which after an upgrade can still be ending.
+const HANDOVER_LIMIT: Duration = STOP_LIMIT.saturating_add(Duration::from_secs(5));
 /// The exit status of a worker its controller does not take. The service manager does not start it to be refused again.
 const NOT_TAKEN: u8 = 3;
 
@@ -94,10 +96,61 @@ pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
 
 pub fn run(config: &WorkerConfig, supervisor: &Supervisor) -> Result<(), Error> {
     sentinel_protocol::source::set_manual_destinations(config.manual_destinations.clone());
+    let data_dir = &config.common.data_dir;
+    // Before anything in it is read.
+    if let Some(reason) = alone(data_dir, supervisor, HANDOVER_LIMIT)? {
+        return reason.outcome();
+    }
     let running = start(config)?;
     supervisor.started();
     let reason = supervisor.wait();
     stop(running, reason)
+}
+
+/// Makes this process the only worker in the data directory until it has ended: two would take each other's jobs for
+/// leftovers and remove them. The lock is on the directory itself, so there is no file that a cleaning could take away,
+/// and containers that share a volume see it too. The answer is why the process has to stop, when that comes first.
+fn alone(
+    data_dir: &Path,
+    supervisor: &Supervisor,
+    limit: Duration,
+) -> Result<Option<Reason>, Error> {
+    let failed = |error: std::io::Error| {
+        Error::runtime(format!("cannot lock {}: {error}", data_dir.display()))
+    };
+    let lock = fs::File::open(data_dir).map_err(failed)?;
+    let deadline = Instant::now() + limit;
+    let mut told = false;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                // What does not stop in time goes on in here after `run` has returned, so only the end of the process
+                // gives the directory up.
+                std::mem::forget(lock);
+                return Ok(None);
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
+            Err(fs::TryLockError::WouldBlock) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::runtime(format!(
+                "another worker process runs in {}; stop it, or give this one a data directory of its own",
+                data_dir.display()
+            )));
+        }
+        if !told {
+            told = true;
+            supervisor.status("waiting for the worker process before this one to end");
+            tracing::info!(
+                event = "data_dir_in_use",
+                limit_ms = limit.as_millis() as u64,
+                "another worker process has the data directory; waiting for it to end"
+            );
+        }
+        if let Some(reason) = supervisor.wait_at_most(Duration::from_millis(100)) {
+            return Ok(Some(reason));
+        }
+    }
 }
 
 struct Running {
@@ -239,6 +292,10 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let setup = setup(config);
     let selection = select(config, setup.as_ref())?;
     capabilities = capabilities.union(sentinel_worker::host::capabilities(&selection));
+    if selection.microvm && matches!(config.runner, Some((_, Sandbox::Microvm))) {
+        capabilities =
+            capabilities.union(sentinel_protocol::negotiate::Capabilities::MICROVM_RUNNERS);
+    }
     let runtime = sentinel_worker::attempt::Runtime {
         default: Some(selection.default),
         microvm: setup.filter(|_| selection.microvm).map(Arc::new),
@@ -361,6 +418,9 @@ fn executor(
                     containers_removed = recovered.containers_removed,
                     workspaces_removed = recovered.workspaces_removed
                 );
+                if let Some(error) = &recovered.layers_kept {
+                    tracing::warn!(event = "container_layers_kept", error = %without_addresses(error), "what containers left on the disk before the machine started again could not be removed; the next start of the worker tries again");
+                }
             }
             Notice::NotReady { error, retry } => {
                 status.runtime(Some(error.clone()));
@@ -382,7 +442,7 @@ fn executor(
                 tracing::warn!(event = "attempt_spec_refused", attempt = %attempt);
             }
             Notice::HandedBack(attempt) => {
-                tracing::warn!(event = "attempt_handed_back", attempt = %attempt, "the run spec never arrived; the attempt was returned to the queue unstarted");
+                tracing::warn!(event = "attempt_handed_back", attempt = %attempt, "the attempt went back to the queue; no step of it had begun");
             }
             Notice::Stopped(attempt) => {
                 tracing::info!(event = "attempt_stopped", attempt = %attempt);
@@ -401,6 +461,9 @@ fn executor(
             }
             Notice::MirrorsUnavailable(why) => {
                 tracing::warn!(event = "mirrors_unavailable", reason = %without_addresses(&why), "checkouts will fetch directly for this process");
+            }
+            Notice::OtherBounds(found) => {
+                tracing::warn!(event = "memory_bounds_overridden", %found, "something on this machine, such as a drop-in in /etc/systemd/user/sentinel-vm-.scope.d, replaces the memory bounds of jobs: they may be ended although their memory would do");
             }
             Notice::Wiped => {
                 tracing::info!(
@@ -453,6 +516,9 @@ fn executor(
             Notice::ImagesReclaimed(removed) => {
                 tracing::info!(event = "images_reclaimed", removed);
             }
+            Notice::FormerRemoved(removed) => {
+                tracing::info!(event = "former_snapshots_removed", removed);
+            }
             Notice::ImagesUnread(why) => {
                 tracing::warn!(event = "images_unread", reason = %without_addresses(&why), "how much the images take is not known; none is removed until it is");
             }
@@ -489,7 +555,13 @@ fn executor(
                 what,
                 error,
             } => {
-                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %without_addresses(&error), "a tree the attempt left could not be removed; the worker retries while it runs, and its disk stays held until it succeeds");
+                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %without_addresses(&error), "what the attempt left could not be removed; the worker retries while it runs, and what it takes stays held until it succeeds");
+            }
+            Notice::ContainerUnseen(attempt) => {
+                tracing::warn!(event = "container_unseen", attempt = %attempt, "the cgroup of this job's container was not found; if its lease is lost, only Podman can end it");
+            }
+            Notice::SandboxStuck { attempt, error } => {
+                tracing::warn!(event = "sandbox_stuck", attempt = %attempt, error = %without_addresses(&error), "the sandbox of this attempt could not be removed for ten minutes; its disk stays taken until it is");
             }
             Notice::RunnerStarted { lease, start } => {
                 tracing::info!(
@@ -497,7 +569,6 @@ fn executor(
                     lease = %lease,
                     mode = start.mode.as_str(),
                     ready_ns = start.ready_ns,
-                    snapshot_built = start.snapshot_built,
                     fallback = start.fallback.as_deref(),
                 );
             }
@@ -574,11 +645,12 @@ fn executor(
             "runner.sandbox = \"microvm\" but the microVM setup is not ready: this worker declines every runner offer"
         );
     }
+    executor.set_runtime(runtime);
+    // Last of the settings: the first sweep waits for it.
     executor.set_runner_policy(sentinel_worker::runner::Policy {
         image: image.clone(),
         sandbox,
     });
-    executor.set_runtime(runtime);
     if let Some(private) = private {
         tracing::info!(
             event = "job_egress_enabled",
@@ -877,5 +949,27 @@ mod worker_id_tests {
         let gone = dir.path().join("absent");
         assert!(save_worker_id(&gone.join("worker.id"), sentinel_core::WorkerId::new()).is_err());
         assert!(!gone.exists());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_data_directory_is_taken_until_the_process_ends_and_refused_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::install("worker", Instant::now())
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        let take = || alone(dir.path(), &supervisor, Duration::from_millis(150));
+        let first = take().unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(first, None);
+        let refused = take().expect_err("it is taken");
+        assert_eq!(refused.code, 1);
+        assert!(
+            refused.message.contains("another worker process runs in"),
+            "{}",
+            refused.message
+        );
     }
 }

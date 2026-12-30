@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { ChevronRightIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
-import { cacheLines } from "@/features/runs/cache-lines";
+import { cacheLines, unstoredText } from "@/features/runs/cache-lines";
 import { branchOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
 import { causeOf, nameOf } from "@/features/runs/said";
 import { sourceOf } from "@/features/runs/web-page";
@@ -81,9 +81,9 @@ export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run:
           {caches.length || unread ? (
             <Section id="caches" title="Caches">
               <ul className={LIST}>
-                {caches.map(({ name, jobs, missed, bytes: size, why, tooSlow }) => (
+                {caches.map(({ name, jobs, missed, bytes: size, why, unstored }) => (
                   <li key={name} className="flex min-h-7 flex-wrap items-center gap-x-2 text-xs">
-                    <StateGlyph state={missed || tooSlow ? "warning" : "passed"} size={12} />
+                    <StateGlyph state={missed || unstored ? "warning" : "passed"} size={12} />
                     <span className="min-w-0 flex-1 truncate font-mono" title={name}>
                       {name}
                     </span>
@@ -94,9 +94,9 @@ export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run:
                     ) : (
                       <span className="shrink-0 text-muted-foreground">{size === null ? "Restored" : `${bytes(size)} restored`}</span>
                     )}
-                    {tooSlow ? (
+                    {unstored ? (
                       <p className="basis-full pb-1.5 pl-5 text-muted-foreground">
-                        Not stored: too large for the time there is. The next job starts {missed ? "without it" : "with the one from before"}. The worker tries again after 6 hours.
+                        Not stored: {unstoredText(unstored)}. The next job starts {missed ? "without it" : "with the one from before"}.{unstored === "too_slow" ? " The worker tries again after 6 hours." : ""}
                       </p>
                     ) : null}
                   </li>

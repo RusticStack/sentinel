@@ -102,6 +102,8 @@ Only `true`, `false`, `null` and decimal integers have a type in YAML here; `yes
 
 A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` is valid, but no worker offers it yet ([Windows](#windows-os-windows)).
 
+In a microVM a 32-bit program that was built without large-file support cannot look at the files of the image: it says `Value too large for defined data type`. Run such a job with `isolation: container`.
+
 ## Source policies (`on:`)
 
 The list form takes every branch or tag. The mapping form filters:
@@ -464,7 +466,8 @@ The job holds its locks from the moment it goes to a worker until its attempt en
 A job that Sentinel lost, because a worker died, its disk was full or a registry did not answer, runs again by itself at most twice, if that is safe:
 
 - If its worker reports that preparation failed, no step has run. It always runs again. That includes a service the machine could not start, an image pull whose registry sends nothing for 60 seconds, and one that takes longer than 15 minutes.
-- If its worker is gone, because it was killed, restarted or cut off, nobody knows how far the steps came. The job runs again only with `repeatable: true`. Say so for a build or a test, not for a job that deploys, publishes or notifies: its steps could do that twice.
+- If its worker is stopped or restarted in the regular way before the first step, the job goes back to the queue, without a pause and without counting as one of the two.
+- If its worker is gone, because it was killed or cut off, or was restarted while steps ran, or if the microVM around the steps was killed, nobody knows how far the steps came. The job runs again only with `repeatable: true`. Say so for a build or a test, not for a job that deploys, publishes or notifies: its steps could do that twice.
 
 It rests for 3 seconds before the first rerun and 12 before the second, and the worker that lost it last leaves it to others for 10 seconds more. A failed step, a timeout, a cancelled job and a job that is refused its secrets never run again by themselves, and neither does a job whose worker is still there and reports a fault after the first step began, because a step can bring that about. On GitHub the checks stay in progress in between, with the title "Running again". Each lost attempt keeps its log and is listed in `earlier` on the job ([API](api.md#a-run)).
 

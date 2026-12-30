@@ -1262,6 +1262,7 @@ dependencies = [
  "sentinel-auth",
  "sentinel-cache",
  "sentinel-core",
+ "sentinel-link",
  "sentinel-pipeline",
  "sentinel-protocol",
  "sentinel-store",
@@ -1416,6 +1417,7 @@ name = "sentinel-protocol"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "crc32fast",
  "form_urlencoded",
  "getrandom 0.4.4",
  "postcard",

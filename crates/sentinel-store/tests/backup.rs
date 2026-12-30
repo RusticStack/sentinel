@@ -236,9 +236,34 @@ jobs:
             &self.data,
             &self.target(),
             "test",
+            backup::Made::BySchedule,
         )
         .unwrap()
     }
+}
+
+#[test]
+fn a_backup_whose_sync_failed_leaves_no_object_for_the_next_one_to_trust() {
+    let f = fixture();
+    let digest = f.put(b"never reached the disk of the backup");
+    let copy = f
+        .target()
+        .join(sentinel_store::objects::object_relpath(f.tenant, &digest));
+    backup::FAIL_NEXT_SETTLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    backup::create(
+        &f.store,
+        &f.objects,
+        &f.data,
+        &f.target(),
+        "test",
+        backup::Made::BySchedule,
+    )
+    .unwrap_err();
+    assert!(!copy.exists());
+
+    let report = f.backup();
+    assert_eq!((report.objects, report.objects_copied), (1, 1));
+    assert!(copy.exists() && !copy.with_extension("part").exists());
 }
 
 #[test]
@@ -435,7 +460,15 @@ fn a_backup_holds_the_maintenance_lock_and_waits_for_it() {
         f.target(),
     );
     let run = std::thread::spawn(move || {
-        backup::create(&store, &objects, &data, &target, "test").unwrap()
+        backup::create(
+            &store,
+            &objects,
+            &data,
+            &target,
+            "test",
+            backup::Made::ByHand,
+        )
+        .unwrap()
     });
     std::thread::sleep(Duration::from_millis(300));
     assert!(
@@ -469,8 +502,11 @@ fn pruning_keeps_the_newest_and_exactly_what_they_name() {
     let two = f.backup();
     std::thread::sleep(Duration::from_millis(1_100));
     let three = f.backup();
-    assert_matches!(backup::prune(&f.target(), 0), Err(Error::InvalidInput(_)));
-    let pruned = backup::prune(&f.target(), 2).unwrap();
+    assert_matches!(
+        backup::prune(&f.target(), backup::Made::BySchedule, 0),
+        Err(Error::InvalidInput(_))
+    );
+    let pruned = backup::prune(&f.target(), backup::Made::BySchedule, 2).unwrap();
     assert_eq!(pruned.backups, vec![one.id]);
     assert_eq!(pruned.objects, 1, "the first object had no other backup");
     fn walk(dir: &std::path::Path) -> u64 {
@@ -561,7 +597,7 @@ fn an_interrupted_backup_leaves_nothing_the_next_one_does_not_clean() {
         backup::list(&f.target()).unwrap(),
         vec![first.id.clone(), second.id.clone()]
     );
-    backup::prune(&f.target(), 2).unwrap();
+    backup::prune(&f.target(), backup::Made::BySchedule, 2).unwrap();
     assert!(!stray.exists(), "no kept backup names the part file");
     assert!(backup::verify(&f.target(), &first.id).unwrap().ok());
 }
@@ -614,7 +650,8 @@ fn pruning_waits_for_a_running_backup_instead_of_deleting_its_files() {
         .unwrap();
     holder.lock().unwrap();
     let target = f.target();
-    let pruning = std::thread::spawn(move || backup::prune(&target, 1).unwrap());
+    let pruning =
+        std::thread::spawn(move || backup::prune(&target, backup::Made::BySchedule, 1).unwrap());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         backup::list(&f.target()).unwrap().len(),
@@ -655,7 +692,7 @@ fn a_backup_taken_during_commits_never_splits_a_transaction() {
         .writer()
         .write(|tx| {
             tx.execute(
-                "CREATE TABLE pairs(i INTEGER NOT NULL, half INTEGER NOT NULL)",
+                "CREATE TABLE pairs(i INTEGER NOT NULL, half INTEGER NOT NULL, PRIMARY KEY(i, half))",
                 [],
             )?;
             Ok(())
@@ -672,14 +709,22 @@ fn a_backup_taken_during_commits_never_splits_a_transaction() {
         std::thread::spawn(move || {
             let mut i = 0i64;
             while !stop.load(Ordering::Relaxed) {
-                store
-                    .writer()
-                    .write(move |tx| {
-                        tx.execute("INSERT INTO pairs VALUES (?1, 0)", [i])?;
-                        tx.execute("INSERT INTO pairs VALUES (?1, 1)", [i])?;
+                // Of a write that took too long nobody knows whether it is in, until the next one looks.
+                let write = || {
+                    store.writer().write(move |tx| {
+                        let there = "SELECT EXISTS(SELECT 1 FROM pairs WHERE i = ?1)";
+                        if !tx.query_row(there, [i], |r| r.get(0))? {
+                            tx.execute("INSERT INTO pairs VALUES (?1, 0)", [i])?;
+                            tx.execute("INSERT INTO pairs VALUES (?1, 1)", [i])?;
+                        }
                         Ok(())
                     })
-                    .unwrap();
+                };
+                let mut written = write();
+                while matches!(written, Err(Error::WriteAmbiguous)) {
+                    written = write();
+                }
+                written.unwrap();
                 i += 1;
                 committed.store(i, Ordering::Release);
             }
@@ -727,16 +772,18 @@ fn a_log_that_moves_during_a_backup_keeps_every_segment_its_index_names() {
     index(&live, FINISHED);
 
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mirrored = f.target().join(live.strip_prefix(&f.data).unwrap());
     let controller = {
         let (live, done, mirrored) = (live.clone(), Arc::clone(&done), mirrored.clone());
+        let moves = Arc::clone(&moves);
         std::thread::spawn(move || {
             while !mirrored.exists() {
                 std::thread::yield_now();
             }
             for n in 1.. {
                 if done.load(std::sync::atomic::Ordering::Relaxed) {
-                    return n;
+                    return;
                 }
                 fs::write(plain(&live, FINISHED + n), "a new segment").unwrap();
                 index(&live, FINISHED + n);
@@ -744,16 +791,21 @@ fn a_log_that_moves_during_a_backup_keeps_every_segment_its_index_names() {
                 fs::write(old.with_extension("z.tmp"), "compressed").unwrap();
                 fs::rename(old.with_extension("z.tmp"), old.with_extension("z")).unwrap();
                 fs::remove_file(old).unwrap();
+                moves.store(n, std::sync::atomic::Ordering::Relaxed);
             }
-            unreachable!()
         })
     };
-    f.backup();
+    // On a slow disk the log hardly moves while one backup runs.
+    let moved = || moves.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let before = moved();
+        f.backup();
+        if moved() - before > 10 {
+            break;
+        }
+    }
     done.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(
-        controller.join().unwrap() > 10,
-        "the log moved during the backup"
-    );
+    controller.join().unwrap();
     let named: usize = fs::read_to_string(mirrored.join("index"))
         .unwrap()
         .parse()
@@ -1048,6 +1100,7 @@ fn backups_killed_at_staggered_points_leave_only_complete_ones() {
                 &data,
                 std::path::Path::new(&target),
                 "child",
+                backup::Made::BySchedule,
             );
         }
     }
@@ -1101,7 +1154,15 @@ fn backups_killed_at_staggered_points_leave_only_complete_ones() {
     let store = Arc::new(Store::open(data.join("metadata.sqlite"), Durability::Normal).unwrap());
     let objects = Arc::new(Objects::open(&data).unwrap());
     let survivors = backup::list(&target).unwrap().len();
-    let report = backup::create(&store, &objects, &data, &target, "after").unwrap();
+    let report = backup::create(
+        &store,
+        &objects,
+        &data,
+        &target,
+        "after",
+        backup::Made::BySchedule,
+    )
+    .unwrap();
     assert!(report.objects_corrupt.is_empty() && report.objects_missing.is_empty());
     assert!(
         fs::read_dir(&target)
@@ -1110,7 +1171,7 @@ fn backups_killed_at_staggered_points_leave_only_complete_ones() {
             .all(|e| !e.file_name().to_string_lossy().ends_with(".partial")),
         "the next backup removed every staging directory"
     );
-    backup::prune(&target, 2).unwrap();
+    backup::prune(&target, backup::Made::BySchedule, 2).unwrap();
     let ids = backup::list(&target).unwrap();
     assert!(ids.len() <= 2 && ids.contains(&report.id));
     for id in &ids {
@@ -1179,7 +1240,15 @@ fn backup_and_restore_leave_nothing_readable_by_group_or_other() {
         let open = f.dir.path().join("open");
         fs::create_dir(&open).unwrap();
         assert_ne!(fs::metadata(&open).unwrap().permissions().mode() & 0o077, 0);
-        let again = backup::create(&f.store, &f.objects, &f.data, &open, "test").unwrap();
+        let again = backup::create(
+            &f.store,
+            &f.objects,
+            &f.data,
+            &open,
+            "test",
+            backup::Made::ByHand,
+        )
+        .unwrap();
         assert!(again.target_open_to_others);
         let into = f.dir.path().join("open-restore");
         fs::create_dir(&into).unwrap();
@@ -1232,7 +1301,7 @@ fn takes_a_backup_within(scheduler: &Arc<backup::Scheduler>, wait: Duration) -> 
     let deadline = std::time::Instant::now() + wait;
     let mut taken = false;
     while std::time::Instant::now() < deadline {
-        if !scheduler.status()["last_success_ms"].is_null() {
+        if !scheduler.status()["schedule"]["last_success_ms"].is_null() {
             taken = true;
             break;
         }
@@ -1241,6 +1310,23 @@ fn takes_a_backup_within(scheduler: &Arc<backup::Scheduler>, wait: Duration) -> 
     scheduler.stop();
     handle.join().unwrap();
     taken
+}
+
+/// Starts the scheduler as a restarted controller would, and waits until the backup it takes at once has succeeded or
+/// failed. One that waits for its interval first runs into the time limit of the test.
+fn takes_a_backup(scheduler: &Arc<backup::Scheduler>) -> bool {
+    use backup::Control;
+    let handle = scheduler.start().unwrap();
+    let status = loop {
+        let status = scheduler.status()["schedule"].take();
+        if !status["last_success_ms"].is_null() || !status["last_failure_ms"].is_null() {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    scheduler.stop();
+    handle.join().unwrap();
+    status["last_failure"].is_null()
 }
 
 // A controller restarted more often than its interval used to start the clock again each time and never take a backup.
@@ -1253,7 +1339,7 @@ fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_
     redate_newest(&f, UnixMillis::now().0 - 2 * 3_600_000);
     let before = backup::list(&f.target()).unwrap().len();
     assert!(
-        takes_a_backup_within(&scheduler(&f), Duration::from_secs(30)),
+        takes_a_backup(&scheduler(&f)),
         "an overdue backup is taken without waiting a whole interval"
     );
     assert_eq!(backup::list(&f.target()).unwrap().len(), before + 1);
@@ -1268,16 +1354,117 @@ fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_
 
     // No backups yet, or none that can be read: one is taken at once.
     let fresh = fixture();
-    assert!(takes_a_backup_within(
-        &scheduler(&fresh),
-        Duration::from_secs(30)
-    ));
+    assert!(takes_a_backup(&scheduler(&fresh)));
     let id = backup::list(&fresh.target()).unwrap().pop().unwrap();
     fs::write(fresh.target().join(id).join("backup.json"), b"not json").unwrap();
-    assert!(takes_a_backup_within(
-        &scheduler(&fresh),
-        Duration::from_secs(30)
-    ));
+    assert!(takes_a_backup(&scheduler(&fresh)));
+}
+
+#[test]
+fn a_backup_by_hand_that_works_leaves_the_failure_of_the_schedule_in_the_status() {
+    use backup::Control;
+    let f = fixture();
+    // A file where the directory belongs: the one that is due at the start fails.
+    fs::write(f.target(), b"").unwrap();
+    let scheduler = scheduler(&f);
+    let handle = scheduler.start().unwrap();
+    let until = |kind: &str, what: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = scheduler.status();
+            if !status[kind][what].is_null() {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {what} of {kind}: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    until("schedule", "last_failure");
+    fs::remove_file(f.target()).unwrap();
+    assert!(scheduler.trigger());
+    let status = until("by_hand", "last_success_ms");
+    scheduler.stop();
+    handle.join().unwrap();
+    assert!(status["schedule"]["last_failure"].is_string(), "{status}");
+    assert!(status["schedule"]["last_success_ms"].is_null(), "{status}");
+    assert!(status["by_hand"]["last_failure"].is_null(), "{status}");
+}
+
+/// Makes one as the scheduler does and names it `id`, so that the next one need not wait for another second.
+fn made_as(f: &Fixture, scheduler: &backup::Scheduler, made: backup::Made, id: &str) {
+    let report = scheduler.once(made).unwrap();
+    fs::rename(f.target().join(report.id), f.target().join(id)).unwrap();
+}
+
+// Whoever repeated a backup by hand pushed every older one out.
+#[test]
+fn twenty_backups_by_hand_leave_every_one_of_the_schedule_and_the_schedule_leaves_those_by_hand() {
+    use backup::Made::{ByHand, BySchedule};
+    let f = fixture();
+    sentinel_store::settings::change(
+        &f.store,
+        sentinel_store::auth::Authority::HostLocal,
+        serde_json::json!({ "backup": { "keep": 3 } }),
+        UnixMillis::now(),
+    )
+    .unwrap();
+    let first = f.put(b"only in the oldest backup of the schedule");
+    let scheduler = scheduler(&f);
+    for n in 1..=3 {
+        made_as(&f, &scheduler, BySchedule, &format!("20250101T00000{n}Z"));
+    }
+    let tenant = f.tenant;
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "DELETE FROM objects WHERE tenant_id = ?1 AND digest = ?2",
+                (tenant.as_bytes().as_slice(), first.as_bytes().as_slice()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for n in 1..=20 {
+        made_as(&f, &scheduler, ByHand, &format!("20250102T0000{n:02}Z"));
+    }
+    let of_schedule = |n: u32| format!("20250101T00000{n}Z");
+    let by_hand = |n: u32| format!("20250102T0000{n:02}Z");
+    let expected: Vec<_> = (1..=3)
+        .map(of_schedule)
+        .chain((18..=20).map(by_hand))
+        .collect();
+    assert_eq!(backup::list(&f.target()).unwrap(), expected);
+    for id in &expected {
+        assert!(backup::verify(&f.target(), id).unwrap().ok(), "{id}");
+    }
+
+    for n in 1..=4 {
+        made_as(&f, &scheduler, BySchedule, &format!("20250103T00000{n}Z"));
+    }
+    let expected: Vec<_> = (18..=20)
+        .map(by_hand)
+        .chain((2..=4).map(|n| format!("20250103T00000{n}Z")))
+        .collect();
+    assert_eq!(backup::list(&f.target()).unwrap(), expected);
+}
+
+// One by hand counted as the schedule's, so repeating it put the next one of the schedule off for ever.
+#[test]
+fn a_backup_by_hand_does_not_put_the_schedule_off() {
+    let f = fixture();
+    scheduler(&f).once(backup::Made::ByHand).unwrap();
+    let restarted = scheduler(&f);
+    assert!(takes_a_backup_within(&restarted, Duration::from_secs(30)));
+    let target = f.target();
+    let kinds: Vec<_> = backup::list(&target)
+        .unwrap()
+        .iter()
+        .map(|id| backup::made(&backup::manifest(&target, id).unwrap()))
+        .collect();
+    assert_eq!(kinds, [backup::Made::ByHand, backup::Made::BySchedule]);
 }
 
 // The database lands last, so a restore killed at any instant leaves a directory without one, never half of a controller.

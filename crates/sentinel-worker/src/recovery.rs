@@ -34,6 +34,8 @@ pub struct Recovered {
     pub leftovers: Vec<(AttemptId, Fence)>,
     pub containers_removed: usize,
     pub workspaces_removed: usize,
+    /// Why what containers of the boot before left on the disk is still there.
+    pub layers_kept: Option<String>,
 }
 
 fn marker_path(root: &Path, attempt: AttemptId) -> PathBuf {
@@ -110,13 +112,22 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
     let mut done = Recovered::default();
     let mut stuck = None;
     for store in podman::Store::all(root) {
+        done.containers_removed += podman::retire_database(worker, &store)?;
         let mut names = podman::pods_in(worker, &store)?;
-        names.extend(podman::names_in(worker, &store)?);
+        let containers = podman::names_in(worker, &store)?;
+        // Podman forgets a pod's with the pod.
+        podman::end_unfinished_in(&names, &containers, &store)?;
+        names.extend(containers);
         for name in names {
             match podman::remove_named_within(&name, &store, podman::PATIENT_REMOVE_TIMEOUT) {
                 Ok(()) => done.containers_removed += 1,
                 Err(error) => stuck = Some(error),
             }
+        }
+        podman::remove_damaged_images(&store)?;
+        // They take room and nothing else, so jobs do not wait for a start at which it works.
+        if let Err(error) = podman::remove_lost_layers(&store) {
+            done.layers_kept = Some(error.to_string());
         }
     }
     if let Some(error) = stuck {

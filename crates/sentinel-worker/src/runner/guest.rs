@@ -16,8 +16,6 @@
 //! Only Linux guests exist.
 
 use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -195,14 +193,10 @@ impl Plan {
         }
     }
 
-    /// The lease's directory and the (empty) workspace the VM is given, both the worker account's alone.
+    /// The lease's directory and the (empty) workspace the VM is given.
     fn stage(&self) -> Result<PathBuf> {
         let work = work_dir(&self.dir);
-        for dir in [&self.dir, &work] {
-            fs::create_dir_all(dir).map_err(|e| Error::Preparation(format!("runner dir: {e}")))?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| Error::Preparation(format!("runner dir: {e}")))?;
-        }
+        super::stage_dirs(&self.dir, &work)?;
         Ok(work)
     }
 

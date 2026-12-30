@@ -24,11 +24,12 @@ use sentinel_link::session::{ArtifactCode, JobContext};
 use sentinel_pipeline::{EventValues, PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{
     cache::Trust,
+    logs::Stream,
     summary::{AttemptSummary, StepOutcome},
 };
 use sentinel_worker::{
     artifacts::Sink,
-    attempt::{self, Job, NoOutput, Report, Verdict},
+    attempt::{self, Job, Output, Report, Verdict},
     images::Images,
 };
 
@@ -125,7 +126,23 @@ fn yaml(image: &str, job: &str) -> String {
     )
 }
 
+/// The end of what the attempt wrote to its log.
+#[derive(Default)]
+struct Log(Mutex<Vec<u8>>);
+impl Output for Log {
+    fn write(&self, _: u32, _: Stream, bytes: &[u8]) {
+        let mut kept = self.0.lock().unwrap();
+        kept.extend_from_slice(bytes);
+        let over = kept.len().saturating_sub(64 << 10);
+        kept.drain(..over);
+    }
+    fn complete(&self) -> bool {
+        true
+    }
+}
+
 struct Ran {
+    log: String,
     verdict: Verdict,
     summary: AttemptSummary,
     sink: Arc<Published>,
@@ -188,6 +205,7 @@ fn run_with(
             trust: Trust::Protected,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: images.unwrap_or_else(|| Images::for_worker_data_dir(&worker_dir).unwrap()),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
@@ -204,23 +222,18 @@ fn run_with(
     };
     prepare(&mut job);
     let sink = Arc::new(Published::default());
+    let log = Arc::new(Log::default());
+    let written = Arc::clone(&log);
     let (tx, rx) = mpsc::channel();
     let (dir, publish) = (worker_dir.clone(), Arc::clone(&sink) as Arc<dyn Sink>);
     let (attempt, store) = (job.attempt, job.store.clone());
     thread::spawn(move || {
         let cancel = Arc::new(AtomicBool::new(false));
-        let ended = attempt::run(
-            &dir,
-            &mut job,
-            &Silent,
-            Arc::new(NoOutput),
-            publish,
-            &cancel,
-        );
+        let ended = attempt::run(&dir, &mut job, &Silent, written, publish, &cancel);
         let _ = tx.send(ended);
     });
     let Ok((verdict, summary)) = rx.recv_timeout(STUCK) else {
-        let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store);
+        let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store, false);
         panic!("the attempt did not end: the worker is stuck on what the job left");
     };
     isolation::put_away(attempt, &store);
@@ -230,6 +243,7 @@ fn run_with(
         "the attempt left a directory behind"
     );
     Ran {
+        log: String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned(),
         verdict,
         summary,
         sink,
@@ -258,6 +272,22 @@ fn a_later_step_and_the_job_see_what_a_step_declared() {
         ran.summary.outputs,
         [("release-tag".to_owned(), "1.4.0 it's".to_owned())]
     );
+}
+
+/// The job has 256 MiB of memory, and Podman puts a file system in memory there for a container with a read-only system.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_job_can_write_more_than_its_memory_to_var_tmp() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    steps:
+      - {id: write, run: 'mkdir -p /var/tmp && ! grep " /var/tmp tmpfs " /proc/mounts && for n in 1 2 3 4 5 6; do dd if=/dev/zero of=/var/tmp/$n bs=1M count=100 || exit 1; done'}
+      - {id: read, run: 'test "$(cat /var/tmp/* | wc -c)" = 629145600 && test ! -e /tmp/1'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{}", ran.log);
 }
 
 /// A branch name Git accepts and a shell would run.
@@ -390,7 +420,7 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
     let name = "localhost/sentinel-test-output-user";
     let file = temp.path().join("Containerfile");
     fs::write(&file, format!("FROM {IMAGE}@{DIGEST}\nUSER 1000:1000\n")).unwrap();
-    let built = Command::new("podman")
+    let built = sentinel_worker::podman::command()
         .args(["build", "-q", "-t", name, "-f"])
         .arg(&file)
         .arg(temp.path())
@@ -401,7 +431,7 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let digest = Command::new("podman")
+    let digest = sentinel_worker::podman::command()
         .args(["image", "inspect", "--format", "{{.Digest}}", name])
         .output()
         .unwrap();
@@ -630,7 +660,7 @@ fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_job_that_asks_for_docker_has_an_engine_in_every_step() {
     isolation::require();
-    let pulled = Command::new("podman")
+    let pulled = sentinel_worker::podman::command()
         .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
         .status()
         .unwrap();
@@ -687,7 +717,7 @@ fn a_docker_job_names_the_engine_image_that_cannot_be_pulled() {
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_job_that_breaks_its_docker_engine_fails_by_itself() {
     isolation::require();
-    let pulled = Command::new("podman")
+    let pulled = sentinel_worker::podman::command()
         .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
         .status()
         .unwrap();
@@ -876,10 +906,20 @@ fn a_kill_for_memory_that_a_step_survived_is_reported_and_belongs_to_that_step()
         ran.failure(),
         (FailureClass::CommandFailed, "step 1 exited with 3")
     );
+    // Some kernels kill more than the one.
     let detail = &ran.summary.detail;
     assert!(
-        detail.contains("killed a process of step 0 for memory"),
+        detail.contains("the kernel killed ") && detail.contains(" of step 0 for memory"),
         "{detail}"
+    );
+    let told = |line: &str| {
+        line.starts_with("--- the kernel killed ") && line.ends_with(" for lack of memory")
+    };
+    assert_eq!(
+        ran.log.lines().filter(|line| told(line)).count(),
+        1,
+        "{}",
+        ran.log
     );
 }
 

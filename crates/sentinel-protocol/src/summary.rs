@@ -2,8 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The leading byte of an encoded [`AttemptSummary`]; a reader refuses every other value.
+/// The leading byte of an encoded [`AttemptSummary`]; a reader refuses every value but this and the next two.
 pub const SUMMARY_FORMAT: u8 = 1;
+/// Followed by [`AttemptSummary::oom_kills`] and [`AttemptSummary::machine_lost`]. Written only where one of them says
+/// something, so that a controller that does not know it loses the details of those attempts alone.
+const SUMMARY_FORMAT_KILLS: u8 = 2;
+/// The same, and then [`AttemptSummary::settle_phases`]. Only a controller writes it, for what it stores. A reader passes over
+/// what follows, so that the next measurement appended here leaves the details readable after a way back to this release.
+const SUMMARY_FORMAT_PHASES: u8 = 3;
 /// The outputs one attempt may report: the job's own declared outputs, bounded by the schema.
 pub const MAX_OUTPUT_RECORDS: usize = 8;
 /// The bytes one output name and value may take in the record.
@@ -166,6 +172,15 @@ pub struct AttemptSummary {
     pub finalizer: Option<FinalizerRecord>,
     /// Present when this attempt served a task result instead of running the job.
     pub reuse: Option<ReuseRecord>,
+    /// How many processes of the job the kernel killed for lack of memory, whatever became of their steps.
+    #[serde(skip)]
+    pub oom_kills: u32,
+    /// The virtual machine around the steps was ended from outside while they ran. A job cannot bring this about by what
+    /// it writes or how it exits.
+    #[serde(skip)]
+    pub machine_lost: bool,
+    #[serde(skip)]
+    pub settle_phases: SettlePhases,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +190,24 @@ pub enum SummaryError {
     TooLarge,
 }
 
+/// What the time after the verdict went to, in this order. What is absent was not done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettlePhases {
+    /// Ending the services of a job with caches.
+    pub services_ns: Option<u64>,
+    /// Telling which sources the job changed.
+    pub sources_ns: Option<u64>,
+    /// Copying caches and results out of the microVM.
+    pub copy_out_ns: Option<u64>,
+    /// Ending the microVM after that.
+    pub halt_ns: Option<u64>,
+    /// Storing caches and results; each cache's own part is its `commit_ns`.
+    pub store_ns: Option<u64>,
+    /// Removing the sandbox and its services.
+    pub remove_sandbox_ns: Option<u64>,
+    pub remove_workspace_ns: Option<u64>,
+}
+
 /// What a worker learned about an attempt after its verdict, while it put away what the job left. It never says
 /// anything about the outcome.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +215,10 @@ pub struct Settlement {
     /// The summary's cache records again, now with what publishing each cache came to.
     pub caches: Vec<CacheRecord>,
     pub settle_ns: Option<u64>,
+    /// Follows the rest. A controller that does not know it reads the rest and passes over it, as this one does with what a
+    /// later worker appends.
+    #[serde(skip)]
+    pub phases: SettlePhases,
 }
 
 impl Settlement {
@@ -190,6 +227,7 @@ impl Settlement {
             return Err(SummaryError::TooLarge);
         }
         let out = postcard::to_allocvec(self).map_err(|_| SummaryError::Encode)?;
+        let out = postcard::to_extend(&self.phases, out).map_err(|_| SummaryError::Encode)?;
         if out.len() > MAX_SUMMARY_BYTES {
             return Err(SummaryError::TooLarge);
         }
@@ -200,7 +238,12 @@ impl Settlement {
         if bytes.len() > MAX_SUMMARY_BYTES {
             return Err(SummaryError::TooLarge);
         }
-        let settlement: Self = postcard::from_bytes(bytes).map_err(|_| SummaryError::Decode)?;
+        let (mut settlement, rest) =
+            postcard::take_from_bytes::<Self>(bytes).map_err(|_| SummaryError::Decode)?;
+        // An older worker ends here.
+        if !rest.is_empty() {
+            settlement.phases = postcard::from_bytes(rest).map_err(|_| SummaryError::Decode)?;
+        }
         if settlement.caches.len() > MAX_CACHE_RECORDS {
             return Err(SummaryError::TooLarge);
         }
@@ -220,6 +263,7 @@ impl AttemptSummary {
     pub fn settle(&mut self, settlement: Settlement) {
         self.caches = settlement.caches;
         self.settle_ns = settlement.settle_ns;
+        self.settle_phases = settlement.phases;
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, SummaryError> {
@@ -237,8 +281,19 @@ impl AttemptSummary {
         {
             return Err(SummaryError::TooLarge);
         }
-        let out =
-            postcard::to_extend(self, vec![SUMMARY_FORMAT]).map_err(|_| SummaryError::Encode)?;
+        let phases = (self.settle_phases != SettlePhases::default()).then_some(self.settle_phases);
+        let (format, more) = match (self.oom_kills, self.machine_lost) {
+            more if phases.is_some() => (SUMMARY_FORMAT_PHASES, Some(more)),
+            (0, false) => (SUMMARY_FORMAT, None),
+            more => (SUMMARY_FORMAT_KILLS, Some(more)),
+        };
+        let mut out = postcard::to_extend(self, vec![format]).map_err(|_| SummaryError::Encode)?;
+        if let Some(more) = more {
+            out = postcard::to_extend(&more, out).map_err(|_| SummaryError::Encode)?;
+        }
+        if let Some(phases) = phases {
+            out = postcard::to_extend(&phases, out).map_err(|_| SummaryError::Encode)?;
+        }
         if out.len() > MAX_SUMMARY_BYTES {
             return Err(SummaryError::TooLarge);
         }
@@ -249,12 +304,20 @@ impl AttemptSummary {
         if bytes.len() > MAX_SUMMARY_BYTES {
             return Err(SummaryError::TooLarge);
         }
-        let Some((&SUMMARY_FORMAT, body)) = bytes.split_first() else {
+        let Some((&format @ (SUMMARY_FORMAT | SUMMARY_FORMAT_KILLS | SUMMARY_FORMAT_PHASES), body)) =
+            bytes.split_first()
+        else {
             return Err(SummaryError::Decode);
         };
-        let (summary, rest) =
+        let (mut summary, mut rest) =
             postcard::take_from_bytes::<AttemptSummary>(body).map_err(|_| SummaryError::Decode)?;
-        if !rest.is_empty() {
+        if format != SUMMARY_FORMAT {
+            ((summary.oom_kills, summary.machine_lost), rest) =
+                postcard::take_from_bytes(rest).map_err(|_| SummaryError::Decode)?;
+        }
+        if format == SUMMARY_FORMAT_PHASES {
+            summary.settle_phases = postcard::from_bytes(rest).map_err(|_| SummaryError::Decode)?;
+        } else if !rest.is_empty() {
             return Err(SummaryError::Decode);
         }
         // Encode refuses a summary past these bounds, so a blob that decodes past them did not come from
@@ -372,12 +435,15 @@ mod tests {
                 bytes: 4_096,
                 restore_ns: Some(1_500_000),
             }),
+            oom_kills: 0,
+            machine_lost: false,
+            settle_phases: SettlePhases::default(),
         };
         let bytes = summary.encode().unwrap();
         assert_eq!(bytes[0], SUMMARY_FORMAT);
         assert_eq!(AttemptSummary::decode(&bytes).unwrap(), summary);
         assert_eq!(
-            AttemptSummary::decode(&[&[SUMMARY_FORMAT + 1], &bytes[1..]].concat()),
+            AttemptSummary::decode(&[&[SUMMARY_FORMAT_PHASES + 1], &bytes[1..]].concat()),
             Err(SummaryError::Decode)
         );
         assert_eq!(
@@ -424,6 +490,87 @@ mod tests {
             ..AttemptSummary::default()
         };
         assert!(full.encode().unwrap().len() <= MAX_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn kills_and_a_lost_machine_are_a_second_format_and_none_are_the_first() {
+        let mut summary = AttemptSummary {
+            detail: "x".into(),
+            ..AttemptSummary::default()
+        };
+        let first = summary.encode().unwrap();
+        assert_eq!(first[0], 1);
+        summary.oom_kills = 300;
+        let second = summary.encode().unwrap();
+        assert_eq!(second[0], 2);
+        assert_eq!(second[1..first.len()], first[1..]);
+        assert_eq!(AttemptSummary::decode(&second).as_ref(), Ok(&summary));
+        (summary.oom_kills, summary.machine_lost) = (0, true);
+        let lost = summary.encode().unwrap();
+        assert_eq!(lost[0], 2);
+        assert_eq!(AttemptSummary::decode(&lost), Ok(summary));
+        assert_eq!(
+            AttemptSummary::decode(&second[..second.len() - 1]),
+            Err(SummaryError::Decode)
+        );
+        assert_eq!(
+            AttemptSummary::decode(&[&second[..], &[0]].concat()),
+            Err(SummaryError::Decode)
+        );
+    }
+
+    #[test]
+    fn the_phases_of_a_settlement_are_read_with_and_without_them() {
+        let phases = SettlePhases {
+            store_ns: Some(300),
+            remove_workspace_ns: Some(0),
+            ..SettlePhases::default()
+        };
+        let told = Settlement {
+            caches: vec![full_cache_record()],
+            settle_ns: Some(400),
+            phases,
+        };
+        let bytes = told.encode().unwrap();
+        assert_eq!(Settlement::decode(&bytes).as_ref(), Ok(&told));
+        // As a controller that does not know the phases reads it.
+        let plain = Settlement {
+            phases: SettlePhases::default(),
+            ..told.clone()
+        };
+        assert_eq!(
+            postcard::from_bytes::<Settlement>(&bytes).as_ref(),
+            Ok(&plain)
+        );
+        // As a worker that does not know them writes it.
+        let old = postcard::to_allocvec(&plain).unwrap();
+        assert_eq!(Settlement::decode(&old), Ok(plain));
+        assert_eq!(
+            Settlement::decode(&bytes[..bytes.len() - 1]),
+            Err(SummaryError::Decode)
+        );
+        // As a later worker writes it.
+        assert_eq!(
+            Settlement::decode(&[&bytes[..], &[1, 9]].concat()),
+            Ok(told.clone())
+        );
+
+        let mut summary = AttemptSummary {
+            oom_kills: 2,
+            ..AttemptSummary::default()
+        };
+        summary.settle(told);
+        let stored = summary.encode().unwrap();
+        assert_eq!(stored[0], 3);
+        assert_eq!(
+            AttemptSummary::decode(&[&stored[..], &[1, 9]].concat()).as_ref(),
+            Ok(&summary)
+        );
+        assert_eq!(AttemptSummary::decode(&stored), Ok(summary));
+        assert_eq!(
+            AttemptSummary::decode(&stored[..stored.len() - 1]),
+            Err(SummaryError::Decode)
+        );
     }
 
     #[test]

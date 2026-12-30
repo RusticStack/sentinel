@@ -98,15 +98,35 @@ fn mounted(
     let (path, dir) = (file.display().to_string(), data.display().to_string());
     state.set(layout, State::DISK, "1")?;
     replace(&file, b"", 0o600)?;
+    // btrfs writes changed data elsewhere, for which a full disk has no room whatever the file has reserved. It takes
+    // this only while the file is empty, and other file systems, which do not need it, refuse it.
+    host.run(&["chattr", "+C", &path]);
     // All of it now: a machine whose disk fills up later would damage the file system in the file.
     must(
         host,
         &["fallocate", "--length", &format!("{size}GiB"), &path],
     )?;
-    must(
-        host,
-        &["mkfs.ext4", "-q", "-m", "0", "-O", "encrypt", &path],
-    )?;
+    // Unless told, it gives back at once what was just reserved, or leaves zeroing the inode tables to the kernel, for
+    // which a loop device punches holes into its file.
+    let format = |features| {
+        [
+            "mkfs.ext4",
+            "-q",
+            "-m",
+            "0",
+            "-E",
+            "nodiscard,lazy_itable_init=0",
+            "-O",
+            features,
+            &path,
+        ]
+    };
+    // A kernel that does not know verity mounts the file system read-only. ext4 says what it knows once it is loaded.
+    host.run(&["modprobe", "--quiet", "ext4"]);
+    let verity = layout.root.join("sys/fs/ext4/features/verity").exists();
+    if !verity || !host.run(&format("encrypt,verity")).ok {
+        must(host, &format("encrypt"))?;
+    }
     super::directory(data, 0o700)?;
     let service = service(layout);
     let unit = UNIT
@@ -151,7 +171,8 @@ mod tests {
 
     #[test]
     fn a_machine_that_cannot_have_one_is_left_as_it_was_unless_it_was_asked_for() {
-        let dir = tempfile::tempdir().unwrap();
+        // Not where TMPDIR says: that can be in memory, with less free than the smallest size there is.
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
         let layout = Layout::under(dir.path(), &PRODUCT);
         for path in [&layout.units, &layout.prefix, layout.data.parent().unwrap()] {
             fs::create_dir_all(path).unwrap();
@@ -175,5 +196,51 @@ mod tests {
         assert!(text.contains("user@998.service") && !text.contains("@DATA@"));
         assert_eq!(state.get(State::DISK), Some("1"));
         assert!(image(&layout).exists());
+    }
+
+    /// chattr(1) wants an empty file for `C`. The kernel's `loop.c` punches a hole for the zeros that
+    /// `ext4_init_inode_table` asks for.
+    #[test]
+    fn what_is_reserved_for_it_stays_reserved() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let layout = Layout::under(dir.path(), &PRODUCT);
+        for path in [&layout.units, &layout.prefix, layout.data.parent().unwrap()] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let ids = Account { uid: 998, gid: 998 };
+        let mut host = Fake::default().answer("chattr", false, "Operation not supported\n");
+        make(&layout, &mut host, &mut State::default(), ids, Some(1))
+            .map_err(|f| f.message)
+            .unwrap();
+        let at = |start: &str| host.ran.iter().position(|line| line.starts_with(start));
+        let format = at("mkfs.ext4 -q -m 0 -E nodiscard,lazy_itable_init=0 ");
+        assert!(at("chattr +C ").is_some() && format.is_some());
+        assert!(at("chattr") < at("fallocate") && at("fallocate") < format);
+    }
+
+    /// The name of the file is the kernel's (`fs/ext4/sysfs.c`): it is there when ext4 was built with fs-verity.
+    #[test]
+    fn verity_is_left_out_where_the_kernel_or_the_tools_do_not_know_it() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let layout = Layout::under(dir.path(), &PRODUCT);
+        for path in [&layout.units, &layout.prefix, layout.data.parent().unwrap()] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let ids = Account { uid: 998, gid: 998 };
+        let with = "mkfs.ext4 -q -m 0 -E nodiscard,lazy_itable_init=0 -O encrypt,verity ";
+        let without = "mkfs.ext4 -q -m 0 -E nodiscard,lazy_itable_init=0 -O encrypt /";
+        let made = |mut host: Fake| {
+            make(&layout, &mut host, &mut State::default(), ids, Some(1))
+                .map_err(|f| f.message)
+                .unwrap();
+            (host.did(with), host.did(without))
+        };
+        assert_eq!(made(Fake::default()), (false, true));
+        let known = dir.path().join("sys/fs/ext4/features");
+        fs::create_dir_all(&known).unwrap();
+        fs::write(known.join("verity"), "supported\n").unwrap();
+        assert_eq!(made(Fake::default()), (true, false));
+        let old = Fake::default().answer(with, false, "Invalid filesystem option set\n");
+        assert_eq!(made(old), (true, true));
     }
 }

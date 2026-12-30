@@ -1,6 +1,8 @@
-//! Payload bytes are never synced: a cache that a power loss damages only has to be noticed. Every generation names
-//! the boot its payload was written or last verified in. Within that boot the page cache is what was written; after
-//! it, the payload is read against its digests once before it is served.
+//! Nothing of a generation is synced, not its listing either: a cache that a power loss damages only has to be noticed, and
+//! a sync, however small the file, waits for the data of everybody on the file system. Every generation names the boot its
+//! payload was written or last verified in. Within that boot the page cache is what was written; after it, the payload is
+//! read against its digests once before it is served. The manifest holds the digest of the listing that has them, and one
+//! that is not whole does not decode.
 //!
 //! The payload carries the times its listing records, on files and directories, so that a job can be shown the sealed
 //! tree itself. Generations share a payload file by hard link only while its time is the same in both.
@@ -8,7 +10,7 @@
 use std::{
     fs, io,
     num::NonZero,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -25,6 +27,9 @@ use crate::{
 };
 
 pub(crate) const BOOT_NAME: &str = "boot";
+/// In a generation: copies of its payload in which everything has one other time, each under that time. They are only
+/// as good as the mark beside them, and go when it is renewed.
+const DATED_NAME: &str = "at";
 /// More than one disk and one job's share of a machine can use.
 const READERS: usize = 8;
 
@@ -45,11 +50,40 @@ pub fn mark(generation: &Path) {
     }
 }
 
+pub(crate) fn dated(generation: &Path, at: i64) -> PathBuf {
+    generation.join(DATED_NAME).join(at.to_string())
+}
+
+pub(crate) fn count_dated(generation: &Path) -> usize {
+    fs::read_dir(generation.join(DATED_NAME)).map_or(0, Iterator::count)
+}
+
+/// Notes that a job was given the copy, which is what [`oldest_dated`] goes by.
+pub(crate) fn use_dated(copy: &Path) {
+    let _ = clone::date(copy, std::time::SystemTime::now());
+}
+
+pub(crate) fn oldest_dated(generation: &Path) -> Option<PathBuf> {
+    let copies = fs::read_dir(generation.join(DATED_NAME)).ok()?.flatten();
+    copies
+        .filter_map(|copy| Some((copy.metadata().ok()?.modified().ok()?, copy.path())))
+        .min()
+        .map(|(_, path)| path)
+}
+
+fn drop_dated(generation: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(generation.join(DATED_NAME)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn ensure(generation: &Path, blob: &FilesBlob) -> Result<(), Miss> {
     let written = fs::read(generation.join(BOOT_NAME)).ok();
     if written.is_some() && written.as_deref() == boot() {
         return Ok(());
     }
+    drop_dated(generation).map_err(|_| Miss::Unavailable)?;
     if !intact(generation, &blob.entries) {
         return Err(Miss::Corrupt);
     }
@@ -99,6 +133,7 @@ pub fn distrust(cache_root: &Path) -> io::Result<()> {
         dirs = below;
     }
     for generation in dirs {
+        drop_dated(&generation)?;
         match fs::remove_file(generation.join(BOOT_NAME)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}

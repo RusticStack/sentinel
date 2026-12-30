@@ -44,6 +44,9 @@ const CHUNK: usize = 1 << 20;
 /// Object rows read from the snapshot before their files are copied, so a large tenant's rows are never all in memory.
 const OBJECT_BATCH: usize = 4_096;
 const COPY_WORKERS: usize = 4;
+/// How many copied objects, or bytes of them, wait for one sync and then for their names. A backup that is cut short
+/// loses this much of its progress.
+const PLACED_AT_ONCE: (usize, u64) = (4 * OBJECT_BATCH, 4 << 30);
 
 fn io(context: &str, error: std::io::Error) -> Error {
     Error::Io(std::io::Error::new(
@@ -127,26 +130,28 @@ fn copy_file_into(
     copy_into(open_named(src)?, dst, root, dirty, true)
 }
 
-fn copy_file_into_bulk(
-    src: &Path,
-    dst: &Path,
-    root: &Path,
-    dirty: &mut BTreeSet<PathBuf>,
-) -> Result<(Digest, u64)> {
-    copy_into(
-        open_named(src)?,
-        dst,
-        root,
-        dirty,
-        !cfg!(target_os = "linux"),
-    )
-}
-
 fn open_named(path: &Path) -> Result<File> {
     File::open(path).map_err(|e| io(&path.display().to_string(), e))
 }
 
 fn copy_into(
+    input: File,
+    dst: &Path,
+    root: &Path,
+    dirty: &mut BTreeSet<PathBuf>,
+    sync_file: bool,
+) -> Result<(Digest, u64)> {
+    let copied = write_part(input, dst, root, dirty, sync_file)?;
+    fs::rename(part_of(dst), dst)?;
+    Ok(copied)
+}
+
+/// Where a copy is until it takes its name.
+fn part_of(dst: &Path) -> PathBuf {
+    dst.with_extension("part")
+}
+
+fn write_part(
     mut input: File,
     dst: &Path,
     root: &Path,
@@ -157,12 +162,11 @@ fn copy_into(
         private_dir_all(parent)?;
         note_dirs(dirty, parent, root);
     }
-    let tmp = dst.with_extension("part");
     let mut out = private_file()
         .create(true)
         .truncate(true)
         .write(true)
-        .open(&tmp)?;
+        .open(part_of(dst))?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     let mut len = 0u64;
@@ -178,8 +182,6 @@ fn copy_into(
     if sync_file {
         out.sync_data()?;
     }
-    drop(out);
-    fs::rename(&tmp, dst)?;
     Ok((Digest::from_bytes(*hasher.finalize().as_bytes()), len))
 }
 
@@ -359,6 +361,25 @@ fn valid_id(id: &str) -> bool {
         && id.bytes().filter(|b| b.is_ascii_digit()).count() == 14
 }
 
+/// What had a backup made. Each kind has its own number that is kept, so that neither pushes out the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    BySchedule,
+    ByHand,
+}
+
+/// How many of the backups made by hand stay beside those of the schedule.
+pub const KEEP_BY_HAND: usize = 3;
+
+/// One that does not say it, or cannot be read, counts as the schedule's.
+pub fn made(manifest: &Value) -> Made {
+    if manifest["by_hand"] == true {
+        Made::ByHand
+    } else {
+        Made::BySchedule
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub id: String,
@@ -388,8 +409,9 @@ pub fn create(
     data_dir: &Path,
     target: &Path,
     version: &str,
+    made: Made,
 ) -> Result<Report> {
-    create_unless(store, objects, data_dir, target, version, &|| false)
+    create_unless(store, objects, data_dir, target, version, made, &|| false)
 }
 
 /// Gives up soon after `stopped` says so. What it leaves is a partial backup, which the next one removes.
@@ -399,6 +421,7 @@ fn create_unless(
     data_dir: &Path,
     target: &Path,
     version: &str,
+    made: Made,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Report> {
     let started = UnixMillis::now();
@@ -469,11 +492,12 @@ fn create_unless(
         copies.absorb(in_parallel(rows, |row, copies| {
             back_up_object(row, data_dir, target, copies)
         })?);
+        if copies.unplaced.len() >= PLACED_AT_ONCE.0 || copies.unplaced_bytes >= PLACED_AT_ONCE.1 {
+            place(&mut copies, target, &bulk)?;
+        }
         Ok(())
     })?;
-    if copies.copied > 0 {
-        bulk.settle()?;
-    }
+    place(&mut copies, target, &bulk)?;
     copies.lost.sort();
     copies.corrupt.sort();
     report.objects = copies.objects;
@@ -506,6 +530,7 @@ fn create_unless(
         "format": FORMAT,
         "id": id,
         "version": version,
+        "by_hand": made == Made::ByHand,
         "schema": schema,
         "started_ms": started.0,
         "took_ms": report.took_ms,
@@ -770,10 +795,34 @@ impl BulkSync {
     }
 
     fn settle(&self) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        if FAIL_NEXT_SETTLE.swap(false, Ordering::Relaxed) {
+            return Err(Error::Io(std::io::Error::other("the test's disk failed")));
+        }
         #[cfg(target_os = "linux")]
         rustix::fs::syncfs(&self.dir).map_err(|e| io("syncfs of the copied objects", e.into()))?;
         Ok(())
     }
+}
+
+/// Makes the next sync of copied objects fail as on a disk with an error: `syncfs` is called without the C library, so a
+/// test cannot take its place. Built only with the `test-support` feature.
+#[cfg(feature = "test-support")]
+pub static FAIL_NEXT_SETTLE: AtomicBool = AtomicBool::new(false);
+
+/// Gives the copied objects their names once they are on the disk. A name vouches for the object to every later backup,
+/// which reads it from memory: after a failed sync that would not show that the disk lacks it.
+fn place(copies: &mut Copies, target: &Path, bulk: &BulkSync) -> Result<()> {
+    if copies.unplaced.is_empty() {
+        return Ok(());
+    }
+    bulk.settle()?;
+    for (tenant, digest) in copies.unplaced.drain(..) {
+        let dst = target.join(object_relpath(tenant, &digest));
+        fs::rename(part_of(&dst), dst)?;
+    }
+    copies.unplaced_bytes = 0;
+    Ok(())
 }
 
 /// What copying objects came to, for one worker and then for all of them.
@@ -786,6 +835,9 @@ struct Copies {
     corrupt: Vec<String>,
     lost: Vec<String>,
     dirty: BTreeSet<PathBuf>,
+    /// Copied by a backup, and still under the name of [`part_of`].
+    unplaced: Vec<(TenantId, Digest)>,
+    unplaced_bytes: u64,
 }
 
 impl Copies {
@@ -798,6 +850,8 @@ impl Copies {
             self.corrupt.append(&mut one.corrupt);
             self.lost.append(&mut one.lost);
             self.dirty.append(&mut one.dirty);
+            self.unplaced.append(&mut one.unplaced);
+            self.unplaced_bytes += one.unplaced_bytes;
         }
     }
 }
@@ -853,12 +907,19 @@ fn back_up_object(row: &ObjectRow, data_dir: &Path, target: &Path, out: &mut Cop
         }
         out.recopied += 1;
     }
-    match copy_file_into_bulk(&data_dir.join(&row.rel), &dst, target, &mut out.dirty) {
+    let copied = open_named(&data_dir.join(&row.rel)).and_then(|input| {
+        let sync_file = !cfg!(target_os = "linux");
+        write_part(input, &dst, target, &mut out.dirty, sync_file)
+    });
+    match copied {
         Ok((got, len)) if got == row.digest && len == row.len => {
             out.copied += 1;
             out.bytes_copied += len;
+            out.unplaced.push((row.tenant, row.digest));
+            out.unplaced_bytes += len;
         }
         Ok(_) => {
+            let _ = fs::remove_file(part_of(&dst));
             let _ = fs::remove_file(&dst);
             out.corrupt.push(row.rel.display().to_string());
         }
@@ -1201,7 +1262,8 @@ fn tree_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
+/// Leaves the newest `keep` of one kind and all of the other.
+pub fn prune(target: &Path, of: Made, keep: usize) -> Result<Pruned> {
     if keep == 0 {
         return Err(Error::InvalidInput("keep at least one backup"));
     }
@@ -1210,18 +1272,23 @@ pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let ids = list(target)?;
+    let (ids, mut kept): (Vec<_>, Vec<_>) = list(target)?
+        .into_iter()
+        .partition(|id| made(&manifest(target, id).unwrap_or_default()) == of);
     let mut out = Pruned::default();
     let cut = ids.len().saturating_sub(keep);
-    for id in &ids[..cut] {
-        fs::remove_dir_all(target.join(id))?;
-        out.backups.push(id.clone());
+    for (at, id) in ids.into_iter().enumerate() {
+        if at < cut {
+            fs::remove_dir_all(target.join(&id))?;
+            out.backups.push(id);
+        } else {
+            kept.push(id);
+        }
     }
-    let kept = &ids[cut..];
     let mut objects = HashSet::new();
     let mut manifests = HashSet::new();
     let mut attempts = HashSet::new();
-    for id in kept {
+    for id in &kept {
         out.kept_bytes += tree_bytes(&target.join(id));
         let snapshot = open_snapshot(&target.join(id).join(METADATA))?;
         each_object_row(&snapshot, |row| {
@@ -1306,15 +1373,17 @@ pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
     Ok(out)
 }
 
-/// How long a scheduler starting now waits for its first backup: what is left of the interval after the newest backup, never more than one interval.
+/// How long a scheduler starting now waits for its first backup: what is left of the interval after the newest backup of the schedule, never more than one interval.
 ///
 /// A controller restarted more often than the interval would otherwise never reach its first deadline. No backup, an overdue one
 /// or one that cannot be read means a backup at once; a newest backup dated in the future (clock skew) waits one interval at most.
 fn first_wait(target: &Path, interval: std::time::Duration) -> std::time::Duration {
     let newest = list(target)
-        .ok()
-        .and_then(|ids| ids.last().cloned())
-        .and_then(|id| manifest(target, &id).ok())
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .map(|id| manifest(target, id).unwrap_or_default())
+        .find(|m| made(m) == Made::BySchedule)
         .and_then(|m| m["started_ms"].as_i64());
     let Some(started) = newest else {
         return std::time::Duration::ZERO;
@@ -1347,11 +1416,41 @@ struct SchedulerState {
     running: bool,
     requested: bool,
     stop: bool,
-    last_success: Option<Report>,
     stored_bytes: Option<u64>,
+    schedule: Past,
+    by_hand: Past,
+}
+
+/// What became of the backups of one kind that the scheduler made since the start. Apart, because one by hand that works
+/// says nothing about a schedule that fails. The command `backup create` tells whoever ran it, and is not in here.
+#[derive(Default)]
+struct Past {
+    last_success: Option<Report>,
     last_success_ms: Option<i64>,
     last_failure: Option<String>,
     last_failure_ms: Option<i64>,
+}
+
+impl Past {
+    fn status(&self) -> Value {
+        json!({
+            "last_success_ms": self.last_success_ms,
+            "last_backup": self.last_success.as_ref().map(|r| json!({
+                "id": r.id,
+                "took_ms": r.took_ms,
+                "metadata_bytes": r.metadata_bytes,
+                "objects": r.objects,
+                "objects_copied": r.objects_copied,
+                "object_bytes_copied": r.object_bytes_copied,
+                "objects_corrupt": r.objects_corrupt.len(),
+                "objects_missing": r.objects_missing.len(),
+                "log_bytes_copied": r.log_bytes_copied,
+                "target_open_to_others": r.target_open_to_others,
+            })),
+            "last_failure_ms": self.last_failure_ms,
+            "last_failure": self.last_failure,
+        })
+    }
 }
 
 impl Scheduler {
@@ -1388,7 +1487,7 @@ impl Scheduler {
         self.wake.notify_all();
     }
 
-    pub fn once(&self) -> Result<Report> {
+    pub fn once(&self, made: Made) -> Result<Report> {
         let (Some(store), Some(objects)) = (self.store.upgrade(), self.objects.upgrade()) else {
             return Err(Error::InvalidInput("the controller is shutting down"));
         };
@@ -1398,9 +1497,14 @@ impl Scheduler {
             &self.data_dir,
             &self.target,
             &self.version,
+            made,
             &|| self.state().stop,
         )?;
-        let pruned = prune(&self.target, store.settings().backup.keep)?;
+        let keep = match made {
+            Made::BySchedule => store.settings().backup.keep,
+            Made::ByHand => KEEP_BY_HAND,
+        };
+        let pruned = prune(&self.target, made, keep)?;
         self.state().stored_bytes = Some(pruned.kept_bytes);
         Ok(report)
     }
@@ -1414,22 +1518,28 @@ impl Scheduler {
 
     fn run(&self) {
         let interval = || std::time::Duration::from_secs(self.schedule().interval_secs);
-        // What had passed of the interval when `since` was: part of it at a start, nothing after a backup.
+        // What had passed of the interval when `since` was: part of it at a start, nothing after a backup of the schedule. One
+        // by hand changes neither, or whoever repeats it would hold the schedule off for good.
         let mut passed = {
             let interval = interval();
             interval.saturating_sub(first_wait(&self.target, interval))
         };
         let mut since = std::time::Instant::now();
         loop {
-            {
+            let made = {
                 let mut state = self.state();
-                loop {
+                let made = loop {
                     if state.stop {
                         return;
                     }
                     let wait = interval().saturating_sub(passed + since.elapsed());
-                    if state.requested || wait.is_zero() {
-                        break;
+                    // What is due goes first, for the same reason.
+                    if wait.is_zero() {
+                        break Made::BySchedule;
+                    }
+                    if state.requested {
+                        state.requested = false;
+                        break Made::ByHand;
                     }
                     // Not longer, because the interval can change meanwhile.
                     let wait = wait.min(std::time::Duration::from_secs(60));
@@ -1438,29 +1548,35 @@ impl Scheduler {
                         .wait_timeout(state, wait)
                         .unwrap_or_else(|p| p.into_inner())
                         .0;
-                }
-                state.requested = false;
+                };
                 state.running = true;
-            }
+                made
+            };
             // The interval runs from the start of a backup: counting from its end would add its duration to the recovery point.
             let started = std::time::Instant::now();
-            let outcome = self.once();
+            let outcome = self.once(made);
             let now = UnixMillis::now().0;
             let mut state = self.state();
             state.running = false;
+            let past = match made {
+                Made::BySchedule => &mut state.schedule,
+                Made::ByHand => &mut state.by_hand,
+            };
             match outcome {
                 Ok(report) => {
-                    state.last_success = Some(report);
-                    state.last_success_ms = Some(now);
-                    state.last_failure = None;
+                    past.last_success = Some(report);
+                    past.last_success_ms = Some(now);
+                    past.last_failure = None;
                 }
                 Err(e) => {
-                    state.last_failure = Some(e.to_string());
-                    state.last_failure_ms = Some(now);
+                    past.last_failure = Some(e.to_string());
+                    past.last_failure_ms = Some(now);
                 }
             }
             drop(state);
-            (passed, since) = (std::time::Duration::ZERO, started);
+            if made == Made::BySchedule {
+                (passed, since) = (std::time::Duration::ZERO, started);
+            }
         }
     }
 }
@@ -1489,21 +1605,8 @@ impl Control for Scheduler {
             // Measured with each backup, so unknown from a start to the first one.
             "stored_bytes": state.stored_bytes,
             "same_disk": same_disk,
-            "last_success_ms": state.last_success_ms,
-            "last_backup": state.last_success.as_ref().map(|r| json!({
-                "id": r.id,
-                "took_ms": r.took_ms,
-                "metadata_bytes": r.metadata_bytes,
-                "objects": r.objects,
-                "objects_copied": r.objects_copied,
-                "object_bytes_copied": r.object_bytes_copied,
-                "objects_corrupt": r.objects_corrupt.len(),
-                "objects_missing": r.objects_missing.len(),
-                "log_bytes_copied": r.log_bytes_copied,
-                "target_open_to_others": r.target_open_to_others,
-            })),
-            "last_failure_ms": state.last_failure_ms,
-            "last_failure": state.last_failure,
+            "schedule": state.schedule.status(),
+            "by_hand": state.by_hand.status(),
         })
     }
 
@@ -1549,9 +1652,18 @@ mod tests {
         let store =
             Store::open(data.join(crate::METADATA_FILE), crate::Durability::Normal).unwrap();
         let objects = Objects::open(&data).unwrap();
-        create_unless(&store, &objects, &data, &target, "test", &|| true).unwrap_err();
+        create_unless(
+            &store,
+            &objects,
+            &data,
+            &target,
+            "test",
+            Made::ByHand,
+            &|| true,
+        )
+        .unwrap_err();
         assert!(list(&target).unwrap().is_empty());
-        let report = create(&store, &objects, &data, &target, "test").unwrap();
+        let report = create(&store, &objects, &data, &target, "test", Made::ByHand).unwrap();
         assert_eq!(report.partials_removed, 1);
         assert_eq!(list(&target).unwrap(), [report.id]);
     }

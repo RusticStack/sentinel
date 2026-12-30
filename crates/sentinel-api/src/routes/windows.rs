@@ -3,12 +3,19 @@
 use sentinel_auth::secret::{wipe, wipe_string};
 use sentinel_core::UnixMillis;
 use sentinel_protocol::error::ErrorCode;
-use sentinel_store::{Error as StoreError, windows_key};
+use sentinel_store::windows_key;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Route, admin, body, err, ok, parse, store_error};
-use crate::{State, auth::Via, http::Request};
+use super::{
+    Route, admin, body, err, ok, parse,
+    proof::{Final, Proof, last_step},
+    store_error,
+};
+use crate::{State, http::Request};
+
+/// What has to be typed before the key is replaced or removed: nothing here can show the old one again.
+const NAME: &str = "windows";
 
 pub(super) fn route(
     state: &State,
@@ -44,26 +51,17 @@ struct SetBody {
     edition: String,
     key: String,
     #[serde(default)]
-    password: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    method: Option<String>,
+    proof: Option<Proof>,
 }
 
 impl Drop for SetBody {
     fn drop(&mut self) {
         wipe_string(&mut self.key);
-        self.password.as_mut().into_iter().for_each(wipe_string);
     }
 }
 
 fn set(state: &State, request: &mut Request) -> Route {
     let who = admin::platform(state, request, true)?;
-    // Only somebody signed in can prove who they are. The machine's administrator has the command line.
-    if who.via != Via::Session {
-        return Err(store_error(StoreError::StepUpRequired));
-    }
     let mut bytes = body(request)?;
     let wanted = parse::<SetBody>(&bytes);
     wipe(&mut bytes);
@@ -77,13 +75,7 @@ fn set(state: &State, request: &mut Request) -> Route {
     // Before the proof: a code is spent by it.
     let key =
         windows_key::Sealed::new(master, &wanted.edition, &wanted.key).map_err(store_error)?;
-    admin::whole_proof(
-        state,
-        request,
-        wanted.password.as_deref(),
-        wanted.code.as_deref(),
-        wanted.method.as_deref(),
-    )?;
+    last_step(state, request, &who, wanted.proof.as_ref(), NAME)?;
     let (authority, user) = (who.authority(), who.user);
     state
         .store
@@ -93,8 +85,10 @@ fn set(state: &State, request: &mut Request) -> Route {
     show(state, request)
 }
 
-fn remove(state: &State, request: &Request) -> Route {
+fn remove(state: &State, request: &mut Request) -> Route {
     let who = admin::platform(state, request, true)?;
+    let given = Final::read(request)?;
+    last_step(state, request, &who, given.proof.as_ref(), NAME)?;
     let (authority, user) = (who.authority(), who.user);
     let removed = state
         .store

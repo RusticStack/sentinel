@@ -54,6 +54,7 @@ pub mod schema;
 pub mod secrets;
 pub mod settings;
 pub mod setup;
+pub mod shorter;
 pub mod sign_in;
 pub mod skipped;
 pub mod sources;
@@ -367,6 +368,8 @@ struct Told {
     changes: Arc<Changes>,
     touched: Arc<touched::Touched>,
     noted: touched::Noted,
+    leases: Arc<dispatch::Leases>,
+    noted_leases: dispatch::NotedLeases,
 }
 
 /// What the writer thread takes from its queue: one unit of work, or the end of the queue. A stop
@@ -480,10 +483,14 @@ pub struct Writer {
     drained: Arc<(Mutex<bool>, Condvar)>,
     changes: Arc<Changes>,
     touched: Arc<touched::Touched>,
+    leases: Arc<dispatch::Leases>,
 }
 
 impl Writer {
-    fn start(mut conn: Connection, noted: touched::Noted, capacity: usize) -> Writer {
+    fn start(mut conn: Connection, capacity: usize) -> Result<Writer> {
+        let noted = touched::Noted::install(&conn)?;
+        let noted_leases = dispatch::NotedLeases::install(&conn)?;
+        let leases = Arc::new(dispatch::Leases::load(&conn)?);
         let (sender, receiver) = mpsc::sync_channel::<Message>(capacity);
         let drained = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&drained);
@@ -493,6 +500,8 @@ impl Writer {
             changes: Arc::clone(&changes),
             touched: Arc::clone(&touched),
             noted,
+            leases: Arc::clone(&leases),
+            noted_leases,
         };
         let thread = sentinel_core::vital::spawn("sentinel-store-writer", move || {
             for message in receiver {
@@ -506,14 +515,15 @@ impl Writer {
             wake.notify_all();
         })
         .expect("spawn writer thread");
-        Writer {
+        Ok(Writer {
             sender,
             thread: Mutex::new(Some(thread)),
             stopping: AtomicBool::new(false),
             drained,
             changes,
             touched,
-        }
+            leases,
+        })
     }
 
     /// `Ok` means committed, and with [`Durability::Full`] also synced to disk: worker acknowledgements, lease grants and
@@ -541,7 +551,8 @@ impl Writer {
             let before = conn.total_changes();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn)))
                 .unwrap_or(Err(Error::WriterPanicked));
-            // Notify before the reply: a caller must never see a generation older than its own write.
+            // Before the reply: a caller must never see a lease or a generation older than its own write.
+            told.noted_leases.settle(result.is_ok(), &told.leases);
             told.noted.settle(result.is_ok(), &told.touched);
             if result.is_ok() && conn.total_changes() != before {
                 told.changes.committed();
@@ -719,12 +730,11 @@ impl Store {
         configure(&conn, durability)?;
         apply(&mut conn, migrations)?;
         let settings = settings::load(&conn)?;
-        let noted = touched::Noted::install(&conn)?;
         Ok(Store {
             path,
             durability,
             vfs: vfs.map(str::to_owned),
-            writer: Writer::start(conn, noted, WRITER_QUEUE),
+            writer: Writer::start(conn, WRITER_QUEUE)?,
             readers: Mutex::new(Readers {
                 idle: Vec::new(),
                 open: 0,
@@ -755,6 +765,10 @@ impl Store {
 
     pub fn changes(&self) -> &Changes {
         &self.writer.changes
+    }
+
+    pub fn leases(&self) -> &Arc<dispatch::Leases> {
+        &self.writer.leases
     }
 
     pub fn touched(&self) -> &touched::Touched {

@@ -84,9 +84,13 @@ impl Out {
     }
 }
 
-/// Objects the last successful backup recorded as missing or corrupt at the source; absent when no backup has succeeded since start.
+/// Objects the last successful backup of either kind recorded as missing or corrupt at the source; absent when no backup has succeeded since start.
 pub(crate) fn backup_objects_lost(status: &serde_json::Value) -> Option<u64> {
-    let last = status["last_backup"].as_object()?;
+    let last = ["schedule", "by_hand"]
+        .into_iter()
+        .map(|kind| &status[kind])
+        .max_by_key(|past| past["last_success_ms"].as_i64())?["last_backup"]
+        .as_object()?;
     Some(
         last.get("objects_corrupt")
             .and_then(serde_json::Value::as_u64)?
@@ -468,19 +472,19 @@ pub(crate) fn render(state: &State) -> String {
     );
     if let Some(b) = state.objects.backups() {
         let status = b.status();
-        if let Some(at) = status["last_success_ms"].as_i64() {
+        if let Some(at) = status["schedule"]["last_success_ms"].as_i64() {
             out.one(
                 "sentinel_backup_last_success_seconds",
                 "gauge",
-                "Unix time of the last successful backup.",
+                "Unix time of the schedule's last successful backup.",
                 at as f64 / 1e3,
             );
         }
         out.one(
             "sentinel_backup_last_failed",
             "gauge",
-            "The most recent backup attempt failed (1).",
-            u8::from(!status["last_failure"].is_null()),
+            "The schedule's most recent backup failed (1).",
+            u8::from(!status["schedule"]["last_failure"].is_null()),
         );
         if let Some(lost) = backup_objects_lost(&status) {
             out.one(

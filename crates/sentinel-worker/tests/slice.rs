@@ -16,7 +16,7 @@ use std::{
 };
 
 use sentinel_core::{
-    AttemptId, PoolId, RepoId, TenantId, UnixMillis, UserId, WorkerId,
+    PoolId, RepoId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_link::{
@@ -58,8 +58,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+/// Ends a wait for something that never comes. How long it takes is up to the disk, and not what is tested here.
+const NEVER: Duration = Duration::from_secs(120);
+
 fn eventually(what: &str, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + NEVER;
     while !predicate() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(25));
@@ -72,7 +75,7 @@ fn eventually_described(
     mut predicate: impl FnMut() -> bool,
     describe: impl Fn() -> String,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + NEVER;
     while !predicate() {
         assert!(
             Instant::now() < deadline,
@@ -489,7 +492,7 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     eventually("slow running", || {
         api.job(&slow_id, "slow")["state"] == "running"
     });
-    assert!(controller.take().unwrap().shutdown(Duration::from_secs(5)));
+    assert!(controller.take().unwrap().shutdown(NEVER));
     let restarted = Controller::start(
         Arc::clone(&store),
         Arc::clone(&logs),
@@ -506,7 +509,11 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     );
     controller = Some(restarted);
     eventually("worker back after restart", || connected(&controller));
-    eventually("slow passed", || api.run(&slow_id)["state"] == "passed");
+    eventually_described(
+        "slow passed",
+        || api.run(&slow_id)["state"] == "passed",
+        || format!("{} {:?}", api.run(&slow_id), notices.lock().unwrap()),
+    );
     let slow_job = api.job(&slow_id, "slow");
     let slow_log = api.logs(slow_job["attempt"].as_str().unwrap());
     let text: String = slow_log["frames"]
@@ -570,7 +577,7 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
                 .as_array()
                 .is_some_and(|frames| !frames.is_empty())
     });
-    assert!(controller.take().unwrap().shutdown(Duration::from_secs(5)));
+    assert!(controller.take().unwrap().shutdown(NEVER));
     let lost = Instant::now();
     eventually_described(
         "the worker's own lease deadline ends the work",
@@ -591,23 +598,6 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
         },
         || format!("notices={:?}", notices.lock().unwrap()),
     );
-    // The controller writes the last lease it granted, and it may have renewed after the worker's own
-    // deadline. Reconciliation rightly leaves an attempt whose lease still holds alone, so the restart
-    // waits until the written lease has genuinely passed.
-    let attempt_id: AttemptId = lapse_attempt.parse().unwrap();
-    let lease_until: i64 = store
-        .read(|c| {
-            c.query_row(
-                "SELECT lease_until_ms FROM attempts WHERE id = ?1",
-                rusqlite::params![attempt_id.as_bytes()],
-                |row| row.get(0),
-            )
-            .map_err(Into::into)
-        })
-        .unwrap();
-    while UnixMillis::now().0 <= lease_until {
-        thread::sleep(Duration::from_millis(50));
-    }
     let restarted = Controller::start(
         Arc::clone(&store),
         Arc::clone(&logs),
@@ -619,8 +609,8 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     let settled = restarted.reconciled();
     assert_eq!(
         (settled.expired, settled.lapsed, settled.orphaned),
-        (1, 0, 0),
-        "a lease that passed while the controller was down is settled by expiry"
+        (0, 0, 0),
+        "a start gives every worker a whole lease to come back"
     );
     controller = Some(restarted);
     eventually("lapse settled", || {
@@ -660,6 +650,6 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     handle.stop();
     link_thread.join().unwrap().unwrap();
     api_server.shutdown();
-    assert!(controller.take().unwrap().shutdown(Duration::from_secs(5)));
+    assert!(controller.take().unwrap().shutdown(NEVER));
     let _ = UserId::new();
 }

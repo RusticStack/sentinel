@@ -12,7 +12,7 @@ What remains is what one can work out from a machine or a service that both use.
 |---|---|---|
 | A [dedicated pool](accounts.md#which-workers-an-organization-uses) for each | Nothing on the workers | A machine for each |
 | A shared pool with a [share](#give-each-a-share) for each | How fast its jobs run on a machine others work on | What nobody uses of a share stays idle |
-| A shared pool | Also that a job waits although the machines look free | Nothing: every job gets whatever is free |
+| A shared pool | Also that a job waits although the machines look free | A third of a machine stays idle while only one organization has work there. [100 switches that off](#what-one-repository-may-hold) |
 
 A deployment for each organization is the only arrangement in which nothing at all is shared.
 
@@ -33,6 +33,23 @@ The organization then sees machines of exactly that size. Its jobs are placed wi
 - What one does not use stays idle; no other organization borrows it. Two that share a machine half and half and are never busy at the same time each have half the speed they could have.
 - In a burst of 10,000 jobs on 100 workers, 70 % of them from one of four organizations with a quarter each, the last job started after 18 rounds of the fleet instead of 7. Finding a job for a worker took the controller 0.08 ms in the middle and 0.8 ms at the 95th percentile, instead of 0.12 and 0.2 ms.
 - A share limits what is reserved, not how fast the machine is.
+
+## What one repository may hold
+
+The jobs and [GitHub runners](runner-mode.md) of one repository together hold at most 67 % of a machine's cores and memory, so that whoever comes next finds a place. On a machine with 12 cores and 40 GiB that is 8 cores and 26.8 GiB. In a shared pool without shares the same holds for each organization together; within a share, the percentage is of the share.
+
+It holds **also while nobody else waits**: a job that runs is not stopped for one that comes a minute later. The price is that a third of the machine stays idle, and a large run takes longer, whenever only one repository has work. If you would rather have that third, set 100, which is no bound:
+
+- For a pool: **Platform → Pools → One repository, at most**, or `sudo sentinel admin pool bound --name default --percent 100`.
+- For one repository, instead of what the pools say: its **Settings → Workers**, or `sudo sentinel admin source bound --repo rep_... --percent 50`. Its organization's administrators may do that. It takes nothing from other organizations, because the pool's bound for each of them stays.
+
+Three things are not held back:
+
+- A single job larger than the bound runs once its repository holds nothing else on that machine. Its repository's later jobs let it go first when it has waited for 3 minutes.
+- Where a pool, or a share, belongs to one organization and none of its other repositories had a run in the last 7 days, the repository has all of it.
+- Disk has no bound.
+
+What a job waits for says so: "this repository already uses 8 of its 8 cores on a worker" to a platform administrator, and to a member that it uses as much of the workers as it may.
 
 ## What one organization can notice of another
 
