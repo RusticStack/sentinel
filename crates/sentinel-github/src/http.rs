@@ -103,6 +103,7 @@ impl Client {
             status,
             retry_after_s: None,
             rate_limit_reset_s: None,
+            next_cursor: None,
             body,
         })
     }
@@ -215,6 +216,8 @@ pub struct Reply {
     pub status: u16,
     pub retry_after_s: Option<i64>,
     pub rate_limit_reset_s: Option<i64>,
+    /// Where the next page starts, of a list that is paged by a cursor.
+    pub next_cursor: Option<String>,
     pub body: serde_json::Value,
 }
 
@@ -270,6 +273,7 @@ fn reply(mut response: ureq::http::Response<ureq::Body>, max_body: u64) -> Resul
     } else {
         None
     };
+    let next_cursor = header("link").as_deref().and_then(next_cursor);
     let body = response
         .body_mut()
         .with_config()
@@ -281,8 +285,26 @@ fn reply(mut response: ureq::http::Response<ureq::Body>, max_body: u64) -> Resul
         status,
         retry_after_s,
         rate_limit_reset_s,
+        next_cursor,
         body,
     })
+}
+
+/// The `cursor` of the `rel="next"` address in a `link` header. Only that is taken, never the address.
+fn next_cursor(link: &str) -> Option<String> {
+    let next = link.split(',').find(|part| part.contains("rel=\"next\""))?;
+    let (address, _) = next.trim().strip_prefix('<')?.split_once('>')?;
+    let (_, query) = address.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("cursor="))
+        .filter(|cursor| {
+            (1..=256).contains(&cursor.len())
+                && cursor
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b))
+        })
+        .map(str::to_owned)
 }
 
 fn json(response: ureq::http::Response<ureq::Body>) -> Result<serde_json::Value> {
@@ -330,6 +352,20 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "ghs_0123456789abcdefghijklmnopqrstuvwxyz";
+
+    /// The form of the header is that of "Using pagination in the REST API" in GitHub's documentation.
+    #[test]
+    fn the_next_page_is_taken_from_the_link_header() {
+        let page = |rel: &str, cursor: &str| {
+            format!(
+                "<https://api.github.com/app/hook/deliveries?per_page=100&cursor={cursor}>; rel=\"{rel}\""
+            )
+        };
+        let both = format!("{}, {}", page("prev", "v1_1"), page("next", "v1_2"));
+        assert_eq!(next_cursor(&both).as_deref(), Some("v1_2"));
+        assert_eq!(next_cursor(&page("prev", "v1_1")), None);
+        assert_eq!(next_cursor(&page("next", "a b")), None);
+    }
 
     #[test]
     fn a_wiped_bearer_buffer_holds_no_token_byte() {

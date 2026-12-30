@@ -8,7 +8,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub struct App {
     id: u64,
@@ -17,11 +17,19 @@ pub struct App {
     pub(crate) endpoint: String,
 }
 
-/// How a webhook fared on its way here, as GitHub tells it.
+/// One attempt to bring a webhook here, as GitHub tells it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
+    /// The attempt's own.
+    pub id: u64,
+    /// The webhook's: every attempt has the same.
+    pub guid: String,
+    /// It was asked for, so there was an attempt before it.
+    pub again: bool,
     pub event: Option<String>,
-    pub delivered_ms: Option<i64>,
+    pub installation: Option<u64>,
+    pub repository: Option<u64>,
+    pub delivered_ms: i64,
     /// GitHub's words, such as "timed out".
     pub status: Option<String>,
     /// Zero when nothing answered.
@@ -32,6 +40,21 @@ impl Delivery {
     /// As GitHub counts it: "200-399 range (inclusive)" is a success.
     pub fn arrived(&self) -> bool {
         (200..400).contains(&self.status_code)
+    }
+
+    /// When the webhook was first sent, if this is the attempt that tells.
+    pub fn first_ms(&self) -> Option<i64> {
+        (!self.again).then_some(self.delivered_ms)
+    }
+
+    /// Whether only this webhook starts or ends the work it is about. What the others tell, such as installations and
+    /// members, is read from GitHub anyway, and an old "removed" after a newer "added" would take access away. A person
+    /// who wanted a check run again has long found another way.
+    pub fn starts_work(&self) -> bool {
+        matches!(
+            self.event.as_deref(),
+            Some("push" | "pull_request" | "merge_group" | "workflow_job")
+        )
     }
 }
 
@@ -404,43 +427,75 @@ impl App {
             .transpose()
     }
 
-    /// The newest webhook of an installation, or of one of its repositories, in the order GitHub lists the App's
-    /// deliveries. Only the hundred newest are looked at.
-    pub fn last_delivery(
+    /// A page of the App's webhook attempts, newest first, and the cursor of the next. GitHub's filter for failed ones is
+    /// not used: it is documented as 400 to 599, which leaves out what nothing answered.
+    pub fn deliveries(
+        &self,
+        cursor: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(Vec<Delivery>, Option<String>)> {
+        let mut url = format!("{}/app/hook/deliveries?per_page=100", self.endpoint);
+        if let Some(cursor) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(cursor);
+        }
+        let jwt = self.jwt(now_ms)?;
+        let reply = self
+            .http
+            .send_json_bounded("GET", &url, &jwt, None, 2 * 1024 * 1024)?;
+        if reply.status != 200 {
+            return Err(reply.failure());
+        }
+        let list = reply.body.as_array().ok_or(Error::Response("deliveries"))?;
+        let list = list.iter().filter_map(parse_delivery).collect();
+        Ok((list, reply.next_cursor))
+    }
+
+    /// The newest webhook of an installation, or of one of its repositories, that failed and has not arrived since.
+    /// Only the three hundred newest attempts of the App are looked at.
+    pub fn undelivered(
         &self,
         installation: u64,
         repository: u64,
         now_ms: i64,
     ) -> Result<Option<Delivery>> {
-        let reply = self.http.send_json_bounded(
-            "GET",
-            &format!("{}/app/hook/deliveries?per_page=100", self.endpoint),
-            &self.jwt(now_ms)?,
-            None,
-            2 * 1024 * 1024,
-        )?;
-        if reply.status != 200 {
-            return Err(reply.failure());
+        let (mut arrived, mut failed) = (HashSet::new(), Vec::new());
+        let mut cursor = None;
+        for _ in 0..3 {
+            let (list, next) = self.deliveries(cursor.as_deref(), now_ms)?;
+            for each in list {
+                if each.installation != Some(installation)
+                    || each.repository.is_some_and(|id| id != repository)
+                {
+                    continue;
+                }
+                if each.arrived() {
+                    arrived.insert(each.guid);
+                } else {
+                    failed.push(each);
+                }
+            }
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
         }
-        let list = reply.body.as_array().ok_or(Error::Response("deliveries"))?;
-        let found = list.iter().find(|each| {
-            each["installation_id"].as_u64() == Some(installation)
-                && each["repository_id"]
-                    .as_u64()
-                    .is_none_or(|id| id == repository)
-        });
-        Ok(found.map(|each| Delivery {
-            event: each["event"]
-                .as_str()
-                .filter(|text| valid_text(text, 64))
-                .map(str::to_owned),
-            delivered_ms: each["delivered_at"].as_str().and_then(unix_ms),
-            status: each["status"]
-                .as_str()
-                .filter(|text| valid_text(text, 200))
-                .map(str::to_owned),
-            status_code: each["status_code"].as_u64().unwrap_or(0) as u16,
-        }))
+        Ok(failed
+            .into_iter()
+            .find(|each| !arrived.contains(&each.guid)))
+    }
+
+    /// Asks GitHub to deliver the webhook of this attempt again. False when it will not.
+    pub fn redeliver(&self, attempt: u64, now_ms: i64) -> Result<bool> {
+        let url = format!("{}/app/hook/deliveries/{attempt}/attempts", self.endpoint);
+        let reply = self
+            .http
+            .send_json("POST", &url, &self.jwt(now_ms)?, None)?;
+        match reply.status {
+            200..300 => Ok(true),
+            400 | 404 | 422 => Ok(false),
+            _ => Err(reply.failure()),
+        }
     }
 
     pub fn reconciliation_token(&self, installation: &Installation, now_ms: i64) -> Result<Token> {
@@ -926,6 +981,25 @@ pub(crate) fn unix_ms(at: &str) -> Option<i64> {
     time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(|at| at.unix_timestamp() * 1000)
+}
+
+/// `None` for an entry that cannot be told apart, placed in time or asked for again.
+fn parse_delivery(v: &Value) -> Option<Delivery> {
+    let text = |value: &Value, max: usize| {
+        let text = value.as_str().filter(|text| valid_text(text, max));
+        text.map(str::to_owned)
+    };
+    Some(Delivery {
+        id: v["id"].as_u64()?,
+        guid: text(&v["guid"], 128)?,
+        again: v["redelivery"].as_bool().unwrap_or(false),
+        event: text(&v["event"], 64),
+        installation: v["installation_id"].as_u64(),
+        repository: v["repository_id"].as_u64(),
+        delivered_ms: v["delivered_at"].as_str().and_then(unix_ms)?,
+        status: text(&v["status"], 200),
+        status_code: v["status_code"].as_u64().unwrap_or(0) as u16,
+    })
 }
 
 fn parse_installation(v: &Value, app: u64, id: u64) -> Result<Installation> {
