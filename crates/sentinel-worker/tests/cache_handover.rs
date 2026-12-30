@@ -189,6 +189,37 @@ fn cleared(live: &Live, executor: &Executor) {
     assert_eq!(loop_devices(dir), 0);
 }
 
+/// Why a machine booted tells of the memory and the snapshots that a worker of several organizations has.
+#[test]
+#[ignore = "needs a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_job_is_not_told_why_its_machine_did_not_start_from_a_snapshot() {
+    require();
+    let mut live = Live::without_worker(None);
+    let executor = join(&mut live);
+    let (_, first) = enqueue(&live, "one", "true");
+    passed(&live, first);
+    cleared(&live, &executor);
+    let snapshots = live.worker_dir.join(microvm::DIR).join("snapshots");
+    let made: Vec<_> = fs::read_dir(&snapshots).unwrap().flatten().collect();
+    assert_eq!(made.len(), 1);
+    // One that cannot be restored, so that the next machine has a reason to boot.
+    for name in ["state", "state.json"] {
+        let state = made[0].path().join(name);
+        if let Ok(meta) = fs::metadata(&state) {
+            fs::write(&state, vec![0xA5; meta.len() as usize]).unwrap();
+        }
+    }
+    let (_, second) = enqueue(&live, "two", "true");
+    passed(&live, second);
+    assert!(!made[0].path().exists(), "the second one started from it");
+    let told = detail(&live, second);
+    assert!(
+        !told.contains("snapshot") && !told.contains("cold"),
+        "{told}"
+    );
+    cleared(&live, &executor);
+}
+
 /// The worker's process, which the test kills.
 struct Victim(Child);
 

@@ -1493,11 +1493,10 @@ fn prepare(
                     cancel,
                 )?;
                 summary.guest_image = Some(vm.guest_image().clone());
+                // For the operator alone: it tells what others take of this machine.
                 if let Some(why) = &vm.start_report().fallback {
-                    add_note(
-                        &mut summary.detail,
-                        &format!("the machine booted cold: {why}"),
-                    );
+                    let shape = format!("{image} {} {}", limits.cpu_millis, limits.memory_bytes);
+                    report.cold_start(job.attempt, shape, why);
                 }
                 if let Some(checkout) = &mut checkout {
                     checkout.recheck(workspace.path());
@@ -1529,6 +1528,7 @@ fn prepare(
                 if let Some(bounds) = &vm.start_report().other_bounds {
                     report.other_bounds(bounds);
                 }
+                // For the operator alone: it tells what others take of this machine.
                 if let Some(why) = &vm.start_report().fallback {
                     let shape = format!(
                         "{image} {} {} {} {} {}",
@@ -1550,12 +1550,6 @@ fn prepare(
                 }
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
-                if let Some(why) = &vm.start_report().fallback {
-                    add_note(
-                        &mut summary.detail,
-                        &format!("the machine booted cold: {why}"),
-                    );
-                }
                 if let Some(checkout) = &mut checkout {
                     checkout.recheck(workspace.path());
                     vm.note_sources()?;
