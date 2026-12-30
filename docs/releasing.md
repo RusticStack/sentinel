@@ -65,7 +65,13 @@ scripts/release/package.sh build --out dist
 scp dist/sentinel-*-linux-server.tar.gz ci.example.com:
 ```
 
-That one file is the whole installation: the controller, the web interface with its Node, and the worker package that machines download when they join. From here on it is [onboarding](onboarding.md), step 1. The packages serve the architecture they were built on. For workers of the other one, build there too and `assemble` first, as above. For [Windows jobs](windows-jobs.md), run `package.ps1` on a Windows machine at the same commit and `assemble` with its `windows-agent.zip`: Linux cannot build that program.
+That one file is the whole installation: the controller, the web interface with its Node, and the worker package that machines download when they join. From here on it is [onboarding](onboarding.md), step 1. The packages serve the architecture they were built on. For workers of the other one, build there too and `assemble` first, as above.
+
+For [Windows jobs](windows-jobs.md) the worker also needs an agent that only Windows can build:
+
+1. On Windows with Git, the Rust toolchain and the C++ Build Tools, check out the same commit, change nothing and run `scripts\release\package.ps1 -Out dist`.
+2. Copy `dist\sentinel-VERSION-x86_64-windows-agent.zip` into `dist` on the Linux machine.
+3. Run `scripts/release/package.sh assemble --out dist` there and take the server package it writes. It refuses the zip of another commit.
 
 [Runner mode](runner-mode.md) needs an image as well, which every worker pulls by its digest: [build and publish one](runner-images.md#build-and-publish-one).
 
