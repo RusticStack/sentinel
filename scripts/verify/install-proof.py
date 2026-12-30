@@ -46,6 +46,7 @@ import time
 import traceback
 import urllib.request
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -445,6 +446,15 @@ class Proof:
             # What the distribution does on its first boot ends by itself.
             machine.run("cloud-init status --wait >/dev/null 2>&1", timeout=600 * self.slow)
             say(f"{machine.name} answers {time.monotonic() - machine.started:.0f} s after its start")
+            machine.ok(f"""sudo tee /usr/local/sbin/disk-wait >/dev/null <<'E'
+{self.DISK_WAIT}E
+sudo tee /etc/systemd/system/disk-wait.service >/dev/null <<'E'
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/disk-wait
+[Install]
+WantedBy=multi-user.target
+E
+sudo systemctl enable --quiet --now disk-wait""")
         self.system = self.server.ok("uname -r; systemctl --version | head -1; ldd --version 2>&1 | head -1; getenforce 2>/dev/null || true; systemd-detect-virt")
         self.show("a fresh machine, systemd as PID 1", self.server.ok("cat /proc/1/comm").strip() == "systemd", self.system)
         self.behind = self.args.proxy.removeprefix("coolify-") if self.args.proxy.startswith("coolify-") else None
@@ -1541,8 +1551,9 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
                     caches = self.api.call("GET", f"/api/v1/attempts/{run['jobs'][0]['attempt']}/summary").get("caches") or []
                     kept.append(caches[0].get("outcome") if caches else None)
                 self.retry(lambda: w.ok("! sudo find /var/lib/sentinel-worker/tenants -name workspaces -o -name cache | grep ."), 60)
-                names = w.ok("sudo find /var/lib/sentinel-worker/tenants -mindepth 1 | head -n 12; sudo find /var/lib/sentinel-worker/tenants -type f | wc -l; sudo find /var/lib/sentinel-worker/tenants -type f | head -n 1 | sudo xargs cat 2>&1 | head -c 200")
-                self.show("where others have root nothing can be read between jobs, and the caches come back", "not available" in names and all(o in ("hit", "exact", "restored") for o in kept[len(kept) // 2:]), f"outcomes: {kept}; what root sees: {names}")
+                files, locked = (int(n) for n in w.ok("sudo find /var/lib/sentinel-worker/tenants -type f | wc -l; sudo find /var/lib/sentinel-worker/tenants -type f -exec cat {} + 2>&1 >/dev/null | grep -c 'Required key not available$' || true").split())
+                names = w.ok("sudo find /var/lib/sentinel-worker/tenants -mindepth 1 -printf '%f\n' | head -n 6")
+                self.show("where others have root nothing can be read between jobs, and the caches come back", files == locked > 0 and all(o in ("hit", "exact", "restored") for o in kept[len(kept) // 2:]), f"outcomes: {kept}; root can open {files - locked} of {files} files, and sees names such as {names}")
         try:
             ran = self.wait(self.push(self.pipeline("container", "", "echo it ran"), "after the mark"), limit=90)
             self.show("a machine that is no longer marked takes jobs", ran["state"] == "passed", self.ended(ran))
@@ -1625,6 +1636,33 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
         self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "350000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
 
+    # Since the start of the machine: when each second's write of 4 KiB was on its disk, and how long that took.
+    DISK_WAIT = """import os, time
+disk = os.open("/var/tmp/disk-wait", os.O_WRONLY | os.O_CREAT)
+with open("/run/disk-wait", "w", buffering=1) as told:
+    while True:
+        began = time.monotonic()
+        os.pwrite(disk, os.urandom(4096), 0)
+        os.fsync(disk)
+        told.write(f"{time.time():.0f} {time.monotonic() - began:.1f}\\n")
+        time.sleep(1)
+"""
+
+    def held_up(self, line: str) -> str | None:
+        """How long the disks of these machines, which have a limit, held a write when the line was written, if that is what it is about."""
+        late = {"write outcome unknown": 10, "write_ambiguous": 10, "peer stopped answering": 15}
+        wait, at = next((s for text, s in late.items() if text in line), None), re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", line)
+        if not wait or not at:
+            return None
+        at = datetime.fromisoformat(at[0] + "+00:00").timestamp()
+        for m in (self.server, self.worker):
+            for told in m.run("cat /run/disk-wait", quiet=True)[1].splitlines():
+                end, took = (float(n) for n in told.split())
+                # The write began before the one that gave up did, or while it waited.
+                if took >= wait / 2 and end - took < at < end + wait:
+                    return f"the disk of {m.name} held a write for {took} s then"
+        return None
+
     def journal(self):
         """What both machines write by themselves, for a reader to judge."""
         time.sleep(self.args.idle * 60)
@@ -1636,7 +1674,9 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
                          "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30; "
                          # Intended until somebody has set the controller up, and not after that.
                          f"sudo journalctl -b --no-pager -o short-iso --since @{self.set_up} -u 'sentinel*' | grep setup_required")[1]
-            self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
+            lines = [line for line in loud.splitlines() if line.strip() and line != "-- No entries --"]
+            told = [f"{line} ({self.held_up(line) or 'nothing explains it'})" for line in lines]
+            self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning but of a disk that stood still", not any("nothing explains it" in line for line in told), "; ".join(told) or "none")
 
     # "keep" copies the database, "compare" counts what the copy has and the database does not: nothing of these may go.
     DATABASE = """import contextlib, json, os, sqlite3, sys
