@@ -1579,7 +1579,7 @@ pub struct StartReport {
     /// Monotonic time from the start of the VMM until the guest agent was ready for the workspace (for a restore:
     /// clone, load, connect and resume).
     pub ready_ns: u64,
-    /// Why a warm start was not used and the next one will not be either, or why it failed. Absent when the snapshot
+    /// Why a warm start was not used and the next one may not be either, or why it failed. Absent when the snapshot
     /// just was not there yet.
     pub fallback: Option<String>,
     /// The memory bounds the VM's scope really has, when they are not the worker's.
@@ -1892,6 +1892,9 @@ impl Plan<'_> {
             ) {
                 report.fallback = Some("a snapshot would take the disk space jobs need".into());
             } else {
+                // Asked for all the same: by the time it is made, another job may have ended.
+                report.fallback =
+                    templates::short_of_memory(self.shape.mib, templates::available_memory());
                 *wanted = Some(templates::Template {
                     root: self.root.to_owned(),
                     setup: self.setup.clone(),

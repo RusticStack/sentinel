@@ -465,6 +465,9 @@ fn executor(
             Notice::OtherBounds(found) => {
                 tracing::warn!(event = "memory_bounds_overridden", %found, "something on this machine, such as a drop-in in /etc/systemd/user/sentinel-vm-.scope.d, replaces the memory bounds of jobs: they may be ended although their memory would do");
             }
+            Notice::ColdStart { attempt, why } => {
+                tracing::info!(event = "microvm_started_cold", attempt = %attempt, reason = %without_addresses(&why), "this job's microVM booted instead of starting from a snapshot; said once an hour for guests of the same kind");
+            }
             Notice::Wiped => {
                 tracing::info!(
                     event = "storage_wiped",

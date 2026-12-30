@@ -1812,15 +1812,16 @@ fn a_job_tmp_outgrows_the_old_one_gib_tmpfs_on_the_workspace_disk() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
-    // 256 MiB of memory and a 3 GiB disk budget: a 1.1 GiB file in /tmp can only succeed if /tmp is disk, not a
-    // memory-sized tmpfs. The write is direct so host write-back speed does not turn page-cache pressure into an
-    // architecture-dependent memory-limit race.
+    // 256 MiB of memory and a 3 GiB disk budget: a file of 1.1 GiB in /tmp, 300 MiB of it written, can only succeed if
+    // /tmp is disk: a tmpfs of 1 GiB has no room for the first, and the memory none for the second. The write is direct
+    // so host write-back speed does not turn page-cache pressure into an architecture-dependent memory-limit race.
     let (container, worker) = start_with_tmp(temp.path(), &ws, 256 << 20, 3 << 30);
     let big = 1100u64 << 20;
     let exit = container
         .exec(
             &sh(
-                "dd if=/dev/zero of=/tmp/big bs=1M count=1100 oflag=direct 2>/dev/null; \
+                "fallocate -l 1153433600 /tmp/big && \
+                 dd if=/dev/zero of=/tmp/big bs=1M count=300 oflag=direct conv=notrunc 2>/dev/null; \
                  ls -l /tmp/big; ls -ld /tmp; mount | grep ' on /tmp ' || true",
                 300,
             ),

@@ -165,14 +165,23 @@ pub(super) fn settle(root: &Path) {
     }));
 }
 
-/// Whether a guest with this much memory can be made beside the jobs. They have been promised the memory of this machine,
-/// so it takes only what lies idle. The disk was looked at when the snapshot was asked for, but others were made since.
+/// Whether a guest with this much memory can be made beside the jobs. The disk was looked at when the snapshot was asked
+/// for, but others were made since.
 fn has_room(setup: &Setup, mib: u64, memory: Option<u64>, disk: Option<u64>) -> bool {
-    memory.is_none_or(|free| free >= mib << 20)
+    short_of_memory(mib, memory).is_none()
         && snapshot::leaves_room(disk, setup.monitor.expected_bytes(mib))
 }
 
-fn available_memory() -> Option<u64> {
+/// What to say where a guest with this much memory cannot be made now. Jobs have been promised the memory of this machine,
+/// so a snapshot takes only what lies idle.
+pub(super) fn short_of_memory(mib: u64, free: Option<u64>) -> Option<String> {
+    let free = free? >> 20;
+    (free < mib).then(|| {
+        format!("no snapshot yet: making one takes {mib} MiB of free memory, and this machine has {free}")
+    })
+}
+
+pub(super) fn available_memory() -> Option<u64> {
     let info = fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
@@ -209,6 +218,18 @@ mod tests {
             agent: "/nowhere/agent".into(),
             snapshots: true,
         }
+    }
+
+    #[test]
+    fn a_machine_without_the_memory_for_a_snapshot_says_how_much_it_wants() {
+        assert_eq!(short_of_memory(4352, Some(4352 << 20)), None);
+        assert_eq!(short_of_memory(4352, None), None);
+        assert_eq!(
+            short_of_memory(4352, Some(2100 << 20)).as_deref(),
+            Some(
+                "no snapshot yet: making one takes 4352 MiB of free memory, and this machine has 2100"
+            )
+        );
     }
 
     /// A template whose VM cannot start: the kernel is not there.
