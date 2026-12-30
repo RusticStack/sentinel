@@ -112,7 +112,6 @@ jobs:
       npm_config_cache: /cache/npm
       pnpm_config_store_dir: /cache/pnpm
       GOPATH: /tmp/gopath
-      GOMODCACHE: /cache/modules
       GOCACHE: /cache/build
     cache:
       - name: npm
@@ -123,10 +122,6 @@ jobs:
         class: downloads
         key: "pnpm-${{ hash_files('pnpm-lock.yaml') }}"
         paths: [/cache/pnpm]
-      - name: modules
-        class: downloads
-        key: "modules-${{ hash_files('web/go.mod') }}"
-        paths: [/cache/modules]
       - name: build
         class: compiler
         key: "build-${{ hash_files('web/go.mod') }}"
@@ -188,8 +183,6 @@ pipelines:
         image: "buildpack-deps:trixie-scm"
         timeout: 5m
         steps:
-          # A microVM does not have this yet, and the script reads from it.
-          - { id: devices, run: "[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd" }
           - { id: check, run: scripts/release/check-runner-toolset.sh }
       ubuntu-2404:
         image: "debian:13"
@@ -201,15 +194,13 @@ pipelines:
           HOME: /tmp
           PATH: "/tmp/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         steps:
-          # The script calls Podman; Docker knows the same commands.
+          # The script calls Podman; Docker knows the same commands, but not where Podman is to keep its containers.
           - id: tools
             run: |
               mkdir -p /tmp/bin
-              printf '#!/bin/sh\nexec docker "$@"\n' > /tmp/bin/podman
+              printf '#!/bin/sh\n[ "$1" != --transient-store ] || shift\nexec docker "$@"\n' > /tmp/bin/podman
               chmod +x /tmp/bin/podman
               apt-get -qq update && apt-get -qq install -y --no-install-recommends git
-          # The checkout is readable by its owner only, and the image keeps the modes of what it copies.
-          - { id: modes, run: "chmod -R go+rX ." }
           - id: build
             run: |
               out=$(RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh localhost/sentinel-runner-ubuntu-2404)

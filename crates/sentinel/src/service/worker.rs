@@ -31,6 +31,8 @@ pub const CONNECTED: &str = "connected";
 /// How long running jobs have to be handed back when the service stops, and how long everything has.
 const JOBS_LIMIT: Duration = Duration::from_secs(20);
 const STOP_LIMIT: Duration = Duration::from_secs(45);
+/// How long a start waits for a worker process before it, which after an upgrade can still be ending.
+const HANDOVER_LIMIT: Duration = STOP_LIMIT.saturating_add(Duration::from_secs(5));
 /// The exit status of a worker its controller does not take. The service manager does not start it to be refused again.
 const NOT_TAKEN: u8 = 3;
 
@@ -86,10 +88,61 @@ pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
 
 pub fn run(config: &WorkerConfig, supervisor: &Supervisor) -> Result<(), Error> {
     sentinel_protocol::source::set_manual_destinations(config.manual_destinations.clone());
+    let data_dir = &config.common.data_dir;
+    // Before anything in it is read.
+    if let Some(reason) = alone(data_dir, supervisor, HANDOVER_LIMIT)? {
+        return reason.outcome();
+    }
     let running = start(config)?;
     supervisor.started();
     let reason = supervisor.wait();
     stop(running, reason)
+}
+
+/// Makes this process the only worker in the data directory until it has ended: two would take each other's jobs for
+/// leftovers and remove them. The lock is on the directory itself, so there is no file that a cleaning could take away,
+/// and containers that share a volume see it too. The answer is why the process has to stop, when that comes first.
+fn alone(
+    data_dir: &Path,
+    supervisor: &Supervisor,
+    limit: Duration,
+) -> Result<Option<Reason>, Error> {
+    let failed = |error: std::io::Error| {
+        Error::runtime(format!("cannot lock {}: {error}", data_dir.display()))
+    };
+    let lock = fs::File::open(data_dir).map_err(failed)?;
+    let deadline = Instant::now() + limit;
+    let mut told = false;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                // What does not stop in time goes on in here after `run` has returned, so only the end of the process
+                // gives the directory up.
+                std::mem::forget(lock);
+                return Ok(None);
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
+            Err(fs::TryLockError::WouldBlock) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::runtime(format!(
+                "another worker process runs in {}; stop it, or give this one a data directory of its own",
+                data_dir.display()
+            )));
+        }
+        if !told {
+            told = true;
+            supervisor.status("waiting for the worker process before this one to end");
+            tracing::info!(
+                event = "data_dir_in_use",
+                limit_ms = limit.as_millis() as u64,
+                "another worker process has the data directory; waiting for it to end"
+            );
+        }
+        if let Some(reason) = supervisor.wait_at_most(Duration::from_millis(100)) {
+            return Ok(Some(reason));
+        }
+    }
 }
 
 struct Running {
@@ -864,5 +917,27 @@ mod worker_id_tests {
         let gone = dir.path().join("absent");
         assert!(save_worker_id(&gone.join("worker.id"), sentinel_core::WorkerId::new()).is_err());
         assert!(!gone.exists());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_data_directory_is_taken_until_the_process_ends_and_refused_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::install("worker", Instant::now())
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        let take = || alone(dir.path(), &supervisor, Duration::from_millis(150));
+        let first = take().unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(first, None);
+        let refused = take().expect_err("it is taken");
+        assert_eq!(refused.code, 1);
+        assert!(
+            refused.message.contains("another worker process runs in"),
+            "{}",
+            refused.message
+        );
     }
 }

@@ -201,7 +201,6 @@ impl Inner {
         if let Ok(Some(state)) = settled {
             self.stats.reports.fetch_add(1, Ordering::Relaxed);
             if state.is_terminal() {
-                self.released(worker, attempt);
                 self.wake();
             }
         }
