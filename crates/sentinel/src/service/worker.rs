@@ -442,6 +442,9 @@ fn executor(
             Notice::OtherBounds(found) => {
                 tracing::warn!(event = "memory_bounds_overridden", %found, "something on this machine, such as a drop-in in /etc/systemd/user/sentinel-vm-.scope.d, replaces the memory bounds of jobs: they may be ended although their memory would do");
             }
+            Notice::ColdStart { attempt, why } => {
+                tracing::info!(event = "microvm_started_cold", attempt = %attempt, reason = %without_addresses(&why), "this job's microVM booted instead of starting from a snapshot; said once an hour for guests of the same kind");
+            }
             Notice::Wiped => {
                 tracing::info!(
                     event = "storage_wiped",
@@ -454,8 +457,11 @@ fn executor(
             Notice::StillReadable => {
                 tracing::error!(
                     event = "storage_still_readable",
-                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again after every job"
+                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again every half minute"
                 );
+            }
+            Notice::StillThere(why) => {
+                tracing::error!(event = "storage_not_removed", reason = %without_addresses(&why), "something of an organization without a job, such as its private images, could not be removed, so root can read it; it is tried again every half minute");
             }
             Notice::KeepsNothing => {
                 tracing::warn!(
@@ -492,6 +498,9 @@ fn executor(
             }
             Notice::ImagesReclaimed(removed) => {
                 tracing::info!(event = "images_reclaimed", removed);
+            }
+            Notice::FormerRemoved(removed) => {
+                tracing::info!(event = "former_snapshots_removed", removed);
             }
             Notice::ImagesUnread(why) => {
                 tracing::warn!(event = "images_unread", reason = %without_addresses(&why), "how much the images take is not known; none is removed until it is");
@@ -537,7 +546,6 @@ fn executor(
                     lease = %lease,
                     mode = start.mode.as_str(),
                     ready_ns = start.ready_ns,
-                    snapshot_built = start.snapshot_built,
                     fallback = start.fallback.as_deref(),
                 );
             }
@@ -614,11 +622,12 @@ fn executor(
             "runner.sandbox = \"microvm\" but the microVM setup is not ready: this worker declines every runner offer"
         );
     }
+    executor.set_runtime(runtime);
+    // Last of the settings: the first sweep waits for it.
     executor.set_runner_policy(sentinel_worker::runner::Policy {
         image: image.clone(),
         sandbox,
     });
-    executor.set_runtime(runtime);
     if let Some(private) = private {
         tracing::info!(
             event = "job_egress_enabled",

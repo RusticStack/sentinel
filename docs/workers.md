@@ -165,7 +165,8 @@ Not covered:
 - Sizes, times and the number of files and directories stay visible.
 - An older encrypted copy of the same files that somebody puts back opens. A job then works with what an earlier one left.
 - Where the kernel refuses an organization's key, its directory is not encrypted and is removed with its last job. The worker writes `storage_key_refused` to the journal.
-- A file that a process still has open stays readable until it is closed. The worker tries again after every job, and writes `storage_still_readable` to the journal when that did not help either.
+- A file that a process still has open stays readable until it is closed. The worker tries again every half minute, and writes `storage_still_readable` to the journal when that did not help either.
+- Private images and other things that could not be removed after the organization's last job stay readable until a later try removes them. The worker tries again every half minute, and writes `storage_not_removed` with the reason to the journal when that did not help either.
 - A worker that is killed and never starts again leaves the keys of the organizations that had a job in the kernel, until the file system is unmounted. The next start takes them back.
 - A job in a container can give the kernel keys of its own through the worker's account. It can use up what the account may have, which costs caches as above. It cannot see another organization's key or directory.
 - Podman's database keeps for some minutes or until the next job the random id of a container that is gone, when it ended and its exit code. Of a GitHub runner it also keeps its random name and the runner image, until a job of a pipeline ends there.

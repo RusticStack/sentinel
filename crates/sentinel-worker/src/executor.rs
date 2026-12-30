@@ -65,6 +65,11 @@ pub enum Notice {
     MirrorsUnavailable(String),
     /// The machine gives jobs other memory bounds than this worker set. Said once.
     OtherBounds(String),
+    /// A microVM booted although a snapshot was wanted, and why. Said once an hour for guests of the same kind.
+    ColdStart {
+        attempt: AttemptId,
+        why: String,
+    },
     /// Podman's whole error, mirrors and proxies included. What the job is told leaves those out.
     PullFailed(String),
     /// What this machine may not keep any more is gone. It took no job until then.
@@ -74,6 +79,8 @@ pub enum Notice {
     /// On a machine where others have root a file of a tenant without a job is still open, so the tenant's directory
     /// could not be locked.
     StillReadable,
+    /// Something else of a tenant without a job, such as its private images, could not be removed there; and why.
+    StillThere(String),
     /// The machine is one where others have root, and its file system cannot encrypt.
     KeepsNothing,
     /// It can, but the kernel did not take a tenant's key, so this time nothing of the tenant is kept.
@@ -90,6 +97,8 @@ pub enum Notice {
     },
     CacheSwept(sentinel_cache::gc::GcStats),
     ImagesReclaimed(usize),
+    /// So many files and snapshots of microVMs, which a former version of the worker made, were removed at the start.
+    FormerRemoved(usize),
     /// What a store holds is not known, so nothing of it goes, however full the disk is.
     ImagesUnread(String),
     CostlyCacheHit {
@@ -828,6 +837,8 @@ pub struct Inner {
     overlays: std::sync::atomic::AtomicBool,
     /// It was said that the caches of organizations are copied.
     copies: std::sync::atomic::AtomicBool,
+    /// The kinds of guest whose cold start was told, and when.
+    cold_starts: Mutex<HashMap<String, Instant>>,
 }
 
 /// How often a publication that waits for a new session looks whether its attempt still counts.
@@ -838,6 +849,8 @@ const RESUME_PAUSE: Duration = Duration::from_millis(250);
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
 
+const COLD_START_EVERY: Duration = Duration::from_secs(3600);
+const MAX_COLD_STARTS: usize = 256;
 const RUNNER_IMAGE_RETRY: Duration = Duration::from_secs(60);
 
 /// The first and the longest wait between two tries to get the worker ready.
@@ -1101,6 +1114,7 @@ impl Executor {
             seals: Seals::default(),
             overlays: std::sync::atomic::AtomicBool::new(false),
             copies: std::sync::atomic::AtomicBool::new(false),
+            cold_starts: Mutex::default(),
         })))
     }
 
@@ -1208,6 +1222,7 @@ impl Executor {
             }
             thread::sleep(Duration::from_millis(20));
         };
+        crate::microvm::stop_templates(&self.root);
         // What the last jobs left is still being locked. The next start locks what does not make it.
         self.tenants
             .settle(until.saturating_duration_since(Instant::now()));
@@ -1592,9 +1607,21 @@ impl Inner {
             (inner.notify)(Notice::CachesCopied(why));
         }
         inner.state().leftovers = leftovers;
+        inner.know_images();
         inner.ready.store(true, Ordering::Release);
         (inner.notify)(Notice::Ready { runtime, recovered });
         None
+    }
+
+    /// What cannot be read now is learned again from the jobs that use it.
+    fn know_images(&self) {
+        let shared = podman::Store::Shared;
+        let stored = podman::graph_of(&shared)
+            .and_then(|graph| podman::stored(&shared, &graph))
+            .unwrap_or_default();
+        let mut guests = crate::microvm::guest_images(&self.root);
+        guests.retain(crate::microvm::is_shared);
+        self.images.know(&self.root, &stored, &guests);
     }
 
     /// The first cache and image sweep. It waits for the settings that come after the start: with the budgets not
@@ -1602,18 +1629,26 @@ impl Inner {
     fn first_sweep(inner: &Arc<Inner>) -> bool {
         let known = inner.runner_policy.get().is_some();
         if known {
-            Inner::sweep_beside(inner);
+            let setup = inner.state().runtime.microvm.clone();
+            Inner::sweep_beside(inner, setup);
         }
         known
     }
 
-    /// A sweep on a thread of its own.
-    fn sweep_beside(inner: &Arc<Inner>) {
+    /// A sweep on a thread of its own. The first one names the setup of the microVMs: what a former one left goes before
+    /// the budget is looked at, or images would have to make room for it.
+    fn sweep_beside(inner: &Arc<Inner>, first: Option<Arc<crate::microvm::Setup>>) {
         let watched = Arc::downgrade(inner);
         let _ = thread::Builder::new()
             .name("sentinel-cache-gc".into())
             .spawn(move || {
                 if let Some(inner) = watched.upgrade() {
+                    if let Some(setup) = first
+                        && let Ok(removed @ 1..) =
+                            crate::microvm::remove_former(&inner.root, &setup)
+                    {
+                        (inner.notify)(Notice::FormerRemoved(removed));
+                    }
                     inner.sweep_caches();
                     inner.sweep_images(inner.image_budget());
                 }
@@ -2079,6 +2114,16 @@ impl Inner {
             && self.images_over.swap(false, Ordering::AcqRel)
     }
 
+    /// Says once what of a tenant without a job stays readable.
+    fn say_left(&self) {
+        if self.tenants.stuck() {
+            (self.notify)(Notice::StillReadable);
+        }
+        if let Some(why) = self.tenants.unremoved() {
+            (self.notify)(Notice::StillThere(why));
+        }
+    }
+
     fn sweep_caches(&self) {
         let mut cursor = match self.gc_lock.try_lock() {
             Ok(guard) => guard,
@@ -2100,9 +2145,7 @@ impl Inner {
             stats.estimated_bytes += self
                 .tenants
                 .sweep(budgets.cache_bytes, budgets.mirror_bytes);
-            if self.tenants.stuck() {
-                (self.notify)(Notice::StillReadable);
-            }
+            self.say_left();
         }
         if self
             .cache_bytes
@@ -2205,6 +2248,8 @@ impl Inner {
     /// runners that are not either, and the sandboxes that are left over.
     /// Notices name what of an attempt could not be removed, once.
     fn reap_leftovers(&self) {
+        self.tenants.again();
+        self.say_left();
         let reap = |home: &std::path::Path| {
             crate::workspace::reap_leftovers(home, |attempt| self.is_active(attempt))
         };
@@ -2427,6 +2472,16 @@ impl Inner {
     }
 }
 
+/// Whether the cold start of such a guest is told now. With more kinds than the list holds, the new ones stay untold.
+fn cold_start_is_due(told: &mut HashMap<String, Instant>, shape: String, now: Instant) -> bool {
+    told.retain(|_, at| now.duration_since(*at) < COLD_START_EVERY);
+    let due = told.len() < MAX_COLD_STARTS && !told.contains_key(&shape);
+    if due {
+        told.insert(shape, now);
+    }
+    due
+}
+
 impl Report for Inner {
     fn event(&self, attempt: AttemptId, fence: Fence, event: Event) {
         self.send(attempt, fence, event, None);
@@ -2446,6 +2501,15 @@ impl Report for Inner {
     fn other_bounds(&self, found: &str) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| (self.notify)(Notice::OtherBounds(found.to_owned())));
+    }
+    fn cold_start(&self, attempt: AttemptId, shape: String, why: &str) {
+        let mut told = self.cold_starts.lock().unwrap_or_else(|p| p.into_inner());
+        let due = cold_start_is_due(&mut told, shape, Instant::now());
+        drop(told);
+        if due {
+            let why = why.to_owned();
+            (self.notify)(Notice::ColdStart { attempt, why });
+        }
     }
     fn cache_note(&self, attempt: AttemptId, note: CacheNote) {
         (self.notify)(Notice::CachePublished { attempt, note });
@@ -2830,7 +2894,7 @@ impl LinkExecutor for Executor {
 
     fn disk_room(&self) -> Option<u64> {
         if self.images_due() {
-            Inner::sweep_beside(&self.0);
+            Inner::sweep_beside(&self.0, None);
         }
         if !self
             .measured_disk
@@ -3360,6 +3424,22 @@ mod tests {
     use super::live::{DIGEST, IMAGE, Live, eventually, require_podman};
     use super::*;
     use sentinel_core::{FailureClass, JobState, Outcome};
+
+    #[test]
+    fn a_cold_start_is_told_once_an_hour_for_each_kind_of_guest() {
+        let (mut told, now) = (HashMap::new(), Instant::now());
+        let mut due =
+            |shape: &str, after: Duration| cold_start_is_due(&mut told, shape.into(), now + after);
+        assert!(due("small", Duration::ZERO));
+        assert!(!due("small", COLD_START_EVERY - Duration::from_secs(1)));
+        assert!(due("large", Duration::from_secs(1)));
+        assert!(due("small", COLD_START_EVERY));
+        assert!(!due("small", COLD_START_EVERY * 2 - Duration::from_secs(1)));
+        for n in 0..MAX_COLD_STARTS * 2 {
+            due(&n.to_string(), COLD_START_EVERY);
+        }
+        assert!(told.len() <= MAX_COLD_STARTS);
+    }
 
     fn record(outcome: &str) -> sentinel_protocol::summary::CacheRecord {
         sentinel_protocol::summary::CacheRecord {

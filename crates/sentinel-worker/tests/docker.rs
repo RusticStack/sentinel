@@ -69,7 +69,7 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
     };
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("source"), "checked out").unwrap();
-    Vm::start_canceled(
+    let vm = Vm::start_canceled(
         root,
         &setup,
         WorkerId::new(),
@@ -89,7 +89,9 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
         Network::Egress(Default::default()),
         &AtomicBool::new(false),
     )
-    .unwrap()
+    .unwrap();
+    sentinel_worker::microvm::settle_templates(root);
+    vm
 }
 
 impl Job {

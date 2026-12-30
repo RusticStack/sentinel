@@ -6,7 +6,7 @@ use std::{
     mem::DropGuard,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -26,6 +26,10 @@ pub const MAX_HELD: usize = 1024;
 /// Images used or pulled this recently are never reclaimed: the next job is likely to want them.
 pub const IMAGE_KEEP: Duration = Duration::from_secs(600);
 pub const MAX_IMAGE_REMOVALS: usize = 16;
+
+/// Below the worker's data directory: an empty file per image, whose time is the last use. Without it a restart makes every
+/// image as old as its arrival, and the one that all jobs use could be the first to go.
+const USED_DIR: &str = "images-used";
 
 const FOLLOW_POLL: Duration = Duration::from_millis(50);
 
@@ -207,10 +211,29 @@ struct State {
     missing: BTreeSet<Box<str>>,
 }
 
+impl State {
+    fn hold(&mut self, digest: &str) {
+        if self.held.contains(digest) {
+            return;
+        }
+        if self.held.len() >= MAX_HELD
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.held.remove(&oldest);
+        }
+        let digest: Box<str> = digest.into();
+        self.order.push_back(digest.clone());
+        self.held.insert(digest);
+        self.version += 1;
+    }
+}
+
 struct Inner {
     state: Mutex<State>,
     download: Download,
     anonymous_authfile: PathBuf,
+    /// Set once what was there before the start is known ([`Images::know`]).
+    used_dir: OnceLock<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -277,6 +300,7 @@ impl Images {
                 }),
                 download: Arc::new(download),
                 anonymous_authfile,
+                used_dir: OnceLock::new(),
             }),
         }
     }
@@ -473,6 +497,61 @@ impl Images {
         held
     }
 
+    /// Learns after a start what the shared store and the disks of guests hold already: `stored` and `guests`. Otherwise
+    /// the images of before would be fetched ahead of jobs once more, and this worker would rank last for the jobs
+    /// that use them. When jobs last used an image is read from below `root`, and from now on noted there.
+    pub fn know(&self, root: &Path, stored: &podman::Stored, guests: &[GuestEntry]) {
+        let now = SystemTime::now();
+        let age = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+        let dir = root.join(USED_DIR);
+        let noted: HashMap<String, Duration> = noted_uses(&dir)
+            .into_iter()
+            .map(|(digest, at)| (digest, age(at)))
+            .collect();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = self.inner.used_dir.set(dir);
+        }
+        let stored = (stored.images.iter()).flat_map(|image| {
+            let here = age(image.arrived);
+            (image.digests.iter())
+                .map(|d| (noted.get(d).map_or(here, |used| here.min(*used)), d, false))
+                .collect::<Vec<_>>()
+        });
+        let guests = guests.iter().map(|g| (age(g.used), &g.digest, true));
+        let mut known: Vec<(Duration, &String, bool)> = stored.chain(guests).collect();
+        known.sort_unstable_by_key(|(age, ..)| std::cmp::Reverse(*age));
+        let mut state = self.state();
+        for (digest, age) in &noted {
+            if let Some(at) = Instant::now().checked_sub(*age) {
+                state.used.insert(digest.as_str().into(), at);
+            }
+        }
+        for (age, digest, used) in known {
+            if used && let Some(at) = Instant::now().checked_sub(age) {
+                let last = state.used.entry(digest.as_str().into()).or_insert(at);
+                *last = (*last).max(at);
+            }
+            state.hold(digest);
+        }
+    }
+
+    /// The guest image of a job's image, when it is there and the job may have it without asking the registry again: then
+    /// the image itself is not needed. It counts as used.
+    pub fn ready_guest(
+        &self,
+        root: &Path,
+        image: &str,
+        credential: [u8; 32],
+        store: &podman::Store,
+    ) -> Option<microvm::GuestImage> {
+        if podman::registry_check_needed(credential == [0; 32], store) {
+            return None;
+        }
+        let guest = microvm::held_guest_image(root, image, store)?;
+        self.record(image, store);
+        Some(guest)
+    }
+
     /// Gets the image of the Docker engine into the shared store, unless a guest can already boot with it.
     pub fn pull_engine(&self, root: &Path, cancel: &Cancel) -> Result<()> {
         let image = microvm::ENGINE_IMAGE;
@@ -565,6 +644,7 @@ impl Images {
         let Some((_, digest)) = image.split_once('@') else {
             return;
         };
+        let mut forgotten = None;
         let mut state = self.state();
         let now = Instant::now();
         if let Some(used) = state.used.get_mut(digest) {
@@ -575,21 +655,23 @@ impl Images {
             {
                 let oldest = oldest.0.clone();
                 state.used.remove(&oldest);
+                forgotten = Some(oldest);
             }
             state.used.insert(digest.into(), now);
         }
-        if *store != podman::Store::Shared || state.held.contains(digest) {
-            return;
+        if *store == podman::Store::Shared {
+            state.hold(digest);
         }
-        if state.held.len() >= MAX_HELD
-            && let Some(oldest) = state.order.pop_front()
-        {
-            state.held.remove(&oldest);
+        drop(state);
+        // Only the order of removal hangs on it, so nothing waits for the disk and a failure is no job's.
+        if let Some(dir) = self.inner.used_dir.get() {
+            if let Some(file) = forgotten.as_deref().and_then(|d| used_file(dir, d)) {
+                let _ = std::fs::remove_file(file);
+            }
+            if let Some(file) = used_file(dir, digest) {
+                let _ = std::fs::File::create(file).and_then(|f| f.set_modified(SystemTime::now()));
+            }
         }
-        let digest: Box<str> = digest.into();
-        state.order.push_back(digest.clone());
-        state.held.insert(digest);
-        state.version += 1;
     }
 
     /// The next image to remove from a Podman store to bring it back under `budget`: the least recently used, where one
@@ -672,6 +754,32 @@ impl Images {
     fn state(&self) -> MutexGuard<'_, State> {
         self.inner.state.lock().unwrap_or_else(|p| p.into_inner())
     }
+}
+
+/// The file that notes the last use of an image. The digest is a job's text until it was looked at.
+fn used_file(dir: &Path, digest: &str) -> Option<PathBuf> {
+    let hex = digest.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| dir.join(hex))
+}
+
+/// The digests that were noted, with their last use. The oldest beyond `MAX_HELD` are removed.
+fn noted_uses(dir: &Path) -> Vec<(String, SystemTime)> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut noted: Vec<(String, SystemTime)> = entries
+        .filter_map(|entry| {
+            let digest = format!("sha256:{}", entry.file_name().to_str()?);
+            used_file(dir, &digest)?;
+            Some((digest, entry.metadata().ok()?.modified().ok()?))
+        })
+        .collect();
+    noted.sort_unstable_by_key(|(_, at)| std::cmp::Reverse(*at));
+    for (digest, _) in noted.drain(noted.len().min(MAX_HELD)..) {
+        if let Some(file) = used_file(dir, &digest) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+    noted
 }
 
 /// How many bytes of cached guest images must go so that they and the Podman store together fit `budget`:
@@ -1384,6 +1492,76 @@ mod tests {
         assert_eq!(images.in_flight(), 0);
         assert_eq!(images.held(), vec![DIGEST.to_string()]);
         assert!(!images.holds("sha256:never-pulled"));
+    }
+
+    #[test]
+    fn after_a_start_the_images_of_before_are_known_and_not_fetched_ahead_again() {
+        let images = Images::with_download(|_, _, _, _, _| panic!("it is there"));
+        let digest = |c: char| format!("sha256:{}", String::from(c).repeat(64));
+        let mut python = stored("python", HOUR, &[0]);
+        python.digests = vec![digest('a'), digest('b')];
+        let store = podman::Stored {
+            images: vec![python],
+            layers: vec![10],
+        };
+        let guest = |digest: String, age: Duration| GuestEntry {
+            key: "0".repeat(32),
+            digest,
+            bytes: 1,
+            used: SystemTime::now() - age,
+            in_use: false,
+        };
+        let guests = [guest(DIGEST.into(), Duration::from_secs(60))];
+        let before = images.version();
+        let root = tempfile::tempdir().unwrap();
+        images.know(root.path(), &store, &guests);
+        assert!(images.version() > before, "the controller is told");
+        for digest in [&digest('a'), &digest('b'), &DIGEST.to_owned()] {
+            assert!(images.holds(digest), "{digest}");
+        }
+        let told = images.held_keys(8);
+        assert_eq!(told.len(), 3);
+        assert_eq!(told[0], [0; 8], "the last used first");
+        let ahead = images.prefetch(IMAGE, Duration::from_secs(1), &cancel());
+        assert!(ahead.is_none(), "{ahead:?}");
+        // The image of a guest that ran a minute ago is not removed either.
+        let mut same = stored("same", HOUR, &[0]);
+        same.digests = vec![DIGEST.into()];
+        let full = podman::Stored {
+            images: vec![same],
+            layers: vec![10],
+        };
+        assert_eq!(images.reclaimable(&full, 0, &HashSet::new(), || None), None);
+    }
+
+    #[test]
+    fn what_a_job_used_before_a_restart_is_not_the_first_to_go() {
+        let root = tempfile::tempdir().unwrap();
+        let start = || {
+            let images = Images::with_download(|_, _, _, _, _| Ok(false));
+            images.know(root.path(), &podman::Stored::default(), &[]);
+            images
+        };
+        let images = start();
+        images.pull(IMAGE, HOUR, &cancel()).unwrap();
+        // A name that is no digest makes no file.
+        images.record("example.test/i@sha256:../../x", &podman::Store::Shared);
+        let dir = root.path().join(USED_DIR);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let ago = |hours: u32| SystemTime::now() - HOUR * hours;
+        let file = std::fs::File::open(used_file(&dir, DIGEST).unwrap()).unwrap();
+        file.set_modified(ago(1)).unwrap();
+
+        let mut used = stored("used", HOUR * 9, &[0]);
+        used.digests = vec![DIGEST.into()];
+        let store = podman::Stored {
+            images: vec![used, stored("unused", HOUR * 5, &[1])],
+            layers: vec![10, 10],
+        };
+        assert_eq!(reclaimed(&start(), &store, 10), ["unused"]);
+        // By its arrival alone it would have been the other one.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reclaimed(&start(), &store, 10), ["used"]);
     }
 
     #[test]

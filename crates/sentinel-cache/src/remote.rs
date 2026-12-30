@@ -399,13 +399,16 @@ pub(crate) fn hydrate(
             drop_stage();
             return Hydro::Nothing;
         }
-        Err(Refusal::Denied) | Err(Refusal::Busy) => {
+        Err(refusal @ (Refusal::Denied | Refusal::Busy)) => {
             let empty = sink.offset == 0;
             drop(sink);
             if empty {
                 drop_stage();
             }
-            return Hydro::Nothing;
+            return match refusal {
+                Refusal::Busy => Hydro::Refused(Miss::TooSlow),
+                _ => Hydro::Nothing,
+            };
         }
         Err(_) => {
             return match halt {
@@ -457,10 +460,7 @@ pub(crate) fn hydrate(
     };
     attached.stats.first_touch_ns = restore::first_touch(&blob, &attached.targets);
     let generation = scope::gen_name(layout.manifest.sealed_ms as i64, lease::rand_u32());
-    let installed = [scope::MANIFEST_NAME, scope::FILES_NAME]
-        .iter()
-        .try_for_each(|name| fs::File::open(stage.join(name))?.sync_data())
-        .and_then(|()| crate::settled::date(&stage, &blob))
+    let installed = crate::settled::date(&stage, &blob)
         .and_then(|()| publish::install(&entry, &stage, &generation));
     attached.basis = blob.basis;
     if installed.is_err() {

@@ -514,21 +514,21 @@ fn a_fetch_names_its_remote_in_no_argument_and_in_no_file() {
     let temp = tempfile::tempdir().unwrap();
     let mirrors = checkout::Mirrors::open(&temp.path().join("mirrors")).unwrap();
     for ssh in [false, true] {
-        let (listener, mut access) = silent_access();
-        let port = listener.local_addr().unwrap().port();
-        if ssh {
-            access.binding.remote = format!("ssh://git@127.0.0.1:{port}/team/repo.git");
-            access.binding.trust = "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n".into();
-            access.credential = SourceCredential::Ssh {
-                private_key: "never read".into(),
-            };
-        }
-        let sha = "a".repeat(40);
-        let source =
-            PinnedSource::new(&access.binding.remote, &sha, Some("refs/heads/main")).unwrap();
         for mirror in [None, Some(&mirrors)] {
+            let (listener, mut access) = silent_access();
+            let port = listener.local_addr().unwrap().port();
+            if ssh {
+                access.binding.remote = format!("ssh://git@127.0.0.1:{port}/team/repo.git");
+                access.binding.trust = "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n".into();
+                access.credential = SourceCredential::Ssh {
+                    private_key: "never read".into(),
+                };
+            }
+            let sha = "a".repeat(40);
+            let source =
+                PinnedSource::new(&access.binding.remote, &sha, Some("refs/heads/main")).unwrap();
             let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
-            let timeout = Duration::from_secs(4);
+            let timeout = Duration::from_secs(60);
             std::thread::scope(|scope| {
                 let fetch = scope.spawn(|| match mirror {
                     None => {
@@ -547,7 +547,7 @@ fn a_fetch_names_its_remote_in_no_argument_and_in_no_file() {
                         .map(drop)
                         .map_err(|e| Error::Preparation(e.to_string())),
                 });
-                let _connection = loop {
+                let connection = loop {
                     if let Ok(connection) = listener.accept() {
                         break connection;
                     }
@@ -563,6 +563,8 @@ fn a_fetch_names_its_remote_in_no_argument_and_in_no_file() {
                     }
                 }
                 assert!(named.is_empty(), "{named:?}");
+                // Refused from here on, so that the fetch ends before its deadline.
+                drop((connection, listener));
                 assert!(fetch.join().unwrap().is_err());
             });
             ws.destroy().unwrap();

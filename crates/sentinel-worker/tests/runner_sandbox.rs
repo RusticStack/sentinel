@@ -449,7 +449,8 @@ fn guest_setup() -> microvm::Setup {
         firecracker: path("SENTINEL_FIRECRACKER"),
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
-        snapshots: true,
+        // One is made beside the job, and a test that ends before it would leave its VM.
+        snapshots: false,
     }
 }
 

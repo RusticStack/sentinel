@@ -1876,12 +1876,17 @@ fn a_stream_of_everything_says_nothing_of_an_organization_that_was_left_or_not_o
     let paths = ["/api/v1/events", "/api/v1/events?tenant=birch"];
     let open = |caller: &Caller| paths.map(|path| Listener::open(&world, caller, path));
     let (apart, alone, both) = (open(&narrow), open(&world.callers[0]), open(&whole));
-    // Changes are joined to one a second, so what is to come has come after two. A beat comes after 15.
+    // Changes are joined to one a second, so what is to come has come after two. A beat comes every 15, whatever
+    // anybody does, so on a slow machine one falls into the wait.
     let heard = || {
         thread::sleep(Duration::from_millis(2_500));
         [&apart, &alone, &both].map(|open| {
-            open.each_ref()
-                .map(|l| std::mem::take(&mut *l.raw.lock().unwrap()))
+            open.each_ref().map(|l| {
+                let raw = std::mem::take(&mut *l.raw.lock().unwrap());
+                raw.split_inclusive("\n\n")
+                    .filter(|frame| *frame != ":\n\n")
+                    .collect::<String>()
+            })
         })
     };
     eventually("the reasons of the failures", || {

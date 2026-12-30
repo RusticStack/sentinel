@@ -19,7 +19,8 @@ pub enum Miss {
     Invalid,
     /// Not `Corrupt`: the bytes may be fine, so a retry is worthwhile.
     Unavailable,
-    /// The controller's copy would not have been here in the time the job gives it.
+    /// The controller's copy would not have been here in the time the job gives it. One that waited for its turn all that
+    /// time gets no reason of its own: it would tell an organization that others use the same machine.
     TooSlow,
     NoSpace,
 }

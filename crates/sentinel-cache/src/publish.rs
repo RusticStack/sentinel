@@ -297,6 +297,10 @@ pub fn commit_profiled_with_budget(
     let entry = attached
         .scope
         .entry_dir(cache_root, entry_key(attached.scope.class, &attached.key));
+    // What is stored now is in use before the next job's output says so.
+    if let Some(lease) = &attached.lease {
+        lease.hold_only(None);
+    }
     // Collection can move an entry aside while a pin is being taken, so the pin is re-checked under the lock.
     // A pin that went with the old directory is retaken, otherwise it guards nothing.
     let locking = Instant::now();
@@ -590,7 +594,7 @@ fn stage(
     if encoded.len() as u64 > MAX_FILES_BLOB_BYTES {
         return Err(PublishError::FileListTooLarge.into());
     }
-    write_synced(&staging.join(scope::FILES_NAME), &encoded)?;
+    fs::write(staging.join(scope::FILES_NAME), &encoded)?;
     let mut manifest = Manifest::writing(
         &attached.scope,
         &attached.key,
@@ -601,7 +605,7 @@ fn stage(
     manifest.files = entries_len(&blob)?;
     manifest.files_digest = *blake3::hash(&encoded).as_bytes();
     manifest.seal(now);
-    write_synced(&staging.join(scope::MANIFEST_NAME), &manifest.encode())?;
+    fs::write(staging.join(scope::MANIFEST_NAME), manifest.encode())?;
     settled::mark(staging);
     install(entry, staging, generation)?;
     phases.seal_ns = ns_since(sealing);
@@ -635,8 +639,7 @@ fn keep_dated(
     phases: &mut Phases,
 ) -> Result<(), Stop> {
     let place = settled::dated(dir, at);
-    let current = crate::restore::current(entry).is_ok_and(|(_, current)| current == dir);
-    if !current || plan.skipped > 0 || place.exists() {
+    if !dir.is_dir() || plan.skipped > 0 || place.exists() {
         return Ok(());
     }
     let full = settled::count_dated(dir) >= MAX_DATED;
@@ -666,15 +669,13 @@ fn keep_dated(
     Ok(())
 }
 
-/// Puts a staged generation in place. `current` is swapped only after that, so readers see the old or the new one.
+/// Puts a staged generation in place. `current` is swapped only after that, so readers see the old or the new one. Nothing
+/// is synced, see `settled`.
 pub(crate) fn install(entry: &Path, staging: &Path, generation: &str) -> std::io::Result<()> {
-    sync_dir(staging)?;
     fs::rename(staging, entry.join(generation))?;
-    sync_dir(entry)?;
     let tmp = entry.join(CURRENT_TMP);
-    write_synced(&tmp, generation.as_bytes())?;
-    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))?;
-    sync_dir(entry)
+    fs::write(&tmp, generation)?;
+    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))
 }
 
 fn slash_path(rel: &Path) -> Option<String> {
