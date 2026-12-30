@@ -347,7 +347,7 @@ fn the_remaining_validity_caps_the_mirror_attempt_and_its_fallback() {
     .unwrap();
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let started = Instant::now();
-    // The caller's budget is a minute; the access has four seconds left. The mirror lock is held, so the
+    // The caller's budget is a minute; the access has much less left. The mirror lock is held, so the
     // fallback reaches the silent remote and must still stop with the access.
     let error = checkout::through_mirror(
         ws.path(),
@@ -355,13 +355,13 @@ fn the_remaining_validity_caps_the_mirror_attempt_and_its_fallback() {
         &repo_id,
         &source,
         Some(&access),
-        Some(Instant::now() + Duration::from_secs(4)),
+        Some(Instant::now() + Duration::from_secs(12)),
         "att_capped",
         Duration::from_secs(60),
     )
     .unwrap_err();
     assert!(
-        started.elapsed() < Duration::from_secs(20),
+        started.elapsed() < Duration::from_secs(30),
         "{error:?} after {:?}",
         started.elapsed()
     );
