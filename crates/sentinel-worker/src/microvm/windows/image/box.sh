@@ -14,12 +14,15 @@ made=$("${own[@]}" create tools true)
 # shellcheck disable=SC2016
 "${own[@]}" unshare bash -c 'echo $$ >"$1/outer"; exec unshare --mount --net --pid --fork --kill-child bash "$1/s/box-in.sh" "$@"' box "$work" "$kept" "$@" &
 box=$!
-trap 'kill $box 2>/dev/null || true' EXIT
-inner=
-until [ -n "$inner" ] && [ "$(readlink "/proc/$inner/ns/net")" != "$(readlink /proc/self/ns/net)" ]; do
+# Everything inside goes with its first process, which goes with "outer" (--kill-child).
+trap 'kill -KILL "$(cat "$work/outer")" $box 2>/dev/null || true' EXIT
+inner='' net=''
+until [ -n "$net" ] && [ "$net" != "$(readlink /proc/self/ns/net)" ]; do
   kill -0 $box
-  inner=$(pgrep -P "$(cat "$work/outer" 2>/dev/null || echo 0)" | head -n 1) || true
   sleep 0.05
+  outer=$(cat "$work/outer" 2>/dev/null) && [ -n "$outer" ] || continue
+  inner=$(pgrep -P "$outer" | head -n 1) || continue
+  net=$(readlink "/proc/$inner/ns/net") || continue
 done
 pid=$XDG_RUNTIME_DIR/sentinel-windows-build.pid
 pasta --quiet --config-net --ipv4-only --no-map-gw --no-dhcp --no-ndp --no-ra --no-dhcpv6 \

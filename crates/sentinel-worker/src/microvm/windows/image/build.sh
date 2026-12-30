@@ -101,7 +101,8 @@ start() { # DISK...
 }
 options=(-i /tmp/ssh/key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
   -o ConnectTimeout=3 -o ServerAliveInterval=5)
-there() { ssh "${options[@]}" Administrator@10.211.0.2 "$@"; }
+# Whatever does not end in the machine ends here.
+there() { timeout 7200 ssh "${options[@]}" Administrator@10.211.0.2 "$@"; }
 bring() { scp -q -r "${options[@]}" "$@" Administrator@10.211.0.2:C:/sentinel/; }
 answers() { # SECONDS
   local since=$SECONDS

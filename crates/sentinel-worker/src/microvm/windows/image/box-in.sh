@@ -2,7 +2,11 @@
 # As root of a user namespace, in mount, network and process namespaces of its own: box-in.sh WORK KEPT COMMAND...
 set -euo pipefail
 work=$1 kept=$2 root=$1/root; shift 2
-until [ -e "$work/connected" ]; do sleep 0.05; done
+for ((n = 0; ; n++)); do
+  [ ! -e "$work/connected" ] || break
+  [ $n -lt 1200 ] || { echo "windows-image: FAILED: there is no network"; exit 1; }
+  sleep 0.05
+done
 mount --make-rprivate /
 mount -t tmpfs -o size=1G,mode=1777 tmpfs "$root/tmp"
 mount -t proc proc "$root/proc"

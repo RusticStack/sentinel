@@ -19,7 +19,7 @@ if (Test-Path "$kept\complete") {
   catch { Remove-Item "$kept\complete"; "Build Tools: $_" }
 }
 if (!(Test-Path "$kept\complete")) {
-  Run 'C:\sentinel\vs_BuildTools.exe' ('--layout', $kept, '--quiet', '--wait') + $add
+  Run 'C:\sentinel\vs_BuildTools.exe' (@('--layout', $kept, '--quiet', '--wait') + $add)
   Set-Content "$kept\complete" ''
   "Build Tools: fetched $([math]::Round((Get-ChildItem -Recurse $kept | Measure-Object Length -Sum).Sum / 1GB, 1)) GB"
 }

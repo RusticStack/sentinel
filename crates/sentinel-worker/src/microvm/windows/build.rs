@@ -25,6 +25,7 @@ const UNIT: &str = "sentinel-windows-build";
 const MEMORY: &str = "MemoryMax=9G";
 const CPUS: &str = "CPUQuota=500%";
 const TASKS: &str = "TasksMax=2048";
+const TIME: &str = "RuntimeMaxSec=5h";
 /// What a build takes at its largest, with what it keeps.
 const ROOM: u64 = 70 << 30;
 const MAX_SAID: u64 = 16 << 20;
@@ -164,7 +165,9 @@ impl Windows {
     ) -> Result<String> {
         let mut child = crate::microvm::systemd_user("systemd-run")
             .args(["--scope", "--quiet", "--collect", "--unit", UNIT])
-            .args(["-p", MEMORY, "-p", CPUS, "-p", TASKS, "--", "bash"])
+            .args([
+                "-p", MEMORY, "-p", CPUS, "-p", TASKS, "-p", TIME, "--", "bash",
+            ])
             .arg(work.join("s/box.sh"))
             .args([work, kept])
             .args(words)
