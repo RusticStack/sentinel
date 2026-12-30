@@ -1604,7 +1604,7 @@ impl Inner {
             .unwrap_or_default();
         let mut guests = crate::microvm::guest_images(&self.root);
         guests.retain(crate::microvm::is_shared);
-        self.images.know(&stored, &guests);
+        self.images.know(&self.root, &stored, &guests);
     }
 
     /// The first cache and image sweep. It waits for the settings that come after the start: with the budgets not
