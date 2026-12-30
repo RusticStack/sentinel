@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use sentinel_core::AttemptId;
 use sentinel_protocol::logs::Stream;
-use sentinel_worker::spool::{SPOOL_DIR, Spool};
+use sentinel_worker::{
+    images::prepare_anonymous_authfile,
+    spool::{SPOOL_DIR, Spool},
+};
 
 fn append(spool: &mut Spool, bytes: &[u8]) {
     spool.append(0, Stream::Stdout, bytes).unwrap().unwrap();
@@ -46,6 +49,18 @@ fn a_flush_of_the_spool_that_fails_is_made_good_in_another_file() {
         after_a_power_cut(dir.path(), attempt),
         [&b"one"[..], b"two", b"three"]
     );
+}
+
+#[test]
+fn a_file_for_anonymous_pulls_that_could_not_be_synced_is_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("registry-auth/anonymous.json");
+    std::fs::create_dir(file.parent().unwrap()).unwrap();
+    failing_disk::fail_next_sync(&file);
+    prepare_anonymous_authfile(dir.path()).unwrap_err();
+    assert!(!file.exists());
+    prepare_anonymous_authfile(dir.path()).unwrap();
+    assert_eq!(failing_disk::syncs(&file), 1);
 }
 
 #[test]
