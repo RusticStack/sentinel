@@ -267,16 +267,21 @@ impl Store {
                     continue;
                 }
                 if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    let graph = entry.path().join("graph");
-                    stores.push(Store::Private {
-                        run: private_run_root(&graph),
-                        graph,
-                        names: None,
-                    });
+                    stores.push(Store::found(&entry.path()));
                 }
             }
         }
         stores
+    }
+
+    /// The store in this directory, for listing and removing.
+    pub(crate) fn found(dir: &Path) -> Store {
+        let graph = dir.join("graph");
+        Store::Private {
+            run: private_run_root(&graph),
+            graph,
+            names: None,
+        }
     }
 
     /// The name `image` has in this store. A private image's address names whose it is, and Podman keeps the name it
@@ -316,8 +321,38 @@ pub(crate) fn remove_store(store: &Store) -> Result<()> {
     };
     let dir = graph.parent().unwrap_or(graph);
     // Its layers belong to the ids of the user namespace.
-    remove_in_namespace(dir)?;
-    remove_in_namespace(run)
+    let removed = remove_in_namespace(dir);
+    remove_in_namespace(run).and(removed)
+}
+
+/// Moves a tenant's store to a directory that does not exist yet, from which it is only removed. Whoever pulls into its
+/// old place begins with an empty store, also when the removal takes long or has to be tried again.
+pub(crate) fn move_store(store: &Store, to: &Path) -> std::io::Result<Store> {
+    let moved = Store::found(to);
+    if let (Store::Private { graph, run, .. }, Store::Private { run: new_run, .. }) =
+        (store, &moved)
+    {
+        // First, because a new store must not find what this one had mounted.
+        let had_run = match std::fs::rename(run, new_run) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        std::fs::rename(graph.parent().unwrap_or(graph), to).inspect_err(|_| {
+            if had_run {
+                let _ = std::fs::rename(new_run, run);
+            }
+        })?;
+    }
+    Ok(moved)
+}
+
+/// Removes what [`move_store`] moved to this directory, or any other tree.
+pub(crate) fn remove_moved(dir: &Path) -> Result<()> {
+    if let Store::Private { run, .. } = Store::found(dir) {
+        crate::workspace::remove_tree(&run)?;
+    }
+    crate::workspace::remove_tree(dir)
 }
 
 fn private_run_root(graph: &Path) -> std::path::PathBuf {

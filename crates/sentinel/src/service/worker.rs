@@ -454,8 +454,11 @@ fn executor(
             Notice::StillReadable => {
                 tracing::error!(
                     event = "storage_still_readable",
-                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again after every job"
+                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again every half minute"
                 );
+            }
+            Notice::StillThere(why) => {
+                tracing::error!(event = "storage_not_removed", reason = %without_addresses(&why), "something of an organization without a job, such as its private images, could not be removed, so root can read it; it is tried again every half minute");
             }
             Notice::KeepsNothing => {
                 tracing::warn!(
