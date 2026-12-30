@@ -319,4 +319,23 @@ mod tests {
             assert_eq!(minutes(last), None, "{last}");
         }
     }
+
+    /// The builder takes a script without this line for one that broke off.
+    #[test]
+    fn every_script_says_at_its_end_that_it_got_there() {
+        let file = |name: &str| FILES.iter().find(|(n, _)| *n == name).unwrap().1;
+        let ran: Vec<_> = file("build.sh")
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("script "))
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(ran, ["display", "screen", "tools", "rust", "finish"]);
+        for name in ran {
+            let last = file(&format!("{name}.ps1")).lines().last().unwrap();
+            assert!(
+                last.starts_with('\'') && last.ends_with(" done'"),
+                "{name}: {last}"
+            );
+        }
+    }
 }

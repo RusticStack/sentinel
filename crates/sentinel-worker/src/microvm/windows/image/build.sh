@@ -90,9 +90,10 @@ end() { # SECONDS: the machine shuts itself down
   done
   wait "$machine" || true
 }
-start() { # DISK...
-  local disks=() disk
-  for disk; do disks+=("path=$disk,image_type=raw,num_queues=1"); done
+start() { # DISK [SECOND]
+  local disks=("path=$1,image_type=raw,num_queues=1")
+  # Far from the others: it would move the network card, and Windows takes one in another slot for a new one, without address.
+  [ $# = 1 ] || disks+=("path=$2,image_type=raw,num_queues=1,pci_device_id=20")
   rm -f api
   ./cloud-hypervisor --firmware CLOUDHV.fd --cpus boot=4,kvm_hyperv=on,nested=off --memory size=6G --console off \
     --serial "file=console" --rng src=/dev/urandom --net tap=vmtap,mac=06:00:0a:d3:00:02 --disk "${disks[@]}" \
@@ -159,7 +160,8 @@ fi
 start "${disks[@]}"
 answers 600
 sleep 60
-script screen | grep -q '1920x1080' || fail "the display is not there after a start"
+script screen
+grep -q '1920x1080' said || { cat said; fail "the display is not there after a start"; }
 
 if [ "$BUILD_TOOLS" = 1 ]; then
   say "the Build Tools"

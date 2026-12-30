@@ -8,3 +8,4 @@ Start-ScheduledTask screen
 for ($i = 0; $i -lt 60 -and -not (Test-Path $out); $i++) { Start-Sleep 1 }
 Start-Sleep 1; Get-Content $out
 Unregister-ScheduledTask screen -Confirm:$false; Remove-Item $out, $look
+'screen done'
