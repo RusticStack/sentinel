@@ -102,7 +102,7 @@ fn podman(layout: &Layout, host: &mut dyn host::Host, args: &[OsString]) -> Resu
     if args.iter().any(|arg| BRING.iter().any(|word| arg == word)) {
         let this = std::env::current_exe()
             .map_err(|error| Failure::failed(format!("cannot find this program: {error}")))?;
-        command.arg(this).arg("podman");
+        command.arg(this).args(["worker", "podman"]);
     } else {
         command.args(["podman", "--transient-store"]);
     }
@@ -193,17 +193,17 @@ mod tests {
         let command = podman(&layout, &mut host, &brings).unwrap();
         let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
         let this = std::env::current_exe().unwrap();
-        assert_eq!(
-            args[3..],
-            [
-                "--",
-                this.to_str().unwrap(),
-                "podman",
-                "--log-level",
-                "debug",
-                "load"
-            ]
-        );
+        assert_eq!(args[3..5], ["--", this.to_str().unwrap()]);
+        // The path is that of `sentinel`, which takes a worker's commands after a word of their own.
+        let again = <crate::cli::Cli as clap::Parser>::try_parse_from(&args[4..]).unwrap();
+        let crate::cli::Command::Worker(crate::cli::WorkerRoleArgs {
+            command: Some(WorkerHostCommand::Podman(again)),
+            ..
+        }) = again.command
+        else {
+            panic!("another command: {args:?}");
+        };
+        assert_eq!(again.args, brings);
 
         let mut host = Fake::default().answer("id -u", false, "no such user");
         assert_eq!(podman(&layout, &mut host, &[]).unwrap_err().code, 2);
