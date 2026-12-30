@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[path = "hold.rs"]
+pub mod hold;
+
 use std::sync::Arc;
 
 use sentinel_core::{
@@ -293,7 +296,7 @@ fn publish_artifact(
 }
 
 fn lease(store: &Store, tenant: TenantId, job: JobId, worker: WorkerId) -> (AttemptId, Fence) {
-    store
+    let leased = store
         .writer()
         .write(move |tx| {
             let now = UnixMillis::now();
@@ -304,7 +307,9 @@ fn lease(store: &Store, tenant: TenantId, job: JobId, worker: WorkerId) -> (Atte
             }
             Ok(leased)
         })
-        .unwrap()
+        .unwrap();
+    hold::hold(store, worker, leased.0);
+    leased
 }
 
 fn settle(

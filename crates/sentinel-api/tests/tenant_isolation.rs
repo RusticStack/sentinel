@@ -34,6 +34,8 @@ use serde_json::{Value, json};
 mod access;
 #[path = "support/cold.rs"]
 mod cold;
+#[path = "support/hold.rs"]
+mod hold;
 #[path = "support/served.rs"]
 mod served;
 
@@ -333,6 +335,7 @@ fn seed(d: &mut Deployment, owner: bool) {
         })
         .unwrap()
         .expect("the queued job was placed");
+    hold::hold(&d.store, worker, offer.attempt);
     assert_eq!((offer.run, offer.job), (run_id, job_id));
     target.attempt = offer.attempt.to_string();
     for (seq, text) in [(1, "hello from the build\n"), (2, "second line\n")] {

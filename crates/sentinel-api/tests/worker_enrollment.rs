@@ -23,6 +23,8 @@ use serde_json::{Value, json};
 
 #[path = "support/cold.rs"]
 mod cold;
+#[path = "support/hold.rs"]
+mod hold;
 
 const PASSWORD: &str = "correct horse battery staple";
 const ADDRESS: &str = "ci.example.test:7443";
@@ -1557,7 +1559,8 @@ fn run_job_on(d: &Deployment, pool: PoolId, worker: WorkerId) {
             Ok(())
         })
         .unwrap();
-    d.store
+    let offer = d
+        .store
         .writer()
         .write(move |tx| {
             use sentinel_store::dispatch;
@@ -1569,6 +1572,7 @@ fn run_job_on(d: &Deployment, pool: PoolId, worker: WorkerId) {
         })
         .unwrap()
         .expect("the job was placed on the worker");
+    hold::hold(&d.store, worker, offer.attempt);
 }
 
 #[test]
