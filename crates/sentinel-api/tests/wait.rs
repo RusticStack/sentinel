@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use std::mem::DropGuard;
 use std::{
     sync::Arc,
     thread,
@@ -527,6 +529,53 @@ fn a_parked_log_follow_returns_when_the_frame_lands_not_on_a_recheck_tick() {
         fastest < Duration::from_millis(50),
         "the fastest follow took {fastest:?}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_log_that_is_being_flushed_is_read_without_waiting_for_the_flush() {
+    let d = deployment();
+    let (run, job) = dispatch(&d);
+    let (_, attempt, _) = lease(&d, job);
+    let frame = |seq: u64| Frame {
+        seq,
+        step: 0,
+        stream: Stream::Stdout,
+        bytes: format!("line {seq}\n").into_bytes(),
+    };
+    d.logs.append(run, job, attempt, &frame(1)).unwrap();
+    // The next frame leaves a hole. That is recorded before the frame is written, here into a pipe nobody reads yet.
+    let pipe = d.logs.attempt_dir(run, job, attempt).join("jump.tmp");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let flushing = DropGuard::new(pipe, |pipe| drop(std::fs::read(pipe)));
+    let (logs, third) = (Arc::clone(&d.logs), frame(3));
+    let writer = thread::spawn(move || logs.append(run, job, attempt, &third));
+    thread::sleep(Duration::from_millis(300));
+
+    let (base, auth) = (d.base.clone(), d.auth.clone());
+    let (answer, answered) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let path = format!("/api/v1/attempts/{attempt}/logs");
+        answer.send(call(&base, "GET", &path, &auth))
+    });
+    let (status, body) = answered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the read waits for the flush");
+    assert!(!writer.is_finished());
+    assert_eq!((status, body["complete"].as_bool()), (200, Some(false)));
+    let shown = |body: &Value| -> Vec<u64> {
+        let frames = body["frames"].as_array().unwrap();
+        frames.iter().map(|f| f["seq"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(shown(&body), [1]);
+
+    // A pipe cannot be synced, so the frame was not stored, and the worker sends it again.
+    drop(flushing);
+    writer.join().unwrap().unwrap_err();
+    d.logs.append(run, job, attempt, &frame(3)).unwrap();
+    let (_, body) = get(&d, &format!("/api/v1/attempts/{attempt}/logs"));
+    assert_eq!(shown(&body), [1, 3]);
 }
 
 #[test]

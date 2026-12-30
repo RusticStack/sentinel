@@ -1272,6 +1272,8 @@ fn verdict(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::mem::DropGuard;
     use std::{io::Read, net::TcpListener};
 
     use sentinel_core::{WorkerId, auth::Permissions as P};
@@ -1500,6 +1502,58 @@ mod tests {
             left.len()
         );
         hub.open();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_log_that_is_being_flushed_does_not_hold_up_the_streams() {
+        let hub = Hub::new(QUICK);
+        hub.append(1, b"one\n".to_vec());
+        let mut follower = hub.open();
+        let mut lists = hub.open_lists();
+        read_until(&mut follower, &["one"]);
+        read_until(&mut lists, &["live"]);
+
+        let (run, job, attempt) = hub.log;
+        let pipe = hub.logs.attempt_dir(run, job, attempt).join("holes.tmp");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let flushing = DropGuard::new(pipe, |pipe| drop(std::fs::read(pipe)));
+        let logs = Arc::clone(&hub.logs);
+        let frame = |seq, text: &str| Frame {
+            seq,
+            step: 0,
+            stream: Output::Stdout,
+            bytes: text.as_bytes().to_vec(),
+        };
+        // Its sequence leaves a hole, and the list of holes goes into a pipe that nobody reads yet.
+        let third = frame(3, "three\n");
+        let writer = std::thread::spawn(move || logs.append_deferred(run, job, attempt, &third));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!writer.is_finished());
+
+        // The output of another log makes the streams look at theirs.
+        let other = (RunId::new(), JobId::new(), AttemptId::new());
+        hub.logs
+            .append_deferred(other.0, other.1, other.2, &frame(1, "other\n"))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let repo = hub.repo;
+        hub.store
+            .writer()
+            .write(move |tx| {
+                let sql = "UPDATE repos SET default_branch = 'main' WHERE id = ?1";
+                Ok(tx.execute(sql, [repo.as_bytes()])?)
+            })
+            .unwrap();
+        read_until(&mut lists, &["repositories"]);
+        assert!(!writer.is_finished());
+
+        // A pipe cannot be synced, so the log is given up and opened again by the next frame.
+        drop(flushing);
+        writer.join().unwrap().unwrap_err();
+        hub.append(4, b"four\n".to_vec());
+        read_until(&mut follower, &["three", "four"]);
     }
 
     #[test]
