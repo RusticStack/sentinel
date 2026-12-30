@@ -10,8 +10,9 @@
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
 # exclusively, for measurements. The first line of the output says which commit of which worktree was checked out.
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
-# one and reference two, and the others wait in the order they came. A name runs one command at a time; -k ends the one
+# one and reference two, and the others wait in the order they came and say who is on. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
+# The exit code is the command's, and 0 only when the run has ended and said so itself; else it is 94.
 #
 # The hosts also run production services. A command runs at idle CPU and I/O priority and never as root. All runs
 # together share one slice with a bound on processors and memory. On the servers a run sees a file system of its
@@ -51,13 +52,13 @@ env_file=.env
 # reference and arm64 both bounds, those of the worker there and what the services use add up to less than the memory,
 # because a service that finds none left is ended. How much may wait to be written follows from the memory.
 # `own` is the size of the runs' own file system in GiB, `keep` what has to stay free beside it, `write` the MB a second
-# it takes from the runs, and half as much again from what they start in containers and microVMs (what the worker there may write comes on top), and `watch` the milliseconds that 99 of 100 fsyncs of the machine have to stay below.
+# it takes from the runs, `write_containers` those it takes from what they start in containers and microVMs (what the worker there may write comes on top; kvm compiles nothing, so most of it goes to the microVMs), and `watch` the milliseconds that 99 of 100 fsyncs of the machine have to stay below.
 # On kvm 12 to 23 are the second threads of 0 to 11. Two processors cannot be divided by naming them.
-own= keep= write= watch=
+own= keep= write= write_containers= watch=
 case $host in
-  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 watch=50 own=150 keep=200 write=50 ;;
-  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 watch=50 own=150 keep=200 write=50 ;;
-  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= watch=50 own=25 keep=40 write=15 ;;
+  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 watch=50 own=150 keep=200 write=25 write_containers=50 ;;
+  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 watch=50 own=150 keep=200 write=30 write_containers=15 ;;
+  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= watch=50 own=25 keep=40 write=15 write_containers=7 ;;
   local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' containers='MemoryHigh=20% MemoryMax=25%' runs= ;;
   *) usage ;;
 esac
@@ -101,7 +102,13 @@ if ! mountpoint -q "$disk"; then
     [ $((free - size)) -ge "$keep" ] || { echo "nothing was started: ${free} GiB are free, and beside the $size for the tests $keep have to stay" >&2; exit 1; }
     (umask 077; fallocate -l "${size}G" "$disk.img.new")
     # The file reads as zeros, so the journal is not written. To discard would give the reserved space back.
-    mkfs.ext4 -q -m 0 -E nodiscard,lazy_journal_init=1 "$disk.img.new"
+    # A kernel mounts a file system read-only when it does not know verity, and ext4 lists what it knows once it is loaded.
+    modprobe -q ext4 || true
+    features=
+    [ ! -e /sys/fs/ext4/features/encryption ] || features=encrypt
+    [ ! -e /sys/fs/ext4/features/verity ] || features=${features:+$features,}verity
+    format=(mkfs.ext4 -q -m 0 -E nodiscard,lazy_journal_init=1)
+    { [ -n "$features" ] && "${format[@]}" -O "$features" "$disk.img.new"; } || "${format[@]}" "$disk.img.new"
     mv "$disk.img.new" "$disk.img"
   fi
   mkdir -p "$disk"
@@ -126,7 +133,7 @@ READY
   place="-p BindPaths=$tmp:/var/tmp -p BindPaths=$disk/home:\$(getent passwd $user | cut -d: -f6) -p ProtectSystem=strict"
   # Cleared first, because the number of the device can change.
   limit="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) ${write}M\""
-  limit_containers="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) $((write / 2))M\""
+  limit_containers="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) ${write_containers}M\""
 fi
 
 if [ $end = 1 ]; then
@@ -288,6 +295,27 @@ exec 9</var/tmp/sentinel-verify.lock || exit 92
 # keeps the turn, so later arrivals queue behind it instead of holding the lock among themselves for ever.
 [ -e /var/tmp/sentinel-verify.turn ] || (umask 0; : >/var/tmp/sentinel-verify.turn)
 exec 8</var/tmp/sentinel-verify.turn || exit 92
+# Who waits is told who is on. A run writes the file when it is let in, so the others are those that wait.
+rm -f "$root/since"
+tell() {
+  local now on= waiting=0 run other minutes
+  now=$(cut -d . -f 1 /proc/uptime)
+  for run in /sys/fs/cgroup/sentinelverify.slice/sentinel-verify-*.service; do
+    other=${run##*/sentinel-verify-} other=${other%.service}
+    if [ "$other" = "$1" ]; then
+      continue
+    elif [ -s "/var/tmp/sv/$other/since" ]; then
+      minutes=$(((now - $(cat "/var/tmp/sv/$other/since")) / 60))
+      on="$on, $other for $minutes min$([ $minutes -lt 30 ] || echo ' (LONG)')"
+    else
+      waiting=$((waiting + 1))
+    fi
+  done
+  on=${on#, }
+  echo "on-host: $1 waits for its turn. On now: ${on:-nobody}. Waiting beside it: $waiting" >&2
+}
+{ sleep 10; while :; do tell "$1"; sleep 300; done; } 8<&- 9<&- &
+teller=$!
 set -e
 flock -x 8
 # So many runs share the machine, and the next one waits with the turn in its hand: more of them only make
@@ -322,6 +350,8 @@ until flock -w 180 "$lock" 9; do
 done
 exec 8<&-
 set +e
+kill $teller
+cut -d . -f 1 /proc/uptime >"$root/since"
 # Whoever started this waits for it to change the bounds.
 [ "$lock" = -s ] || { : >"$root/alone"; sleep 3; }
 # The cache's cleaning takes the target directory of a checkout once no build is on in it, though the command may still need
@@ -378,6 +408,8 @@ if [ -n "$shims" ]; then
       "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
   fi
 fi
+# The last thing a run does. The ref is of this run alone, so what an earlier one left is no answer.
+echo "$ref $code" >"$root/code"
 exit $code
 REMOTE
 )
@@ -476,7 +508,10 @@ run_on_host() {
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp $place \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d | gunzip)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room' '$own'; code=\$?; $after; wait \$watched; flock -u 4; exit \$code" <"$work/bundle"
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d | gunzip)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room' '$own'; code=\$?; \
+    if [ \$code = 0 ] && { systemctl -q is-active $unit || [ \"\$(cat $tmp/sv/$name/code)\" != '$ref 0' ]; }; then \
+      echo 'on-host: the wait for $name ended without its result, so this is no success' >&2; code=94; fi; \
+    $after; wait \$watched; flock -u 4; exit \$code" <"$work/bundle"
 }
 # What the host has already stays here.
 sent=refs/verify-sent/$host code=0
@@ -487,5 +522,5 @@ if [ $code = 93 ]; then
   code=0
   run_on_host || code=$?
 fi
-case $code in 75 | 9[0-3] | 255) ;; *) git update-ref "$sent/$name" "$snapshot" ;; esac
+case $code in 75 | 9[0-4] | 255) ;; *) git update-ref "$sent/$name" "$snapshot" ;; esac
 exit $code
