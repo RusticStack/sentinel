@@ -195,6 +195,67 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_waits_for_a_key_does_not_get_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join(METADATA_FILE), Durability::Normal).unwrap();
+        let master = dir.path().join("master.key");
+        Key::create(&master).unwrap();
+        let master = Key::load(&master).unwrap();
+        let [waits, has] = [WorkerId::new(), WorkerId::new()];
+        let write = |f: Write| store.writer().write(move |tx| f(tx)).unwrap();
+        let put = |edition| {
+            let key = windows_key::Sealed::new(&master, edition, "AAAAA-BBBBB-CCCCC-DDDDD-EEE12")
+                .unwrap();
+            write(Box::new(move |tx| {
+                windows_key::set(tx, Authority::HostLocal, None, &key, UnixMillis(1))
+            }));
+        };
+        let ask = |worker| {
+            write(Box::new(move |tx| {
+                ask(tx, Authority::HostLocal, None, worker, UnixMillis(8))
+            }));
+        };
+        write(Box::new(move |tx| {
+            tx.execute(
+                "INSERT INTO pools(id, name, kind, created_ms) VALUES (?1, 'shared', 1, 1)",
+                [[1u8; 16]],
+            )?;
+            for (n, worker) in [waits, has].into_iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO workers(id, pool_id, fingerprint, name, arch, capabilities, protocol, enrolled_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'x86_64', 0, 4, 1)",
+                    params![worker.as_bytes(), [1u8; 16], [n as u8; 32], n.to_string()],
+                )?;
+                said(
+                    tx,
+                    worker,
+                    &image("a", Licence::Trial { ends_ms: 100 }),
+                    UnixMillis(7),
+                )?;
+            }
+            Ok(())
+        }));
+        let asked = || -> Vec<bool> {
+            let shown = store.read(shown).unwrap();
+            shown.iter().map(|image| image.asked.is_some()).collect()
+        };
+
+        put("ServerStandard");
+        ask(waits);
+        ask(has);
+        write(Box::new(move |tx| give(tx, has, UnixMillis(9)).map(drop)));
+        put("ServerDatacenter");
+        assert_eq!(asked(), [false, true], "what a worker has goes on");
+        assert_eq!(store.read(waiting).unwrap(), []);
+
+        ask(waits);
+        write(Box::new(|tx| {
+            windows_key::remove(tx, Authority::HostLocal, None).map(drop)
+        }));
+        assert_eq!(asked(), [false, true]);
+    }
+
+    #[test]
     fn a_worker_gets_the_key_once_for_each_time_somebody_asked() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join(METADATA_FILE), Durability::Normal).unwrap();

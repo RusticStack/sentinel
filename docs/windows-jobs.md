@@ -55,7 +55,7 @@ With a product key of your own:
 1. On **Platform > Windows**, enter the edition and the key. Sentinel stores it sealed and shows only its last group. On the command line it is `sentinel admin windows set-key`, which reads the key from standard input.
 2. Press **Activate** beside the image, or run `sentinel admin windows activate --worker ID`.
 
-The worker then works on a copy of the image. It changes the edition in a machine without a network, starts it once more and looks at the edition. What goes wrong up to here costs no activation. Only then does a machine get to Microsoft, once, to activate. The image is replaced only by a Windows that says it is activated; otherwise the page shows Microsoft's reason and the image takes no jobs. Sentinel never tries again by itself.
+The worker then works on a copy of the image. It changes the edition in a machine without a network, starts it once more and looks at the edition. What goes wrong up to here costs no activation. Only then does a machine get to Microsoft, once, to activate. The image is replaced only by a Windows that says it is activated; otherwise the page shows Microsoft's reason and the image takes no jobs. Sentinel never tries again by itself. An activation that still waits for its worker is withdrawn when the key is replaced or removed.
 
 The key goes to that one worker, over the connection of the worker, for this one time. It is in memory there and never on its disk, except inside the machine that changes the edition, where every copy found is overwritten afterwards. A worker on [a machine where others have root](workers.md#a-machine-where-others-have-root) is given no key.
 
