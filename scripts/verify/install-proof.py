@@ -1040,7 +1040,7 @@ services:
     def beginning(self, run: str):
         """The job of a run that has written its first lines and has more to write."""
         seen = self.api.call("GET", f"/api/v1/runs/{run}")
-        if seen["state"] != "running" or "line 3 of" not in self.log(seen):
+        if seen["jobs"][0]["state"] != "running" or "line 3 of" not in self.log(seen):
             raise Failed(f"{run} is {seen['state']} and has not written yet")
         return seen["jobs"][0]
 
