@@ -2,15 +2,16 @@
 //! reclaimed. The VM-driving flows (building a snapshot, restoring one) are in the parent module.
 //!
 //! A snapshot is a booted, idle guest of one *shape* (image, vCPUs, memory, scratch size, network or not)
-//! that has not seen any job data: Firecracker's `state` file, its `mem` file (mapped copy-on-write by every
-//! restore, so the page cache backs all of them and each VM pays only for the pages it touches) and the
-//! scratch disk as it was at that moment, which every attempt clones before its restore. `meta.json` is
+//! that has not seen any job data: Firecracker's `state` file, its `mem` file (sparse: only the pages the guest wrote;
+//! mapped copy-on-write by every restore, so the page cache backs all of them and each VM pays only for the pages it
+//! touches) and the scratch disk as it was at that moment, which every attempt clones before its restore. `meta.json` is
 //! written last and is the marker that the snapshot is complete; its modification time is the last use.
 //!
 //! A snapshot is only ever valid against the exact bytes it was taken from: the root file system file
 //! (rebuilt images are new files with new identities), the guest kernel, the agent (its initramfs name carries
 //! the agent's digest), Firecracker and the host CPU and kernel that saved the device and CPU state. All of
-//! them are in the snapshot's name, so a changed input is a miss and the old directory is reclaimed.
+//! them are in the snapshot's name, so a changed input is a miss. The marker tells the inputs all images share, so
+//! that the snapshots of another agent, kernel or Firecracker are removed at the start of the worker.
 
 use std::{
     collections::HashMap,
@@ -19,21 +20,26 @@ use std::{
     os::fd::AsRawFd,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
 use super::{DIR, STAMP_AFTER};
 
 /// Changes with what a snapshot saves or where it expects to find it. A snapshot is a cache: another format is swept.
-const FORMAT: u64 = 2;
-/// A guest with more memory than this boots cold: its memory file would be written whole at every build.
-pub(super) const MAX_MEMORY_MIB: u64 = 8192;
+const FORMAT: u64 = 3;
+
+/// About what a snapshot of a guest with this much memory takes: what every guest writes while it boots, and what the
+/// kernel notes about each of its pages.
+fn expected_bytes(mib: u64) -> u64 {
+    (512 + mib / 32) << 20
+}
+
 /// Whether a snapshot of a guest with this much memory leaves the disk with room for a job that asks for no size, and half
 /// of that again for the images and caches jobs leave behind. A worker without the room for a job is offered none.
 pub(super) fn leaves_room(free: Option<u64>, mib: u64) -> bool {
     free.is_none_or(|free| {
-        crate::executor::job_disk_room(free.saturating_sub(mib << 20))
+        crate::executor::job_disk_room(free.saturating_sub(expected_bytes(mib)))
             >= sentinel_pipeline::schema::ResourcePolicy::DEFAULT
                 .default
                 .disk_bytes
@@ -107,33 +113,36 @@ fn host_identity() -> &'static str {
     })
 }
 
-/// The snapshot's name: the image's key (so the image's snapshots are found by prefix) and a digest of
-/// everything else the saved state depends on.
-pub(super) fn name(
-    image_key: &str,
-    rootfs: &str,
-    initrd: &Path,
-    kernel: &Path,
-    firecracker: &Path,
-    shape: &Shape,
-    boot_args: &str,
-) -> io::Result<String> {
+/// What every snapshot of a worker depends on, whatever its image and shape.
+pub(super) fn basis(initrd: &Path, kernel: &Path, firecracker: &Path) -> io::Result<String> {
     let text = format!(
-        "{FORMAT}\0{rootfs}\0{boot_args}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        "{FORMAT}\0{}\0{}\0{}\0{}\0{}",
         super::CPU_CONFIG,
         initrd.file_name().and_then(|n| n.to_str()).unwrap_or(""),
         file_identity(kernel)?,
         file_identity(firecracker)?,
         host_identity(),
-        shape.vcpus,
-        shape.mib,
-        shape.scratch_bytes,
-        shape.net,
     );
-    Ok(format!(
+    Ok(blake3::hash(text.as_bytes()).to_hex()[..16].to_owned())
+}
+
+/// The snapshot's name: the image's key (so the image's snapshots are found by prefix) and a digest of
+/// everything else the saved state depends on.
+pub(super) fn name(
+    image_key: &str,
+    rootfs: &str,
+    basis: &str,
+    shape: &Shape,
+    boot_args: &str,
+) -> String {
+    let text = format!(
+        "{rootfs}\0{boot_args}\0{basis}\0{}\0{}\0{}\0{}",
+        shape.vcpus, shape.mib, shape.scratch_bytes, shape.net,
+    );
+    format!(
         "{image_key}-{}",
         &blake3::hash(text.as_bytes()).to_hex()[..16]
-    ))
+    )
 }
 
 fn is_name(text: &str) -> bool {
@@ -151,17 +160,31 @@ fn allocated(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn meta_json(bytes: u64) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "format": FORMAT, "bytes": bytes }))
+/// What the marker says of a complete snapshot.
+struct Meta {
+    bytes: u64,
+    /// The [`basis`] it was made on.
+    basis: String,
+}
+
+fn meta_json(bytes: u64, basis: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "format": FORMAT, "bytes": bytes, "basis": basis }))
         .expect("a JSON value serializes")
 }
 
-fn parse_meta(bytes: &[u8]) -> Option<u64> {
+fn read_meta(snapshot: &Path) -> Option<Meta> {
+    parse_meta(&fs::read(snapshot.join("meta.json")).ok()?)
+}
+
+fn parse_meta(bytes: &[u8]) -> Option<Meta> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if value.get("format")?.as_u64()? != FORMAT {
         return None;
     }
-    value.get("bytes")?.as_u64()
+    Some(Meta {
+        bytes: value.get("bytes")?.as_u64()?,
+        basis: value.get("basis")?.as_str()?.to_owned(),
+    })
 }
 
 /// The complete snapshot `name`, stamping its last use when the stamp is old. A directory that is not complete
@@ -206,14 +229,14 @@ pub(super) fn staging(root: &Path, name: &str, nonce: &str) -> io::Result<PathBu
 
 /// Completes a staged snapshot: the marker is written after the files are in place, then the directory takes
 /// the snapshot's name. Another build of the same name that finished first wins and this one is removed.
-pub(super) fn publish(root: &Path, name: &str, staged: &Path) -> io::Result<()> {
+pub(super) fn publish(root: &Path, name: &str, basis: &str, staged: &Path) -> io::Result<()> {
     let bytes: u64 = ["state", "mem", "scratch.ext4"]
         .iter()
         .map(|f| allocated(&staged.join(f)))
         .sum();
     let marker = staged.join("meta.json");
     let tmp = staged.join("meta.json.tmp");
-    fs::write(&tmp, meta_json(bytes))?;
+    fs::write(&tmp, meta_json(bytes, basis))?;
     fs::rename(&tmp, &marker)?;
     let target = dir(root).join(name);
     match fs::rename(staged, &target) {
@@ -263,10 +286,7 @@ pub(super) fn bytes_by_image(root: &Path) -> HashMap<String, u64> {
         if !is_name(&name) {
             continue;
         }
-        let Some(bytes) = fs::read(entry.path().join("meta.json"))
-            .ok()
-            .and_then(|text| parse_meta(&text))
-        else {
+        let Some(Meta { bytes, .. }) = read_meta(&entry.path()) else {
             continue;
         };
         if let Some((key, _)) = name.split_once('-') {
@@ -274,6 +294,16 @@ pub(super) fn bytes_by_image(root: &Path) -> HashMap<String, u64> {
         }
     }
     out
+}
+
+/// Removes the snapshots that were made on another basis than this one: no VM will ask for them again. The count removed.
+pub(super) fn keep_only(root: &Path, basis: &str) -> usize {
+    let entries = fs::read_dir(dir(root)).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_name))
+        .filter(|entry| read_meta(&entry.path()).is_none_or(|meta| meta.basis != basis))
+        .filter(|entry| fs::remove_dir_all(entry.path()).is_ok())
+        .count()
 }
 
 /// Removes what no complete image owns and what is an old, abandoned build: snapshots of images that are gone,
@@ -299,10 +329,7 @@ pub(super) fn sweep(root: &Path, has_image: impl Fn(&str) -> bool, max_age: Dura
         } else if is_name(&name) {
             // No complete image owns it, or it is of a format this worker does not restore (never counted in
             // the budget, so nothing else would remove it).
-            let stale = fs::read(entry.path().join("meta.json"))
-                .ok()
-                .and_then(|text| parse_meta(&text))
-                .is_none();
+            let stale = read_meta(&entry.path()).is_none();
             (stale || !name.split_once('-').is_some_and(|(key, _)| has_image(key)))
                 && age >= max_age
         } else {
@@ -379,48 +406,26 @@ fn copy_extent(
     Ok(())
 }
 
-// ---------------------------------------------------------------- build coordination
+// ---------------------------------------------------------------- failed builds
 
-type Locks = Mutex<Vec<(String, Arc<Mutex<()>>)>>;
-
-fn locks() -> &'static Locks {
-    static LOCKS: Locks = Mutex::new(Vec::new());
-    &LOCKS
-}
-
-/// The lock of one snapshot's build: attempts that find it held boot cold instead of waiting.
-pub(super) fn build_lock(name: &str) -> Arc<Mutex<()>> {
-    let mut all = locks().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((_, lock)) = all.iter().find(|(n, _)| n == name) {
-        return Arc::clone(lock);
-    }
-    let lock = Arc::new(Mutex::new(()));
-    all.push((name.to_owned(), Arc::clone(&lock)));
-    lock
-}
-
-pub(super) fn release_build_lock(name: &str) {
-    let mut all = locks().lock().unwrap_or_else(|p| p.into_inner());
-    all.retain(|(n, lock)| n != name || Arc::strong_count(lock) > 1);
-}
-
-type Failures = Mutex<HashMap<String, Instant>>;
+type Failures = Mutex<HashMap<String, (Instant, String)>>;
 
 fn failures() -> &'static Failures {
     static FAILURES: OnceLock<Failures> = OnceLock::new();
     FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Whether a build of this snapshot failed recently enough that the shape boots cold without trying again.
-pub(super) fn recently_failed(name: &str) -> bool {
+/// Why a build of this snapshot failed, recently enough that the shape boots cold without trying again.
+pub(super) fn recently_failed(name: &str) -> Option<String> {
     let map = failures().lock().unwrap_or_else(|p| p.into_inner());
-    map.get(name).is_some_and(|at| at.elapsed() < RETRY_AFTER)
+    let (at, why) = map.get(name)?;
+    (at.elapsed() < RETRY_AFTER).then(|| why.clone())
 }
 
-pub(super) fn note_failure(name: &str) {
+pub(super) fn note_failure(name: &str, why: String) {
     let mut map = failures().lock().unwrap_or_else(|p| p.into_inner());
-    map.retain(|_, at| at.elapsed() < RETRY_AFTER);
-    map.insert(name.to_owned(), Instant::now());
+    map.retain(|_, (at, _)| at.elapsed() < RETRY_AFTER);
+    map.insert(name.to_owned(), (Instant::now(), why));
 }
 
 #[cfg(test)]
@@ -428,6 +433,7 @@ mod tests {
     use super::*;
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
+    const BASIS: &str = "0123456789abcdef";
 
     fn shape() -> Shape {
         Shape {
@@ -456,7 +462,8 @@ mod tests {
         args: &str,
     ) -> String {
         let (kernel, firecracker, initrd) = files;
-        name(KEY, rootfs, initrd, kernel, firecracker, shape, args).unwrap()
+        let basis = basis(initrd, kernel, firecracker).unwrap();
+        name(KEY, rootfs, &basis, shape, args)
     }
 
     fn plant(root: &Path, name: &str, bytes: usize) {
@@ -464,7 +471,7 @@ mod tests {
         for f in ["state", "mem", "scratch.ext4"] {
             fs::write(staged.join(f), vec![7u8; bytes]).unwrap();
         }
-        publish(root, name, &staged).unwrap();
+        publish(root, name, BASIS, &staged).unwrap();
     }
 
     #[test]
@@ -513,31 +520,18 @@ mod tests {
     fn a_replaced_kernel_agent_or_firecracker_is_a_different_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let (kernel, firecracker, initrd) = files(dir.path());
-        let args = "a";
-        let base = name(KEY, "r", &initrd, &kernel, &firecracker, &shape(), args).unwrap();
-        fs::write(&kernel, b"a longer kernel").unwrap();
-        assert_ne!(
-            base,
-            name(KEY, "r", &initrd, &kernel, &firecracker, &shape(), args).unwrap()
-        );
-        let newer = dir.path().join("initramfs-bbbb.cpio");
-        fs::write(&newer, b"x").unwrap();
-        assert_ne!(
-            name(KEY, "r", &initrd, &kernel, &firecracker, &shape(), args).unwrap(),
-            name(KEY, "r", &newer, &kernel, &firecracker, &shape(), args).unwrap()
-        );
-        assert!(
-            name(
-                KEY,
-                "r",
-                &initrd,
-                &dir.path().join("none"),
-                &firecracker,
-                &shape(),
-                args
-            )
-            .is_err()
-        );
+        let of = |initrd: &Path| basis(initrd, &kernel, &firecracker).unwrap();
+        let named = |basis: &str| name(KEY, "r", basis, &shape(), "a");
+        let own = of(&initrd);
+        assert_eq!(own, of(&initrd));
+        assert_ne!(own, of(&dir.path().join("initramfs-bbbb.cpio")));
+        for file in [&kernel, &firecracker] {
+            let before = of(&initrd);
+            fs::write(file, b"a longer one").unwrap();
+            assert_ne!(before, of(&initrd));
+            assert_ne!(named(&before), named(&of(&initrd)));
+        }
+        assert!(basis(&initrd, &dir.path().join("none"), &firecracker).is_err());
     }
 
     #[test]
@@ -572,7 +566,7 @@ mod tests {
         for f in ["state", "mem", "scratch.ext4"] {
             fs::write(second.join(f), b"2").unwrap();
         }
-        publish(root.path(), &n, &second).unwrap();
+        publish(root.path(), &n, BASIS, &second).unwrap();
         assert!(!second.exists());
         let kept = open(root.path(), &n).unwrap();
         assert_eq!(fs::read(&kept.mem).unwrap(), vec![7u8; 8]);
@@ -690,27 +684,46 @@ mod tests {
     #[test]
     fn a_snapshot_is_not_built_where_it_would_leave_no_room_for_a_job() {
         const GIB: u64 = 1 << 30;
-        assert!(leaves_room(Some(22 * GIB), 4096));
-        assert!(!leaves_room(Some(20 * GIB), 4096));
-        assert!(leaves_room(Some(20 * GIB), 1024));
+        assert!(leaves_room(Some(19 * GIB), 4096));
+        assert!(!leaves_room(Some(17 * GIB), 4096));
         assert!(!leaves_room(Some(2 * GIB), 4096));
         assert!(leaves_room(None, 4096));
     }
 
     #[test]
-    fn a_failed_build_is_not_retried_at_once_and_a_held_lock_is_seen() {
+    fn a_failed_build_is_not_retried_at_once_and_says_why() {
         let n = format!("{KEY}-failedfailedfail");
-        assert!(!recently_failed(&n));
-        note_failure(&n);
-        assert!(recently_failed(&n));
-        let lock = build_lock(&n);
-        let held = lock.try_lock().unwrap();
-        assert!(
-            build_lock(&n).try_lock().is_err(),
-            "a second builder must see the lock held"
+        assert_eq!(recently_failed(&n), None);
+        note_failure(&n, "no guest".into());
+        assert_eq!(recently_failed(&n).as_deref(), Some("no guest"));
+    }
+
+    #[test]
+    fn a_start_keeps_only_the_snapshots_of_its_own_agent_kernel_and_firecracker() {
+        let root = tempfile::tempdir().unwrap();
+        let (own, other, old) = (
+            format!("{KEY}-aaaaaaaaaaaaaaaa"),
+            format!("{KEY}-bbbbbbbbbbbbbbbb"),
+            format!("{KEY}-cccccccccccccccc"),
         );
-        drop(held);
-        drop(lock);
-        release_build_lock(&n);
+        plant(root.path(), &own, 4);
+        plant(root.path(), &old, 4);
+        let staged = staging(root.path(), &other, "t").unwrap();
+        for f in ["state", "mem", "scratch.ext4"] {
+            fs::write(staged.join(f), b"x").unwrap();
+        }
+        publish(root.path(), &other, "another agent", &staged).unwrap();
+        // As the format before wrote it, which did not say what it was made on.
+        fs::write(
+            dir(root.path()).join(&old).join("meta.json"),
+            br#"{"format":1,"bytes":4}"#,
+        )
+        .unwrap();
+        let building = staging(root.path(), &own, "x").unwrap();
+        assert_eq!(keep_only(root.path(), BASIS), 2);
+        assert!(open(root.path(), &own).is_some());
+        assert!(!dir(root.path()).join(&other).exists());
+        assert!(!dir(root.path()).join(&old).exists());
+        assert!(building.exists(), "a build may be running");
     }
 }

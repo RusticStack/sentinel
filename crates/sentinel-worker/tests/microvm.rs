@@ -126,6 +126,7 @@ fn start_with(
         Network::None,
     )
     .unwrap();
+    microvm::settle_templates(root);
     (attempt, vm)
 }
 
@@ -1247,7 +1248,7 @@ fn cancel_to_gone(
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    // The first VM of a shape builds its snapshot; the measured one restores it, as a worker's VMs do.
+    // The first VM of a shape has its snapshot made; the measured one restores it, as a worker's VMs do.
     let (_, warm) = start_net(root.path(), setup, workspace.path(), &network);
     warm.destroy().unwrap();
     let (attempt, vm) = start_net(root.path(), setup, workspace.path(), &network);
@@ -1660,6 +1661,8 @@ fn start_net(
     )
     .unwrap();
     eprintln!("start report: {:?}", vm.start_report());
+    // Nobody but a test waits for it, which has to know what is there, and must not end while a VM is.
+    microvm::settle_templates(root);
     (attempt, vm)
 }
 
@@ -1688,18 +1691,15 @@ fn nothing_left(root: &std::path::Path, attempts: &[AttemptId]) {
 
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
-fn the_first_vm_of_a_shape_builds_a_snapshot_and_the_next_ones_restore_it_with_their_own_state() {
+fn the_first_vm_of_a_shape_boots_cold_and_the_next_ones_restore_a_snapshot_with_their_own_state() {
     let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let (a_id, a) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     let first = a.start_report().clone();
-    assert_eq!(first.mode, microvm::Start::Restored, "{first:?}");
-    assert!(
-        first.snapshot_built && first.fallback.is_none(),
-        "{first:?}"
-    );
+    assert_eq!(first.mode, microvm::Start::Cold, "{first:?}");
+    assert!(first.fallback.is_none(), "{first:?}");
     assert_eq!(snapshots(root.path()).len(), 1);
 
     // State this attempt writes: into the image overlay (the scratch disk), its memory and its random stream.
@@ -1717,10 +1717,7 @@ fn the_first_vm_of_a_shape_builds_a_snapshot_and_the_next_ones_restore_it_with_t
     eprintln!("second start (restore): {:?}", started.elapsed());
     let second = b.start_report().clone();
     assert_eq!(second.mode, microvm::Start::Restored, "{second:?}");
-    assert!(
-        !second.snapshot_built && second.fallback.is_none(),
-        "{second:?}"
-    );
+    assert!(second.fallback.is_none(), "{second:?}");
     assert_eq!(snapshots(root.path()).len(), 1, "the snapshot is shared");
     let seen = b
         .exec(
@@ -1779,7 +1776,7 @@ fn with_snapshots_off_every_vm_boots_cold_and_makes_none() {
     let (id, vm) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     let report = vm.start_report().clone();
     assert_eq!(report.mode, microvm::Start::Cold);
-    assert!(report.fallback.is_none() && !report.snapshot_built);
+    assert!(report.fallback.is_none());
     assert!(snapshots(root.path()).is_empty());
     vm.destroy().unwrap();
     nothing_left(root.path(), &[id]);
@@ -1819,10 +1816,12 @@ fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt()
     );
 
     let (c_id, c) = start_net(root.path(), &setup, workspace.path(), &Network::None);
-    assert_eq!(c.start_report().mode, microvm::Start::Restored);
-    assert!(c.start_report().snapshot_built);
+    assert_eq!(c.start_report().mode, microvm::Start::Cold);
     c.destroy().unwrap();
-    nothing_left(root.path(), &[id, b_id, c_id]);
+    let (d_id, d) = start_net(root.path(), &setup, workspace.path(), &Network::None);
+    assert_eq!(d.start_report().mode, microvm::Start::Restored);
+    d.destroy().unwrap();
+    nothing_left(root.path(), &[id, b_id, c_id, d_id]);
 }
 
 #[test]
@@ -1953,13 +1952,15 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
     pull();
     let root = tempfile::tempdir().unwrap();
     let (wa, wb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_, first) = start_net(root.path(), &setup, wa.path(), &Network::None);
+    first.destroy().unwrap();
     let (a_id, a) = start_net(root.path(), &setup, wa.path(), &Network::None);
     assert_eq!(a.start_report().mode, microvm::Start::Restored);
     let snapshot = snapshots(root.path()).remove(0);
     let pristine = snapshot_digests(&snapshot);
     let (b_id, b) = start_net(root.path(), &setup, wb.path(), &Network::None);
     assert_eq!(b.start_report().mode, microvm::Start::Restored);
-    assert!(!b.start_report().snapshot_built && b.start_report().fallback.is_none());
+    assert!(b.start_report().fallback.is_none());
 
     // Each attempt's scratch disk is a file of its own, not the snapshot's.
     let vms = root.path().join(microvm::DIR).join("vms");
@@ -2083,7 +2084,6 @@ fn a_snapshot_restores_after_the_data_directory_moved() {
     fs::create_dir(&before).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let (a_id, a) = start_net(&before, &setup, workspace.path(), &Network::None);
-    assert!(a.start_report().snapshot_built);
     a.destroy().unwrap();
     assert_eq!(snapshots(&before).len(), 1);
 
@@ -2093,7 +2093,7 @@ fn a_snapshot_restores_after_the_data_directory_moved() {
     let report = b.start_report().clone();
     assert_eq!(report.mode, microvm::Start::Restored, "{report:?}");
     assert!(
-        !report.snapshot_built && report.fallback.is_none(),
+        report.fallback.is_none(),
         "the moved snapshot was not used as it was: {report:?}"
     );
     assert_eq!(snapshots(&after).len(), 1);
@@ -2114,7 +2114,6 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
     let scratch = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let (a_id, a) = start_net(root.path(), &setup, workspace.path(), &Network::None);
-    assert!(a.start_report().snapshot_built);
     a.destroy().unwrap();
     assert_eq!(snapshots(root.path()).len(), 1);
 
@@ -2130,8 +2129,9 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
     )
     .unwrap();
     let (b_id, b) = start_net(root.path(), &changed, workspace.path(), &Network::None);
-    assert!(
-        b.start_report().snapshot_built,
+    assert_eq!(
+        b.start_report().mode,
+        microvm::Start::Cold,
         "a changed agent restored the old snapshot: {:?}",
         b.start_report()
     );
@@ -2143,8 +2143,9 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
     other.kernel = scratch.path().join("vmlinux");
     fs::copy(&setup.kernel, &other.kernel).unwrap();
     let (c_id, c) = start_net(root.path(), &other, workspace.path(), &Network::None);
-    assert!(
-        c.start_report().snapshot_built,
+    assert_eq!(
+        c.start_report().mode,
+        microvm::Start::Cold,
         "a different kernel file restored the old snapshot: {:?}",
         c.start_report()
     );
@@ -2153,9 +2154,98 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
 
     // And the original setup still finds its own.
     let (d_id, d) = start_net(root.path(), &setup, workspace.path(), &Network::None);
-    assert!(!d.start_report().snapshot_built && d.start_report().fallback.is_none());
+    assert_eq!(d.start_report().mode, microvm::Start::Restored);
     d.destroy().unwrap();
-    nothing_left(root.path(), &[a_id, b_id, c_id, d_id]);
+
+    // A worker that starts with the changed agent keeps only what that one uses: its snapshot and its initramfs.
+    assert_eq!(microvm::remove_former(root.path(), &changed).unwrap(), 3);
+    assert_eq!(snapshots(root.path()).len(), 1);
+    let (e_id, e) = start_net(root.path(), &changed, workspace.path(), &Network::None);
+    assert_eq!(e.start_report().mode, microvm::Start::Restored);
+    e.destroy().unwrap();
+    nothing_left(root.path(), &[a_id, b_id, c_id, d_id, e_id]);
+}
+
+/// Only what the guest wrote is in the file, and a guest that starts from it finds the rest of its memory zeroed.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_snapshot_is_as_small_as_what_its_guest_touched_and_the_rest_of_the_memory_works() {
+    use std::os::unix::fs::MetadataExt as _;
+    let setup = setup();
+    pull();
+    for gib in [4, 12] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            cpu_millis: 2000,
+            memory_bytes: gib << 30,
+            ..limits()
+        };
+        let start = || start_with(root.path(), &setup, workspace.path(), &[], limits).1;
+        start().destroy().unwrap();
+        let mem = snapshots(root.path()).remove(0).join("mem");
+        let meta = fs::metadata(&mem).unwrap();
+        let held = meta.blocks() * 512;
+        eprintln!("{gib} GiB: {} MiB of {}", held >> 20, meta.len() >> 20);
+        assert!(meta.len() >= gib << 30);
+        assert!(held < 1 << 30, "{held}");
+        let vm = start();
+        assert_eq!(vm.start_report().mode, microvm::Start::Restored);
+        eprintln!("restored: {:?}", vm.start_report());
+        // Past what the template ever had in its page cache, so in pages that are holes in the file.
+        let ran = vm
+            .exec(
+                &sh(
+                    "head -c 1500M /dev/zero > /dev/shm/z; cmp -n 1572864000 /dev/shm/z /dev/zero; echo same",
+                    120,
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(text(&ran.stdout), "same", "{}", text(&ran.stderr));
+        vm.destroy().unwrap();
+    }
+}
+
+/// The worker does not leave the VM of a snapshot that is being made behind.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_worker_that_ends_takes_the_snapshot_being_made_with_it() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let executor = sentinel_worker::executor::Executor::start(
+        root.path().into(),
+        WorkerId::new(),
+        |_| {},
+        false,
+    )
+    .unwrap();
+    let vm = Vm::start(
+        root.path(),
+        &setup,
+        WorkerId::new(),
+        AttemptId::new(),
+        IMAGE,
+        limits(),
+        workspace.path(),
+        &[],
+        &Store::Shared,
+        Network::None,
+    )
+    .unwrap();
+    assert_eq!(vm.start_report().mode, microvm::Start::Cold);
+    vm.destroy().unwrap();
+    // While it boots: the VM is there, or its directory is about to be.
+    std::thread::sleep(Duration::from_millis(150));
+    let making = microvm::owned(root.path());
+    let began = Instant::now();
+    executor.shutdown(Duration::from_secs(10));
+    eprintln!("{making:?} ended after {:?}", began.elapsed());
+    assert_eq!(making.len(), 1, "the template was not caught at work");
+    nothing_left(root.path(), &making);
+    assert!(snapshots(root.path()).is_empty());
 }
 
 // ---------------------------------------------------------------- network
