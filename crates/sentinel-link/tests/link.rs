@@ -2292,6 +2292,164 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
     process.stop().unwrap();
 }
 
+struct HalfSent {
+    process: WorkerProcess,
+    recorder: Arc<Recorder>,
+    offers: mpsc::Receiver<(Offer, Instant)>,
+    reporter: session::Reporter,
+    worker: WorkerId,
+    offer: Offer,
+}
+
+/// A worker that holds a job and has sent half of the one file of its artifact.
+fn half_sent(d: &Deployment) -> HalfSent {
+    let secret = d.enrollment(60_000);
+    let (recorder, offers) = Recorder::new();
+    let id = WorkerId::new();
+    let process = WorkerProcess::start(
+        d,
+        Identity::generate("w").unwrap(),
+        id,
+        Some(secret),
+        Arc::clone(&recorder),
+    );
+    process.wait_for("Connected", 1);
+    d.objects.set_deployment(limits(8));
+    d.run(PAIR_PIPELINE);
+    let offer = offers.recv_timeout(Duration::from_secs(10)).unwrap().0;
+    let attempt = offer.attempt;
+    let reporter = recorder.reporter.lock().unwrap().clone().unwrap();
+    eventually("the attempt is held", || {
+        let held = d.store.read(|c| dispatch::held_by(c, id)).unwrap();
+        held.iter().any(|h| h.acknowledged)
+    });
+    reporter.artifact_begin(attempt, "dist").unwrap();
+    eventually("grant", || granted(&recorder, attempt, "dist"));
+    offer_files(&reporter, attempt, "dist", &[("out/a.bin", 6, b"123")]);
+    reporter
+        .artifact_file(attempt, "out/a.bin", 6, 0o644)
+        .unwrap();
+    reporter.artifact_data(attempt, 0, b"123").unwrap();
+    eventually("the half-sent entry is staged", || staged_bytes(d) == 3);
+    HalfSent {
+        process,
+        recorder,
+        offers,
+        reporter,
+        worker: id,
+        offer,
+    }
+}
+
+/// The writer gives no answer in time to whoever asks for the end of an attempt, and writes it all the same.
+fn an_end_written_unheard(ask: impl FnOnce(&Deployment, &session::Reporter, WorkerId, &Offer)) {
+    let d = deployment();
+    let half = half_sent(&d);
+    let store = Arc::clone(&d.store);
+    let (begun, begins) = std::sync::mpsc::channel();
+    let stalled = thread::spawn(move || {
+        // Longer than anyone waits for the writer, and over before the dispatcher tries again.
+        let _ = store.writer().raw(move |_| {
+            let _ = begun.send(());
+            thread::sleep(Duration::from_secs(11));
+            Ok(())
+        });
+    });
+    begins.recv().unwrap();
+    ask(&d, &half.reporter, half.worker, &half.offer);
+    stalled.join().unwrap();
+    eventually("the staged bytes are gone", || staged_bytes(&d) == 0);
+    half.process.stop().unwrap();
+}
+
+#[test]
+fn an_upload_that_is_being_synced_when_its_job_ends_does_not_hold_up_the_next_offer() {
+    let d = deployment();
+    let half = half_sent(&d);
+    let attempt = half.offer.attempt;
+    let deadline = Duration::from_secs(10);
+    // The other job of the same run.
+    half.offers.recv_timeout(deadline).unwrap();
+    d.controller().while_upload_syncs(attempt, || {
+        d.store.leases().cut(half.worker, attempt, UnixMillis(0));
+        d.controller().wake();
+        eventually("the job has ended", || {
+            d.state(half.offer.job).is_terminal()
+        });
+        let (_, jobs) = d.run(PAIR_PIPELINE);
+        let next = half.offers.recv_timeout(deadline).unwrap().0;
+        assert!(jobs.contains(&next.job));
+        assert_eq!(staged_bytes(&d), 3);
+    });
+    eventually("the staged bytes are gone", || staged_bytes(&d) == 0);
+    half.process.stop().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_that_ends_before_its_output_is_synced_does_not_cost_the_worker_its_connection() {
+    let d = deployment();
+    let half = half_sent(&d);
+    let other = half.offers.recv_timeout(Duration::from_secs(10)).unwrap().0;
+    // A log is opened by reading what it lacks. From a pipe that waits until somebody writes, and so the test decides
+    // when the controller goes on.
+    let gate = |offer: &Offer| {
+        let dir = d.logs.attempt_dir(offer.run, offer.job, offer.attempt);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("holes");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        pipe
+    };
+    let open = |pipe: &std::path::Path| {
+        drop(std::fs::OpenOptions::new().write(true).open(pipe).unwrap());
+    };
+    let (ending, going_on) = (gate(&half.offer), gate(&other));
+    half.reporter.log(half.offer.attempt, &line(1)).unwrap();
+    half.reporter.log(other.attempt, &line(1)).unwrap();
+    // Both have arrived when the first is stored, so they are synced together.
+    thread::sleep(Duration::from_millis(200));
+    open(&ending);
+    let stats = d.controller().stats();
+    eventually("the first line is stored", || {
+        stats.log_frames.load(Ordering::SeqCst) == 1
+    });
+    d.store
+        .leases()
+        .cut(half.worker, half.offer.attempt, UnixMillis(0));
+    d.controller().wake();
+    eventually("the ended job is let go of", || staged_bytes(&d) == 0);
+    open(&going_on);
+    eventually("the other job's line is acknowledged", || {
+        let acks = half.recorder.log_acks.lock().unwrap();
+        acks.contains(&(other.attempt, 1))
+    });
+    assert_eq!(stats.bulk_attached.load(Ordering::SeqCst), 1);
+    half.process.stop().unwrap();
+}
+
+#[test]
+fn a_decline_that_was_written_unheard_lets_go_of_what_the_attempt_had_begun() {
+    an_end_written_unheard(|_, reporter, _, offer| {
+        reporter.decline(offer.attempt, offer.fence).unwrap();
+    });
+}
+
+#[test]
+fn an_abandon_that_was_written_unheard_lets_go_of_what_the_attempt_had_begun() {
+    an_end_written_unheard(|_, reporter, _, offer| {
+        reporter.abandon(offer.attempt, offer.fence).unwrap();
+    });
+}
+
+#[test]
+fn a_lease_that_ran_out_unheard_lets_go_of_what_the_attempt_had_begun() {
+    an_end_written_unheard(|d, _, id, offer| {
+        d.store.leases().cut(id, offer.attempt, UnixMillis(0));
+        d.controller().wake();
+    });
+}
+
 /// Bytes under the objects store's staging directory: what an in-flight publication has written but not committed.
 fn staged_bytes(d: &Deployment) -> u64 {
     let tmp = d

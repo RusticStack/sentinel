@@ -109,10 +109,6 @@ impl Inner {
                             .expired
                             .fetch_add(swept.done as u64, Ordering::Relaxed);
                         self.swept("expire", swept);
-                        for (attempt, _, _) in due {
-                            self.logs.forget(attempt);
-                            self.cancel_publication(attempt);
-                        }
                     }
                     Err(e) => self.failed(false, "expire", &e),
                 }

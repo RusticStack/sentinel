@@ -4,6 +4,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc::Receiver,
     },
     thread,
 };
@@ -108,14 +109,20 @@ impl Inner {
         }
     }
 
-    pub(super) fn released(&self, worker: WorkerId, attempt: AttemptId) {
-        self.logs.forget(attempt);
-        self.cancel_publication(attempt);
-        if let Some(peer) = self.peer(worker) {
-            peer.logging
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&attempt);
+    /// Lets go of what is kept in memory and staged for attempts that have ended. On a thread of its own: it waits for an
+    /// upload that is just being synced, and dispatch must not.
+    ///
+    /// Their logs stay open: a connection may hold lines it has yet to sync and acknowledge. The end of a log closes it,
+    /// and `LogStore::close_idle` one whose end never comes.
+    pub(super) fn release_loop(&self, ends: &Receiver<(WorkerId, AttemptId)>) {
+        for (worker, attempt) in ends {
+            self.cancel_publication(attempt);
+            if let Some(peer) = self.peer(worker) {
+                peer.logging
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&attempt);
+            }
         }
     }
 }
@@ -285,7 +292,6 @@ impl SessionHandler for Inner {
         });
         if settled.is_ok() {
             self.stats.abandoned.fetch_add(1, Ordering::Relaxed);
-            self.released(worker, attempt);
             self.wake();
         } else {
             self.stats.stale_reports.fetch_add(1, Ordering::Relaxed);
