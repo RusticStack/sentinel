@@ -401,6 +401,12 @@ if [ -f "$dir/egress.nft" ]; then
 		printf '%s\n' "$said" | sed -n 's/^.*Error: /sentinel: the rules of the job'"'"'s network: /p' >&2
 		exit 1
 	fi
+	# It succeeds with no rules when SELinux gives it /dev/null for what it may not read. It loads all or nothing, so the
+	# last table stands for the rest.
+	if ! nft list table ip6 sentinel_vm6 >/dev/null 2>&1; then
+		echo "sentinel: the rules of the job's network: nft did not read them" >&2
+		exit 1
+	fi
 fi
 jail_file() {
 	: > "$dir/$2"
@@ -532,6 +538,31 @@ mod tests {
         assert_eq!(complaint(said), "conflicting intervals specified");
         assert_eq!(complaint(b"10.20.0.0/16\n"), "nft refused them");
         assert!(NETNS_SCRIPT.contains("sed -n 's/^.*Error: /"));
+    }
+
+    #[test]
+    fn a_vm_does_not_start_when_nft_loaded_nothing_and_said_nothing() {
+        let rules = Policy::new(&[], &Guard::default()).guest_rules();
+        let last = rules.rsplit("\ntable ").next().unwrap();
+        assert!(last.starts_with("ip6 sentinel_vm6 {"), "{last}");
+        let (_, load) = NETNS_SCRIPT.split_once("\trules=$(").unwrap();
+        let (load, _) = load.split_once("\nfi\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("egress.nft"), rules).unwrap();
+        // Real nft exits with 0 for `-f - </dev/null` too, and with 1 for `list` of a table that is not there.
+        for (listed, starts) in [(1, false), (0, true)] {
+            let script = format!(
+                "set -eu\ndir=$1\nnft() {{ if [ \"$1\" = list ]; then return {listed}; fi; cat >/dev/null; }}\nrules=$({load}\n"
+            );
+            let run = std::process::Command::new("sh")
+                .args(["-c", &script, "sh"])
+                .arg(dir.path())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stderr);
+            assert_eq!(run.status.success(), starts, "{said}");
+            assert_eq!(said.contains("nft did not read them"), !starts, "{said}");
+        }
     }
 
     #[test]
