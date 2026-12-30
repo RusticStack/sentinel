@@ -27,7 +27,7 @@ $at = (Find $window 'Descendants' $element::NameProperty 'press').GetClickablePo
 "in front before the first click: $([Desktop]::Named([Desktop]::GetForegroundWindow()))"
 [Desktop]::Click($at.X, $at.Y)
 Check 'clicks' ([Desktop]::Clicks) 1
-$box = (Find $window 'Descendants' $element::ControlTypeProperty ([Windows.Automation.ControlType]::Edit)).Current.BoundingRectangle
+$box = $element::FromHandle([Desktop]::BoxHandle()).Current.BoundingRectangle
 "in front before the second click: $([Desktop]::Named([Desktop]::GetForegroundWindow()))"
 "at the box: $([Desktop]::At($box.X + 10, $box.Y + 8))"
 [Desktop]::Click($box.X + 10, $box.Y + 8)

@@ -115,6 +115,8 @@ public static class Desktop
     static TextBox Box;
     public static int Clicks;
 
+    public static IntPtr BoxHandle() { return (IntPtr)Window.Invoke((Func<IntPtr>)(() => Box.Handle)); }
+
     public static string Focused()
     {
         return (string)Window.Invoke((Func<string>)(() => Window.ActiveControl.Name + " focused " + Window.ActiveControl.Focused));

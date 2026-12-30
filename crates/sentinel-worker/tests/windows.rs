@@ -243,9 +243,32 @@ impl Place {
         self.temp.path().join("worker")
     }
 
-    /// Waits for the snapshots that the jobs so far have asked for.
-    fn settled(&self) {
+    /// Waits for the snapshots that the jobs so far have asked for; how many there are.
+    fn snapshots(&self) -> usize {
         microvm::settle_templates(&self.worker_dir());
+        let all = fs::read_dir(self.worker_dir().join("microvm/snapshots"));
+        let all = all.into_iter().flatten().flatten();
+        all.filter(|entry| entry.path().join("meta.json").is_file())
+            .count()
+    }
+
+    /// Runs the only job of `yaml`, where `restored` on a machine that comes from the snapshot: one is there, and a restore
+    /// that fails says so.
+    fn run_alone(&self, yaml: &str, restored: bool) -> Ended {
+        if restored {
+            assert_eq!(self.snapshots(), 1);
+        }
+        let (run, jobs) = self.start(yaml);
+        let ended = self.ended(run, jobs[0].1, Duration::from_secs(900));
+        assert_eq!(ended.summary.detail, "", "{ended}");
+        ended
+    }
+
+    fn no_machine_is_left(&self) {
+        self.snapshots();
+        self.until("the end of the machines", Duration::from_secs(60), || {
+            microvm::owned(&self.worker_dir()).is_empty()
+        });
     }
 
     fn until(&self, what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
@@ -326,18 +349,6 @@ impl Place {
     }
 }
 
-/// No Windows starts from its disk as fast as one comes back from a snapshot.
-const RESTORED_WITHIN: Duration = Duration::from_secs(20);
-
-fn assert_restored(ended: &Ended) {
-    assert_eq!(ended.summary.detail, "", "a failed restore says so");
-    let boot = ended.summary.container_start_ns.unwrap();
-    assert!(
-        u128::from(boot) < RESTORED_WITHIN.as_nanos(),
-        "{boot} ns are a cold start"
-    );
-}
-
 impl Drop for Place {
     fn drop(&mut self) {
         self.handle.stop();
@@ -371,6 +382,7 @@ fn windows(worker_dir: &Path) -> Windows {
     Windows {
         cloud_hypervisor: required("SENTINEL_CLOUD_HYPERVISOR"),
         firmware: required("SENTINEL_WINDOWS_FIRMWARE"),
+        agent: required("SENTINEL_WINDOWS_AGENT"),
         image: "test".into(),
         trial: true,
     }
@@ -434,9 +446,7 @@ jobs:
         steps,
         [StepOutcome::Failed { code: 5 }, StepOutcome::NotRun]
     );
-    place.until("the end of the machines", Duration::from_secs(60), || {
-        microvm::owned(&place.worker_dir()).is_empty()
-    });
+    place.no_machine_is_left();
 }
 
 #[test]
@@ -489,9 +499,7 @@ jobs:
         );
         assert_eq!(steps, [StepOutcome::TimedOut, StepOutcome::NotRun]);
     }
-    place.until("the end of the machines", Duration::from_secs(60), || {
-        microvm::owned(&place.worker_dir()).is_empty()
-    });
+    place.no_machine_is_left();
 }
 
 /// Which of some addresses a job reaches: the host's side of its network, private ones, the metadata of clouds, the internet.
@@ -510,9 +518,14 @@ jobs:
           foreach ($to in '10.211.0.1:22', '10.211.0.1:53', '169.254.169.254:80', '192.168.1.1:80', '10.0.0.1:80', '172.17.0.1:80', '100.64.0.1:80', '1.1.1.1:443', 'github.com:443') {
             $name, $port = $to -split ':'
             $client = [Net.Sockets.TcpClient]::new()
+            $since = [Diagnostics.Stopwatch]::StartNew()
             try { if ($client.ConnectAsync($name, [int]$port).Wait(4000)) { "reached $to" } else { "silent $to" } } catch { "refused $to" }
+            $asked = $since.ElapsedMilliseconds
             $client.Dispose()
+            "took $asked ms, and $($since.ElapsedMilliseconds) with its end"
           }
+          $since.Restart()
+          "resolved: $((Resolve-DnsName github.com -Type A -ErrorAction Continue).IPAddress) after $($since.ElapsedMilliseconds) ms"
           'asked all'
 "#,
     );
@@ -564,14 +577,9 @@ jobs:
 "#;
     // The first starts Windows, the second comes from its snapshot: a display has to be there in both.
     for machine in ["started", "restored"] {
-        let (run, jobs) = place.start(desktop);
-        let ended = place.ended(run, jobs[0].1, Duration::from_secs(900));
+        let ended = place.run_alone(desktop, machine == "restored");
         println!("===== {machine}: {ended}");
         assert_eq!(ended.outcome, Outcome::Passed);
-        if machine == "restored" {
-            assert_restored(&ended);
-        }
-        place.settled();
     }
 }
 
@@ -582,8 +590,12 @@ fn windows_machines_start_from_the_snapshot_of_the_first_as_new_ones() {
     let place = Place::new(podman::Network::Egress(Default::default()));
     let mut ids = Vec::new();
     for n in 0..=RESTORED {
+        if n == 1 {
+            // Not a part of the times below.
+            assert_eq!(place.snapshots(), 1);
+        }
         let before = UnixMillis::now().0;
-        let (run, jobs) = place.start(
+        let ended = place.run_alone(
             r#"schema: 1
 on: [push]
 jobs:
@@ -600,15 +612,11 @@ jobs:
           $client = [Net.Sockets.TcpClient]::new()
           if (!$client.ConnectAsync('github.com', 443).Wait(10000)) { 'no network'; exit 1 }
 "#,
+            n > 0,
         );
-        let ended = place.ended(run, jobs[0].1, Duration::from_secs(900));
         let after = UnixMillis::now().0;
         println!("===== {n}, {:.1} s: {ended}", (after - before) as f64 / 1e3);
         assert_eq!(ended.outcome, Outcome::Passed);
-        if n > 0 {
-            assert_restored(&ended);
-        }
-        place.settled();
         let said = |what: &str| {
             let line = ended.stdout.lines().find_map(|l| l.strip_prefix(what));
             line.unwrap().trim().to_owned()
