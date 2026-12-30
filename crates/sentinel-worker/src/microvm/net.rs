@@ -114,14 +114,22 @@ pub struct Guard {
     pub private: Arc<[Net]>,
 }
 
+/// What of the guest's the namespace itself takes. Nothing the guest begins is among it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answers {
+    None,
+    /// Those of the agent, which the worker reaches over this network and not over vsock.
+    Agent,
+    All,
+}
+
 /// The destinations a sandbox granted egress is refused, as nftables rules for its own network namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     nets: BTreeSet<Net>,
     private: BTreeSet<Net>,
     endpoints: BTreeSet<(Ipv4Addr, u16)>,
-    /// The worker reaches the guest's agent over this network and not over vsock.
-    agent: bool,
+    answers: Answers,
     /// Whether the guest gets out at all.
     egress: bool,
 }
@@ -143,7 +151,7 @@ impl Policy {
                     SocketAddr::V6(_) => None,
                 })
                 .collect(),
-            agent: false,
+            answers: Answers::None,
             egress: true,
         }
     }
@@ -151,7 +159,7 @@ impl Policy {
     /// Lets the answers of the guest's agent in, and still nothing that the guest begins.
     pub fn with_agent(self) -> Policy {
         Policy {
-            agent: true,
+            answers: Answers::Agent,
             ..self
         }
     }
@@ -239,11 +247,15 @@ impl Policy {
             out,
             "\t\ttype filter hook input priority filter; policy accept;"
         );
-        if self.agent {
+        let from = match self.answers {
+            Answers::None => None,
+            Answers::Agent => Some(format!(" tcp sport {}", sentinel_protocol::agent::PORT)),
+            Answers::All => Some(String::new()),
+        };
+        if let Some(from) = from {
             let _ = writeln!(
                 out,
-                "\t\tiifname \"{TAP}\" ip saddr {GUEST} tcp sport {} ct state established ct direction reply accept",
-                sentinel_protocol::agent::PORT
+                "\t\tiifname \"{TAP}\" ip saddr {GUEST}{from} ct state established ct direction reply accept"
             );
         }
         let _ = writeln!(out, "\t\tiifname \"{TAP}\" drop");
@@ -302,6 +314,19 @@ impl Policy {
         let _ = writeln!(out, "}}");
         out
     }
+}
+
+/// The rules of the namespace in which the image of a guest is built. Programs in it fetch the parts and speak to the guest,
+/// so they are refused what a container is, and the guest what every guest is.
+pub(super) fn build_rules(host_addresses: &[Ipv4Addr], guard: &Guard) -> String {
+    let policy = Policy::new(host_addresses, guard);
+    let mut beside = policy.clone();
+    beside.private = disjoint(beside.private.into_iter().chain([VM_NET]));
+    let guest = Policy {
+        answers: Answers::All,
+        ..policy
+    };
+    beside.container_rules() + &guest.guest_rules()
 }
 
 fn mask(prefix: u8) -> u32 {
@@ -819,6 +844,97 @@ mod tests {
         let answers = input.find("sport 1024 ct state established ct direction reply accept");
         assert!(answers.unwrap() < input.find("iifname \"vmtap\" drop").unwrap());
         assert_eq!(open.lines().count(), closed.lines().count() + 1);
+    }
+
+    #[test]
+    fn the_build_of_an_image_reaches_nothing_a_job_does_not() {
+        let guard = Guard {
+            private: [Net::private("10.20.0.0/16").unwrap()].into(),
+            ..Guard::default()
+        };
+        let host = [Ipv4Addr::new(8, 8, 4, 4), Ipv4Addr::new(192, 168, 7, 20)];
+        let rules = build_rules(&host, &guard);
+        let (beside, guest) = rules.split_once("table ip sentinel_vm {").unwrap();
+        let job = Policy::new(&host, &guard);
+        assert!(job.guest_rules().contains("8.8.4.4/32"));
+        // The programs beside the guest speak to it too, and the namespace takes its answers. Nothing else differs.
+        assert_eq!(
+            beside.replace("10.20.0.0/16, 10.211.0.0/30", "10.20.0.0/16"),
+            job.container_rules()
+        );
+        let answers = "\t\tiifname \"vmtap\" ip saddr 10.211.0.2 ct state established ct direction reply accept\n";
+        assert_eq!(guest.matches(answers).count(), 1, "{guest}");
+        assert_eq!(
+            format!("table ip sentinel_vm {{{}", guest.replace(answers, "")),
+            job.guest_rules()
+        );
+    }
+
+    /// In a namespace like the one of a build, with a guest beside it and a way out that only counts what takes it.
+    #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+    fn nothing_of_a_build_gets_to_the_addresses_of_its_machine() {
+        const SCRIPT: &str = r#"
+PATH=$PATH:/usr/sbin:/sbin
+ip link set lo up
+ip link add out type dummy
+ip addr add 192.0.2.1/24 dev out
+ip link set out up
+ip route add default dev out
+ip link add vmtap type veth peer name eth0
+ip addr add 10.211.0.1/30 dev vmtap
+ip link set vmtap up
+echo 1 >/proc/sys/net/ipv4/ip_forward
+unshare --net sleep 60 &
+guest=$!
+trap 'kill $guest' EXIT
+until [ "$(readlink /proc/$guest/ns/net)" != "$(readlink /proc/self/ns/net)" ]; do sleep 0.02; done
+in_guest() { nsenter --target $guest --net "$@"; }
+ip link set eth0 netns $guest
+in_guest ip addr add 10.211.0.2/30 dev eth0
+in_guest ip link set eth0 up
+in_guest ip route add default via 10.211.0.1
+printf '%s' "$1" | nft -f -
+sent() { ip -j -s link show out | sed 's/.*"tx":{"bytes":[0-9]*,"packets":\([0-9]*\).*/\1/'; }
+for address in 8.8.8.8 8.8.4.4 10.9.9.9 10.20.1.1; do
+	for who in beside guest; do
+		before=$(sent)
+		if [ $who = guest ]; then
+			in_guest bash -c "echo x >/dev/udp/$address/9"
+		else
+			(echo x >/dev/udp/$address/9) 2>/dev/null || true
+		fi
+		sleep 0.2
+		[ "$(sent)" = "$before" ] || echo "$who $address"
+	done
+done
+refused() { { timeout 2 "$@" 2>&1 || true; } | grep refused >/dev/null; }
+! refused bash -c '</dev/tcp/10.211.0.2/22' || echo "guest answers"
+! refused nsenter --target $guest --net bash -c '</dev/tcp/10.211.0.1/22' || echo "guest begins"
+"#;
+        let guard = Guard {
+            private: [Net::private("10.20.0.0/16").unwrap()].into(),
+            ..Guard::default()
+        };
+        let run = crate::podman::command()
+            .args(["--transient-store", "unshare", "unshare", "--net", "bash"])
+            .args(["-euo", "pipefail", "-c", SCRIPT, "bash"])
+            .arg(build_rules(&[Ipv4Addr::new(8, 8, 4, 4)], &guard))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            said.lines().collect::<Vec<_>>(),
+            [
+                "beside 8.8.8.8",
+                "guest 8.8.8.8",
+                "beside 10.20.1.1",
+                "guest 10.20.1.1",
+                "guest answers"
+            ],
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 
     #[test]
