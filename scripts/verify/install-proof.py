@@ -1640,7 +1640,8 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         said = w.run(f"cat {queue}/discard_max_bytes; sudo fstrim --verbose {data}; sudo fstrim --all --verbose; sudo systemctl start fstrim.service; systemctl show fstrim.service -p Result")[1]
         self.show("an fstrim leaves the worker's disk what it has", said.startswith("0") and before == lacks() < 20 << 20, f"{before} bytes are missing before and {lacks()} after; {said}")
 
-        w.ok(f"sudo sh -c 'cat {queue}/discard_max_hw_bytes >{queue}/discard_max_bytes' && sudo fstrim {data}")
+        # What the device says it can do is no multiple of its block, which the kernel refuses to be told.
+        w.ok(f"echo {1 << 31} | sudo tee {queue}/discard_max_bytes && sudo fstrim {data}")
         lost = lacks()
         # It writes while the holes are filled, past the page cache, and knows what has to be there.
         w.ok(f"sudo mkdir {data}/kept && sudo sh -c 'cd {data}/kept && head -c 200M /dev/urandom >old && sha256sum old >sums' && sync")
