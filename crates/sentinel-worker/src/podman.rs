@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     fs::File,
-    io::{self, Seek as _, Write as _},
+    io::{self, Read as _, Seek as _, Write as _},
     mem::DropGuard,
     os::{
         fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
@@ -2518,12 +2518,159 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
         _relief: None,
         other_bounds: None,
     };
+    end_unfinished(name, store)?;
     container.remove_known(limit)
+}
+
+/// Ends what there may be of a container that Podman takes for one never started. It notes that a container exists once the
+/// runtime made it. Podman that was ended before that would remove the container and say nothing of the process that waits
+/// there to be started, with the job's mounts. To be called before the removal: whoever comes after a failure here, or after
+/// the end of this worker, needs the id, which goes with the container.
+pub(crate) fn end_unfinished(name: &str, store: &Store) -> Result<()> {
+    let mut cmd = podman_in(store);
+    cmd.args(["container", "inspect", "--format"]);
+    cmd.args(["{{.Id}} {{.State.Status}}", "--", name]);
+    // It fails for one that is gone.
+    let known = process::run(cmd, deadline(ANSWER_TIMEOUT), "podman container inspect")?;
+    let known = String::from_utf8_lossy(&known.stdout);
+    let Some(id) = known.trim().strip_suffix(" created") else {
+        return Ok(());
+    };
+    let until = deadline(HALT_TIMEOUT);
+    // Again until there is nothing: the runtime may just have made the container.
+    while end_all_of(id, until)? {
+        if Instant::now() >= until {
+            return Err(Error::Runtime(
+                "a process of the unfinished container would not end".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+/// [`end_unfinished`] for the containers of pods, among them the one that holds each pod's network, which has no label.
+pub(crate) fn end_unfinished_in(
+    pods: &[String],
+    containers: &[String],
+    store: &Store,
+) -> Result<()> {
+    for attempt in pods.iter().filter_map(|pod| pod_attempt(pod)) {
+        end_unfinished(&infra_name(attempt), store)?;
+        let job = format!("{NAME_PREFIX}{attempt}");
+        for name in containers {
+            if *name == job || pod_attempt(name) == Some(attempt) {
+                end_unfinished(name, store)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Kills whatever has the id of a container among its arguments, which are its monitor and the runtime that makes it, or is
+/// in a cgroup named for it. Where that is depends on the runtime, on who manages the cgroups and on the pod. Answers whether
+/// there was anything. An id is random, and a job cannot name a cgroup, so this finds nothing of another container.
+fn end_all_of(id: &str, until: Instant) -> Result<bool> {
+    let mut found = false;
+    for entry in std::fs::read_dir("/proc")?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        // SAFETY: a plain call; the result is checked.
+        let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if handle < 0 {
+            continue;
+        }
+        // SAFETY: the descriptor was just made and nothing else owns it.
+        let handle = unsafe { OwnedFd::from_raw_fd(handle as libc::c_int) };
+        // Read after the handle was made, so it is of that process. A job's can be long, those looked for have it early.
+        let mut arguments = Vec::new();
+        let read = File::open(entry.path().join("cmdline"))
+            .and_then(|file| file.take(64 << 10).read_to_end(&mut arguments));
+        if read.is_ok() && arguments.split(|b| *b == 0).any(|arg| arg == id.as_bytes()) {
+            // SAFETY: a plain signal to the process of an open handle, without further information.
+            let sent = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    handle.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            found |= sent == 0;
+        }
+        let Some(cgroup) = std::fs::read_to_string(entry.path().join("cgroup"))
+            .ok()
+            .and_then(|text| cgroup_named_for(id, &text))
+        else {
+            continue;
+        };
+        let populated = std::fs::read_to_string(cgroup.join("cgroup.events"))
+            .is_ok_and(|events| events.lines().any(|line| line == "populated 1"));
+        if populated {
+            found = true;
+            if !end_all(&cgroup, until.saturating_duration_since(Instant::now())) {
+                return Err(Error::Runtime(
+                    "a process of the unfinished container would not end".into(),
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// From `/proc/PID/cgroup`, the cgroup of the container with this id, whether the process is in it or below it.
+fn cgroup_named_for(id: &str, text: &str) -> Option<std::path::PathBuf> {
+    let path = text.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let mut cgroup = std::path::PathBuf::from("/sys/fs/cgroup");
+    for part in path.split('/') {
+        cgroup.push(part);
+        let rest = part.trim_suffix(".scope").strip_suffix(id);
+        if rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('-')) {
+            return Some(cgroup);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As Podman 5.7 has them with runc: under systemd alone and in a pod, and where it manages the cgroups itself.
+    #[test]
+    fn the_cgroup_of_a_container_is_found_by_its_id_alone() {
+        let id = "a".repeat(64);
+        let found = |path: &str| cgroup_named_for(&id, &format!("0::{path}\n"));
+        for (cgroup, below) in [
+            (format!("/user.slice/libpod-{id}.scope"), ""),
+            (format!("/user.slice/libpod-{id}.scope"), "/container"),
+            (
+                format!(
+                    "/user.slice/user-libpod_pod_{}.slice/libpod-{id}.scope",
+                    "b".repeat(64)
+                ),
+                "",
+            ),
+            (format!("/system.slice/w.service/{id}"), ""),
+        ] {
+            assert_eq!(
+                found(&format!("{cgroup}{below}")),
+                Some(format!("/sys/fs/cgroup{cgroup}").into())
+            );
+        }
+        assert_eq!(
+            found(&format!("/user.slice/libpod-{}.scope", "b".repeat(64))),
+            None
+        );
+        assert_eq!(found(&format!("/user.slice/libpod-{id}b.scope")), None);
+        assert_eq!(found("/"), None);
+    }
 
     /// Lines of Podman 5.7 on Linux 6.17, shortened.
     #[test]

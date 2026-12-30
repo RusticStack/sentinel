@@ -2,6 +2,8 @@
 
 #[path = "support/neighbour.rs"]
 mod neighbour;
+#[path = "support/slow_runtime.rs"]
+mod slow_runtime;
 
 use std::{fs, time::Duration};
 
@@ -281,6 +283,104 @@ fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Podman notes that a container exists once the runtime made it. Ended before that, by a cancel or with the worker, it does
+/// not know that there is a process to end.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_that_podman_had_no_time_to_note_leaves_no_process() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    // SAFETY: nextest gives this test a process, and no other thread of it runs yet.
+    let made = unsafe { slow_runtime::install(temp.path()) };
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            slow_runtime::wait_for(&made);
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = Container::start_canceled(
+            temp.path(),
+            worker,
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 500,
+                memory_bytes: 64 << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            podman::Network::None,
+            None,
+            &cancel,
+        );
+        let error = started.expect_err("a canceled start");
+        eprintln!("canceled: {error}");
+    });
+    let none: [String; 0] = [];
+    assert_eq!(slow_runtime::left(&attempt.to_string()), none, "a cancel");
+
+    // With services a job's container is in their pod, whose cgroup is elsewhere.
+    for in_pod in [false, true] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let label = format!("{}={worker}", podman::LABEL_WORKER);
+        let pod = format!("sentinel-{attempt}-pod");
+        let place = if in_pod {
+            for args in [
+                &[
+                    "create",
+                    "--network",
+                    "none",
+                    "--label",
+                    &label,
+                    "--name",
+                    &pod,
+                ][..],
+                &["start", &pod],
+            ] {
+                let made = podman::command().arg("pod").args(args).status().unwrap();
+                assert!(made.success(), "{args:?}");
+            }
+            ["--pod", &pod]
+        } else {
+            ["--network", "none"]
+        };
+        fs::remove_file(&made).unwrap();
+        let mut podman = podman::command()
+            .args(["run", "--detach", "--name"])
+            .arg(format!("sentinel-{attempt}"))
+            .args(place)
+            .args(["--label", &label, "--volume"])
+            .arg(format!("{}:/workspace", ws.path().display()))
+            .args([IMAGE, "sleep", "300"])
+            .spawn()
+            .unwrap();
+        slow_runtime::wait_for(&made);
+        podman.kill().unwrap();
+        podman.wait().unwrap();
+        sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+        assert_eq!(
+            slow_runtime::left(&attempt.to_string()),
+            none,
+            "a crash, in a pod: {in_pod}"
+        );
+    }
 }
 
 fn memory_high(name: &str) -> std::path::PathBuf {
