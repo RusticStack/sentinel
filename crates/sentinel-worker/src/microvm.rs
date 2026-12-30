@@ -415,16 +415,42 @@ fn store_key(store: &Store) -> String {
     blake3::hash(place).to_hex()[..16].to_owned()
 }
 
-/// Removes every root file system and snapshot that was made from images of this store.
-pub(crate) fn remove_images_of(root: &Path, store: &Store) {
+/// Removes every root file system and snapshot that was made from images of this store. False when one is still there.
+pub(crate) fn remove_images_of(root: &Path, store: &Store) -> bool {
     let of = store_key(store);
     // A build holds its image, which would stay.
     templates::stop(root, |name| name.starts_with(&of));
-    for image in guest_images(root) {
-        if image.key.starts_with(&of) {
-            remove_guest_image(root, &image.key);
+    // Not only whole images: the file of one can stay behind when its marker is gone.
+    let left = || -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for dir in [images_dir(root), snapshot::dir(root)] {
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                names.extend(entry?.file_name().into_string().ok());
+            }
+        }
+        names.retain(|name| name.starts_with(&of));
+        Ok(names)
+    };
+    let keys: HashSet<String> = left()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| name.get(..32).map(str::to_owned))
+        .collect();
+    for key in keys {
+        remove_guest_image(root, &key);
+    }
+    // A build that was killed leaves its file under a name of its own, which no job is given.
+    for name in left().unwrap_or_default() {
+        if !name.ends_with(".ext4") {
+            let _ = fs::remove_file(images_dir(root).join(name));
         }
     }
+    left().is_ok_and(|names| names.is_empty())
 }
 
 fn is_image_key(text: &str) -> bool {
@@ -3636,6 +3662,26 @@ mod tests {
             .get_envs()
             .any(|(name, value)| name == "NOTIFY_SOCKET" && value.is_none());
         assert!(removed, "{command:?}");
+    }
+
+    #[test]
+    fn a_root_file_system_without_its_marker_goes_with_the_store_it_was_made_from() {
+        let root = tempfile::tempdir().unwrap();
+        let [one, other] = ["one", "other"].map(|name| Store::found(&root.path().join(name)));
+        let file = |store: &Store| {
+            let key = format!("{}{}", store_key(store), "0".repeat(16));
+            images_dir(root.path()).join(format!("{key}.ext4"))
+        };
+        fs::create_dir_all(images_dir(root.path())).unwrap();
+        fs::write(file(&one), "").unwrap();
+        fs::write(file(&other), "").unwrap();
+        let half = file(&one).with_extension("ext4.7.1");
+        fs::write(&half, "").unwrap();
+        assert!(remove_images_of(root.path(), &one));
+        assert!(!file(&one).exists() && !half.exists() && file(&other).exists());
+        // What cannot be removed is not said to be gone.
+        fs::create_dir(file(&one)).unwrap();
+        assert!(!remove_images_of(root.path(), &one));
     }
 
     #[test]

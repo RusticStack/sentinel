@@ -16,6 +16,8 @@ pub struct Packager {
     pub ip: &'static str,
     /// Holds libatomic.so.1, which Node is linked to.
     pub atomic: &'static str,
+    /// Holds `semanage`, where SELinux has to be told of Caddy's port and Caddy's package does it only with this one.
+    pub semanage: Option<&'static str>,
 }
 
 impl Packager {
@@ -53,6 +55,7 @@ fn packager(os_release: &str) -> Option<Packager> {
             ssh: "openssh-client",
             ip: "iproute2",
             atomic: "libatomic1",
+            semanage: None,
         })
     } else if is(&["fedora", "rhel", "centos"]) {
         Some(Packager {
@@ -64,6 +67,7 @@ fn packager(os_release: &str) -> Option<Packager> {
             ssh: "openssh-clients",
             ip: "iproute",
             atomic: "libatomic",
+            semanage: Some("policycoreutils-python-utils"),
         })
     } else if is(&["suse", "opensuse"]) {
         Some(Packager {
@@ -80,6 +84,7 @@ fn packager(os_release: &str) -> Option<Packager> {
             ssh: "openssh-clients",
             ip: "iproute2",
             atomic: "libatomic1",
+            semanage: None,
         })
     } else if is(&["arch"]) {
         Some(Packager {
@@ -91,6 +96,7 @@ fn packager(os_release: &str) -> Option<Packager> {
             ssh: "openssh",
             ip: "iproute2",
             atomic: "gcc-libs",
+            semanage: None,
         })
     } else {
         None

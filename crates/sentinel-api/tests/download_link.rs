@@ -32,6 +32,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/hold.rs"]
+mod hold;
+
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const IMAGE: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 const DAY_MS: i64 = 86_400_000;
@@ -331,6 +334,7 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
             Ok(attempt)
         })
         .unwrap();
+    hold::hold(&store, worker, attempt);
     let mut entries = Vec::with_capacity(bodies.len());
     let mut payload_len = 0;
     let mut staged = Vec::with_capacity(bodies.len());

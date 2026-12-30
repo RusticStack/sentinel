@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{create_mounted_dir, create_mounted_file};
+use super::{create_mounted_dir, create_mounted_file, ensure_mounted_dir};
 use crate::{
     Error, Result,
     outputs::{self, Unread, Violation},
@@ -77,7 +77,7 @@ pub(super) struct OutputDirectory {
 impl OutputDirectory {
     pub(super) fn create(workspace: &Path) -> Result<Self> {
         let base = outputs_beside(workspace);
-        create_mounted_dir(&base)?;
+        ensure_mounted_dir(&base)?;
         let values_dir = base.join("values");
         create_mounted_dir(&values_dir)?;
         let values = create_mounted_file(&values_dir.join(outputs::VALUES))?;

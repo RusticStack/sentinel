@@ -116,7 +116,7 @@ pub(crate) struct Ended {
 /// Lets the container `command` creates in one call inherit the agent's end of a new connection. The command is given
 /// [`arguments`] before the image and [`agent::container_args`] after it.
 pub(crate) fn attach(command: &mut Command) -> Result<StepAgent> {
-    let (socket, theirs) = UnixStream::pair()?;
+    let (socket, theirs) = crate::selinux::socket_pair()?;
     socket.set_write_timeout(Some(SEND_TIMEOUT))?;
     let theirs = OwnedFd::from(theirs);
     // SAFETY: only async-signal-safe calls between fork and exec. `theirs` lives in the closure, so it stays open until
@@ -362,6 +362,7 @@ impl Output {
         let writer = File::from(OwnedFd::from(writer));
         // A step may run as another user than the owner of the pipe, and opens `/dev/stdout` by name.
         writer.set_permissions(Permissions::from_mode(0o622))?;
+        crate::selinux::open_pipe(&writer)?;
         Ok((
             Output {
                 stream,

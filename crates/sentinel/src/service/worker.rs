@@ -453,6 +453,9 @@ fn executor(
                     containers_removed = recovered.containers_removed,
                     workspaces_removed = recovered.workspaces_removed
                 );
+                if !recovered.images_removed.is_empty() {
+                    tracing::warn!(event = "unwritten_images_removed", images = %recovered.images_removed.join(", "), "these images came shortly before the machine stopped and may be damaged, so they were removed; the next job that needs one pulls it, and one that no registry has must be loaded again");
+                }
                 if let Some(error) = &recovered.layers_kept {
                     tracing::warn!(event = "container_layers_kept", error = %without_addresses(error), "what containers left on the disk before the machine started again could not be removed; the next start of the worker tries again");
                 }
@@ -515,8 +518,11 @@ fn executor(
             Notice::StillReadable => {
                 tracing::error!(
                     event = "storage_still_readable",
-                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again after every job"
+                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again every half minute"
                 );
+            }
+            Notice::StillThere(why) => {
+                tracing::error!(event = "storage_not_removed", reason = %without_addresses(&why), "something of an organization without a job, such as its private images, could not be removed, so root can read it; it is tried again every half minute");
             }
             Notice::KeepsNothing => {
                 tracing::warn!(
@@ -665,6 +671,14 @@ fn executor(
         mirror_bytes = budgets.mirror_bytes,
         image_bytes = budgets.image_bytes
     );
+    if let Some((file, missing)) = crate::host::disk::unreserved(data_dir) {
+        tracing::warn!(
+            event = "disk_not_reserved",
+            file = %file.display(),
+            missing_bytes = missing,
+            "the file with the worker's file system is not fully reserved: if this machine's disk fills up, the file system is damaged; `sudo sentinel-worker upgrade` reserves it"
+        );
+    }
     executor.set_storage_budgets(budgets);
     executor.set_measured_disk(true);
     let private = match &network {

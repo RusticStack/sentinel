@@ -376,7 +376,7 @@ fn a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox() {
     }
     let pipe = crate::logpipe::LogPipe::open(&data, attempt, redactor, None).unwrap();
 
-    let directory = SecretDirectory::create(&data, attempt).unwrap();
+    let directory = SecretDirectory::create(&data, attempt, &[0; 16]).unwrap();
     let staged = materialize_step_secrets(&directory, bundle, 0, None).unwrap();
 
     // The env file and the file mount hold the value, outside the workspace the steps write into.

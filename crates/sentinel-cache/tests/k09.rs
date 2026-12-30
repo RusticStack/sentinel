@@ -439,22 +439,24 @@ fn eviction_during_active_use_never_undercuts_a_lease() {
         "reader-1",
     );
     assert!(held.outcome.is_hit());
-    assert!(held.lease.is_some(), "a hit pins the entry for the attempt");
+    let read = held.generation.clone().unwrap();
+    // Another job stores a newer one meanwhile, so only the lease still speaks for the one that is read.
+    put(&view, "blob", &[5u8; 700]);
+    let a = attached(scope.clone(), &d, vec![target(view.clone())]);
+    assert_matches!(commit(&root, &a, 3_000).unwrap(), Published::Sealed { .. });
+    let newest = current_gen(&entry1).unwrap();
+    let both = [read, newest.clone()];
 
-    let stats = gc::sweep(&root, 1_700, gc::DEFAULT_PASS_WORK);
+    let stats = gc::sweep(&root, 1_900, gc::DEFAULT_PASS_WORK);
     assert_eq!(stats.leases_active, 1);
-    assert_eq!(
-        gens(&entry1).len(),
-        2,
-        "the leased entry must not be touched"
-    );
-    assert_eq!(
-        gens(&entry2).len(),
-        1,
-        "the unleashed spare is evicted oldest-first"
-    );
-    assert_eq!(stats.generations_removed, 1);
-    assert_eq!(stats.bytes_freed, 500);
+    assert_eq!(gens(&entry1), both, "one is read, the other comes next");
+    assert_eq!(gens(&entry2), [current_gen(&entry2).unwrap()]);
+    assert_eq!((stats.generations_removed, stats.bytes_freed), (2, 1_000));
+
+    // Too little room for all: it is taken where nobody reads.
+    gc::sweep(&root, 1_300, gc::DEFAULT_PASS_WORK);
+    assert_eq!(gens(&entry1), both);
+    assert!(gens(&entry2).is_empty());
     let ws2 = temp.path().join("ws2");
     fs::create_dir(&ws2).unwrap();
     let again = restore::restore(
@@ -467,12 +469,10 @@ fn eviction_during_active_use_never_undercuts_a_lease() {
     assert!(again.outcome.is_hit());
 
     drop(held);
-    drop(again);
     let stats = gc::sweep(&root, 1_200, gc::DEFAULT_PASS_WORK);
-    assert_eq!(gens(&entry1).len(), 1, "unpinned, the spare goes");
+    assert_eq!(gens(&entry1), [newest], "nobody reads the older one now");
     assert_eq!(stats.generations_removed, 1);
-    assert!(entry1.join(current_gen(&entry1).unwrap()).is_dir());
-    assert!(entry2.join(current_gen(&entry2).unwrap()).is_dir());
+    drop(again);
 }
 
 #[test]

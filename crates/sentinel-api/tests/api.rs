@@ -31,6 +31,9 @@ use sentinel_store::{
     workers::{self, Presentation},
 };
 
+#[path = "support/hold.rs"]
+mod hold;
+
 const DIGEST: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 const WEBHOOK_SECRET: &[u8] = b"a-webhook-secret-value";
 /// The address of the one App of these tests, `sentinel_store::github_app::stand_in_id`.
@@ -2629,6 +2632,7 @@ fn publish_report_artifact(
         })
         .unwrap()
         .expect("the queued job was placed");
+    hold::hold(&d.store, worker, offer.attempt);
     assert_eq!((offer.run, offer.job), (run, job));
     let objects = Objects::open(d._dir.path()).unwrap();
     let staged = objects
@@ -3334,6 +3338,7 @@ fn attempt_for(d: &Deployment, job: sentinel_core::JobId) -> AttemptId {
         })
         .unwrap()
         .expect("the queued job was placed");
+    hold::hold(&d.store, worker, offer.attempt);
     assert_eq!(offer.job, job);
     offer.attempt
 }

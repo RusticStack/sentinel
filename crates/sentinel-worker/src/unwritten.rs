@@ -31,9 +31,11 @@ fn boot() -> io::Result<&'static str> {
 pub(crate) struct Writing(PathBuf);
 
 impl Writing {
-    /// Everything was synced, so the note can go at once.
+    /// Everything was synced, so the note can go at once, and does not come back after a power cut.
     pub(crate) fn written(mut self) -> io::Result<()> {
-        fs::remove_file(std::mem::take(&mut self.0))
+        let path = std::mem::take(&mut self.0);
+        fs::remove_file(&path)?;
+        crate::sync_dir(path.parent().expect("a note is in a directory"))
     }
 }
 
@@ -56,6 +58,31 @@ pub(crate) fn note(dir: &Path, what: &str) -> io::Result<Writing> {
     file.sync_data()?;
     crate::sync_dir(&notes)?;
     Ok(note)
+}
+
+/// Adds `what`, which was synced, to the notes of this boot in `dir`: each lists what was there before it. Those of the
+/// boot before stay as they are, because a sync repairs nothing that was damaged.
+pub(crate) fn now_written(dir: &Path, what: &str) -> io::Result<()> {
+    let boot = boot()?;
+    for entry in fs::read_dir(dir.join(NOTES))? {
+        let path = entry?.path();
+        // The worker removes its notes meanwhile, and one that is still being written lists what is there now.
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.split_once('\n').is_none_or(|(noted, _)| noted != boot) {
+            continue;
+        }
+        match fs::File::options().append(true).open(&path) {
+            Ok(mut note) => {
+                note.write_all(format!(" {what}").as_bytes())?;
+                note.sync_data()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// The notes in `dir` that a crash of the machine left, each with its text. The caller removes one when

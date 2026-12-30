@@ -82,6 +82,8 @@ pub enum Notice {
     /// On a machine where others have root a file of a tenant without a job is still open, so the tenant's directory
     /// could not be locked.
     StillReadable,
+    /// Something else of a tenant without a job, such as its private images, could not be removed there; and why.
+    StillThere(String),
     /// The machine is one where others have root, and its file system cannot encrypt.
     KeepsNothing,
     /// It can, but the kernel did not take a tenant's key, so this time nothing of the tenant is kept.
@@ -987,6 +989,11 @@ impl Executor {
         ] {
             crate::private_dir_all(&root.join(dir))?;
         }
+        // Not `root`: it also holds the key of this machine.
+        crate::selinux::open_to_containers([
+            root.join(crate::workspace::WORKSPACES_DIR).as_path(),
+            &root.join(sentinel_cache::attach::ROOT_DIR),
+        ])?;
         let mirrors = if git_mirrors {
             match crate::checkout::Mirrors::open(&root.join(crate::checkout::MIRRORS_DIR)) {
                 Ok(mirrors) => Some(mirrors),
@@ -2129,6 +2136,16 @@ impl Inner {
             && self.images_over.swap(false, Ordering::AcqRel)
     }
 
+    /// Says once what of a tenant without a job stays readable.
+    fn say_left(&self) {
+        if self.tenants.stuck() {
+            (self.notify)(Notice::StillReadable);
+        }
+        if let Some(why) = self.tenants.unremoved() {
+            (self.notify)(Notice::StillThere(why));
+        }
+    }
+
     fn sweep_caches(&self) {
         let mut cursor = match self.gc_lock.try_lock() {
             Ok(guard) => guard,
@@ -2150,9 +2167,7 @@ impl Inner {
             stats.estimated_bytes += self
                 .tenants
                 .sweep(budgets.cache_bytes, budgets.mirror_bytes);
-            if self.tenants.stuck() {
-                (self.notify)(Notice::StillReadable);
-            }
+            self.say_left();
         }
         if self
             .cache_bytes
@@ -2255,6 +2270,8 @@ impl Inner {
     /// runners that are not either, and the sandboxes that are left over.
     /// Notices name what of an attempt could not be removed, once.
     fn reap_leftovers(&self) {
+        self.tenants.again();
+        self.say_left();
         let reap = |home: &std::path::Path| {
             crate::workspace::reap_leftovers(home, |attempt| self.is_active(attempt))
         };

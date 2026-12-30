@@ -12,7 +12,7 @@
 //! opened, and a cache is read against its digests before it is served.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs::{self, File},
     io,
     mem::DropGuard,
@@ -23,7 +23,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use sentinel_auth::storage::StorageKey;
@@ -50,6 +50,28 @@ const LATER: [Duration; 3] = [
     Duration::from_secs(3),
     Duration::from_secs(10),
 ];
+
+const IN_USE: &str = "a root file system or snapshot made from a private image is still there";
+/// How long what could not be removed is tried again before anybody is told: Podman refuses now and then under load.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Why something could not be removed. The rest of the message can name files of a tenant's image, and the journal keeps
+/// what it is told.
+fn cause(error: &crate::Error) -> String {
+    const KNOWN: [&str; 8] = [
+        "Directory not empty",
+        "Device or resource busy",
+        "Permission denied",
+        "Operation not permitted",
+        "Read-only file system",
+        "No space left on device",
+        "Input/output error",
+        "timed out",
+    ];
+    let text = error.to_string();
+    let known = KNOWN.into_iter().find(|cause| text.contains(cause));
+    known.unwrap_or("the removal failed").into()
+}
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|p| p.into_inner())
@@ -97,6 +119,26 @@ struct Open {
     moving: bool,
 }
 
+/// What a tenant without a job must not leave readable and left. It is tried again until it is done.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Left {
+    /// A tenant's directory whose key the kernel still has.
+    Key(String),
+    /// A tenant's directory that is not encrypted and still in its place.
+    Plain(String),
+    /// Something that was put aside, by its name.
+    Gone(String),
+    /// A tenant's private images that are still in their place, or root file systems made from them.
+    Images(String, podman::Store),
+    /// What Podman's database keeps of containers that are gone.
+    Database,
+}
+
+struct Late {
+    tell: Instant,
+    told: bool,
+}
+
 #[derive(Default)]
 struct State {
     open: HashMap<String, Open>,
@@ -105,10 +147,12 @@ struct State {
     closing: usize,
     /// Bytes of the directories that are locked, counted when they were.
     bytes: HashMap<String, u64>,
-    /// Could not be locked after their last job. The next sweep tries again before anybody is told.
-    late: HashSet<String>,
-    /// The sweep could not either, which nobody was told yet.
+    /// Tried again before anybody is told.
+    late: HashMap<Left, Late>,
+    /// A directory could not be locked then either, which nobody was told yet.
     stuck: bool,
+    /// Something could not be removed then either, which nobody was told yet, and why.
+    unremoved: Option<String>,
     /// A directory could not be encrypted although the file system can, which nobody was told yet.
     plain: bool,
 }
@@ -116,6 +160,44 @@ struct State {
 impl State {
     fn is_empty(&self) -> bool {
         self.open.is_empty() && self.locking.is_empty() && self.closing == 0
+    }
+
+    fn late(&mut self, left: Left) {
+        let patience = match left {
+            // Its last job tried for long already.
+            Left::Key(_) => Duration::ZERO,
+            _ => PATIENCE,
+        };
+        self.late.entry(left).or_insert_with(|| Late {
+            tell: Instant::now() + patience,
+            told: false,
+        });
+    }
+
+    fn tried(&mut self, left: Left, done: Result<(), String>) {
+        let Err(why) = done else {
+            self.late.remove(&left);
+            return;
+        };
+        let key = matches!(left, Left::Key(_));
+        match self.late.entry(left) {
+            Entry::Vacant(new) => {
+                let left = new.into_key();
+                self.late(left);
+            }
+            Entry::Occupied(mut late) => {
+                let late = late.get_mut();
+                if late.told || Instant::now() < late.tell {
+                    return;
+                }
+                late.told = true;
+                if key {
+                    self.stuck = true;
+                } else {
+                    self.unremoved = Some(why);
+                }
+            }
+        }
     }
 }
 
@@ -262,6 +344,7 @@ impl Tenants {
                 fscrypt::set_policy(&File::open(dir)?, key)?;
             }
         }
+        crate::selinux::open_to_containers([dir]).map_err(|e| io::Error::other(e.to_string()))?;
         for part in [
             sentinel_cache::CACHE_DIR,
             MIRRORS_DIR,
@@ -277,22 +360,102 @@ impl Tenants {
     /// Takes a directory out of its place at once and removes it then. It needs no key.
     fn put_aside(&self, dir: &Path) -> io::Result<()> {
         let gone = self.rename(dir)?;
-        // What stays behind is removed by the next sweep.
-        let _ = workspace::remove_tree(&gone);
+        self.remove_gone(&gone);
         Ok(())
     }
 
     fn rename(&self, dir: &Path) -> io::Result<PathBuf> {
+        let gone = self.spare();
+        fs::rename(dir, &gone)?;
+        Ok(gone)
+    }
+
+    /// A name for something that is put aside.
+    fn spare(&self) -> PathBuf {
         // A worker before this one may have left some.
-        let gone = loop {
+        loop {
             let number = self.count.fetch_add(1, Ordering::Relaxed);
             let gone = self.home().join(format!("{GONE}{number}"));
             if !gone.exists() {
-                break gone;
+                return gone;
             }
+        }
+    }
+
+    fn remove_gone(&self, gone: &Path) {
+        let removed = podman::remove_moved(gone).map_err(|e| cause(&e));
+        held(&self.state).tried(Left::Gone(name_of(gone)), removed);
+    }
+
+    /// Puts a tenant's private images aside and removes what microVMs were given of them. No job of the tenant may run.
+    /// What was put aside is still to be removed, for which its next job need not wait.
+    fn put_images_aside(&self, store: &podman::Store) -> (Option<PathBuf>, Result<(), String>) {
+        let mut done = if microvm::remove_images_of(&self.root, store) {
+            Ok(())
+        } else {
+            Err(IN_USE.into())
         };
-        fs::rename(dir, &gone)?;
-        Ok(gone)
+        let podman::Store::Private { graph, .. } = store else {
+            return (None, done);
+        };
+        if !graph.parent().is_some_and(Path::exists) {
+            return (None, done);
+        }
+        let gone = self.spare();
+        if podman::move_store(store, &gone).is_ok() {
+            return (Some(gone), done);
+        }
+        if let Err(e) = podman::remove_store(store) {
+            done = Err(cause(&e));
+        }
+        (None, done)
+    }
+
+    fn remove_images(&self, gone: &Path) {
+        if podman::remove_store(&podman::Store::found(gone)).is_err() {
+            held(&self.state).late(Left::Gone(name_of(gone)));
+        }
+    }
+
+    /// Tries again what was left readable. It costs nothing while nothing was.
+    pub fn again(&self) {
+        let late: Vec<Left> = held(&self.state).late.keys().cloned().collect();
+        for left in late {
+            let done = match &left {
+                Left::Key(name) => {
+                    let Some(done) = self.lock_closed(name, &self.home().join(name)) else {
+                        continue;
+                    };
+                    if done { Ok(()) } else { Err(String::new()) }
+                }
+                Left::Plain(name) => {
+                    let Some(_claimed) = self.claim(name, |_| false) else {
+                        continue;
+                    };
+                    match self.put_aside(&self.home().join(name)) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()),
+                        _ => Ok(()),
+                    }
+                }
+                Left::Gone(name) => {
+                    self.remove_gone(&self.home().join(name));
+                    continue;
+                }
+                Left::Images(name, store) => {
+                    let Some(claimed) = self.claim(name, |_| false) else {
+                        continue;
+                    };
+                    let (gone, done) = self.put_images_aside(store);
+                    drop(claimed);
+                    if let Some(gone) = gone {
+                        self.remove_images(&gone);
+                    }
+                    done
+                }
+                Left::Database => podman::forget_removed().map_err(|e| e.to_string()),
+            };
+            held(&self.state).tried(left, done);
+        }
     }
 
     fn leave(&self, name: &str, dir: &Path) {
@@ -322,13 +485,17 @@ impl Tenants {
             held(&self.state).closing -= 1;
             self.moved.notify_all();
         });
-        let locked = {
+        let store = podman::Store::found(&podman::Store::private_path(&self.root, &keys));
+        let (images, locked) = {
             let _locked = DropGuard::new((), |()| {
                 held(&self.state).open.remove(name);
                 self.moved.notify_all();
             });
-            let _ = remove_private_images(&self.root, &keys);
-            match key {
+            let (images, done) = self.put_images_aside(&store);
+            if done.is_err() {
+                held(&self.state).late(Left::Images(name.to_owned(), store));
+            }
+            let locked = match key {
                 Some(key) => {
                     let bytes = self.trim(dir);
                     held(&self.state).bytes.insert(name.to_owned(), bytes);
@@ -340,18 +507,48 @@ impl Tenants {
                         lock(dir, key)
                     })
                 }
-                None => self.put_aside(dir).is_ok(),
-            }
+                None => {
+                    if self.put_aside(dir).is_err() {
+                        held(&self.state).late(Left::Plain(name.to_owned()));
+                    }
+                    true
+                }
+            };
+            (images, locked)
         };
+        if let Some(images) = images {
+            self.remove_images(&images);
+        }
         if !locked
             && !LATER
                 .into_iter()
                 .any(|wait| self.lock_later(name, dir, wait))
         {
-            held(&self.state).late.insert(name.to_owned());
+            held(&self.state).late(Left::Key(name.to_owned()));
         }
-        // Where that fails, the end of the next job does it.
-        let _ = podman::forget_removed();
+        self.forget_removed();
+    }
+
+    fn forget_removed(&self) {
+        if podman::forget_removed().is_err() {
+            held(&self.state).late(Left::Database);
+        }
+    }
+
+    /// Keeps the next job of a tenant waiting until the claim is dropped. None while the tenant has a job, or where
+    /// another tenant's stands against it.
+    fn claim(&self, name: &str, against: impl Fn(&Open) -> bool) -> Option<impl Sized> {
+        let mut state = held(&self.state);
+        if state.open.contains_key(name)
+            || state.open.values().any(against)
+            || !state.locking.insert(name.to_owned())
+        {
+            return None;
+        }
+        Some(DropGuard::new((), move |()| {
+            held(&self.state).locking.remove(name);
+            self.moved.notify_all();
+        }))
     }
 
     fn lock_later(&self, name: &str, dir: &Path, wait: Duration) -> bool {
@@ -362,35 +559,32 @@ impl Tenants {
     /// Takes the key of a directory without a job back, unless a job has it or may be about to use the key. The disk can keep
     /// this waiting for long, so only this tenant's next job waits with it.
     fn lock_closed(&self, name: &str, dir: &Path) -> Option<bool> {
-        let bound = File::open(dir).and_then(|dir| {
-            let key = fscrypt::policy(&dir)?;
-            Ok(key.filter(|key| fscrypt::holds_key(&dir, *key).unwrap_or(true)))
-        });
-        let Ok(Some(key)) = bound else {
+        let bound = match File::open(dir) {
+            Ok(dir) => {
+                // A file system that cannot encrypt refuses the question.
+                let key = fscrypt::policy(&dir).ok().flatten();
+                key.filter(|key| fscrypt::holds_key(&dir, *key).unwrap_or(true))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Some(false),
+        };
+        let Some(key) = bound else {
             return Some(true);
         };
         sync(dir);
-        {
-            let mut state = held(&self.state);
-            // One that is being unlocked may have any key.
-            let used = |open: &Open| open.moving || open.key == Some(key);
-            if state.open.contains_key(name)
-                || state.open.values().any(used)
-                || !state.locking.insert(name.to_owned())
-            {
-                return None;
-            }
-        }
-        let _locked = DropGuard::new((), |()| {
-            held(&self.state).locking.remove(name);
-            self.moved.notify_all();
-        });
+        // One that is being unlocked may have any key.
+        let _claimed = self.claim(name, |open| open.moving || open.key == Some(key))?;
         Some(lock(dir, key))
     }
 
     /// Whether a directory stayed readable because a file in it is still open, once for each.
     pub fn stuck(&self) -> bool {
         std::mem::take(&mut held(&self.state).stuck)
+    }
+
+    /// Why something of a tenant without a job could still not be removed, once for each.
+    pub fn unremoved(&self) -> Option<String> {
+        held(&self.state).unremoved.take()
     }
 
     /// Whether a directory was not encrypted because the kernel refused, once for each time.
@@ -445,13 +639,18 @@ impl Tenants {
     /// Removes it. No job may run and none may be taken meanwhile.
     pub fn wipe(&self, exposed: bool) -> crate::Result<()> {
         if exposed {
+            // One that stays does not keep the others.
+            let mut wiped = Ok(());
             for store in podman::Store::all(&self.root) {
                 if matches!(store, podman::Store::Private { .. }) {
-                    microvm::remove_images_of(&self.root, &store);
-                    podman::remove_store(&store)?;
+                    if !microvm::remove_images_of(&self.root, &store) {
+                        wiped = Err(crate::Error::Runtime(IN_USE.into()));
+                    }
+                    wiped = podman::remove_store(&store).and(wiped);
                 }
             }
-            let _ = podman::forget_removed();
+            self.forget_removed();
+            wiped?;
         }
         for dir in self.foreign(exposed) {
             let entries = match fs::read_dir(&dir) {
@@ -485,7 +684,7 @@ impl Tenants {
                 continue;
             };
             if name.starts_with(GONE) {
-                let _ = workspace::remove_tree(&dir);
+                self.remove_gone(&dir);
                 continue;
             }
             let known = {
@@ -509,7 +708,10 @@ impl Tenants {
                 continue;
             };
             let mut state = held(&self.state);
-            state.stuck |= state.late.remove(&*name) && !done;
+            state.tried(
+                Left::Key(name.clone().into_owned()),
+                if done { Ok(()) } else { Err(String::new()) },
+            );
             // A job may have come for it.
             if state.open.contains_key(&*name) || state.locking.contains(&*name) {
                 continue;
@@ -518,7 +720,7 @@ impl Tenants {
                 state.bytes.remove(&*name);
                 drop(state);
                 kept -= bytes;
-                let _ = workspace::remove_tree(&gone);
+                self.remove_gone(&gone);
             } else {
                 state.bytes.insert(name.into_owned(), bytes);
             }
@@ -538,7 +740,7 @@ pub fn recover(root: &Path) -> crate::Result<()> {
             // What is still open is tried again by every sweep.
             lock(&dir, key);
         } else {
-            workspace::remove_tree(&dir)?;
+            podman::remove_moved(&dir)?;
         }
     }
     let mut marked = home.exists();
@@ -566,14 +768,9 @@ fn lock(dir: &Path, key: KeyId) -> bool {
     })
 }
 
-fn remove_private_images(root: &Path, keys: &StorageKey) -> crate::Result<()> {
-    let store = podman::Store::private_path(root, keys);
-    if !store.exists() {
-        return Ok(());
-    }
-    let store = podman::Store::private(root, keys)?;
-    microvm::remove_images_of(root, &store);
-    podman::remove_store(&store)
+fn name_of(dir: &Path) -> String {
+    let name = dir.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 
 fn dirs_in(dir: &Path) -> Vec<PathBuf> {
@@ -733,6 +930,84 @@ mod tests {
             assert_eq!(holds(temp.path(), "workspaces"), !closed);
             drop(open);
         }
+    }
+
+    /// Podman refuses all it is asked in the unit tests.
+    #[test]
+    fn private_images_that_podman_did_not_remove_go_with_the_next_try_and_a_new_job_keeps_its_own()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let tenants = Tenants::new(temp.path().to_owned());
+        let place = tenants.enter(&keys(1)).unwrap();
+        let podman::Store::Private { graph, run, .. } =
+            podman::Store::private(temp.path(), &keys(1)).unwrap()
+        else {
+            panic!("a private store");
+        };
+        fs::write(graph.join("layer"), "private layer").unwrap();
+        fs::write(run.join("mounts"), "").unwrap();
+        drop(place);
+        assert!(!graph.exists() && !run.exists());
+        assert!(holds(temp.path(), "private layer"), "Podman refused");
+
+        // The tenant is back before the next try.
+        let place = tenants.enter(&keys(1)).unwrap();
+        podman::Store::private(temp.path(), &keys(1)).unwrap();
+        fs::write(graph.join("layer"), "layer of the next job").unwrap();
+        tenants.again();
+        assert!(!holds(temp.path(), "private layer"));
+        assert!(graph.join("layer").exists() && run.exists());
+        assert_eq!(tenants.unremoved(), None, "it was in time");
+        drop(place);
+        tenants.again();
+        assert!(!holds(temp.path(), "layer of the next job") && !run.exists());
+    }
+
+    #[test]
+    fn why_images_stay_names_none_of_their_files() {
+        let error = crate::Error::Runtime(
+            "podman unshare rm: rm: cannot remove '/w/tenants/gone-0/graph/overlay/a/diff/app/plan-b': Directory not empty".into(),
+        );
+        assert_eq!(cause(&error), "Directory not empty");
+        assert_eq!(
+            cause(&crate::Error::Runtime("/w/tenants/gone-0/plan-b".into())),
+            "the removal failed"
+        );
+    }
+
+    #[test]
+    fn a_start_removes_images_that_were_put_aside_with_what_was_mounted_of_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let gone = temp.path().join(TENANTS_DIR).join("gone-0");
+        let podman::Store::Private { graph, run, .. } = podman::Store::found(&gone) else {
+            panic!("a private store");
+        };
+        fs::create_dir_all(&graph).unwrap();
+        fs::create_dir_all(run.join("overlay-layers")).unwrap();
+        recover(temp.path()).unwrap();
+        assert!(!gone.exists() && !run.exists());
+    }
+
+    #[test]
+    fn what_cannot_be_removed_is_told_once_after_a_while_and_tried_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let tenants = Tenants::new(temp.path().to_owned());
+        fs::create_dir_all(tenants.home()).unwrap();
+        // Not a directory, which no removal of a tree takes.
+        let gone = tenants.home().join("gone-7");
+        fs::write(&gone, "").unwrap();
+        let left = Left::Gone("gone-7".into());
+        tenants.remove_gone(&gone);
+        tenants.again();
+        assert_eq!(tenants.unremoved(), None, "too early");
+        held(&tenants.state).late.get_mut(&left).unwrap().tell = Instant::now();
+        tenants.again();
+        assert!(tenants.unremoved().is_some());
+        tenants.again();
+        assert_eq!(tenants.unremoved(), None, "it was told");
+        fs::remove_file(&gone).unwrap();
+        tenants.again();
+        assert!(!held(&tenants.state).late.contains_key(&left));
     }
 
     #[test]

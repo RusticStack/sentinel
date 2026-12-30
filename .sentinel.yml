@@ -83,6 +83,9 @@ jobs:
           git config --global user.name "sentinel ci"
           git config --global user.email "ci@sentinel.invalid"
           git config --global init.defaultBranch main
+      # Tests read a guest's drive with e2fsck and debugfs, which the image does not have.
+      - id: e2fsprogs
+        run: apt-get -qq update && apt-get -qq install -y --no-install-recommends e2fsprogs
       # Steps in a microVM are root, and a controller, which the tests start, refuses to be.
       - id: user
         run: |

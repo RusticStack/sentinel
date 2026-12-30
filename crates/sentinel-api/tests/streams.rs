@@ -153,16 +153,19 @@ fn begin(f: &Fixture) -> (JobId, AttemptId) {
         .read(|c| sentinel_store::status::run(c, tenant, run))
         .unwrap();
     let job = view.jobs[0].id;
-    f.store
+    let attempt = f
+        .store
         .writer()
         .write(move |tx| {
             let now = UnixMillis::steady();
             let (attempt, fence) =
                 jobs::lease(tx, tenant, job, worker, UnixMillis(i64::MAX / 2), now)?;
             dispatch::acknowledge(tx, worker, attempt, fence, now)?;
-            Ok((job, attempt))
+            Ok(attempt)
         })
-        .unwrap()
+        .unwrap();
+    fixture::hold::hold(&f.store, worker, attempt);
+    (job, attempt)
 }
 
 fn append(f: &Fixture, run: RunId, job: JobId, attempt: AttemptId, seq: u64) {

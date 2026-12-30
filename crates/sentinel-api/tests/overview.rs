@@ -264,6 +264,7 @@ impl World {
                 Ok(leased)
             })
             .unwrap();
+        fixture::hold::hold(&self.f.store, worker, id);
         Attempt {
             run,
             job,

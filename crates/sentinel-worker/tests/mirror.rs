@@ -114,14 +114,14 @@ fn a_mirror_that_cannot_serve_falls_back_with_the_reason_on_record() {
         None,
         None,
         "att_fallback",
-        // Four seconds is well under the mirror's 120 s bound, so the fallback is what runs.
-        Duration::from_secs(4),
+        // Well under the mirror's 120 s bound, so the fallback is what runs. A busy machine needs seconds for each git.
+        Duration::from_secs(12),
     )
     .unwrap();
     assert_eq!(out.route, CheckoutRoute::MirrorFallback);
     let reason = out.fallback_reason.expect("the reason is on record");
     assert!(reason.contains("lock"), "{reason}");
-    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(out.checkout.sha, first);
     assert_eq!(
         fs::read_to_string(ws.path().join("file.txt")).unwrap(),
@@ -396,7 +396,7 @@ fn an_additional_checkout_falls_back_when_its_mirror_cannot_seed() {
         sentinel_pipeline::schema::History::Shallow,
         false,
         "att-extra",
-        Duration::from_secs(4),
+        Duration::from_secs(12),
     )
     .unwrap_err();
     assert_matches!(error, Error::Timeout(_));
