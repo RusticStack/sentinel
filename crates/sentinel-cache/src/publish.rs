@@ -297,6 +297,10 @@ pub fn commit_profiled_with_budget(
     let entry = attached
         .scope
         .entry_dir(cache_root, entry_key(attached.scope.class, &attached.key));
+    // What is stored now is in use before the next job's output says so.
+    if let Some(lease) = &attached.lease {
+        lease.hold_only(None);
+    }
     // Collection can move an entry aside while a pin is being taken, so the pin is re-checked under the lock.
     // A pin that went with the old directory is retaken, otherwise it guards nothing.
     let locking = Instant::now();
@@ -635,8 +639,7 @@ fn keep_dated(
     phases: &mut Phases,
 ) -> Result<(), Stop> {
     let place = settled::dated(dir, at);
-    let current = crate::restore::current(entry).is_ok_and(|(_, current)| current == dir);
-    if !current || plan.skipped > 0 || place.exists() {
+    if !dir.is_dir() || plan.skipped > 0 || place.exists() {
         return Ok(());
     }
     let full = settled::count_dated(dir) >= MAX_DATED;

@@ -271,6 +271,107 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     assert!(back.contains("program says old"), "{back}");
 }
 
+/// Jobs of one repository share what they downloaded, and each leaves something in it. That says nothing about what
+/// another of them built: that one goes on with the downloads its output was built beside.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn what_another_job_left_in_shared_downloads_changes_no_other_build() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let repo = RepoId::new();
+    let first = commit(
+        &origin,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            ),
+            ("tool.txt", "old tool"),
+            (
+                "src/main.rs",
+                "fn main() { println!(\"old source, {}\", include_str!(\"/cache/shared/word\")); }\n",
+            ),
+        ],
+    );
+    let job = |target: &str, before: &str| {
+        let pipeline = format!(
+            r#"
+schema: 1
+on: [push]
+jobs:
+  build:
+    image: docker.io/library/rust:1-alpine
+    resources: {{ cpu: 2, memory: 1GiB }}
+    timeout: 10m
+    env: {{ CARGO_TARGET_DIR: /cache/target }}
+    cache:
+      - {{ name: shared, class: downloads, key: "shared-1", paths: [/cache/shared] }}
+      - {{ name: {target}, class: compiler, key: "{target}-1", paths: [/cache/target] }}
+    steps:
+      - id: before
+        run: |
+          {before}
+      - {{ id: run, run: cargo run --offline }}
+"#
+        );
+        Recipe {
+            digest: DIGEST,
+            pipeline: pipeline.leak(),
+            hold: None,
+        }
+    };
+    let run = |target, before, sha: &str| {
+        build_with_caches(&job(target, before), &worker, &origin, sha, repo)
+    };
+    let builds = |text: &str| text.contains("Compiling app");
+
+    let (cold, _) = run("mine", "echo -n word one >/cache/shared/word", &first);
+    assert!(builds(&cold) && cold.contains("old source, word one"));
+    let (other, _) = run("other", "echo used >/cache/shared/used", &first);
+    assert!(builds(&other), "it has output of its own");
+
+    let (unchanged, caches) = run("mine", "echo used again >/cache/shared/used", &first);
+    assert!(unchanged.contains("old source, word one"), "{unchanged}");
+    assert!(!builds(&unchanged), "{unchanged}");
+    let copied: u64 = caches.iter().map(|cache| cache.stats.copied_bytes).sum();
+    assert_eq!(copied, 0);
+
+    let edited = commit(
+        &origin,
+        &[
+            (
+                "src/main.rs",
+                "fn main() { println!(\"new source, {}\", include_str!(\"/cache/shared/word\")); }\n",
+            ),
+            ("tool.txt", "new tool"),
+        ],
+    );
+    // As make does: a tool that is newer than what it is made from is not made again.
+    let tool = "[ /cache/shared/tool -nt tool.txt ] || cp tool.txt /cache/shared/tool; cat /cache/shared/tool";
+    // With the time of an old file, as an unpacked archive has it, so that Cargo would not see it.
+    let word = "echo -n word two >/cache/shared/word; touch -t 202001010000 /cache/shared/word";
+    let before: &'static str = format!("{tool}; {word}").leak();
+    let (other, _) = run("other", before, &edited);
+    assert!(
+        other.contains("new source") && other.contains("new tool"),
+        "{other}"
+    );
+    let (mine, _) = run("mine", tool, &first);
+    assert!(mine.contains("old source, word one"), "{mine}");
+    assert!(
+        mine.contains("old tool") && !mine.contains("new tool"),
+        "{mine}"
+    );
+    let (mine, _) = run("mine", tool, &edited);
+    assert!(mine.contains("new source, word one"), "{mine}");
+    assert!(mine.contains("new tool"), "{mine}");
+}
+
 /// The first job builds from a source it changed itself, and hides that from the file's own time.
 const PATCHING_PIPELINE: &str = r#"
 schema: 1
