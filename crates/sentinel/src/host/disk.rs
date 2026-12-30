@@ -104,9 +104,8 @@ fn mounted(
         &["fallocate", "--length", &format!("{size}GiB"), &path],
     )?;
     // Unless told, it gives back at once what was just reserved.
-    must(
-        host,
-        &[
+    let format = |features| {
+        [
             "mkfs.ext4",
             "-q",
             "-m",
@@ -114,10 +113,16 @@ fn mounted(
             "-E",
             "nodiscard",
             "-O",
-            "encrypt",
+            features,
             &path,
-        ],
-    )?;
+        ]
+    };
+    // A kernel that does not know verity mounts the file system read-only. ext4 says what it knows once it is loaded.
+    host.run(&["modprobe", "--quiet", "ext4"]);
+    let verity = layout.root.join("sys/fs/ext4/features/verity").exists();
+    if !verity || !host.run(&format("encrypt,verity")).ok {
+        must(host, &format("encrypt"))?;
+    }
     super::directory(data, 0o700)?;
     let service = service(layout);
     let unit = UNIT
@@ -186,5 +191,31 @@ mod tests {
         assert!(text.contains("user@998.service") && !text.contains("@DATA@"));
         assert_eq!(state.get(State::DISK), Some("1"));
         assert!(image(&layout).exists());
+    }
+
+    /// The name of the file is the kernel's (`fs/ext4/sysfs.c`): it is there when ext4 was built with fs-verity.
+    #[test]
+    fn verity_is_left_out_where_the_kernel_or_the_tools_do_not_know_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::under(dir.path(), &PRODUCT);
+        for path in [&layout.units, layout.data.parent().unwrap()] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let ids = Account { uid: 998, gid: 998 };
+        let with = "mkfs.ext4 -q -m 0 -E nodiscard -O encrypt,verity ";
+        let without = "mkfs.ext4 -q -m 0 -E nodiscard -O encrypt /";
+        let made = |mut host: Fake| {
+            make(&layout, &mut host, &mut State::default(), ids, Some(1))
+                .map_err(|f| f.message)
+                .unwrap();
+            (host.did(with), host.did(without))
+        };
+        assert_eq!(made(Fake::default()), (false, true));
+        let known = dir.path().join("sys/fs/ext4/features");
+        fs::create_dir_all(&known).unwrap();
+        fs::write(known.join("verity"), "supported\n").unwrap();
+        assert_eq!(made(Fake::default()), (true, false));
+        let old = Fake::default().answer(with, false, "Invalid filesystem option set\n");
+        assert_eq!(made(old), (true, true));
     }
 }
