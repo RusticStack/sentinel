@@ -19,7 +19,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        mpsc::{self, Receiver, Sender},
+    },
     time::Instant,
 };
 
@@ -58,8 +61,8 @@ struct Known {
     not_before: i64,
     /// Counts the commits that changed what is held.
     generation: u64,
-    /// See [`Leases::take_ended`].
-    ended: Vec<(WorkerId, AttemptId)>,
+    /// See [`Leases::follow_ends`].
+    ends: Option<Sender<(WorkerId, AttemptId)>>,
 }
 
 pub struct Leases(Mutex<Known>);
@@ -131,7 +134,7 @@ impl Leases {
             machines,
             not_before: i64::MIN,
             generation: 0,
-            ended: Vec::new(),
+            ends: None,
         })))
     }
 
@@ -308,7 +311,9 @@ impl Leases {
                     } else {
                         Stage::Settling
                     };
-                    known.ended.push((worker, attempt));
+                    if let Some(ends) = &known.ends {
+                        let _ = ends.send((worker, attempt));
+                    }
                     let machine = known.machines.get_mut(&worker);
                     if let Some(lease) = machine.and_then(|m| m.leases.get_mut(&attempt)) {
                         lease.stage = stage;
@@ -323,11 +328,18 @@ impl Leases {
         }
     }
 
-    /// The attempts that a commit has ended since the last call, whoever asked for it and whether or not they heard that
-    /// it was written. One whose worker still had to put things away comes again when that is done. No attempt begins but
-    /// through the dispatcher, which takes them in every pass, so what was running bounds the list.
-    pub fn take_ended(&self) -> Vec<(WorkerId, AttemptId)> {
-        std::mem::take(&mut lock(&self.0).ended)
+    /// Tells every attempt that a commit ends from now on, whoever asked for it and whether or not they heard that it was
+    /// written. One whose worker still had to put things away comes again when that is done. The writer never waits for
+    /// whoever listens; a disk that holds the listener up holds up the commits that end attempts too.
+    pub fn follow_ends(&self) -> Receiver<(WorkerId, AttemptId)> {
+        let (sender, ends) = mpsc::channel();
+        lock(&self.0).ends = Some(sender);
+        ends
+    }
+
+    /// Whoever follows the ends still gets those there were, and then the end of the channel.
+    pub fn unfollow_ends(&self) {
+        lock(&self.0).ends = None;
     }
 
     /// Writes what every lease has left to its row.
@@ -524,7 +536,7 @@ mod tests {
             machines: HashMap::new(),
             not_before: i64::MIN,
             generation: 0,
-            ended: Vec::new(),
+            ends: None,
         }))
     }
 
@@ -598,19 +610,20 @@ mod tests {
     }
 
     #[test]
-    fn an_end_is_handed_on_once_it_is_committed_and_only_once() {
+    fn an_end_is_told_once_it_is_committed_and_only_once() {
         let (leases, worker, attempt) = (empty(), WorkerId::new(), AttemptId::new());
+        let ends = leases.follow_ends();
         let mut conn = Connection::open_in_memory().unwrap();
         let noted = Noted::install(&conn).unwrap();
         for committed in [false, true] {
             let tx = conn.transaction().unwrap();
             note_end(&tx, worker, attempt, true).unwrap();
-            assert_eq!(leases.take_ended(), []);
+            assert!(ends.try_recv().is_err());
             drop(tx);
             noted.settle(committed, &leases);
         }
-        assert_eq!(leases.take_ended(), [(worker, attempt)]);
-        assert_eq!(leases.take_ended(), []);
+        leases.unfollow_ends();
+        assert_eq!(ends.iter().collect::<Vec<_>>(), [(worker, attempt)]);
     }
 
     #[test]

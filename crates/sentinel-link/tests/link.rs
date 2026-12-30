@@ -2292,14 +2292,21 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
     process.stop().unwrap();
 }
 
-/// The writer gives no answer in time to whoever asks for the end of an attempt, and writes it all the same.
-fn an_end_written_unheard(ask: impl FnOnce(&Deployment, &session::Reporter, WorkerId, &Offer)) {
-    let d = deployment();
+struct HalfSent {
+    process: WorkerProcess,
+    offers: mpsc::Receiver<(Offer, Instant)>,
+    reporter: session::Reporter,
+    worker: WorkerId,
+    offer: Offer,
+}
+
+/// A worker that holds a job and has sent half of the one file of its artifact.
+fn half_sent(d: &Deployment) -> HalfSent {
     let secret = d.enrollment(60_000);
     let (recorder, offers) = Recorder::new();
     let id = WorkerId::new();
     let process = WorkerProcess::start(
-        &d,
+        d,
         Identity::generate("w").unwrap(),
         id,
         Some(secret),
@@ -2322,8 +2329,20 @@ fn an_end_written_unheard(ask: impl FnOnce(&Deployment, &session::Reporter, Work
         .artifact_file(attempt, "out/a.bin", 6, 0o644)
         .unwrap();
     reporter.artifact_data(attempt, 0, b"123").unwrap();
-    eventually("the half-sent entry is staged", || staged_bytes(&d) == 3);
+    eventually("the half-sent entry is staged", || staged_bytes(d) == 3);
+    HalfSent {
+        process,
+        offers,
+        reporter,
+        worker: id,
+        offer,
+    }
+}
 
+/// The writer gives no answer in time to whoever asks for the end of an attempt, and writes it all the same.
+fn an_end_written_unheard(ask: impl FnOnce(&Deployment, &session::Reporter, WorkerId, &Offer)) {
+    let d = deployment();
+    let half = half_sent(&d);
     let store = Arc::clone(&d.store);
     let (begun, begins) = std::sync::mpsc::channel();
     let stalled = thread::spawn(move || {
@@ -2335,10 +2354,33 @@ fn an_end_written_unheard(ask: impl FnOnce(&Deployment, &session::Reporter, Work
         });
     });
     begins.recv().unwrap();
-    ask(&d, &reporter, id, &offer);
+    ask(&d, &half.reporter, half.worker, &half.offer);
     stalled.join().unwrap();
     eventually("the staged bytes are gone", || staged_bytes(&d) == 0);
-    process.stop().unwrap();
+    half.process.stop().unwrap();
+}
+
+#[test]
+fn an_upload_that_is_being_synced_when_its_job_ends_does_not_hold_up_the_next_offer() {
+    let d = deployment();
+    let half = half_sent(&d);
+    let attempt = half.offer.attempt;
+    let deadline = Duration::from_secs(10);
+    // The other job of the same run.
+    half.offers.recv_timeout(deadline).unwrap();
+    d.controller().while_upload_syncs(attempt, || {
+        d.store.leases().cut(half.worker, attempt, UnixMillis(0));
+        d.controller().wake();
+        eventually("the job has ended", || {
+            d.state(half.offer.job).is_terminal()
+        });
+        let (_, jobs) = d.run(PAIR_PIPELINE);
+        let next = half.offers.recv_timeout(deadline).unwrap().0;
+        assert!(jobs.contains(&next.job));
+        assert_eq!(staged_bytes(&d), 3);
+    });
+    eventually("the staged bytes are gone", || staged_bytes(&d) == 0);
+    half.process.stop().unwrap();
 }
 
 #[test]

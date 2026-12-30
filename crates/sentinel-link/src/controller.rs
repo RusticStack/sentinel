@@ -299,6 +299,7 @@ pub struct Controller {
     acceptor: Option<thread::JoinHandle<()>>,
     dispatcher: Option<thread::JoinHandle<()>>,
     maintainer: Option<thread::JoinHandle<()>>,
+    releaser: thread::JoinHandle<()>,
 }
 
 impl Controller {
@@ -486,6 +487,10 @@ impl Controller {
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
         inner.store.leases().resume(UnixMillis::steady());
+        let releaser = {
+            let (inner, ends) = (Arc::clone(&inner), inner.store.leases().follow_ends());
+            vital::spawn("sentinel-release", move || inner.release_loop(&ends))?
+        };
         let acceptor = {
             let inner = Arc::clone(&inner);
             vital::spawn("sentinel-link-accept", move || {
@@ -509,6 +514,7 @@ impl Controller {
             acceptor: Some(acceptor),
             dispatcher: Some(dispatcher),
             maintainer: Some(maintainer),
+            releaser,
         })
     }
 
@@ -558,6 +564,15 @@ impl Controller {
             .collect()
     }
 
+    /// Runs `during` while the attempt's upload is as busy as it is when a file of it is being synced.
+    #[cfg(feature = "testing")]
+    pub fn while_upload_syncs<T>(&self, attempt: AttemptId, during: impl FnOnce() -> T) -> T {
+        let upload = self.inner.publications.current(attempt);
+        let upload = upload.expect("an upload in flight");
+        let _busy = upload.lock().unwrap_or_else(|p| p.into_inner());
+        during()
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.inner.stats
     }
@@ -599,6 +614,11 @@ impl Controller {
             }
             thread::sleep(Duration::from_millis(5));
         };
+        // What a disk that stands still keeps it from is left to the next start.
+        self.inner.store.leases().unfollow_ends();
+        while !self.releaser.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
         // Last: a pass that waits for a backup must not keep the workers from hearing that the controller leaves.
         if let Some(handle) = self.maintainer.take() {
             let _ = handle.join();

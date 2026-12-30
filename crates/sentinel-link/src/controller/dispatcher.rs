@@ -148,7 +148,6 @@ impl Inner {
         let exposure_told = self.exposure_pass();
         self.placement_pass();
         self.disk_pass();
-        self.ended_pass();
         self.prefetch_pass() && exposure_told
     }
 

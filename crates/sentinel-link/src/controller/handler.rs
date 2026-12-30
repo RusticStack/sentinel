@@ -4,6 +4,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc::Receiver,
     },
     thread,
 };
@@ -108,9 +109,10 @@ impl Inner {
         }
     }
 
-    /// Lets go of what is kept in memory and staged for attempts that have ended.
-    pub(super) fn ended_pass(&self) {
-        for (worker, attempt) in self.store.leases().take_ended() {
+    /// Lets go of what is kept in memory and staged for attempts that have ended. On a thread of its own: it waits for an
+    /// upload that is just being synced, and dispatch must not.
+    pub(super) fn release_loop(&self, ends: &Receiver<(WorkerId, AttemptId)>) {
+        for (worker, attempt) in ends {
             self.logs.forget(attempt);
             self.cancel_publication(attempt);
             if let Some(peer) = self.peer(worker) {
