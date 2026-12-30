@@ -30,6 +30,7 @@
 use std::time::Duration;
 
 mod copies;
+mod fetches;
 mod handoff;
 mod inbox;
 mod link;

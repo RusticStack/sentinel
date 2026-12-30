@@ -399,13 +399,16 @@ pub(crate) fn hydrate(
             drop_stage();
             return Hydro::Nothing;
         }
-        Err(Refusal::Denied) | Err(Refusal::Busy) => {
+        Err(refusal @ (Refusal::Denied | Refusal::Busy)) => {
             let empty = sink.offset == 0;
             drop(sink);
             if empty {
                 drop_stage();
             }
-            return Hydro::Nothing;
+            return match refusal {
+                Refusal::Busy => Hydro::Refused(Miss::TooSlow),
+                _ => Hydro::Nothing,
+            };
         }
         Err(_) => {
             return match halt {

@@ -437,22 +437,15 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
         ),
         Err(Refusal::Aborted)
     );
-    let started = Instant::now();
-    let clean = loop {
-        let mut again = Collect::default();
-        match remote.fetch(
+    // At once, while the controller may still be sending the one that was given up.
+    let mut clean = Collect::default();
+    remote
+        .fetch(
             &need(&offered, second),
             Instant::now() + Duration::from_secs(20),
-            &mut again,
-        ) {
-            Ok(()) => break again,
-            Err(Refusal::Busy) => {
-                assert!(started.elapsed() < Duration::from_secs(10), "never drained");
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(other) => panic!("a clean fetch after a cancel failed: {other}"),
-        }
-    };
+            &mut clean,
+        )
+        .unwrap();
     assert_eq!(clean.bytes, stream);
 
     let denied_before = d
