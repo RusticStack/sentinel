@@ -145,9 +145,17 @@ fn start_registry(dir: &Path) -> Registry {
     let name = format!("sentinel-test-registry-{}", std::process::id());
     let _ = podman_cmd(&["rm", "-f", "-t", "0", &name]);
     podman_ok(&["pull", "-q", REGISTRY_IMAGE]);
+    let mut registry = Registry {
+        name: name.clone(),
+        port: 0,
+        dir: dir.to_path_buf(),
+    };
     podman_ok(&[
         "run",
         "-d",
+        // A test that nextest ends for its time drops nothing: Podman then ends the registry.
+        "--rm",
+        "--timeout=900",
         "--name",
         &name,
         "-p",
@@ -164,11 +172,7 @@ fn start_registry(dir: &Path) -> Registry {
     ]);
     let mapped = podman_ok(&["port", &name, "5000/tcp"]);
     let port: u16 = mapped.rsplit(':').next().unwrap().parse().unwrap();
-    let registry = Registry {
-        name,
-        port,
-        dir: dir.to_path_buf(),
-    };
+    registry.port = port;
     eventually("registry up", Duration::from_secs(60), || {
         ureq::get(&format!("http://127.0.0.1:{port}/v2/"))
             .call()
