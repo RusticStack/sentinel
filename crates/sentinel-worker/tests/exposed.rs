@@ -19,8 +19,8 @@ use std::{
 use live::{DIGEST, IMAGE, Live, eventually};
 use sentinel_auth::sealed::Key;
 use sentinel_core::{JobId, JobState, Outcome, RunId, WorkerId};
-use sentinel_protocol::negotiate::Capabilities;
-use sentinel_store::{auth::Authority, workers};
+use sentinel_protocol::{negotiate::Capabilities, summary::AttemptSummary};
+use sentinel_store::{auth::Authority, dispatch, workers};
 use sentinel_worker::{executor::Executor, podman, tenants::Tenants};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -81,6 +81,17 @@ fn warm(live: &Live, executor: &Executor) -> bool {
     assert_eq!(live.job(job).state, JobState::Terminal(Outcome::Passed));
     let warm = live.printed(run, job, "it-was-warm");
     assert_ne!(warm, live.printed(run, job, "it-was-cold"));
+    let attempt = live.attempt(job).unwrap();
+    let summary = live
+        .store
+        .read(|c| dispatch::attempt_summary(c, live.tenant, attempt));
+    let detail = AttemptSummary::decode(&summary.unwrap().unwrap())
+        .unwrap()
+        .detail;
+    assert!(
+        !detail.contains("copied into the microVM"),
+        "a cache was not shown on its drive: {detail}"
+    );
     eventually("nothing held", MINUTE, || executor.state_is_idle());
     warm
 }
