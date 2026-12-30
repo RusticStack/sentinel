@@ -194,6 +194,7 @@ fn setup(config: &WorkerConfig) -> Option<Setup> {
         agent: sentinel_worker::step_agent::program().to_owned(),
         guest_agent: None,
         snapshots: true,
+        warm_up: None,
     })
 }
 

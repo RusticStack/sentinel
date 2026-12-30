@@ -218,6 +218,7 @@ mod tests {
             agent: "/nowhere/agent".into(),
             guest_agent: None,
             snapshots: true,
+            warm_up: None,
         }
     }
 

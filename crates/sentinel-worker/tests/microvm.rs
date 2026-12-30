@@ -47,6 +47,7 @@ fn setup() -> Setup {
         agent,
         guest_agent: None,
         snapshots: true,
+        warm_up: None,
     };
     setup.check().unwrap();
     setup
@@ -231,6 +232,7 @@ fn a_directory_is_read_in_the_same_order_in_every_guest() {
     let setup = Setup {
         guest_agent: None,
         snapshots: false,
+        warm_up: None,
         ..setup()
     };
     pull();
@@ -378,6 +380,7 @@ fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_bac
         ];
         let setup = Setup {
             snapshots,
+            warm_up: None,
             ..setup.clone()
         };
         let started = Instant::now();
@@ -1776,6 +1779,59 @@ fn the_first_vm_of_a_shape_boots_cold_and_the_next_ones_restore_a_snapshot_with_
             .windows(9)
             .any(|w| w == b"attempt-a")
     );
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn machines_of_one_snapshot_have_the_memory_that_was_saved_and_each_its_own() {
+    // No two pages of it are alike, and it lies in memory alone.
+    const WRITE: &str = "seq 1 14000000 > /tmp/saved";
+    const READ: &str = "wc -c < /tmp/saved; sha256sum < /tmp/saved";
+    let mut setup = setup();
+    setup.warm_up = Some(["/bin/sh", "-c", WRITE].map(str::to_owned).to_vec());
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let start = |mode| {
+        let (id, vm) = start_net(root.path(), &setup, workspace.path(), &Network::None);
+        assert_eq!(vm.start_report().mode, mode, "{:?}", vm.start_report());
+        (id, vm)
+    };
+    let said = |vm: &Vm, script: &str| {
+        let exit = vm.exec(&sh(script, 120), &[]).unwrap();
+        assert_eq!(exit.code, Some(0), "{}", text(&exit.stderr));
+        text(&exit.stdout)
+    };
+    let (cold_id, cold) = start(microvm::Start::Cold);
+    let written = said(&cold, &format!("{WRITE}; {READ}"));
+    let bytes: u64 = written.lines().next().unwrap().trim().parse().unwrap();
+    assert!(bytes > 100 << 20, "{written}");
+    cold.destroy().unwrap();
+
+    let (a_id, a) = start(microvm::Start::Restored);
+    let (b_id, b) = start(microvm::Start::Restored);
+    assert_eq!(said(&a, READ), written);
+    // B has not read it yet, so that a page A changed below it would show.
+    let changed = said(
+        &a,
+        &format!(
+            "tr 0-9 a-j < /tmp/saved | dd of=/tmp/saved conv=notrunc bs=1M 2>/dev/null; {READ}"
+        ),
+    );
+    assert_ne!(changed, written);
+    assert_eq!(said(&b, READ), written, "B sees what A wrote");
+    said(
+        &b,
+        "dd if=/dev/zero of=/tmp/saved conv=notrunc bs=1M count=100 2>/dev/null",
+    );
+    assert_eq!(said(&a, READ), changed, "A sees what B wrote");
+    // Nor did either write to the snapshot.
+    let (c_id, c) = start(microvm::Start::Restored);
+    assert_eq!(said(&c, READ), written);
+    for vm in [a, b, c] {
+        vm.destroy().unwrap();
+    }
+    nothing_left(root.path(), &[cold_id, a_id, b_id, c_id]);
 }
 
 #[test]

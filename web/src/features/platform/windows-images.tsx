@@ -41,7 +41,7 @@ function Image({ image, held, now }: { image: WindowsImage; held: Windows["key"]
         <p className="break-words">
           {image.name} on {image.worker_name}: {licenceWords(licence, now)}
         </p>
-        <p className="text-xs break-words text-muted-foreground">{image.refusal ? `Takes no jobs. ${image.refusal}` : "Takes jobs."}</p>
+        <p className="text-xs break-words text-muted-foreground">{image.refusal ? `Takes no jobs: ${image.refusal}` : "Takes jobs."}</p>
         {image.failed ? <p className="text-xs break-words text-muted-foreground">The last activation did not begin: {image.failed}</p> : null}
         {activation ? (
           <p className="text-xs text-muted-foreground">
@@ -67,7 +67,7 @@ function Image({ image, held, now }: { image: WindowsImage; held: Windows["key"]
           }}
           onClose={() => setAsking(false)}
         >
-          The worker turns the image into {editionName(held.edition)} with the key that ends in {held.ends_in}. That takes up to an hour, happens once and is not tried again by itself. Until it has worked, the image takes no jobs.
+          The worker turns the image into {editionName(held.edition)} with the key that ends in {held.ends_in}. That takes up to an hour, happens once and is not tried again by itself. Until it has worked, the image takes no jobs. The activation is this image's alone: an image you build later needs another.
         </Final>
       ) : null}
     </li>

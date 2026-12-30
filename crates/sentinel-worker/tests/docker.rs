@@ -69,6 +69,7 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots,
+        warm_up: None,
         guest_agent: None,
     };
     let workspace = tempfile::tempdir().unwrap();

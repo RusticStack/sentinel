@@ -45,6 +45,29 @@ pub(crate) fn bound(cgroup: &Path, high: u64) -> Option<String> {
     (!is(&found, high)).then(|| format!("memory.high {found} instead of {high}"))
 }
 
+/// What a process that saves a machine may have unwritten, with the pages of files it has read. Measured beside a job on a
+/// disk limited to 48 MB/s: with 32 MiB a lookup and a new program took a quarter of a second, with 128 MiB eight seconds,
+/// and without a bound a minute.
+const UNWRITTEN: u64 = 32 << 20;
+
+/// Has the cgroup of process `pid` wait for the disk with every small piece it writes from now on. Where the account's
+/// writes are limited, all of it waits in one line: a job stands behind everything a snapshot has put there.
+pub(crate) fn write_in_pieces(pid: u32) -> io::Result<()> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    let path = text
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .ok_or(io::ErrorKind::NotFound)?;
+    let cgroup = Path::new("/sys/fs/cgroup").join(path);
+    // Its own memory shall not make room for what it writes. A kernel without swap has no such file.
+    let _ = fs::write(cgroup.join("memory.swap.max"), "0");
+    let used = needed(&fs::read_to_string(cgroup.join("memory.stat"))?);
+    match bound(&cgroup, used + UNWRITTEN) {
+        None => Ok(()),
+        Some(instead) => Err(io::Error::other(instead)),
+    }
+}
+
 /// Whether `found` is the bound `high`, of which the kernel keeps whole pages.
 fn is(found: &str, high: u64) -> bool {
     found

@@ -102,7 +102,9 @@ impl Monitor {
                 )?;
                 strings(&["--api-sock", JAIL_API, "--config-file", JAIL_CONFIG])
             }
-            Monitor::CloudHypervisor(_) => cloud_hypervisor_args(shape, &self.boot_args(shape)),
+            Monitor::CloudHypervisor(_) => {
+                cloud_hypervisor_args(shape, &self.boot_args(shape), template)
+            }
         };
         Ok(args)
     }
@@ -123,8 +125,8 @@ impl Monitor {
             "/api/v1/vm.snapshot",
             Some(&to),
             SNAPSHOT_TIMEOUT,
-        )
-        .map(drop)
+        )?;
+        own_memory(&dir.join("saved/config.json"))
     }
 
     /// The files [`Self::save`] leaves, below the chroot. Their names in a snapshot are the last parts.
@@ -234,7 +236,7 @@ fn ends_with_the_guest() -> Vec<OsString> {
 /// of random numbers that reads the host's.
 ///
 /// Windows finds its firmware where a Linux guest has its kernel, and its disk where a Linux guest has its scratch disk.
-fn cloud_hypervisor_args(shape: &Shape, boot_args: &str) -> Vec<OsString> {
+fn cloud_hypervisor_args(shape: &Shape, boot_args: &str, template: bool) -> Vec<OsString> {
     let windows = shape.system == System::Windows;
     let mut args = strings(&["--api-socket", JAIL_API]);
     let mut add = |name: &str, value: String| args.extend([name.into(), value.into()]);
@@ -250,7 +252,9 @@ fn cloud_hypervisor_args(shape: &Shape, boot_args: &str) -> Vec<OsString> {
     // the interfaces of Hyper-V.
     let hyperv = if windows { ",kvm_hyperv=on" } else { "" };
     add("--cpus", format!("boot={},nested=off{hyperv}", shape.vcpus));
-    add("--memory", format!("size={}M", shape.mib));
+    // Of shared memory the monitor saves only the pages the guest has touched ([`own_memory`]).
+    let shared = if template { ",shared=on" } else { "" };
+    add("--memory", format!("size={}M{shared}", shape.mib));
     add("--serial", "tty".into());
     add("--console", "off".into());
     add("--rng", "src=/dev/urandom".into());
@@ -273,6 +277,19 @@ fn cloud_hypervisor_args(shape: &Shape, boot_args: &str) -> Vec<OsString> {
         args.push(format!("path={JAIL_ENGINE},readonly=on,image_type=raw").into());
     }
     args
+}
+
+/// Gives the machines that start from a snapshot memory of their own, which the file of the saved memory can be mapped into.
+/// That of the saved machine was shared.
+fn own_memory(config: &Path) -> Result<()> {
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(config)?).map_err(io::Error::other)?;
+    let shared = saved.pointer_mut("/memory/shared").ok_or_else(|| {
+        crate::Error::Runtime("the snapshot does not say what memory it had".into())
+    })?;
+    *shared = false.into();
+    fs::write(config, saved.to_string())?;
+    Ok(())
 }
 
 /// Moves what was saved, and the disk as it was then, into `staged`.
@@ -391,7 +408,7 @@ mod tests {
         };
         let monitor = Monitor::CloudHypervisor("cloud-hypervisor".into());
         let args = |shape: &Shape| {
-            let args = cloud_hypervisor_args(shape, &monitor.boot_args(shape));
+            let args = cloud_hypervisor_args(shape, &monitor.boot_args(shape), false);
             let args: Vec<_> = args
                 .iter()
                 .map(|a| a.to_str().unwrap().to_owned())

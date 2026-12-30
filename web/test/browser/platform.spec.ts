@@ -370,10 +370,11 @@ test("a product key for Windows goes in with the password and shows only its las
 test("a Windows image is activated once, with the password", async ({ page }) => {
   await page.goto("/platform/windows");
   const image = page.locator("#main").getByRole("listitem").filter({ hasText: "on build-1" });
-  await expect(image).toContainText("Takes no jobs. it is an evaluation");
+  await expect(image).toContainText("Takes no jobs: it is an evaluation");
   await expect(page.locator("#main").getByRole("listitem").filter({ hasText: "on build-2" }).getByRole("button")).toHaveCount(0);
   await image.getByRole("button", { name: "Activate" }).click();
   await expect(page.getByRole("dialog")).toContainText("the key that ends in EEE12");
+  await expect(page.getByRole("dialog")).toContainText("an image you build later needs another");
   await confirmed(page, "windows", "Activate");
   await expect(image).toContainText("Waits for the worker to be activated");
   await expect(image.getByRole("button")).toHaveCount(0);

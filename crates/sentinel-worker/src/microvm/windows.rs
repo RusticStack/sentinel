@@ -28,6 +28,16 @@ use super::{
 };
 use crate::{Error, Result, podman::Limits};
 
+/// Starts once what the first step of a job needs, so that it is in the memory that is saved.
+const WARM_UP: [&str; 5] = [
+    "powershell",
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    "powershell -NoProfile -Command 1; cmd /c exit; Get-CimInstance Win32_OperatingSystem; \
+     if (Get-Command git -ErrorAction Ignore) { git --version }",
+];
+
 /// The name of an image's disk and of what is known about it.
 const DISK: &str = "disk.raw";
 const META: &str = "image.json";
@@ -182,6 +192,7 @@ impl Windows {
             agent: crate::step_agent::program().to_owned(),
             guest_agent: Some(self.agent.clone()),
             snapshots: true,
+            warm_up: Some(WARM_UP.map(str::to_owned).to_vec()),
         }
     }
 

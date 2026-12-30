@@ -114,9 +114,10 @@ const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 const SYSTEMCTL: &str = "systemctl";
 /// How long a launcher has to get its VM into the scope, once somebody waits for it to remove the VM.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Saving a guest writes all memory it has written to, or with Cloud Hypervisor its whole memory: 8 GiB to a disk that takes
-/// 30 MB/s. The shape of one that takes longer boots cold.
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Saving a guest writes all memory it has written to, no faster than about half of what the disk takes
+/// ([`crate::memory::write_in_pieces`]): 16 GiB at 30 MB/s. One that takes longer, or stands still, is ended and its shape
+/// boots cold. The jobs beside it do not wait for it.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Until PowerShell has run once in a Windows that was just started.
 const WARM_UP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
@@ -132,6 +133,8 @@ pub struct Setup {
     pub guest_agent: Option<PathBuf>,
     /// Whether VMs start from snapshots of a booted guest. Off, every VM boots cold.
     pub snapshots: bool,
+    /// What runs once in the guest before its snapshot is saved, so that what it leaves in memory is there in every job.
+    pub warm_up: Option<Vec<String>>,
 }
 
 impl Setup {
@@ -1985,12 +1988,14 @@ impl Plan<'_> {
             let client = self.await_agent(&mut vmm, dir, unit)?;
             // A restored guest then has an engine that runs already.
             self.await_engine(&client)?;
-            if self.shape.system == System::Windows {
-                self.warm_up(&client)?;
+            if let Some(argv) = &self.setup.warm_up {
+                self.warm_up(&client, argv)?;
             }
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
+            // Before its first byte. Whoever cannot be held back does not write beside a job.
+            crate::memory::write_in_pieces(vmm.child.id())?;
             self.setup.monitor.save(&vmm.child, dir)
         })();
         kill_vmm(&mut vmm.child, unit);
@@ -2013,22 +2018,12 @@ impl Plan<'_> {
         moved
     }
 
-    /// Starts once what the first step of a job needs, so that it is in the memory that is saved.
-    fn warm_up(&self, client: &Client) -> Result<()> {
-        const SCRIPT: &str = "powershell -NoProfile -Command 1; cmd /c exit; \
-            Get-CimInstance Win32_OperatingSystem; if (Get-Command git -ErrorAction Ignore) { git --version }";
-        let argv = [
-            "powershell",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            SCRIPT,
-        ];
+    fn warm_up(&self, client: &Client, argv: &[String]) -> Result<()> {
         client.send(&Request::Exec(agent::Exec {
             id: 0,
-            argv: argv.map(str::to_owned).to_vec(),
+            argv: argv.to_vec(),
             env: Vec::new(),
-            workdir: "/Windows".into(),
+            workdir: "/".into(),
             root: JOB_ROOT.to_owned(),
             user: String::new(),
         }))?;
@@ -2049,7 +2044,7 @@ impl Plan<'_> {
                 }
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-                Err(_) => return Err(Error::Timeout("the warm-up of a Windows machine")),
+                Err(_) => return Err(Error::Timeout("the warm-up of a machine")),
             }
         }
     }
@@ -3663,6 +3658,7 @@ mod tests {
             agent: dir.path().join("sentinel-agent"),
             guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         let error = setup.check().unwrap_err();
         assert!(error.contains("firecracker "), "{error}");
@@ -3710,6 +3706,7 @@ mod tests {
             agent,
             guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         for _ in 0..20 {
             let data = tempfile::tempdir().unwrap();
@@ -3737,6 +3734,7 @@ mod tests {
             agent: "/nonexistent/agent".into(),
             guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         assert!(setup.check().unwrap_err().contains("firecracker"));
     }
@@ -4394,6 +4392,7 @@ mod tests {
             agent: file("agent"),
             guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         let own = initramfs(root.path(), &setup).unwrap();
         let dir = own.parent().unwrap();
@@ -5345,6 +5344,7 @@ mod tests {
             agent: "/nonexistent/agent".into(),
             guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         let limits = Limits {
             cpu_millis: 1000,

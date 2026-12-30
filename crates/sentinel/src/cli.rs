@@ -283,7 +283,8 @@ pub enum WindowsEdition {
 pub enum WindowsCommand {
     /// Whether there is a key, for which edition, its last group, and the images of the workers
     Show,
-    /// Have the image of a worker activated with the key: once, and it may use up one of the key's activations
+    /// Have the image of a worker activated with the key: once, and it may use up one of the key's activations. An image
+    /// built later needs another
     Activate {
         #[arg(long)]
         worker: sentinel_core::WorkerId,

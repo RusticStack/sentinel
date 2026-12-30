@@ -223,6 +223,7 @@ mod tests {
             agent: PathBuf::from("/var/lib/sentinel/sentinel-agent"),
             guest_agent: None,
             snapshots: true,
+            warm_up: None,
         })
     }
 

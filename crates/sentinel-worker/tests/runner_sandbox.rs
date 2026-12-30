@@ -455,6 +455,7 @@ fn guest_setup() -> microvm::Setup {
         // One is made beside the job, and a test that ends before it would leave its VM.
         guest_agent: None,
         snapshots: false,
+        warm_up: None,
     }
 }
 
