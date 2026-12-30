@@ -1179,6 +1179,9 @@ services:
             # One that the disk had before that stays.
             older = not state["containers"] and state["layers"] == state["links"] < first["layers"]
             self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or older), f"{facts}; with the jobs {busy}; after the start {state}")
+            if not same:
+                told = w.run("sudo journalctl -b --no-pager -o cat -u sentinel-worker | grep unwritten_images_removed")[1]
+                self.show(f"round {n}: the worker names the images it removed", "/busybox@sha256:" in told, told)
         ran = self.wait(self.push(pinned("echo it ran"), "after the last round"))
         self.show("a job after that", ran["state"] == "passed", self.ended(ran))
 
