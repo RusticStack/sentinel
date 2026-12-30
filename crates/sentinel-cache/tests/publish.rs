@@ -688,6 +688,7 @@ fn restored_over(
         backend: sentinel_cache::clone::Backend::Copy,
         compiled: &[],
         overlay,
+        views: false,
     };
     sentinel_cache::restore::restore(&env, &decl, Some(key.to_owned()), scope, "attempt-1")
 }

@@ -313,6 +313,279 @@ fn a_large_mount_arrives_with_every_file_link_mode_and_time() {
     fs::set_permissions(tree.join("locked"), mode(0o755)).unwrap();
 }
 
+/// A sealed cache of any size is there at once, the guest changes only what is its own, and its VMM could not write to the
+/// sealed files either.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_back() {
+    let setup = setup();
+    pull();
+    let temp = tempfile::tempdir().unwrap();
+    let (root, sealed) = (temp.path().join("root"), temp.path().join("sealed"));
+    fs::create_dir_all(sealed.join("many")).unwrap();
+    fs::create_dir_all(sealed.join("gone/below")).unwrap();
+    fs::write(sealed.join("gone/below/x"), "x").unwrap();
+    fs::write(sealed.join("edited"), "sealed").unwrap();
+    for index in 0..20_000 {
+        fs::write(sealed.join(format!("many/{index}")), format!("{index}\n")).unwrap();
+    }
+    // Larger than the guest's disk.
+    let large = fs::File::create(sealed.join("large")).unwrap();
+    large.set_len(3 << 30).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&large, b"the end", (3 << 30) - 7).unwrap();
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    for path in [sealed.join("edited"), sealed.join("many"), sealed.clone()] {
+        fs::File::open(path).unwrap().set_modified(time).unwrap();
+    }
+    let edited = fs::metadata(sealed.join("edited")).unwrap();
+    // One in the workspace, which the job may remove like any directory it made itself.
+    let built = temp.path().join("built");
+    fs::create_dir_all(built.join("debug/deps")).unwrap();
+    for name in ["debug/app", "debug/deps/lib", "stamp"] {
+        fs::write(built.join(name), name).unwrap();
+    }
+
+    // The first start builds the snapshot, the second restores it, the third boots cold.
+    for (turn, snapshots) in [(0, true), (1, true), (2, false)] {
+        let own = temp.path().join(format!("attempt-{turn}"));
+        let (workspace, upper) = (own.join("workspace"), own.join("upper"));
+        let target = workspace.join("crates/target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(workspace.join("crates/source"), "checked out").unwrap();
+        fs::create_dir_all(&upper).unwrap();
+        let shown = |host: &std::path::Path, container: &str, lower: &std::path::Path| Mount {
+            host: host.to_owned(),
+            container: container.into(),
+            read_only: false,
+            overlay: Some(sentinel_cache::attach::Overlay {
+                lower: lower.to_owned(),
+                work: own.join("work"),
+            }),
+        };
+        let mounts = [
+            shown(&upper, "/cache/c", &sealed),
+            shown(&target, "/workspace/crates/target", &built),
+        ];
+        let setup = Setup {
+            snapshots,
+            ..setup.clone()
+        };
+        let started = Instant::now();
+        let (attempt, vm) = start(&root, &setup, &workspace, &mounts);
+        let took = started.elapsed();
+        let report = vm.start_report();
+        assert_eq!(report.caches_copied, None);
+        eprintln!(
+            "start {:?}: {took:?}, of which the guest {:?}",
+            report.mode,
+            Duration::from_nanos(report.ready_ns)
+        );
+        let mut seen = 0;
+        for pid in processes_mentioning(&attempt.to_string()) {
+            let mounts = fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap_or_default();
+            for line in mounts
+                .lines()
+                .filter(|line| line.contains("workspace.overlays/drive"))
+            {
+                let options = line.split(' ').nth(5).unwrap();
+                assert!(options.split(',').any(|option| option == "ro"), "{line}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 0, "no process of the VM has the drive");
+
+        let ran = vm
+            .exec(
+                &sh(
+                    "cd /cache/c; stat -c %Y . many edited; ls many | wc -l; cat many/* | cksum; tail -c 7 large; echo; \
+                     echo changed > edited; echo new > made; rm -r gone; rm many/7",
+                    120,
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(ran.code, Some(0), "{}", text(&ran.stderr));
+        let told = text(&ran.stdout);
+        let told: Vec<&str> = told.lines().collect();
+        assert_eq!(
+            told[..4],
+            ["1600000000", "1600000000", "1600000000", "20000"]
+        );
+        assert_eq!(told[5], "the end");
+
+        let (script, left): (_, &[&str]) = match turn {
+            0 => (
+                "cat source target/stamp target/debug/app; ln target/debug/app target/again; mv target/debug target/release",
+                &[
+                    "again",
+                    "debug",
+                    "release",
+                    "release/app",
+                    "release/deps",
+                    "release/deps/lib",
+                ],
+            ),
+            1 => ("cat source target/stamp target/debug/app", &[]),
+            _ => (
+                "cat source target/stamp target/debug/app; rm -rf target; mkdir target; echo > target/fresh",
+                &["debug", "fresh", "stamp"],
+            ),
+        };
+        let ran = vm
+            .exec(
+                &StepCommand {
+                    workdir: Some("crates".into()),
+                    ..sh(script, 60)
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(ran.code, Some(0), "{}", text(&ran.stderr));
+        assert_eq!(text(&ran.stdout), "checked outstampdebug/app");
+
+        vm.sync_out(&workspace, &["crates/target/*".into()])
+            .unwrap();
+        assert!(vm.caches_are_sound());
+        let caches = [Caches {
+            mounts: vec![upper.clone()],
+            views: vec!["crates/target".into()],
+        }];
+        let until = Instant::now() + Duration::from_secs(60);
+        let came = vm.bring_caches(&workspace, &caches, &AtomicBool::new(false), until);
+        assert_eq!((came.whole, came.stopped), (1, None));
+        let mut names: Vec<_> = fs::read_dir(&upper)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["edited", "gone", "made", "many"]);
+        assert_eq!(fs::read_dir(upper.join("many")).unwrap().count(), 1);
+        assert_eq!(fs::read(upper.join("edited")).unwrap(), b"changed\n");
+        let mut names = Vec::new();
+        let mut unread = vec![target.clone()];
+        while let Some(dir) = unread.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                names.push(path.strip_prefix(&target).unwrap().display().to_string());
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
+                    unread.push(path);
+                }
+            }
+        }
+        names.sort();
+        assert_eq!(names, left);
+        if turn == 2 {
+            // Its size is the same, so only the time tells.
+            fs::write(built.join("stamp"), "STAMP").unwrap();
+            assert!(!vm.caches_are_sound());
+            let came = vm.bring_caches(&workspace, &caches, &AtomicBool::new(false), until);
+            assert_eq!((came.whole, came.stopped), (0, Some(NotCopied::Changed)));
+        }
+        vm.destroy().unwrap();
+        // The next job is shown what this one was.
+        assert_eq!(fs::read(sealed.join("edited")).unwrap(), b"sealed");
+        assert_eq!(
+            fs::metadata(sealed.join("edited"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            edited.modified().unwrap()
+        );
+        sentinel_worker::workspace::remove_attempt_dirs(&workspace).unwrap();
+    }
+}
+
+/// The files of the workspace are given to the user the image names, those of a cache on its drive too, and only what that
+/// user changed is the job's.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_cache_in_the_workspace_belongs_to_the_user_of_the_image_and_is_not_changed_by_that() {
+    let setup = setup();
+    pull();
+    let temp = tempfile::tempdir().unwrap();
+    let image = format!("localhost/sentinel-test-user-{}", std::process::id());
+    fs::write(
+        temp.path().join("Dockerfile"),
+        format!("FROM {IMAGE}\nUSER 1000:1000\n"),
+    )
+    .unwrap();
+    let built = sentinel_worker::podman::command()
+        .args(["build", "-q", "-t", &image])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let digest = sentinel_worker::podman::command()
+        .args(["image", "inspect", "--format", "{{.Digest}}", &image])
+        .output()
+        .unwrap();
+    let pinned = format!("{image}@{}", text(&digest.stdout));
+    let sealed = temp.path().join("sealed");
+    fs::create_dir_all(sealed.join("debug/deps")).unwrap();
+    for name in ["debug/app", "debug/deps/lib", "stamp"] {
+        fs::write(sealed.join(name), name).unwrap();
+    }
+    let workspace = temp.path().join("a/workspace");
+    let target = workspace.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(workspace.join("source"), "checked out").unwrap();
+    let mounts = [Mount {
+        host: target.clone(),
+        container: "/workspace/target".into(),
+        read_only: false,
+        overlay: Some(sentinel_cache::attach::Overlay {
+            lower: sealed.clone(),
+            work: temp.path().join("a/work"),
+        }),
+    }];
+    let vm = Vm::start(
+        &temp.path().join("root"),
+        &setup,
+        WorkerId::new(),
+        AttemptId::new(),
+        &pinned,
+        limits(),
+        &workspace,
+        &mounts,
+        &Store::Shared,
+        Network::None,
+    );
+    let _ = sentinel_worker::podman::command()
+        .args(["rmi", "-f", &image])
+        .output();
+    let vm = vm.unwrap();
+    assert_eq!(vm.start_report().caches_copied, None);
+    let script = "id -u; stat -c %u target target/debug/app; cat target/debug/app; echo; \
+                  echo more >> target/stamp; rm target/debug/deps/lib; echo new > target/new";
+    let ran = vm.exec(&sh(script, 60), &[]).unwrap();
+    assert_eq!(ran.code, Some(0), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "1000\n1000\n1000\ndebug/app");
+    vm.sync_out(&workspace, &["target/*".into()]).unwrap();
+    assert!(vm.caches_are_sound());
+    let caches = [Caches {
+        views: vec!["target".into()],
+        ..Caches::default()
+    }];
+    let until = Instant::now() + Duration::from_secs(60);
+    let came = vm.bring_caches(&workspace, &caches, &AtomicBool::new(false), until);
+    assert_eq!((came.whole, came.stopped), (1, None));
+    assert_eq!(
+        fs::read_to_string(target.join("stamp")).unwrap(),
+        "stampmore\n"
+    );
+    assert!(target.join("new").exists());
+    assert!(
+        fs::symlink_metadata(target.join("debug/deps/lib")).is_ok(),
+        "the removal is told"
+    );
+    assert!(
+        fs::symlink_metadata(target.join("debug/app")).is_err(),
+        "only its owner was another"
+    );
+    vm.destroy().unwrap();
+    assert_eq!(fs::read(sealed.join("stamp")).unwrap(), b"stamp");
+}
+
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {

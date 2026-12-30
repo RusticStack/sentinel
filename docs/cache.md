@@ -109,6 +109,7 @@ The run's page and `sentinel cache show` say why a cache was not stored:
 | `no_space` | The worker's disk is full |
 | `unreadable`, `not_copied` | A file could not be read in the microVM, or not be made on the worker. Such a cache is left out whole, because half of one would pass for a whole one |
 | `vm_lost` | The microVM stopped answering while it was copied |
+| `cache_changed` | On the worker a file of a cache that the job was shown is no longer what was stored, so the job's caches are not trusted. The next job starts without them |
 | `behind_another` | A cache of the same job that is copied before it failed; that one has the reason |
 | `failed` | Something else; the line `cache_published` in the worker's log has more, as it has for all of these |
 

@@ -65,6 +65,7 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         backend: Backend::Copy,
         compiled: &[],
         overlay: None,
+        views: false,
     }
 }
 

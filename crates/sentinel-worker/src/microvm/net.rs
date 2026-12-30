@@ -373,8 +373,8 @@ pub fn interface() -> serde_json::Value {
 /// restore, the snapshot's directory at `/snap`; the VM's own files (scratch disk, sockets, configuration) are
 /// the directory itself. Every path a snapshot saves is therefore the same in every VM and independent of where
 /// the worker's data directory is.
-/// Arguments: the VM directory, the kernel, the initramfs, the guest image, the Docker engine's image and the
-/// snapshot directory (each or `-`),
+/// Arguments: the VM directory, the kernel, the initramfs, the guest image, the Docker engine's image, the
+/// snapshot directory and that of the drive with the caches (each or `-`),
 /// then the VMM binary and its arguments.
 const NETNS_SCRIPT: &str = r#"#!/bin/sh
 set -eu
@@ -384,7 +384,8 @@ initrd=$3
 image=$4
 engine=$5
 snap=$6
-shift 6
+caches=$7
+shift 7
 PATH="$PATH:/usr/sbin:/sbin"
 if [ -f "$dir/egress.nft" ]; then
 	echo "$$" > "$dir/netns.pid.tmp"
@@ -426,6 +427,14 @@ if [ "$snap" != "-" ]; then
 	mkdir "$dir/snap"
 	mount --bind "$snap" "$dir/snap"
 	mount -o remount,bind,ro "$dir/snap" 2>/dev/null || true
+fi
+if [ "$caches" != "-" ]; then
+	mkdir "$dir/caches"
+	mount --bind "$caches" "$dir/caches"
+	# What is linked there is the sealed cache itself, which later jobs get, so there is no going on without this.
+	mount -o remount,bind,ro "$dir/caches"
+	# The VMM holds every cached file open.
+	ulimit -n "$(ulimit -Hn)"
 fi
 code=0
 chroot "$dir" /firecracker "$@" || code=$?

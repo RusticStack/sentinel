@@ -811,6 +811,7 @@ pub fn run(
             // the sandbox teardown can move what it is reading.
             let mut running = false;
             let mut lost_caches = false;
+            let mut unsound = false;
             let step_failure = publications.settle(
                 declared,
                 &job.spec.pipeline.jobs[job.job_index].spec.steps,
@@ -835,6 +836,11 @@ pub fn run(
                             &format!("copying results out of the microVM: {e}"),
                         );
                     }
+                }
+                // After the copy, which reads the caches too.
+                unsound = !sandbox.caches_are_sound();
+                if unsound {
+                    withdraw(job, &job.cache_root(root));
                 }
                 // From here nothing of the job runs: what is published is what its last step left, and a verdict
                 // never overtakes a process that could still act for the job. A VM that has caches to hand over is
@@ -887,6 +893,10 @@ pub fn run(
                     "log frames were not acknowledged in time".into(),
                 ),
                 (_, _, Some((class, why))) => Verdict::Failed(class, why),
+                (_, _, None) if unsound => Verdict::Failed(
+                    FailureClass::Runtime,
+                    "a cache changed on the worker while the job read it".into(),
+                ),
                 (_, _, None) if running => Verdict::Failed(
                     FailureClass::Runtime,
                     "the job's processes could not be stopped".into(),
@@ -1425,6 +1435,14 @@ fn prepare(
                 if let Some(bounds) = &vm.start_report().other_bounds {
                     report.other_bounds(bounds);
                 }
+                if let Some(why) = &vm.start_report().caches_copied {
+                    add_note(
+                        &mut summary.detail,
+                        &format!(
+                            "its caches were copied into the microVM, which takes longer: {why}"
+                        ),
+                    );
+                }
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
                 if let Some(checkout) = &mut checkout {
@@ -1578,7 +1596,11 @@ fn restore_caches(
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
     let cache_root = job.cache_root(root);
-    let overlay = overlays.then(|| crate::workspace::overlays_beside(workspace));
+    // A guest mounts what it is shown itself. A Docker engine could not keep its data there.
+    let views = job.spec.pipeline.jobs.get(job.job_index).is_some_and(|j| {
+        !j.spec.docker && matches!(job.runtime.for_job(&j.spec.runs_on), Ok(Isolation::Microvm))
+    });
+    let overlay = (overlays || views).then(|| crate::workspace::overlays_beside(workspace));
     let env = sentinel_cache::restore::Context {
         cache_root: &cache_root,
         workspace,
@@ -1586,6 +1608,7 @@ fn restore_caches(
         backend: sentinel_cache::clone::detect(&cache_root),
         compiled: &[],
         overlay: overlay.as_deref(),
+        views,
     };
     let tenant = job.context.tenant;
     let platform = sentinel_cache::Platform {
@@ -1663,7 +1686,7 @@ fn restore_caches(
     job.caches
         .iter()
         .flat_map(|a| a.targets.iter())
-        .filter(|t| t.mount)
+        .filter(|t| t.mount || t.overlay.is_some())
         .map(|t| podman::Mount {
             host: t.dir.clone(),
             container: t.container.clone(),
@@ -2600,6 +2623,15 @@ fn smallest_first(job: &Job, verdict: &Verdict) -> Vec<usize> {
     order
 }
 
+/// Has no other job get what this one was given: which of its caches changed is not known, and within a boot nobody reads
+/// them against their digests again.
+fn withdraw(job: &Job, cache_root: &Path) {
+    for attached in &job.caches {
+        // One that stays because the disk refuses is found out again by the next job that is shown it.
+        let _ = attached.withdraw(cache_root);
+    }
+}
+
 /// How what a job left is put away.
 struct PutAway<'a> {
     report: &'a dyn Report,
@@ -2634,6 +2666,9 @@ fn bring_caches(
     let _ = sandbox.halt();
     phases.halt_ns = ns(started);
     if let Some(why) = brought.stopped {
+        if why == NotCopied::Changed {
+            withdraw(job, cache_root);
+        }
         let left = order.get(brought.whole..).unwrap_or_default();
         leave_behind(job, left, why, cache_root, away.report);
     }
