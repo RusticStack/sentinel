@@ -25,7 +25,8 @@ use sentinel_protocol::{
     negotiate::Arch,
     step_summary,
     summary::{
-        AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, Settlement, StepOutcome, StepRecord,
+        AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, SettlePhases, Settlement, StepOutcome,
+        StepRecord,
     },
 };
 
@@ -948,9 +949,10 @@ pub fn run(
     });
     report.verdict(job.attempt, job.fence, event, encoded.ok());
     let started = Instant::now();
-    let sealed = settle(root, job, &verdict, report, remains, cancel);
+    let (sealed, phases) = settle(root, job, &verdict, report, remains, cancel);
     drop(sealing);
     summary.settle_ns = ns(started);
+    summary.settle_phases = phases;
     summary.caches = cache_figures(job, &costly);
     if !summary.caches.is_empty() {
         report.cache_records(job.attempt, &summary.caches);
@@ -961,6 +963,7 @@ pub fn run(
         Settlement {
             caches: summary.caches.clone(),
             settle_ns: summary.settle_ns,
+            phases,
         },
     );
     offer_caches(root, job, &sealed, remote.as_deref(), cancel);
@@ -2607,6 +2610,7 @@ fn bring_caches(
     workspace: &Path,
     cache_root: &Path,
     away: &PutAway,
+    phases: &mut SettlePhases,
 ) -> bool {
     let order = smallest_first(job, verdict);
     let mut wanted: Vec<Caches> = order
@@ -2615,9 +2619,13 @@ fn bring_caches(
         .collect();
     let result = job.reuse_seal.as_deref();
     wanted.extend(result.filter(|result| stores(verdict, result)).map(trees));
+    let started = Instant::now();
     let brought = sandbox.bring_caches(workspace, &wanted, away.cancel, away.until);
+    phases.copy_out_ns = ns(started);
+    let started = Instant::now();
     // The copy was all it was up for. A failure is reported when the sandbox is removed.
     let _ = sandbox.halt();
+    phases.halt_ns = ns(started);
     if let Some(why) = brought.stopped {
         let left = order.get(brought.whole..).unwrap_or_default();
         leave_behind(job, left, why, cache_root, away.report);
@@ -2866,7 +2874,7 @@ fn settle(
     report: &dyn Report,
     remains: Remains,
     cancel: &Cancel,
-) -> Vec<SealedCache> {
+) -> (Vec<SealedCache>, SettlePhases) {
     let Remains {
         workspace,
         sandbox,
@@ -2876,6 +2884,7 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
+    let mut phases = SettlePhases::default();
     let cache_root = job.cache_root(root);
     let until = Instant::now() + sentinel_cache::publish::PUT_AWAY_TIMEOUT;
     // The controller has given the job's cores to others with the verdict.
@@ -2883,11 +2892,12 @@ fn settle(
     if let Some(sandbox) = sandbox.as_ref().filter(|_| keeps_caches) {
         sandbox.yield_cpu();
     }
-    if let Some(services) = &services
-        && (!job.caches.is_empty() || job.reuse_seal.is_some())
-    {
+    let stores = !job.caches.is_empty() || job.reuse_seal.is_some();
+    if let Some(services) = services.as_ref().filter(|_| stores) {
         // Nobody uses them any more, and storing can take long. A failure is reported when they are removed.
+        let started = Instant::now();
         let _ = services.halt();
+        phases.services_ns = ns(started);
     }
     let away = PutAway {
         report,
@@ -2899,20 +2909,31 @@ fn settle(
     let sources = sources
         .filter(|_| (synced || keeps_caches) && cache_worthy(verdict, Class::Compiler))
         .and_then(|mut checkout| {
+            let started = Instant::now();
             let told = sandbox
                 .as_ref()
                 .filter(|_| keeps_caches)
                 .and_then(|sandbox| sandbox.touched_sources(&mut |name| checkout.touched(name)));
-            match told {
+            let sources = match told {
                 None => Some(checkout.finish(workspace.path())),
                 Some(told) => told.is_ok().then(|| checkout.into_sources()),
-            }
+            };
+            phases.sources_ns = ns(started);
+            sources
         });
     // What did not come out of a guest is marked, and left out below.
     let (synced, result_synced) = match &sandbox {
         Some(sandbox) if keeps_caches => {
             let workspace = workspace.path();
-            let result = bring_caches(job, verdict, sandbox, workspace, &cache_root, &away);
+            let result = bring_caches(
+                job,
+                verdict,
+                sandbox,
+                workspace,
+                &cache_root,
+                &away,
+                &mut phases,
+            );
             (true, result)
         }
         _ => (synced, synced),
@@ -2920,6 +2941,7 @@ fn settle(
     // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
     // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
     // reads it.
+    let storing = Instant::now();
     let sealed = if synced {
         // A job can hand an open file to a service, which still runs.
         let finished = services.is_none();
@@ -2934,9 +2956,14 @@ fn settle(
     } else {
         job.reuse_seal = None;
     }
+    phases.store_ns = ns(storing).filter(|_| stores);
+    let started = Instant::now();
     remove_sandbox(report, job.attempt, &job.store, sandbox, services);
+    phases.remove_sandbox_ns = ns(started);
+    let started = Instant::now();
     discard_workspace(report, job.attempt, workspace);
-    sealed
+    phases.remove_workspace_ns = ns(started);
+    (sealed, phases)
 }
 
 /// The job's container is in the pod of its services and goes with it.
