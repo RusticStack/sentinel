@@ -116,6 +116,8 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Saving a machine writes the guest's whole memory: 8 GiB ([`snapshot::MAX_MEMORY_MIB`]) to a disk that takes 30 MB/s. A
 /// cancel ends the wait, and other jobs of the shape boot cold meanwhile.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Until PowerShell has run once in a Windows that was just started.
+const WARM_UP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1860,6 +1862,9 @@ impl Plan<'_> {
             let client = self.await_agent(&mut vmm, dir, unit)?;
             // A restored guest then has an engine that runs already.
             self.await_engine(&client)?;
+            if self.shape.system == System::Windows {
+                self.warm_up(&client)?;
+            }
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
@@ -1878,6 +1883,47 @@ impl Plan<'_> {
             let _ = fs::remove_dir_all(&staged);
         }
         moved
+    }
+
+    /// Starts once what the first step of a job needs, so that it is in the memory that is saved.
+    fn warm_up(&self, client: &Client) -> Result<()> {
+        const SCRIPT: &str = "powershell -NoProfile -Command 1; cmd /c exit; \
+            Get-CimInstance Win32_OperatingSystem; if (Get-Command git -ErrorAction Ignore) { git --version }";
+        let argv = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            SCRIPT,
+        ];
+        client.send(&Request::Exec(agent::Exec {
+            id: 0,
+            argv: argv.map(str::to_owned).to_vec(),
+            env: Vec::new(),
+            workdir: "/Windows".into(),
+            root: JOB_ROOT.to_owned(),
+            user: String::new(),
+        }))?;
+        let deadline = Instant::now() + WARM_UP_TIMEOUT;
+        let replies = client
+            .replies
+            .lock()
+            .map_err(|_| Error::Runtime("agent reader".into()))?;
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(canceled_start());
+            }
+            let look_up = Instant::now() + Duration::from_millis(100);
+            match recv_before(&replies, look_up.min(deadline)) {
+                Ok(Reply::Exited { code: Some(0), .. }) => return Ok(()),
+                Ok(Reply::Exited { code, .. }) => {
+                    return Err(Error::Runtime(format!("the warm-up ended with {code:?}")));
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(_) => return Err(Error::Timeout("the warm-up of a Windows machine")),
+            }
+        }
     }
 
     /// Restores a VM from `snap`: the snapshot's scratch disk cloned for this attempt, the image bound into its chroot, a VMM

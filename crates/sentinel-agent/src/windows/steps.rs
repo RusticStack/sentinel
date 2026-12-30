@@ -70,6 +70,9 @@ use crate::{
     stream::{Writer, send},
 };
 
+/// A desktop that started nothing and ended nothing for this long is complete; one that never rests is taken as it is.
+const RESTED: Duration = Duration::from_secs(2);
+const DESKTOP_START: Duration = Duration::from_secs(30);
 /// How long ended processes may take to be gone.
 const GONE: Duration = Duration::from_secs(10);
 /// What an ended process leaves as its exit code.
@@ -111,6 +114,8 @@ pub(super) struct Steps {
     job: OwnedHandle,
     /// The user's processes that were there before the first step: the desktop.
     desktop: Mutex<Option<HashSet<Process>>>,
+    /// Whether the desktop was waited for.
+    complete: Mutex<bool>,
     running: Mutex<usize>,
     idle: Condvar,
     out_of_memory: Arc<AtomicU64>,
@@ -185,6 +190,7 @@ impl Steps {
             user,
             job,
             desktop: Mutex::new(None),
+            complete: Mutex::new(false),
             running: Mutex::new(0),
             idle: Condvar::new(),
             out_of_memory,
@@ -193,16 +199,28 @@ impl Steps {
         Ok(steps)
     }
 
-    /// Waits until the steps' user is signed in.
+    /// Waits until the steps' user is signed in and the desktop is there: what it starts after the first step began would
+    /// be ended as something the step left.
     pub(super) fn wait_for_user(&self, limit: Duration) -> io::Result<()> {
         let deadline = Instant::now() + limit;
-        loop {
+        let token = loop {
             match self.user.token() {
-                Ok(_) => return Ok(()),
+                Ok(token) => break token,
                 Err(e) if Instant::now() >= deadline => return Err(e),
                 Err(_) => thread::sleep(Duration::from_millis(100)),
             }
+        };
+        let mut complete = self.complete.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(token) = &token
+            && !*complete
+        {
+            wait_until_same(RESTED, DESKTOP_START, || {
+                let there = processes_of(token)?.into_iter().map(|(p, _)| p);
+                Ok(there.collect::<HashSet<_>>())
+            })?;
         }
+        *complete = true;
+        Ok(())
     }
 
     /// Does `what` with the rights of the steps' user.
@@ -375,6 +393,24 @@ impl Steps {
         });
         Ok(())
     }
+}
+
+/// Asks `now` until it answered the same, and not nothing, for as long as `rested`, or until `limit` is over.
+pub(super) fn wait_until_same(
+    rested: Duration,
+    limit: Duration,
+    mut now: impl FnMut() -> io::Result<HashSet<Process>>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + limit;
+    let (mut last, mut since) = (now()?, Instant::now());
+    while (last.is_empty() || since.elapsed() < rested) && Instant::now() < deadline {
+        thread::sleep(rested / 20);
+        let there = now()?;
+        if there != last {
+            (last, since) = (there, Instant::now());
+        }
+    }
+    Ok(())
 }
 
 /// Waits for the end of a process. Without its code nobody knows how it ended, and that is no success.

@@ -336,3 +336,27 @@ fn dates_are_the_calendars() {
     assert_eq!(date(1_735_689_599), (2024, 12, 31, 23, 59, 59, 5));
     assert_eq!(date(4_107_542_400), (2100, 3, 1, 0, 0, 0, 5));
 }
+
+#[test]
+fn a_desktop_is_complete_when_it_started_nothing_for_a_while_and_one_that_never_rests_is_taken() {
+    use steps::wait_until_same;
+    let rested = Duration::from_millis(100);
+    let mut asked = 0;
+    let began = std::time::Instant::now();
+    wait_until_same(rested, Duration::from_secs(60), || {
+        asked += 1;
+        // Nothing at first, then one more each time, then no change.
+        Ok((1..asked.min(6)).map(|pid| (pid, 0)).collect())
+    })
+    .unwrap();
+    assert!(asked > 6);
+    assert!(began.elapsed() >= rested);
+
+    let (mut pid, began) = (0, std::time::Instant::now());
+    wait_until_same(rested, Duration::from_millis(300), || {
+        pid += 1;
+        Ok([(pid, 0)].into())
+    })
+    .unwrap();
+    assert!(began.elapsed() >= Duration::from_millis(300));
+}
