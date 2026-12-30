@@ -18,11 +18,13 @@ There is no release yet, but there are installations whose data has to stay, so 
 scripts/verify/on-host.sh NAME 'cargo lint-linux'
 scripts/verify/on-host.sh NAME 'cargo nextest run --locked --all-features -p sentinel-store --test dispatch part_of_a_test_name'
 scripts/verify/on-host.sh -p NAME 'cargo test-linux'  # the whole suite: once, at the end
+cargo lint-windows  # the agent of Windows machines, which nothing above compiles
 ```
 
 `on-host.sh` runs the command on a Linux verification host against this checkout, uncommitted changes included, and returns its output and exit code. Each NAME keeps its own incremental build, takes from a shared cache what another has compiled, and runs one command at a time. `-p` builds without that cache: the suite before a merge runs this way. `-k NAME` ends the command that is running or waiting, and `-d NAME` removes what the name left on the host once its work is merged. `-H reference` and `-H arm64` pick another host, `-x` waits for the machine to itself for a measurement. Those hosts also run production services: this script is the only way to use them, and nothing on them is to be started, stopped or changed outside it. On a Linux machine the quoted commands also run directly.
 
 - A green build elsewhere proves little: off Linux most of the worker is compiled out, and without `--all-features` only the portable CLI is built.
+- `cargo lint-windows` runs on any machine after `rustup target add x86_64-pc-windows-msvc`. Run it when you change `sentinel-agent` or the messages it speaks. Its tests run on Windows: `cargo nextest run --locked -p sentinel-agent`.
 - Tests that need Podman, KVM or a browser are `#[ignore]`d, so a green suite says nothing about running jobs. `crates/sentinel-worker/CLAUDE.md` says how to run the first two, `docs/development.md` the browser ones.
 - Use nextest, not `cargo test`: `.config/nextest.toml` keeps the timing-sensitive suites apart.
 - Web: `pnpm -C web typecheck` and `test:unit` run anywhere; `build`, `test:browser` and `budget` belong in `on-host.sh`.

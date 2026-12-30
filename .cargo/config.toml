@@ -12,6 +12,9 @@ advisories = "deny --locked check advisories"
 
 # Linux-only role commands; portable checks above intentionally omit role features.
 lint-linux = "clippy --locked --workspace --all-targets --all-features -- -D warnings"
+# What runs in the machines of Windows jobs, which nothing above compiles. It needs no linker, only
+# `rustup target add x86_64-pc-windows-msvc`.
+lint-windows = "clippy --locked --package sentinel-agent --all-targets --target x86_64-pc-windows-msvc -- -D warnings"
 test-server = "nextest run --locked --workspace --no-fail-fast --features server"
 test-worker = "nextest run --locked --workspace --no-fail-fast --features worker"
 test-linux = "nextest run --locked --workspace --no-fail-fast --all-features"
