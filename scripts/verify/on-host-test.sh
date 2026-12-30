@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks on-host.sh against a host: all of a command's output arrives, with its exit code, a run that was ended is no
-# success, one that writes while the disk of the machine is slow is ended, of two worktrees that use a name at once one is refused and the other tests its own files, and a name that is
+# success, nor is one whose wait on the host ended early, one that writes while the disk of the machine is slow is ended, of two worktrees that use a name at once one is refused and the other tests its own files, and a name that is
 # removed takes what it has built with it.
 #
 #   scripts/verify/on-host-test.sh [-H kvm|reference|arm64|local]
@@ -55,6 +55,20 @@ scripts/verify/on-host.sh "$@" -k $name
 code=0
 wait $! || code=$?
 check "exit code of a run that was ended" $code 143
+# The wait on the host comes back with 0 while the run goes on. It does not reach a machine that is used without ssh.
+mkdir "$work/bin"
+cat >"$work/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+PATH=${PATH#*:}
+early='exec 3<&0; early() { case "$*" in *--unit=sentinel-verify-on-host-test.service*) command "$@" <&3 & sleep 10 ;; *) command "$@" ;; esac; }
+  sudo() { early sudo "$@"; }; systemd-run() { early systemd-run "$@"; };'
+exec ssh "${@:1:$#-1}" "$early ${!#}"
+SSH
+chmod +x "$work/bin/ssh"
+code=0
+PATH=$work/bin:$PATH "$script" "$@" -f $name 'sleep 30' >"$work/out" 2>"$work/err" || code=$?
+check "exit code when the wait ended early" $code 94
+check "what it says then" "$(grep -c 'ended without its result' "$work/err")" 1
 # No fsync takes less than nothing, so to the watcher every disk is slow.
 export SENTINEL_VERIFY_WATCH=0
 run "$@" -f $name 'for i in $(seq 60); do dd if=/dev/zero of=$TMPDIR/written bs=1M count=50 conv=fsync status=none; sleep 1; done' 2>"$work/err"

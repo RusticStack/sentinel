@@ -12,6 +12,7 @@
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
 # one and reference two, and the others wait in the order they came and say who is on. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
+# The exit code is the command's, and 0 only when the run has ended and said so itself; else it is 94.
 #
 # The hosts also run production services. A command runs at idle CPU and I/O priority and never as root. All runs
 # together share one slice with a bound on processors and memory. On the servers a run sees a file system of its
@@ -401,6 +402,8 @@ if [ -n "$shims" ]; then
       "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
   fi
 fi
+# The last thing a run does. The ref is of this run alone, so what an earlier one left is no answer.
+echo "$ref $code" >"$root/code"
 exit $code
 REMOTE
 )
@@ -499,7 +502,10 @@ run_on_host() {
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp $place \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d | gunzip)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room' '$own'; code=\$?; $after; wait \$watched; flock -u 4; exit \$code" <"$work/bundle"
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d | gunzip)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room' '$own'; code=\$?; \
+    if [ \$code = 0 ] && { systemctl -q is-active $unit || [ \"\$(cat $tmp/sv/$name/code)\" != '$ref 0' ]; }; then \
+      echo 'on-host: the wait for $name ended without its result, so this is no success' >&2; code=94; fi; \
+    $after; wait \$watched; flock -u 4; exit \$code" <"$work/bundle"
 }
 # What the host has already stays here.
 sent=refs/verify-sent/$host code=0
@@ -510,5 +516,5 @@ if [ $code = 93 ]; then
   code=0
   run_on_host || code=$?
 fi
-case $code in 75 | 9[0-3] | 255) ;; *) git update-ref "$sent/$name" "$snapshot" ;; esac
+case $code in 75 | 9[0-4] | 255) ;; *) git update-ref "$sent/$name" "$snapshot" ;; esac
 exit $code
