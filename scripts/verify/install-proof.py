@@ -227,12 +227,12 @@ class Machine:
         command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
         # The host has other work: both machines together move less than 100 MB/s, past its page cache, because throttled
         # data in there holds up everybody's fsync, and their own flushes stay here. A reset loses what the machine had
-        # not written, with or without those. In memory a disk has no direct I/O and holds nobody up.
+        # not written, with or without those. Zeros, which `full` writes by the ten GiB, take no room. In memory a disk has no direct I/O and holds nobody up.
         in_memory = subprocess.run(["stat", "-f", "-c", "%T", self.dir], capture_output=True, text=True, check=True).stdout.strip() == "tmpfs"
         pace = "cache=unsafe" if in_memory else "cache.direct=on,cache.no-flush=on,throttling.bps-total=48000000,throttling.iops-total=2000"
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
-            "-drive", f"file={disk},if=virtio,discard=unmap,{pace}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            "-drive", f"file={disk},if=virtio,discard=unmap,detect-zeroes=unmap,{pace}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
             "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
@@ -406,7 +406,9 @@ class Proof:
             both = (self.work, self.record, base)
             self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (7081, 7081)], memory=1536 if self.args.tcg else 2560)
             # A job that names no resources takes 4 GiB, and that of `full` 8.
-            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if not self.args.tcg and (not self.args.only or "full" in self.args.only) else {"memory": 6144}))
+            full = not self.args.tcg and (not self.args.only or "full" in self.args.only)
+            self.disk = self.FULL_DISK if full else 20
+            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if full else {"memory": 6144}))
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
                     for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "kept", "coolify", "network", "microvm", "full", "restart", "reboot", "weekly", "power", "upgrade", "remove"):
@@ -883,13 +885,13 @@ services:
         issued = a.call("POST", "/api/v1/admin/worker-enrollments", {"pool": pools[0]["id"], "name": "build-1", "job_network": "egress"})
         code, text = w.run(issued["command"].replace(" --with-packages", ""))
         self.show("the worker names what is missing and changes nothing", code == 2 and w.files() == self.clean["build-1"], f"exit {code}: {text}")
-        code, text = w.run(issued["command"].replace("--with-packages", "--with-packages --disk 20"))
-        self.show("worker from the one pasted command", code == 0 and "is ready for jobs" in text and "20 GiB for jobs" in text, text)
+        code, text = w.run(issued["command"].replace("--with-packages", f"--with-packages --disk {self.disk}"))
+        self.show("worker from the one pasted command", code == 0 and "is ready for jobs" in text and f"{self.disk} GiB for jobs" in text, text)
         if code != 0:
             raise Failed("the worker is not ready")
         self.lap("worker ready")
         size, blocks = map(int, w.ok("sudo stat -c '%s %b' /var/lib/sentinel-worker.img").split())
-        self.show("the worker's disk is reserved", size == 20 << 30 and blocks * 512 >= size, f"{blocks * 512} of {size} bytes")
+        self.show("the worker's disk is reserved", size == self.disk << 30 and blocks * 512 >= size, f"{blocks * 512} of {size} bytes")
         state = w.ok("systemctl show sentinel-worker -p ActiveState,Type,StatusText,User,UnitFileState,NRestarts")
         self.show("sentinel-worker is active", "ActiveState=active" in state and "Type=notify" in state, state)
         self.show("the page sees the machine", True, json.dumps(a.call("GET", "/api/v1/workers?tenant=acme"))[:600])
@@ -1477,14 +1479,16 @@ for group, most in seen.items():
     print("MiB at most in", group.rsplit("/", 1)[-1][:24], most)
 """
 
+    # In GiB. One cache may take a twentieth of the worker's disk, and the file system itself needs some of that.
+    FULL_CACHE = 7
+    FULL_DISK = FULL_CACHE * 20 + 20
+
     def full(self):
         """A guest whose memory is all in use while a step writes many times as much, on a slow disk."""
         w = self.worker
         if "microvm" not in self.kinds():
             return
         w.ok("cat >full.py", self.FULL)
-        *_, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", Path("/repo/docs/workers.md").read_text().split("## Beside other services")[1].split("\n## ")[0], re.S | re.M)
-        w.ok("set -e\n" + disk.replace("200G", "160G"))
         # The limit is one of the disk below, and the loop device writes past the page cache.
         w.ok("sudo losetup --direct-io=on $(findmnt -no SOURCE /var/lib/sentinel-worker); losetup --list --output NAME,DIO")
         limit = "sudo systemctl set-property user-$(id -u sentinel-worker).slice 'IOWriteBandwidthMax=/var/lib {}M'"
@@ -1516,10 +1520,10 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
     cache:
       - {name: much, class: downloads, key: much, paths: [/cache/much]}
     steps:"""
-        cached = "ls /cache/much | wc -l; for n in 1 2 3 4 5 6 7; do [ -e /cache/much/$n ] || dd if=/dev/zero of=/cache/much/$n bs=1M count=1024 2>/dev/null || exit 1; done"
+        cached = f"ls /cache/much | wc -l; for n in $(seq {self.FULL_CACHE}); do [ -e /cache/much/$n ] || dd if=/dev/zero of=/cache/much/$n bs=1M count=1024 2>/dev/null || exit 1; done"
         pipeline = self.pipeline("microvm", "", json.dumps(cached)).replace("    steps:", brings)
         run = self.wait(self.push(pipeline, "fills a cache"), limit=900)
-        self.show("a job fills a cache of 7 GiB", run["state"] == "passed", self.ended(run))
+        self.show(f"a job fills a cache of {self.FULL_CACHE} GiB", run["state"] == "passed", self.ended(run))
         self.retry(lambda: w.ok("! pgrep firecracker"), 900)
         for rate in (100, 50):
             w.ok(limit.format(rate))
@@ -1529,7 +1533,7 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
             took = time.monotonic() - began
             most = w.ok("sudo touch /tmp/full.stop; for i in $(seq 600); do pgrep -f [f]ull.py >/dev/null || break; sleep 1; done; cat /tmp/full.out; sudo dmesg | grep -E 'oom-kill|Killed process' | tail -n 3")
             ended = self.ended(run)
-            self.show(f"a cache of 7 GiB goes into a microVM of 4 GiB at {rate} MB/s", run["state"] == "passed" and "log: 7" in ended, f"{took:.0f} s: {ended}; {most}")
+            self.show(f"a cache of {self.FULL_CACHE} GiB goes into a microVM of 4 GiB at {rate} MB/s", run["state"] == "passed" and f"log: {self.FULL_CACHE}" in ended, f"{took:.0f} s: {ended}; {most}")
         run = self.push(pipeline, "a cache comes in and its machine is killed")
         self.retry(lambda: w.ok("[ $(cat /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/sentinel-vm*.scope/memory.stat | awk '$1 == \"file\" { print $2 }') -gt 500000000 ] && sudo pkill -KILL -x firecracker"), 120)
 
