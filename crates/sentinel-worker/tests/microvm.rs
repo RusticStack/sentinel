@@ -1557,12 +1557,14 @@ fn a_worker_killed_with_sigkill_mid_attempt_leaves_only_what_recovery_removes() 
         victim.kill9();
         // The VM outlives its worker (it runs in a scope of its own): this is what recovery exists for.
         assert!(scope_active(root.path(), attempt));
-        assert!(microvm::exists(root.path(), attempt));
+        // Beside it can be the guest whose snapshot was being made for the jobs after it.
+        let left = microvm::owned(root.path());
+        assert!(left.contains(&attempt) && left.len() <= 2, "{left:?}");
         let started = Instant::now();
         let (recovered, _) =
             sentinel_worker::recovery::recover(root.path(), WorkerId::new()).unwrap();
         let took = started.elapsed();
-        assert_eq!(recovered.containers_removed, 1, "{recovered:?}");
+        assert_eq!(recovered.containers_removed, left.len(), "{recovered:?}");
         observe(&format!("recovery_after_kill9_{name}"), took.as_millis());
         // Wide, because the machine may be busy with other suites; the record above says what it took.
         assert!(took < Duration::from_secs(30), "recovery took {took:?}");
