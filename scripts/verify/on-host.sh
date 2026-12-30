@@ -10,7 +10,7 @@
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
 # exclusively, for measurements. The first line of the output says which commit of which worktree was checked out.
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
-# one and reference two, and the others wait in the order they came. A name runs one command at a time; -k ends the one
+# one and reference two, and the others wait in the order they came and say who is on. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
 #
 # The hosts also run production services. A command runs at idle CPU and I/O priority and never as root. All runs
@@ -288,6 +288,27 @@ exec 9</var/tmp/sentinel-verify.lock || exit 92
 # keeps the turn, so later arrivals queue behind it instead of holding the lock among themselves for ever.
 [ -e /var/tmp/sentinel-verify.turn ] || (umask 0; : >/var/tmp/sentinel-verify.turn)
 exec 8</var/tmp/sentinel-verify.turn || exit 92
+# Who waits is told who is on. A run writes the file when it is let in, so the others are those that wait.
+rm -f "$root/since"
+tell() {
+  local now on= waiting=0 run other minutes
+  now=$(cut -d . -f 1 /proc/uptime)
+  for run in /sys/fs/cgroup/sentinelverify.slice/sentinel-verify-*.service; do
+    other=${run##*/sentinel-verify-} other=${other%.service}
+    if [ "$other" = "$1" ]; then
+      continue
+    elif [ -s "/var/tmp/sv/$other/since" ]; then
+      minutes=$(((now - $(cat "/var/tmp/sv/$other/since")) / 60))
+      on="$on, $other for $minutes min$([ $minutes -lt 30 ] || echo ' (LONG)')"
+    else
+      waiting=$((waiting + 1))
+    fi
+  done
+  on=${on#, }
+  echo "on-host: $1 waits for its turn. On now: ${on:-nobody}. Waiting beside it: $waiting" >&2
+}
+{ sleep 10; while :; do tell "$1"; sleep 300; done; } 8<&- 9<&- &
+teller=$!
 set -e
 flock -x 8
 # So many runs share the machine, and the next one waits with the turn in its hand: more of them only make
@@ -322,6 +343,8 @@ until flock -w 180 "$lock" 9; do
 done
 exec 8<&-
 set +e
+kill $teller
+cut -d . -f 1 /proc/uptime >"$root/since"
 # Whoever started this waits for it to change the bounds.
 [ "$lock" = -s ] || { : >"$root/alone"; sleep 3; }
 # The cache's cleaning takes the target directory of a checkout once no build is on in it, though the command may still need

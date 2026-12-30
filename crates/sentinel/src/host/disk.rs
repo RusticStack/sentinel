@@ -103,9 +103,20 @@ fn mounted(
         host,
         &["fallocate", "--length", &format!("{size}GiB"), &path],
     )?;
+    // Unless told, it gives back at once what was just reserved.
     must(
         host,
-        &["mkfs.ext4", "-q", "-m", "0", "-O", "encrypt", &path],
+        &[
+            "mkfs.ext4",
+            "-q",
+            "-m",
+            "0",
+            "-E",
+            "nodiscard",
+            "-O",
+            "encrypt",
+            &path,
+        ],
     )?;
     super::directory(data, 0o700)?;
     let service = service(layout);
