@@ -1643,6 +1643,7 @@ mod tests {
             (slot::LAST_SQL, "check_publications_name"),
             (slot::PULLS_SQL, "check_pulls_head"),
             (crate::intake::LAST_OF_PULL_SQL, "pr_deliveries_by_number"),
+            (crate::intake::STARTED_BY_HAND_SQL, "provenance_by_"),
         ] {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];

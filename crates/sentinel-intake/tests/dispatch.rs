@@ -716,7 +716,7 @@ fn out_of_order_pushes_never_dispatch_behind_or_cancel_the_tip() {
     );
 }
 
-/// GitHub sends a webhook again up to three days later, and says nothing about that in it.
+/// A webhook that is sent again says nothing about that.
 #[test]
 fn a_push_that_comes_after_its_branch_was_rewritten_or_deleted_runs_nothing() {
     prerequisites();
