@@ -19,6 +19,8 @@ use crate::host::{self, Failure, Host, Layout, Result, disk, must};
 
 /// How long the limit stays away, and how long the end of the guard waits for the queue.
 const LIFTED: Duration = Duration::from_secs(60);
+/// It stays away for as long as the wait that it was lifted for: a slow disk needs more than a minute for a long queue.
+const LONGEST: Duration = Duration::from_secs(180);
 const MOMENT: Duration = Duration::from_secs(2);
 /// This many lifts in an hour are no accident.
 const OFTEN: usize = 3;
@@ -27,7 +29,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// Starts the guard, or a new one in place of an older release's, where the kernel makes one necessary.
 pub fn start(layout: &Layout, host: &mut dyn Host, waiting: &disk::Waiting) -> Result<()> {
     host.run(&["systemctl", "stop", disk::GUARD]);
-    if waiting.patience().is_none() || waiting.limits(host)? == [None; 2] {
+    if waiting.patience().is_none() || matches!(waiting.limits(host), Ok([None, None])) {
         return Ok(());
     }
     let mount = mount(layout, host)?;
@@ -73,6 +75,7 @@ pub fn run(layout: &Layout, host: &mut dyn Host) -> Result<()> {
     let Some(patience) = waiting.patience() else {
         return Ok(());
     };
+    let mount = mount(layout, host)?;
     let mut guard = Guard::new(waiting, patience);
     // One that was killed may have left the limit lifted.
     guard.set(host);
@@ -91,7 +94,6 @@ pub fn run(layout: &Layout, host: &mut dyn Host) -> Result<()> {
         std::thread::sleep(Duration::from_secs(1));
     }
     // What is left has to reach a disk that is about to go.
-    let mount = mount(layout, host)?;
     if goes(host, &mount) {
         guard.put([None; 2]);
     } else {
@@ -210,13 +212,16 @@ impl Guard {
     fn look(&mut self, host: &mut dyn Host, now: Instant, waits: Vec<Wait>) {
         self.seen(now, waits);
         if let Some(lifted) = self.lifted {
-            if now - lifted < LIFTED {
+            let still = (self.since.iter())
+                .filter(|(wait, since)| **since <= lifted && !self.others.contains(*wait));
+            let still: Vec<_> = still.map(|(wait, _)| wait.clone()).collect();
+            if now - lifted < if still.is_empty() { LIFTED } else { LONGEST } {
                 // systemd sets the limit again whenever it is told anything about the group.
                 self.put([None; 2]);
                 return;
             }
-            let still = self.since.iter().filter(|(_, since)| **since <= lifted);
-            self.others.extend(still.map(|(wait, _)| wait.clone()));
+            // They wait for something else.
+            self.others.extend(still);
             self.lifted = None;
             self.set(host);
             self.tell(now);
@@ -235,7 +240,7 @@ impl Guard {
         {
             self.put([None; 2]);
             eprintln!(
-                "<3>THE LIMIT ON WRITES IS OFF for {} s: {} ({}) waits for too long without a break, and nothing else ends that",
+                "<3>THE LIMIT ON WRITES IS OFF for {} s or as long as this lasts: {} ({}) waits for too long without a break, and nothing else ends that",
                 LIFTED.as_secs(),
                 wait.name.escape_debug(),
                 wait.thread
@@ -510,8 +515,33 @@ mod tests {
     #[test]
     fn who_does_not_get_on_without_the_limit_does_not_lift_it_again_until_it_waits_anew() {
         let mut machine = Machine::new();
-        assert_eq!(machine.off(0, 400, |_| one(0)).len(), 12);
+        assert_eq!(machine.off(0, 400, |_| one(0)).len(), 36);
         assert_eq!(machine.off(400, 500, |_| one(1))[0], 440);
+    }
+
+    #[test]
+    fn a_queue_that_a_slow_disk_takes_longer_for_than_a_minute_is_not_held_back_again() {
+        let mut machine = Machine::new();
+        let off = machine.off(0, 200, |at| if at < 130 { one(0) } else { one(at) });
+        assert_eq!((off[0], off[off.len() - 1], off.len()), (40, 125, 18));
+    }
+
+    #[test]
+    fn a_guard_starts_too_when_systemd_does_not_say_whether_there_is_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("proc/sys/kernel");
+        fs::create_dir_all(&kernel).unwrap();
+        fs::write(kernel.join("hung_task_panic"), "1\n").unwrap();
+        fs::write(kernel.join("hung_task_timeout_secs"), "120\n").unwrap();
+        let waiting = disk::Waiting::of(dir.path(), 998, Box::new(|| Some("7:3".into())));
+        let mut host = Fake::default().answer("systemctl show", false, "Connection timed out\n");
+        start(
+            &Layout::under(dir.path(), &crate::worker_host::PRODUCT),
+            &mut host,
+            &waiting,
+        )
+        .unwrap();
+        assert!(host.did("systemd-run "));
     }
 
     #[test]

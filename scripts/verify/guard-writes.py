@@ -7,6 +7,8 @@ import os, signal, subprocess, sys, time
 
 data, alive, *slices = sys.argv[1:]
 LIFTED, OFTEN = 60, 3
+# As long as the wait that the limit was lifted for goes on: a queue that takes longer to drain would be held back again.
+LONGEST = 180
 
 
 def say(level, text):
@@ -41,7 +43,10 @@ def device():
 def number(path):
     if path.startswith("/dev/"):
         return read("/sys/class/block/%s/dev" % path[5:]).strip()
-    dev = os.stat(path).st_dev
+    try:
+        dev = os.stat(path).st_dev
+    except FileNotFoundError:
+        return ""
     return "%d:%d" % (os.major(dev), os.minor(dev))
 
 
@@ -125,7 +130,7 @@ while True:
         since = {wait: since.get(wait, now) for wait in waits()}
         others &= since.keys()
         behind = [(at, wait) for wait, at in since.items() if wait not in others]
-        if lifted is not None and now - lifted < LIFTED:
+        if lifted is not None and now - lifted < (LONGEST if any(at <= lifted for at, _ in behind) else LIFTED):
             # systemd sets the limit again whenever it is told anything about the slice.
             lift()
         elif lifted is not None:
@@ -141,7 +146,7 @@ while True:
             if behind and now - min(behind)[0] >= LONG:
                 lift()
                 at, wait = min(behind)
-                say(3, "THE LIMIT ON WRITES IS OFF for %d s: %r (%s) waits for too long without a break, and nothing else ends that" % (LIFTED, wait[2], wait[0]))
+                say(3, "THE LIMIT ON WRITES IS OFF for %d s or as long as this lasts: %r (%s) waits for too long without a break, and nothing else ends that" % (LIFTED, wait[2], wait[0]))
                 lifted, lifts = now, [at for at in lifts if now - at < 3600] + [now]
     # The run it guards starts a moment later. What a run leaves in the queue is waited for as well.
     if alive != "-" and now - began > 60 and lifted is None and not since and not os.path.isdir("/sys/fs/cgroup/" + alive):
