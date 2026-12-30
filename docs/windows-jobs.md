@@ -13,7 +13,17 @@ Sentinel contains no Windows and fetches none by itself. You build the image fro
 
 ## Build an image
 
-As root on the worker:
+Name the files and the image in `/etc/sentinel-worker/worker.toml`:
+
+```toml
+[microvm.windows]
+cloud_hypervisor = "/opt/sentinel-worker/current/microvm/cloud-hypervisor"
+firmware = "/opt/sentinel-worker/current/microvm/CLOUDHV.fd"
+agent = "/opt/sentinel-worker/current/microvm/sentinel-agent.exe"
+image = "server"
+```
+
+Then, as root:
 
 ```sh
 sentinel-worker windows-image --accept-microsoft-terms --build-tools --rust 1.101.0
@@ -31,17 +41,7 @@ This takes an hour or more. It downloads Microsoft's evaluation of Windows Serve
 
 Nothing of this is in Sentinel's packages. `--medium ISO` takes an installation medium of your own. What was downloaded is kept beside the images for the next build.
 
-Then name the image in `/etc/sentinel-worker/worker.toml` and restart the worker:
-
-```toml
-[microvm.windows]
-cloud_hypervisor = "/opt/sentinel-worker/current/microvm/cloud-hypervisor"
-firmware = "/opt/sentinel-worker/current/microvm/CLOUDHV.fd"
-agent = "/opt/sentinel-worker/current/microvm/sentinel-agent.exe"
-image = "server"
-```
-
-`sentinel-worker --check` says whether Windows jobs are taken, and if not, why.
+Restart the worker when the image is there. `sentinel-worker --check` says whether Windows jobs are taken, and if not, why.
 
 ## Evaluation or licence
 
@@ -63,7 +63,7 @@ An activation belongs to the image. All its machines share it, and a new snapsho
 
 ## Start times
 
-The first job of a size boots Windows. Beside it the worker makes a snapshot, and later jobs of that size start from it. An image that was replaced, a new worker version or a new kernel of the host needs a new snapshot. The agent in a machine is always the worker's own, whatever the image was built with.
+The first job of a size boots Windows. Beside it the worker makes a snapshot, and later jobs of that size start from it. It is written slowly enough that the job beside it keeps its disk, about 2 GiB in a minute or two, and until it is there other jobs of that size boot too. An image that was replaced, a new worker version or a new kernel of the host needs a new snapshot. The agent in a machine is always the worker's own, whatever the image was built with.
 
 ## Keep it current
 

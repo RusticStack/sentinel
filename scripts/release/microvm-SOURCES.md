@@ -1,11 +1,14 @@
 # Sources and licences of the microVM files
 
-This directory of the Sentinel x86_64 worker package carries programs that are not Sentinel's own code.
+This directory of the Sentinel x86_64 worker package carries programs that are not Sentinel's own code. No part of Windows is among them.
 
 | File | What it is | Licence | Source |
 |---|---|---|---|
 | `firecracker` | Firecracker v1.19.0, the virtual machine monitor, unmodified from the upstream release | Apache-2.0 (`licenses/firecracker-LICENSE`, `licenses/firecracker-NOTICE`, `licenses/firecracker-THIRD-PARTY`) | https://github.com/firecracker-microvm/firecracker/tree/v1.19.0 (release archive `firecracker-v1.19.0-x86_64.tgz`, SHA-256 `400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a`, the checksum Firecracker publishes beside it) |
 | `vmlinux` | the Linux 6.18.71 guest kernel, built with Firecracker's own CI guest configuration | GPL-2.0-only, with the Linux-syscall-note | see "Kernel source" below |
+| `cloud-hypervisor` | Cloud Hypervisor v55.0, the monitor of the machines of Windows jobs, the static program of the upstream release, unmodified | Apache-2.0 and BSD-3-Clause (`licenses/cloud-hypervisor-Apache-2.0`, `licenses/cloud-hypervisor-BSD-3-Clause`) | https://github.com/cloud-hypervisor/cloud-hypervisor/tree/v55.0, whose `Cargo.lock` names the libraries inside it |
+| `CLOUDHV.fd` | the UEFI firmware of those machines, from the releases of Cloud Hypervisor's EDK II, unmodified | BSD-2-Clause-Patent (`licenses/CLOUDHV-License.txt`) | https://github.com/cloud-hypervisor/edk2/tree/ch-97eeb7b09 |
+| `sentinel-agent.exe` | Sentinel's own agent in those machines, when the package was put together with it | that of Sentinel | the commit in `BUILD-INFO` |
 
 ## Kernel source
 

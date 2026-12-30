@@ -80,7 +80,7 @@ jobs:
           go-version-file: web/go.mod
           cache: false
       - run: rustup target add "$(uname -m)-unknown-linux-musl"
-      - name: Node, and for x86_64 Firecracker and the guest kernel
+      - name: Node, and for x86_64 the monitors and the guest kernel
         env:
           # What rootless Podman always has, whichever network program the runner's image brings.
           KERNEL_BUILD_NETWORK: host
@@ -96,7 +96,7 @@ jobs:
           retention-days: 7
 
   windows:
-    name: Windows CLI
+    name: Windows CLI and agent
     runs-on: windows-2025
     timeout-minutes: 45
     permissions:
@@ -110,7 +110,7 @@ jobs:
       - name: the packaged program starts
         shell: pwsh
         run: |
-          Expand-Archive dist\*.zip unpacked
+          Expand-Archive (Get-Item dist\*-cli.zip) unpacked
           & (Get-Item unpacked\*\bin\sentinel.exe) --version
           if ($LASTEXITCODE -ne 0) { throw "sentinel.exe does not start" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -137,8 +137,9 @@ jobs:
           pattern: packages-*
           path: dist
           merge-multiple: true
-      - name: the workers go into the server packages, and everything into the manifest
+      - name: the Windows agent goes into the worker, the workers into the server packages, and everything into the manifest
         run: |
+          ls dist/sentinel-*-x86_64-windows-agent.zip
           scripts/release/package.sh assemble --out dist
           scripts/release/package.sh verify --out dist
           scripts/release/set-version.sh --notes >dist/NOTES.md
