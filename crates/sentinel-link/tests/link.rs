@@ -2931,3 +2931,142 @@ fn the_tenant_cache_gives_way_before_the_artifact_is_refused() {
     );
     process.stop().unwrap();
 }
+
+/// A worker with a Windows image, and the keys it was sent.
+#[derive(Default)]
+struct Images {
+    keys: Mutex<Vec<(String, String, Vec<u8>)>>,
+}
+
+impl Executor for Images {
+    fn offered(&self, _: &Offer) -> bool {
+        false
+    }
+    fn stop(&self, _: AttemptId) {}
+    fn cancel(&self, _: AttemptId) {}
+    fn held(&self) -> Vec<AttemptId> {
+        Vec::new()
+    }
+    fn renewed(&self, _: UnixMillis) {}
+    fn attached(&self, _: session::Reporter) {}
+    fn detached(&self) {}
+    fn spec(&self, _: AttemptId, _: session::JobContext, _: Vec<u8>) {}
+    fn no_spec(&self, _: AttemptId) {}
+    fn log_acked(&self, _: AttemptId, _: u64) {}
+    fn log_refused(&self, _: AttemptId) {}
+    fn windows_image(&self) -> Option<sentinel_protocol::windows::Image> {
+        Some(sentinel_protocol::windows::Image {
+            name: "server".into(),
+            id: "sha256:1".into(),
+            licence: sentinel_protocol::windows::Licence::Trial { ends_ms: 1 },
+            refusal: Some("it has ended".into()),
+            // As if it had begun at once, so that the request stays open here.
+            activating: !self.keys.lock().unwrap().is_empty(),
+            failed: None,
+        })
+    }
+    fn activate_windows(
+        &self,
+        image: String,
+        edition: String,
+        key: sentinel_protocol::secrets::SecretBytes,
+    ) {
+        let key = key.as_slice().to_vec();
+        self.keys.lock().unwrap().push((image, edition, key));
+    }
+}
+
+/// Each time may use up an activation, so a key sent twice is as wrong as one that is never sent.
+#[test]
+fn the_product_key_goes_once_to_the_worker_whose_image_is_activated() {
+    use sentinel_store::{windows_images, windows_key};
+    const KEY: &str = "AAAAA-BBBBB-CCCCC-DDDDD-EEE12";
+    let d = deployment();
+    let path = d._dir.path().join("master.key");
+    sentinel_auth::sealed::Key::create(&path).unwrap();
+    let master = Arc::new(sentinel_auth::sealed::Key::load(&path).unwrap());
+    d.controller().set_source_key(Arc::clone(&master));
+    let sealed = windows_key::Sealed::new(&master, "ServerDatacenter", KEY).unwrap();
+    d.store
+        .writer()
+        .write(move |tx| {
+            windows_key::set(tx, Authority::HostLocal, None, &sealed, UnixMillis::now())
+        })
+        .unwrap();
+    let ask = |worker| {
+        d.store
+            .writer()
+            .write(move |tx| {
+                windows_images::ask(tx, Authority::HostLocal, None, worker, UnixMillis::now())
+            })
+            .unwrap();
+        d.controller().wake();
+    };
+    let shown = |worker| {
+        let all = d.store.read(windows_images::shown).unwrap();
+        all.into_iter().find(|image| image.worker == worker)
+    };
+    let connect = |name: &str, protocol: ProtocolVersion| {
+        let (worker, identity) = (WorkerId::new(), Identity::generate(name).unwrap());
+        let secret = d.enrollment(60_000);
+        sentinel_link::testing::enroll(&d.store, &secret, worker, &identity).unwrap();
+        let config = tls::client(identity, d.controller().fingerprint()).unwrap();
+        let hello = Hello {
+            protocol_max: protocol,
+            ..hello()
+        };
+        let mut link = session::connect(
+            &d.controller().local_addr().into(),
+            &Default::default(),
+            &config,
+            worker,
+            hello,
+            CAPACITY,
+        )
+        .unwrap();
+        link.send_profile(&Default::default()).unwrap();
+        (worker, link)
+    };
+
+    let (worker, mut link) = connect("new", SUPPORTED_MAX);
+    let (other, mut other_link) = connect("other", SUPPORTED_MAX);
+    let (executor, bystander) = (Images::default(), Images::default());
+    eventually("both images", || {
+        link.beat(&executor).unwrap();
+        other_link.beat(&bystander).unwrap();
+        shown(worker).is_some() && shown(other).is_some()
+    });
+    // Nobody has asked.
+    d.controller().wake();
+    link.beat(&executor).unwrap();
+    assert!(executor.keys.lock().unwrap().is_empty());
+    ask(worker);
+    eventually("the key", || {
+        link.beat(&executor).unwrap();
+        !executor.keys.lock().unwrap().is_empty()
+    });
+    for _ in 0..20 {
+        d.controller().wake();
+        link.beat(&executor).unwrap();
+        other_link.beat(&bystander).unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        *executor.keys.lock().unwrap(),
+        [(
+            "sha256:1".to_owned(),
+            "ServerDatacenter".to_owned(),
+            KEY.as_bytes().to_vec()
+        )]
+    );
+    assert!(bystander.keys.lock().unwrap().is_empty());
+    assert!(shown(worker).unwrap().asked.unwrap().given);
+
+    // A worker that does not know the message states no image either, so nothing can be asked of it.
+    let (old, mut old_link) = connect("old", ProtocolVersion(3));
+    let executor = Images::default();
+    for _ in 0..5 {
+        old_link.beat(&executor).unwrap();
+    }
+    assert!(shown(old).is_none());
+}
