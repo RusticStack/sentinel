@@ -383,6 +383,17 @@ fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
     }
 }
 
+/// The bytes this machine leaves all containers of the account together, if it bounds them.
+fn left_for_containers() -> Option<u64> {
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap());
+    let manager = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
+    std::path::Path::new(&manager)
+        .ancestors()
+        .flat_map(|dir| ["memory.high", "memory.max"].map(|file| dir.join(file)))
+        .filter_map(|file| fs::read_to_string(file).ok()?.trim().parse().ok())
+        .min()
+}
+
 /// Below its `memory.max` the kernel would slow it down for minutes.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
@@ -397,7 +408,11 @@ fn a_job_that_needs_more_than_its_memory_ends_soon() {
         &std::sync::atomic::AtomicBool::new(false),
     )
     .unwrap();
-    for (mib, held) in [(256, 0), (1024, 0), (2048, 1900)] {
+    // Where the containers together are held to less, that bound would slow the job down, and nothing lifts it.
+    let most = left_for_containers().map_or(2048, |bytes| (bytes >> 21).min(2048));
+    // No job may ask for less than 128 MiB.
+    let least = (most / 8).max(128);
+    for (mib, held) in [(least, 0), (most / 2, 0), (most, most - 148)] {
         let attempt = AttemptId::new();
         let ws = Workspace::create(temp.path(), attempt).unwrap();
         let container = Container::start(
@@ -419,14 +434,25 @@ fn a_job_that_needs_more_than_its_memory_ends_soon() {
         )
         .unwrap();
         let _outer = RemoveOnFailure(container.name().to_owned());
+        // Written out before the time counts: until then the kernel cannot take the memory back, however slow the disk.
+        let files = container
+            .exec(
+                &sh(
+                    &format!(
+                        "dd if=/dev/zero of=file bs=1M count={} conv=fsync",
+                        mib.min(512)
+                    ),
+                    300,
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(files.code, Some(0));
         let began = std::time::Instant::now();
         let exit = container
             .exec(
                 &sh(
-                    &format!(
-                        "dd if=/dev/zero of=file bs=1M count=512; \
-                         dd if=/dev/zero of=/tmp/held bs=1M count={held}; tail /dev/zero"
-                    ),
+                    &format!("dd if=/dev/zero of=/tmp/held bs=1M count={held}; tail /dev/zero"),
                     60,
                 ),
                 &[],
