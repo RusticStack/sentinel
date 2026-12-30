@@ -446,6 +446,8 @@ class Proof:
             # What the distribution does on its first boot ends by itself.
             machine.run("cloud-init status --wait >/dev/null 2>&1", timeout=600 * self.slow)
             say(f"{machine.name} answers {time.monotonic() - machine.started:.0f} s after its start")
+            # The upgrades that a distribution installs by itself, once a day, restart what uses a library they replace.
+            machine.run("sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer dnf-automatic.timer dnf-makecache.timer; sudo systemctl stop unattended-upgrades")
             machine.ok(f"""sudo tee /usr/local/sbin/disk-wait >/dev/null <<'E'
 {self.DISK_WAIT}E
 sudo tee /etc/systemd/system/disk-wait.service >/dev/null <<'E'
@@ -1667,7 +1669,7 @@ with open("/run/disk-wait", "w", buffering=1) as told:
         """What both machines write by themselves, for a reader to judge."""
         time.sleep(self.args.idle * 60)
         for m in (self.server, self.worker):
-            text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
+            text = m.ok("sudo journalctl -b --no-pager -o short-iso")
             (self.record / f"{m.name}.journal").write_text(text)
             loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -vE 'setup_required|cache_costly_hit' | tail -30; "
                          # The caches of these jobs save no work, and the worker is right to say so.

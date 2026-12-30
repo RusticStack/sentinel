@@ -247,7 +247,7 @@ from testcontainers.postgres import PostgresContainer
 with PostgresContainer("$M/postgres:17-alpine", driver=None) as db:
     print(psycopg.connect(db.get_connection_url()).execute("select 6 * 7").fetchone()[0])
 E
-TESTCONTAINERS_RYUK_DISABLED=true python t.py 2>/dev/null"#,
+TESTCONTAINERS_RYUK_DISABLED=true python t.py"#,
     );
     assert_eq!(out.lines().last(), Some("42"), "{out}");
     job.vm.destroy().unwrap();
