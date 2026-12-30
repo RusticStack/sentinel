@@ -28,7 +28,7 @@ pub struct Image {
     pub refusal: Option<String>,
     /// It is being activated.
     pub activating: bool,
-    /// Why the last activation that was asked for did not begin.
+    /// Why the last activation that was asked for left the image as it was.
     pub failed: Option<String>,
 }
 
