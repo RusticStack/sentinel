@@ -103,6 +103,7 @@ pub fn set(
             now.0
         ],
     )?;
+    withdraw(tx)?;
     audit(
         tx,
         Event::WindowsKeySet,
@@ -113,11 +114,21 @@ pub fn set(
     )
 }
 
+/// Whoever asked for an activation meant the key of then, and a worker may come for it days later.
+fn withdraw(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "UPDATE windows_images SET asked_ms = NULL, asked_by = NULL WHERE asked_ms IS NOT NULL AND given_ms IS NULL",
+        [],
+    )?;
+    Ok(())
+}
+
 /// False when there was none.
 pub fn remove(tx: &Transaction<'_>, authority: Authority, actor: Option<UserId>) -> Result<bool> {
     authority.require_platform(tx)?;
     let gone = tx.execute("DELETE FROM windows_key", [])? > 0;
     if gone {
+        withdraw(tx)?;
         audit(
             tx,
             Event::WindowsKeyRemoved,
