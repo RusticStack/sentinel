@@ -1027,6 +1027,13 @@ fn prepare(
     let timeout_secs = compiled.spec.timeout_secs;
     let isolation = job.runtime.for_job(&compiled.spec.runs_on)?;
     let docker = compiled.spec.docker;
+    let engine = docker.then_some(microvm::ENGINE_IMAGE);
+    let _named = job.images.name(
+        &[Some(image.as_str()), engine]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+    );
     let workspace = Workspace::create(job.home(root), job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
         None
@@ -1395,7 +1402,7 @@ fn prepare(
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
                 })?;
-                if docker {
+                if engine.is_some() {
                     job.images.pull_engine(root, cancel)?;
                 }
                 let vm = microvm::Vm::start_canceled(
@@ -1404,7 +1411,7 @@ fn prepare(
                     job.worker,
                     job.attempt,
                     &image,
-                    docker.then_some(microvm::ENGINE_IMAGE),
+                    engine,
                     limits,
                     workspace.path(),
                     &mounts,
@@ -3513,6 +3520,50 @@ mod tests {
         );
         assert!(Workspace::leftovers(&root).unwrap().is_empty());
         assert!(!secret_root(&root).join(attempt.to_string()).exists());
+    }
+
+    #[test]
+    fn the_image_of_an_attempt_stays_as_long_as_it_is_being_prepared() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worker");
+        fs::create_dir_all(&root).unwrap();
+        let mut job = job(spec());
+        let stored = crate::podman::Stored {
+            images: vec![crate::podman::StoredImage {
+                id: "i".into(),
+                containers: 0,
+                digests: vec![job.digest.clone()],
+                arrived: SystemTime::now() - crate::images::IMAGE_KEEP * 2,
+                layers: vec![0],
+            }],
+            layers: vec![1],
+        };
+        let images = job.images.clone();
+        let next = move || images.reclaimable(&stored, 0, &Default::default(), || None);
+        assert_eq!(next().as_deref(), Some("i"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Cancel::default();
+        job.prepare_hold = Some(Arc::new({
+            let (next, seen, cancel) = (next.clone(), Arc::clone(&seen), Arc::clone(&cancel));
+            move |_| {
+                seen.lock().unwrap().push(next());
+                // Before the pull, which counts as a use.
+                cancel.store(true, Ordering::Release);
+                false
+            }
+        }));
+        let _ = prepare(
+            &root,
+            &mut job,
+            &Notes::default(),
+            &NoOutput,
+            &cancel,
+            &mut AttemptSummary::default(),
+            None,
+            &Cell::new(""),
+        );
+        assert_eq!(*seen.lock().unwrap(), [None]);
+        assert_eq!(next().as_deref(), Some("i"));
     }
 
     #[test]

@@ -542,6 +542,7 @@ impl Shared {
 
     fn run(&self, index: usize, service: &Wanted) -> Served<()> {
         let setting = &self.setting;
+        let _named = setting.images.name(&[&service.image]);
         setting.images.pull_for_tenant(
             &service.image,
             setting.tenant,
