@@ -35,7 +35,7 @@ const EVALUATION: &str = "windows-server-2025-evaluation.iso";
 const EVALUATION_URL: &str = "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso";
 const EVALUATION_SHA256: &str = "d0ef4502e350e3c6c53c15b1b3020d38a5ded011bf04998e950720ac8579b23d";
 
-const FILES: [(&str, &str); 18] = [
+const FILES: [(&str, &str); 19] = [
     ("Containerfile", include_str!("image/Containerfile")),
     ("bcd.py", include_str!("image/bcd.py")),
     ("box-in.sh", include_str!("image/box-in.sh")),
@@ -46,6 +46,7 @@ const FILES: [(&str, &str); 18] = [
     ("finish.ps1", include_str!("image/finish.ps1")),
     ("hive.py", include_str!("image/hive.py")),
     ("pe.cmd", include_str!("image/pe.cmd")),
+    ("pwsh.ps1", include_str!("image/pwsh.ps1")),
     ("rust.ps1", include_str!("image/rust.ps1")),
     ("rust.py", include_str!("image/rust.py")),
     ("screen.ps1", include_str!("image/screen.ps1")),
@@ -329,7 +330,10 @@ mod tests {
             .filter_map(|line| line.trim().strip_prefix("script "))
             .map(|line| line.split(' ').next().unwrap())
             .collect();
-        assert_eq!(ran, ["display", "screen", "tools", "rust", "finish"]);
+        assert_eq!(
+            ran,
+            ["display", "screen", "pwsh", "tools", "rust", "finish"]
+        );
         for name in ran {
             let said = format!("'{name} done'");
             let said = if name == "tools" {

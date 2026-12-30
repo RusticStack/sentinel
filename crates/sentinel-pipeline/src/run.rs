@@ -263,10 +263,16 @@ pub struct StepCommand {
 /// Where a Windows machine has the script of the step that runs, without its drive.
 pub const SCRIPT_DIR: &str = "/run/sentinel-step";
 
+/// PowerShell 7 ends a script at a program that failed, and leaves 1 for its exit code: the step gets the program's own.
+const PWSH: &str = "$PSNativeCommandUseErrorActionPreference = $true
+trap { if ($_.Exception -isnot [Management.Automation.NativeCommandExitException]) { break }; \
+[Console]::Error.WriteLine(\"$_`n$($_.InvocationInfo.PositionMessage)\"); exit $_.Exception.ExitCode }
+";
+
 /// What runs `script` with a job's `shell`, and the file it reads if it needs one.
 ///
-/// PowerShell goes on after a program that failed, and only the newest versions can be told not to. It ends with the exit
-/// code of the last one, so that at least a script that ends in a failure is one.
+/// PowerShell goes on after a program that failed, unless one from 7.4 on is told not to. It ends with the exit code of the
+/// last one, so that in Windows PowerShell at least a script that ends in a failure is one.
 fn shell_command(
     windows: bool,
     shell: Shell,
@@ -281,7 +287,7 @@ fn shell_command(
     ];
     let (program, preference) = match shell {
         Shell::Powershell => ("powershell", ""),
-        Shell::Pwsh => ("pwsh", "$PSNativeCommandUseErrorActionPreference = $true\n"),
+        Shell::Pwsh => ("pwsh", PWSH),
         Shell::Bash if windows => {
             let mut argv = shell_argv(shell);
             argv.pop();
@@ -464,26 +470,28 @@ mod tests {
 
     #[test]
     fn a_windows_shell_reads_its_script_from_a_file() {
-        let text = "schema: 1\non: [push]\njobs:\n  a:\n    runs_on: {os: windows}\n    steps:\n      - {id: p, run: \"echo \\\"é\\\"\"}\n      - {id: c, run: b, shell: pwsh}\n      - {id: b, run: c, shell: bash}\n";
+        let text = "schema: 1\non: [push]\njobs:\n  a:\n    runs_on: {os: windows}\n    steps:\n      - {id: p, run: \"echo \\\"é\\\"\"}\n      - {id: c, run: b, shell: powershell}\n      - {id: b, run: c, shell: bash}\n";
         let spec = RunSpec::new(
             PinnedSource::new("repo", SHA, None).unwrap(),
             compile_str(text).unwrap(),
         )
         .unwrap();
         let step = |index| spec.step_command(0, index).unwrap();
-        let (own, core, bash) = (step(0), step(1), step(2));
-        assert_eq!(own.argv[0], "powershell");
+        let (own, old, bash) = (step(0), step(1), step(2));
+        assert_eq!(own.argv[0], "pwsh");
         assert_eq!(own.argv[6..], ["-File", "C:/run/sentinel-step/step.ps1"]);
         let (name, script) = own.script.unwrap();
         assert_eq!(name, "step.ps1");
-        assert!(script.starts_with("\u{feff}$ErrorActionPreference = 'Stop'\necho \"é\"\n"));
+        assert!(script.starts_with(&format!(
+            "\u{feff}$ErrorActionPreference = 'Stop'\n{PWSH}echo \"é\"\n"
+        )));
         assert!(script.ends_with("{ exit $LASTEXITCODE }\n"));
-        assert_eq!(core.argv[0], "pwsh");
+        assert_eq!(old.argv[0], "powershell");
         assert!(
-            core.script
+            old.script
                 .unwrap()
                 .1
-                .contains("UseErrorActionPreference = $true")
+                .starts_with("\u{feff}$ErrorActionPreference = 'Stop'\nb\n")
         );
         assert_eq!(
             bash.argv,

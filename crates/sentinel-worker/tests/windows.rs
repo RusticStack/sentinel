@@ -422,9 +422,19 @@ jobs:
     {resources}
     steps:
       - id: fail
-        run: 'cmd /c exit 5'
+        run: |
+          cmd /c exit 5
+          echo never
       - id: after
         run: 'echo never'
+  fails_large:
+    runs_on: {{os: windows}}
+    {resources}
+    steps:
+      - id: fail
+        run: |
+          $said = cmd /c 'echo said& exit 256'
+          echo never
 "#
     ));
     let at = |name: &str| jobs.iter().find(|(n, _)| n == name).unwrap().1;
@@ -446,6 +456,11 @@ jobs:
         steps,
         [StepOutcome::Failed { code: 5 }, StepOutcome::NotRun]
     );
+    assert!(!fails.stdout.contains("never"), "{fails}");
+    assert!(fails.stderr.contains("cmd /c exit 5"), "{fails}");
+    let large = place.ended(run, at("fails_large"), limit);
+    assert_eq!(large.outcome, Outcome::Failed, "{large}");
+    assert!(!large.stdout.contains("never"), "{large}");
     place.no_machine_is_left();
 }
 

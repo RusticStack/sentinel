@@ -34,7 +34,7 @@ const WARM_UP: [&str; 5] = [
     "-NoProfile",
     "-NonInteractive",
     "-Command",
-    "powershell -NoProfile -Command 1; cmd /c exit; Get-CimInstance Win32_OperatingSystem; \
+    "powershell -NoProfile -Command 1; if (Get-Command pwsh -ErrorAction Ignore) { pwsh -NoProfile -Command 1 }; cmd /c exit; Get-CimInstance Win32_OperatingSystem; \
      if (Get-Command git -ErrorAction Ignore) { git --version }",
 ];
 

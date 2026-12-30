@@ -65,7 +65,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
       - id: test                # required, unique in the job
         run: cargo test         # required; at most 4 KiB
         if: event.ref == 'refs/heads/main'
-        shell: sh               # or bash; on Windows powershell, pwsh or bash
+        shell: sh               # or bash; on Windows pwsh, powershell or bash
         env: {NAME: value}
         workdir: tests          # below the job's
         timeout: 5m             # at most the job's
@@ -188,7 +188,7 @@ desktop:
 ```
 
 - **No `image`.** A job runs in a machine of its own, made from what the worker's operator built. `runs_on.labels` choose between workers.
-- **Shells.** `powershell`, the default, is the Windows PowerShell that every Windows has. `pwsh` and `bash` have to be in the machine's image. A command that PowerShell runs itself ends the step when it fails. A program that fails does so in `pwsh` from 7.4 on; in `powershell` the step goes on, and only the exit code of the last program counts. Write one program to a step, or check `$LASTEXITCODE` after each.
+- **Shells.** `pwsh`, PowerShell 7, is the default. A command of its own or a program that fails ends the step there, as in `sh -e`, and the step has the program's exit code. That holds for `a || b` too: write `try { a } catch { b }`, and `exit 0` at the end if the last program's code should not count. For a program such as `robocopy`, whose other codes are no failures, set `$PSNativeCommandUseErrorActionPreference = $false` first and look at `$LASTEXITCODE` yourself. `powershell` is the Windows PowerShell 5.1 that every Windows has. It **does not notice a program that fails** before the last one: write one program to a step, or check `$LASTEXITCODE` after each. `bash` has to be in the image.
 - **Paths** are written as everywhere here, with `/`. `/x/y` is `C:\x\y`, and the workspace is `C:\workspace`.
 - **Secrets** come as variables only: `secret_files` is refused, and so are `docker`, `services`, `registry_auth` and `reuse`.
 - [Values from the run](#variables) reach no variable that chooses what a shell starts either: besides the names listed there, `PATHEXT`, `COMSPEC`, `TEMP`, `TMP`, `PS*` and those of Windows' own directories, in any case.

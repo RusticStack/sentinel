@@ -12,7 +12,7 @@ version, root = sys.argv[1], pathlib.Path(sys.argv[2])
 
 
 def get(path):
-    return subprocess.run(["curl", "-sSfL", "--retry", "3", f"{SERVER}/{path}"], check=True, stdout=subprocess.PIPE).stdout
+    return subprocess.run(["curl", "-sSfL", "--connect-timeout", "30", "--speed-limit", "10000", "--speed-time", "60", "--retry", "5", f"{SERVER}/{path}"], check=True, stdout=subprocess.PIPE).stdout
 
 
 def keep(path, wanted, to=None):

@@ -512,14 +512,14 @@ fn shell(path: &str, node: Option<&Node>, os: Option<Os>) -> Result<Shell> {
     let windows = os == Some(Os::Windows);
     let stated = node.map(|n| expect_str(path, n, 16)).transpose()?;
     let expected = if windows {
-        "expected powershell, pwsh or bash: this job runs on Windows"
+        "expected pwsh, powershell or bash: this job runs on Windows"
     } else {
         "expected sh or bash"
     };
     Ok(match (stated, windows) {
         (None, false) | (Some("sh"), false) => Shell::Sh,
-        (None, true) | (Some("powershell"), true) => Shell::Powershell,
-        (Some("pwsh"), true) => Shell::Pwsh,
+        (None, true) | (Some("pwsh"), true) => Shell::Pwsh,
+        (Some("powershell"), true) => Shell::Powershell,
         (Some("bash"), _) => Shell::Bash,
         _ => return Err(err(path, SchemaErrorKind::Invalid(expected.into()))),
     })
@@ -3772,7 +3772,7 @@ mod tests {
             .map_err(|e| e.to_string())
         };
         let plain = compile("", "").unwrap();
-        assert_eq!(plain.steps[0].shell, Shell::Powershell);
+        assert_eq!(plain.steps[0].shell, Shell::Pwsh);
         assert_eq!(shown_image(&plain.image), "windows");
         assert_eq!(shown_image("rust:1"), "rust:1");
         assert!(
@@ -3789,7 +3789,7 @@ mod tests {
             assert_eq!(job.steps[0].shell, shell);
         }
         let finalizer = compile("    finalize: {run: echo}\n", "").unwrap();
-        assert_eq!(finalizer.finalize.unwrap().shell, Shell::Powershell);
+        assert_eq!(finalizer.finalize.unwrap().shell, Shell::Pwsh);
         for (job, step, says) in [
             ("    image: busybox\n", "", "names no image"),
             ("", "        shell: sh\n", "powershell"),

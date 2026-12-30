@@ -27,6 +27,8 @@ fetch virtio-win.iso 303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a20386
   https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso
 fetch display.zip 9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066 \
   https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip
+fetch pwsh.zip 8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48 \
+  https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip
 
 say "the installation medium"
 7z x -bso0 -bsp0 -y "$WINDOWS" -oiso
@@ -165,6 +167,9 @@ sleep 60
 script screen
 grep -q '1920x1080' said || { cat said; fail "the display is not there after a start"; }
 
+say "PowerShell 7"
+bring /kept/pwsh.zip
+script pwsh
 if [ "$BUILD_TOOLS" = 1 ]; then
   say "the Build Tools"
   got -o vs_BuildTools.exe https://aka.ms/vs/17/release/vs_BuildTools.exe
