@@ -2518,7 +2518,40 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
         _relief: None,
         other_bounds: None,
     };
-    container.remove_known(limit)
+    let mut cmd = podman_in(store);
+    cmd.args(["container", "inspect", "--format", "{{.Id}}", "--", name]);
+    // It fails for one that is gone.
+    let id = process::run(cmd, deadline(ANSWER_TIMEOUT), "podman container inspect")?;
+    container.remove_known(limit)?;
+    match String::from_utf8_lossy(&id.stdout).trim() {
+        "" => Ok(()),
+        id => end_unnoted(id),
+    }
+}
+
+/// Ends what is left of a container that Podman removed. It notes that a container exists once the runtime made it. Podman that
+/// was ended before that removes the container like one that never was, and says nothing of the process that waits there to
+/// be started, with the job's mounts.
+fn end_unnoted(id: &str) -> Result<()> {
+    let scopes = account_manager().join("user.slice");
+    // The monitor first: the runtime that makes the container is its child.
+    for kind in ["libpod-conmon", "libpod"] {
+        if !end_all(&scopes.join(format!("{kind}-{id}.scope")), HALT_TIMEOUT) {
+            return Err(Error::Runtime(
+                "a process of the removed container would not end".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The cgroup of the account's service manager, where Podman's scopes are. Found by its path: asking `systemctl` needs a bus
+/// that the environment may not name, and without a session there is neither, nor does the worker take jobs.
+fn account_manager() -> std::path::PathBuf {
+    let uid = crate::euid();
+    std::path::PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    ))
 }
 
 #[cfg(test)]
