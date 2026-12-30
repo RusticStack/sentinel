@@ -408,7 +408,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if not self.args.tcg and (not self.args.only or "full" in self.args.only) else {"memory": 6144}))
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
+                    for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "kept", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -1624,6 +1624,52 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         limited("after a restart of the machine")
         inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
         self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "350000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
+
+    def kept(self):
+        """The space of the worker's file system stays reserved, and what was lost comes back below a file system in use."""
+        w, data = self.worker, "/var/lib/sentinel-worker"
+        device = w.ok(f"findmnt -nro SOURCE {data}").strip().removeprefix("/dev/")
+        queue = f"/sys/block/{device}/queue"
+
+        def lacks() -> int:
+            w.ok("sync")
+            size, blocks = map(int, w.ok(f"sudo stat -c '%s %b' {data}.img").split())
+            return size - blocks * 512
+
+        # The unit's command that turns discards off begins with "-", because a worker has to start also where the kernel
+        # does not take the setting. So systemd reports the service as started when the command failed, too: only the
+        # setting of the device and the space of the file tell.
+        before = lacks()
+        said = w.run(f"cat {queue}/discard_max_bytes; sudo fstrim --verbose {data}; sudo fstrim --all --verbose; sudo systemctl start fstrim.service; systemctl show fstrim.service -p Result")[1]
+        self.show("an fstrim leaves the worker's disk what it has", said.startswith("0") and before == lacks() < 20 << 20, f"{before} bytes are missing before and {lacks()} after; {said}")
+
+        # What the device says it can do is no multiple of its block, which the kernel refuses to be told.
+        w.ok(f"echo {1 << 31} | sudo tee {queue}/discard_max_bytes && sudo fstrim {data}")
+        lost = lacks()
+        # It writes while the holes are filled, past the page cache, and knows what has to be there.
+        w.ok(f"sudo mkdir {data}/kept && sudo sh -c 'cd {data}/kept && head -c 200M /dev/urandom >old && sha256sum old >sums' && sync")
+        writes = f"""cd {data}/kept
+while [ ! -e end ]; do
+  n=$(( (n + 1) % 40 ))
+  head -c 8M /dev/urandom >/run/block
+  dd if=/run/block of=new$n bs=1M oflag=direct status=none && sha256sum </run/block | sed "s/-/new$n/" >sum$n
+done"""
+        w.ok(f"echo {shlex.quote(writes)} | sudo tee /run/writes && sudo systemd-run --quiet --unit=writes sh /run/writes")
+        w.ok("sudo systemctl restart sentinel-worker")
+        self.retry(lambda: w.ok("systemctl show sentinel-worker -p StatusText | grep 'connected to'"), 120)
+        told = w.run("sudo journalctl -b --no-pager -o cat -u sentinel-worker | grep disk_not_reserved | tail -n 1")[1]
+        self.show("the worker says that its disk is not reserved", lost > 10 << 30 and "missing_bytes" in told, f"{lost} bytes are missing; {told}")
+        text = w.ok("sudo sentinel-worker upgrade", timeout=900)
+        left = lacks()
+        w.ok(f"sleep 3; sudo touch {data}/kept/end; while systemctl is-active --quiet writes; do sleep 1; done; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches")
+        code, sums = w.run(f"sudo sh -c 'cd {data}/kept && cat sums sum[0-9]* | sha256sum --check --quiet && ls new* | wc -l'")
+        self.show("an update reserves it again while it is written to, and it holds the same", "reserved the" in text and left < 20 << 20 and code == 0, f"{left} bytes are missing; {text}; files written meanwhile: {sums}")
+        ran = self.quick()
+        w.ok(f"sudo rm -r {data}/kept; sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker).service; sudo umount {data}")
+        code, checked = w.run(f"sudo e2fsck -fn {data}.img 2>&1")
+        w.ok("sudo systemctl restart sentinel-worker-disk && sudo systemctl start user@$(id -u sentinel-worker).service sentinel-worker")
+        self.retry(lambda: w.ok("systemctl show sentinel-worker -p StatusText | grep 'connected to'"), 120)
+        self.show("the file system is whole", ran["state"] == "passed" and code == 0, f"{self.ended(ran)}; {checked}")
 
     def journal(self):
         """What both machines write by themselves, for a reader to judge."""
