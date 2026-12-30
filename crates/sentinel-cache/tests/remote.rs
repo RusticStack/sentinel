@@ -826,7 +826,7 @@ fn a_busy_answer_keeps_a_valid_partial() {
     assert!(partial > 0);
     *fake.busy.lock().unwrap() = true;
     let busy = hydrate(&root_b, &ws, &scope, &fake);
-    assert_eq!(busy.outcome, Outcome::Miss(Miss::Absent));
+    assert_eq!(busy.outcome, Outcome::Miss(Miss::Busy));
     assert_eq!(staged_bytes(&part), partial, "kept whole");
     let resumed = hydrate(&root_b, &ws, &scope, &fake);
     assert!(resumed.outcome.is_hit(), "{:?}", resumed.outcome);

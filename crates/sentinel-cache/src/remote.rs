@@ -399,15 +399,19 @@ pub(crate) fn hydrate(
             drop_stage();
             return Hydro::Nothing;
         }
-        Err(Refusal::Denied) | Err(Refusal::Busy) => {
+        Err(refusal @ (Refusal::Denied | Refusal::Busy)) => {
             let empty = sink.offset == 0;
             drop(sink);
             if empty {
                 drop_stage();
             }
-            return Hydro::Nothing;
+            return match refusal {
+                Refusal::Busy => Hydro::Refused(Miss::Busy),
+                _ => Hydro::Nothing,
+            };
         }
         Err(_) => {
+            let began = sink.grant.is_some();
             return match halt {
                 Some(Halt::Corrupt) => {
                     drop(sink);
@@ -420,6 +424,7 @@ pub(crate) fn hydrate(
                     Hydro::Refused(miss)
                 }
                 Some(Halt::Budget) => Hydro::Refused(Miss::TooSlow),
+                None if Instant::now() >= deadline && !began => Hydro::Refused(Miss::Busy),
                 None if Instant::now() >= deadline => Hydro::Refused(Miss::TooSlow),
                 Some(Halt::Io) | None => Hydro::Refused(Miss::Unavailable),
             };

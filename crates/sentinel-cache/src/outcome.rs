@@ -21,6 +21,8 @@ pub enum Miss {
     Unavailable,
     /// The controller's copy would not have been here in the time the job gives it.
     TooSlow,
+    /// The controller sent so many others that this one never began.
+    Busy,
     NoSpace,
 }
 
@@ -43,6 +45,7 @@ impl Miss {
             Self::Invalid => "invalid",
             Self::Unavailable => "unavailable",
             Self::TooSlow => "too_slow",
+            Self::Busy => "busy",
             Self::NoSpace => "no_space",
         }
     }
@@ -96,6 +99,7 @@ mod tests {
             (Miss::Invalid, "invalid"),
             (Miss::Unavailable, "unavailable"),
             (Miss::TooSlow, "too_slow"),
+            (Miss::Busy, "busy"),
             (Miss::NoSpace, "no_space"),
         ];
         for (miss, name) in all {

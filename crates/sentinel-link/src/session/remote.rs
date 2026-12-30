@@ -475,7 +475,15 @@ impl sentinel_cache::remote::Remote for LinkRemote {
         sink: &mut dyn sentinel_cache::remote::Sink,
     ) -> std::result::Result<(), Refusal> {
         let attempt = AttemptId::from_bytes(need.attempt).map_err(|_| Refusal::Denied)?;
-        let (mut claim, answers) = Claim::register(self, attempt)?;
+        // A cache that was given up is in the way of the job's next one until the controller's last word about it.
+        let (mut claim, answers) = loop {
+            match Claim::register(self, attempt) {
+                Err(Refusal::Busy) if Instant::now() < deadline && !sink.canceled() => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                claimed => break claimed?,
+            }
+        };
         claim
             .via
             .send(&ClientMessage::CacheNeed(need.clone()))
