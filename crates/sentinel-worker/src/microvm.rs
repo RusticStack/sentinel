@@ -6,9 +6,9 @@
 //! caps CPU and memory and names the VM for cleanup, and Firecracker's own seccomp filters. The guest boots the
 //! pinned kernel with an initramfs whose `/init` is the agent; `/dev/vda` is the job image as a read-only
 //! ext4 file built once per image (cached under `microvm/images`) and `/dev/vdb` the attempt's scratch
-//! disk, sized to the job's disk reservation. Firecracker has no shared file system, so the workspace and
-//! mounts go in as tar streams over vsock and the paths the host reads afterwards (artifacts, writable
-//! caches) come back the same way.
+//! disk, sized to the job's disk reservation. Firecracker has no shared file system, so the workspace goes in
+//! as a tar stream over vsock and the paths the host reads afterwards (artifacts, writable caches) come back
+//! the same way. Sealed caches are on a read-only drive ([`drive`]), each under an overlay of the guest's own.
 //!
 //! A VM starts warm when it can: the first VM of a shape (image, vCPUs, memory, scratch size, network) builds
 //! a snapshot of its booted, idle guest ([`snapshot`]) and every VM of that shape, that one included, is
