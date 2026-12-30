@@ -340,13 +340,13 @@ async function NotArrived({ slug, name }: { slug: string; name: string }) {
       <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
       <div className="max-w-[96ch] min-w-0">
         <p>
-          <strong className="font-medium text-foreground">GitHub could not deliver its last event</strong>
+          <strong className="font-medium text-foreground">GitHub could not deliver an event</strong>
           {last.at_ms ? (
             <>
               , <Ago ms={last.at_ms} />
             </>
           ) : null}
-          , so pushes start nothing. {undeliveredBecause(last.status, last.status_code)}
+          , so it started nothing. {undeliveredBecause(last.status, last.status_code)}
         </p>
         <p className="mt-1 break-words">
           {url ? (
@@ -355,7 +355,7 @@ async function NotArrived({ slug, name }: { slug: string; name: string }) {
             </>
           ) : null}
           {last.status || last.status_code ? `It got: ${[last.status, last.status_code].filter(Boolean).join(", ")}. ` : null}
-          What was missed can be sent again{of ? <> in the settings of the App {of.name} on GitHub, under Advanced</> : null}.
+          Sentinel asks GitHub to send it again, at most five times. You can do that too{of ? <> in the settings of the App {of.name} on GitHub, under Advanced</> : null}.
         </p>
       </div>
     </div>

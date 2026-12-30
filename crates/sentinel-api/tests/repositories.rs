@@ -792,6 +792,15 @@ fn a_webhook_that_github_could_not_deliver_is_told_by_the_repository() {
         })
     );
     assert_eq!(ask("docs").1["undelivered"], Value::Null, "it arrived");
+    // Later ones that arrived do not hide it, until one of its own attempts did.
+    let lost = sent(7, INSTALLATION, Some(91), "timed out", 504);
+    let later = sent(8, INSTALLATION, Some(91), "OK", 200);
+    listed(&[later.clone(), lost.clone()]);
+    assert_eq!(ask("widget").1["undelivered"]["status"], "timed out");
+    let mut again = sent(9, INSTALLATION, Some(91), "OK", 200);
+    again["guid"] = lost["guid"].clone();
+    listed(&[again, later, lost]);
+    assert_eq!(ask("widget").1["undelivered"], Value::Null);
     // One about the installation as a whole says it before the first push.
     listed(&[sent(9, INSTALLATION, None, "timed out", 504)]);
     assert_eq!(ask("docs").1["undelivered"]["status"], "timed out");

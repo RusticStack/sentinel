@@ -7,6 +7,7 @@ pub mod job_tokens;
 pub mod lane;
 pub mod members;
 pub mod reconcile;
+mod redeliver;
 
 pub use job_tokens::JobTokens;
 pub use lane::{Batch, Config, Lane, Notice, Publish, Publisher};

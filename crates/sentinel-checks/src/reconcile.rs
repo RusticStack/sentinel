@@ -9,7 +9,7 @@ use std::{
 
 use sentinel_core::UnixMillis;
 use sentinel_github::{
-    app::{App, Installation, InstallationRepos},
+    app::{App, Delivery, Installation, InstallationRepos},
     apps::Apps,
 };
 use sentinel_store::{
@@ -20,6 +20,8 @@ use sentinel_store::{
     sources_forge,
 };
 
+use crate::redeliver::Redeliver;
+
 /// The shortest gap between two reads of the queue: a commit wakes an idle lane, but a busy store must not
 /// turn that into a read per commit.
 const COMMIT_GAP: Duration = Duration::from_millis(250);
@@ -29,6 +31,8 @@ pub struct Config {
     /// The longest an idle lane sleeps. It wakes earlier for a commit or when the next row falls due, so this
     /// is only the net for a write the commit notifier cannot see.
     pub idle: Duration,
+    /// How often the list of each App is looked at for webhooks that did not arrive.
+    pub look: Duration,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
 }
@@ -37,6 +41,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             idle: Duration::from_secs(2),
+            look: Duration::from_secs(5 * 60),
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
         }
@@ -44,8 +49,17 @@ impl Default for Config {
 }
 
 #[derive(Clone, Debug)]
-pub struct Notice {
-    pub outcome: String,
+pub enum Notice {
+    /// An installation was looked at.
+    Installation { outcome: String },
+    /// GitHub was asked to deliver a webhook again that had not arrived. `age_ms` is since its last attempt.
+    AskedAgain {
+        delivery: Delivery,
+        age_ms: i64,
+        accepted: bool,
+    },
+    /// GitHub did not say which webhooks arrived. Told once until it does again.
+    Unlisted { app: u64, error: String },
 }
 
 pub struct Reconcile {
@@ -78,6 +92,7 @@ struct Worker {
 
 fn run(worker: &Worker, config: &Config, stop: &Stop, notice: &dyn Fn(&Notice)) {
     let mut failures: u32 = 0;
+    let mut redeliver = Redeliver::default();
     while !stop.requested() {
         let seeded = worker
             .store
@@ -96,6 +111,7 @@ fn run(worker: &Worker, config: &Config, stop: &Stop, notice: &dyn Fn(&Notice)) 
         if stop.requested() {
             break;
         }
+        redeliver.turn(&worker.apps, config.look, stop, notice);
         let polled = Instant::now();
         let work = match worker
             .store
@@ -110,7 +126,9 @@ fn run(worker: &Worker, config: &Config, stop: &Stop, notice: &dyn Fn(&Notice)) 
         };
         let Some(work) = work else {
             failures = 0;
-            let (ceiling, gap) = (polled + config.idle, COMMIT_GAP.min(config.idle));
+            let ceiling = polled + config.idle;
+            let ceiling = redeliver.due().map_or(ceiling, |due| due.min(ceiling));
+            let gap = COMMIT_GAP.min(config.idle);
             stop.idle(
                 &worker.store,
                 seen,
@@ -128,7 +146,7 @@ fn run(worker: &Worker, config: &Config, stop: &Stop, notice: &dyn Fn(&Notice)) 
         } else {
             failures = 0;
         }
-        notice(&Notice { outcome });
+        notice(&Notice::Installation { outcome });
         if unrecorded {
             stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
         }

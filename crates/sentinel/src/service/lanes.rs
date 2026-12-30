@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use sentinel_auth::sealed::Key;
+use sentinel_checks::reconcile::Notice as Reconciled;
 use sentinel_github::apps::Apps;
 use sentinel_intake::Resolver;
 use sentinel_link::controller::Handle;
@@ -212,11 +213,31 @@ impl Github {
             Arc::clone(store),
             apps.clone(),
             sentinel_checks::reconcile::Config::default(),
-            move |notice| {
-                tracing::info!(
-                    event = "github_reconciled",
-                    outcome = %notice.outcome
-                );
+            |notice| match notice {
+                Reconciled::Installation { outcome } => {
+                    tracing::info!(event = "github_reconciled", outcome = %outcome);
+                }
+                Reconciled::AskedAgain {
+                    delivery,
+                    age_ms,
+                    accepted,
+                } => tracing::warn!(
+                    event = "github_webhook_asked_again",
+                    webhook = delivery.event.as_deref(),
+                    delivery = delivery.guid,
+                    repository = delivery.repository,
+                    status = delivery.status.as_deref(),
+                    status_code = delivery.status_code,
+                    age_ms,
+                    accepted,
+                    "a webhook did not arrive"
+                ),
+                Reconciled::Unlisted { app, error } => tracing::warn!(
+                    event = "github_webhooks_unlisted",
+                    app,
+                    error = %error,
+                    "GitHub does not say which webhooks arrived; it is asked again later"
+                ),
             },
         );
         let members = sentinel_checks::Members::start(

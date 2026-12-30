@@ -63,7 +63,9 @@ Each App has its own address, `https://YOUR-HOST/api/v1/hooks/github/gha_…`, a
 | `tailnet_only` | A Tailscale name or address |
 | `single_label_host` | A name without a dot |
 
-A public name that resolves to a private address is not noticed there. The settings of a repository ask GitHub how its last webhook fared and say so when it did not arrive.
+A public name that resolves to a private address is not noticed there. The settings of a repository say so when GitHub could not deliver a webhook and it has not arrived since.
+
+GitHub does not send a failed webhook again by itself. Every five minutes the controller reads the App's list of deliveries and asks for each one that never arrived: at once, then after 4 and 30 minutes, 2 and 8 hours. After that, or once it is three days old, it is left. A controller that was down reads the last three days when it starts. The log has `github_webhook_asked_again` for each, and `github_webhooks_unlisted` when GitHub does not answer. A webhook that arrives twice changes nothing twice.
 
 The App can be created anyway. Checks, source access and sign-in work, because the controller makes those calls. Pushes and pull requests start nothing: use [polling](intake.md#ref-polling) for pushes. After you put the controller behind a public HTTPS address, enable the webhook in the App's settings on GitHub and subscribe to the events below.
 
