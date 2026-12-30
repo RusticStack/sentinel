@@ -1143,7 +1143,14 @@ fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_share
     assert_eq!(images(), 2, "a restart of the worker removes nothing");
 
     power_cut();
-    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    let (recovered, _) = sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+    let removed = recovered.images_removed;
+    assert!(
+        removed.contains(&"localhost/shares:latest".to_owned())
+            && removed.iter().any(|name| image.starts_with(name.as_str()))
+            && removed.len() == 2,
+        "{removed:?} for {image}"
+    );
     assert_eq!(images(), 0);
     pull_and_run();
 
@@ -1345,6 +1352,26 @@ fn an_image_loaded_by_hand_is_noted_until_it_is_on_the_disk() {
     assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
     assert!(!by_hand(&["load", "--input", "/nothing/here"]));
     assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
+
+    // A pull that ended minutes ago is still noted, by layers it knew. The second load finds everything there, as the jobs before it left it.
+    for loaded in [true, false] {
+        let note = notes.join("pull");
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        if loaded {
+            assert!(by_hand(&["rmi", "--all", "--force"]));
+        }
+        fs::write(&note, format!("{}\n", boot.trim())).unwrap();
+        assert!(by_hand(&["load", "--quiet", "--input", saved]));
+        let text = fs::read_to_string(&note).unwrap();
+        let (_, known) = text.split_once('\n').unwrap();
+        fs::write(&note, format!("the-boot-before\n{known}")).unwrap();
+        sentinel_worker::recovery::recover(temp.path(), WorkerId::new()).unwrap();
+        assert_eq!(
+            podman::stored(&store, graph).unwrap().images.len(),
+            1,
+            "with a new layer: {loaded}"
+        );
+    }
 }
 
 #[test]

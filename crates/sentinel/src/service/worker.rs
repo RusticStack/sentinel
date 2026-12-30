@@ -395,6 +395,9 @@ fn executor(
                     containers_removed = recovered.containers_removed,
                     workspaces_removed = recovered.workspaces_removed
                 );
+                if !recovered.images_removed.is_empty() {
+                    tracing::warn!(event = "unwritten_images_removed", images = %recovered.images_removed.join(", "), "these images came shortly before the machine stopped and may be damaged, so they were removed; the next job that needs one pulls it, and one that no registry has must be loaded again");
+                }
                 if let Some(error) = &recovered.layers_kept {
                     tracing::warn!(event = "container_layers_kept", error = %without_addresses(error), "what containers left on the disk before the machine started again could not be removed; the next start of the worker tries again");
                 }
