@@ -167,8 +167,11 @@ fn close(out: &mut Vec<u8>, last: usize) {
     out[last + 4..last + 6].copy_from_slice(&reach.to_le_bytes());
 }
 
-/// What the trees hold, the one at `trees[i]` as the directory `i` of the root.
-fn read(trees: &[&Path]) -> io::Result<Vec<Node>> {
+/// Where a sealed tree is to be on the drive, and where it is here.
+pub(super) type Place<'a> = (String, &'a Path);
+
+/// What the trees hold, each at its place.
+fn read(trees: &[Place<'_>]) -> io::Result<Vec<Node>> {
     let number = |at: usize| if at == 0 { ROOT } else { FIRST - 1 + at as u32 };
     let node = |kind, meta: Option<&fs::Metadata>| Node {
         kind,
@@ -184,13 +187,29 @@ fn read(trees: &[&Path]) -> io::Result<Vec<Node>> {
     };
     let mut nodes = vec![node(dir(ROOT), None)];
     let mut unread = Vec::new();
-    for (index, tree) in trees.iter().enumerate() {
-        nodes.push(node(dir(ROOT), Some(&fs::symlink_metadata(tree)?)));
-        let at = nodes.len() - 1;
-        if let Kind::Dir { names, .. } = &mut nodes[0].kind {
-            names.push((index.to_string().into_bytes(), number(at), true));
+    for (place, tree) in trees {
+        let mut above = 0;
+        let mut parts = place.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let last = parts.peek().is_none();
+            let meta = last.then(|| fs::symlink_metadata(tree)).transpose()?;
+            let next = nodes.len();
+            let Kind::Dir { names, .. } = &mut nodes[above].kind else {
+                continue;
+            };
+            let found = names.iter().find(|(name, ..)| name == part.as_bytes());
+            let found = found.map(|(_, inode, _)| (*inode + 1 - FIRST) as usize);
+            above = match found {
+                Some(at) if !last && unread.iter().all(|(tree, _)| *tree != at) => at,
+                Some(_) => return Err(io::Error::other("one cache lies in another")),
+                None => {
+                    names.push((part.as_bytes().to_vec(), number(next), true));
+                    nodes.push(node(dir(number(above)), meta.as_ref()));
+                    next
+                }
+            };
         }
-        unread.push((at, tree.to_path_buf()));
+        unread.push((above, tree.to_path_buf()));
     }
     while let Some((at, path)) = unread.pop() {
         let mut found = fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
@@ -352,15 +371,15 @@ impl Drive {
     }
 }
 
-/// Lays out in the empty directory `dir` a drive on which the sealed tree `trees[i]` is the directory `i`.
-pub(super) fn lay(dir: &Path, trees: &[&Path]) -> io::Result<Drive> {
+/// Lays out in the empty directory `dir` a drive with sealed trees, none of which may be inside another.
+pub(super) fn lay(dir: &Path, trees: &[Place<'_>]) -> io::Result<Drive> {
     let extents = may_open()
         .saturating_sub(OTHER_FILES)
         .min(MAX_EXTENTS as u64);
     lay_with(dir, trees, extents as usize)
 }
 
-fn lay_with(dir: &Path, trees: &[&Path], extents: usize) -> io::Result<Drive> {
+fn lay_with(dir: &Path, trees: &[Place<'_>], extents: usize) -> io::Result<Drive> {
     let mut nodes = read(trees)?;
     let mut contents = Vec::with_capacity(nodes.len());
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
@@ -559,10 +578,11 @@ mod tests {
                 .unwrap();
         }
 
+        let places = [("in/one".to_owned(), &*one), ("in/a/two".to_owned(), &*two)];
         for extents in [MAX_EXTENTS, 2, 0] {
             let dir = temp.path().join(format!("drive-{extents}"));
             fs::create_dir(&dir).unwrap();
-            let drive = lay_with(&dir, &[&one, &two], extents).unwrap();
+            let drive = lay_with(&dir, &places, extents).unwrap();
             assert!(drive.linked.len() <= extents && drive.is_sound());
             let image_path = temp.path().join("image");
             assert_eq!(image(&dir, &image_path), drive.sectors * SECTOR);
@@ -587,15 +607,15 @@ mod tests {
             fs::create_dir(&back).unwrap();
             run(
                 "debugfs",
-                &["-R", &format!("rdump /0 {}", back.display()), image],
+                &["-R", &format!("rdump /in/one {}", back.display()), image],
             );
             for name in ["deep/a", "deep/er/b", "c", "d", "large"] {
                 let same = fs::read(one.join(name)).unwrap()
-                    == fs::read(back.join("0").join(name)).unwrap();
+                    == fs::read(back.join("one").join(name)).unwrap();
                 assert!(same, "{extents}: {name}");
             }
-            assert!(back.join("0/deep/er/empty").is_dir());
-            let stat = run("debugfs", &["-R", "stat /0/d", image]);
+            assert!(back.join("one/deep/er/empty").is_dir());
+            let stat = run("debugfs", &["-R", "stat /in/one/d", image]);
             assert!(
                 stat.contains("Mode:  0755") && stat.contains("Links: 1"),
                 "{stat}"
@@ -605,7 +625,7 @@ mod tests {
                 stat.contains(&format!("mtime: 0x6553f100:{:08x}", 123_456_789_u32 << 2)),
                 "{stat}"
             );
-            let late = run("debugfs", &["-R", "stat /0/large", image]);
+            let late = run("debugfs", &["-R", "stat /in/one/large", image]);
             let word = 5_000_000_000_u64 as u32;
             assert!(
                 late.contains(&format!("mtime: 0x{word:08x}:{:08x}", 1 << 2 | 1)),
@@ -613,7 +633,11 @@ mod tests {
             );
             let last = run(
                 "debugfs",
-                &["-R", "cat \"/1/a rather long name of a file 32999\"", image],
+                &[
+                    "-R",
+                    "cat \"/in/a/two/a rather long name of a file 32999\"",
+                    image,
+                ],
             );
             assert!(last.starts_with('x'), "{last}");
             fs::remove_dir_all(&back).unwrap();
@@ -627,7 +651,11 @@ mod tests {
         fs::create_dir(&tree).unwrap();
         fs::create_dir(&dir).unwrap();
         fs::write(tree.join("a"), "whole").unwrap();
-        let drive = lay(&dir, &[&tree]).unwrap();
+        let one = |place: &str| (place.to_owned(), &*tree);
+        for inside in [["a", "a/b"], ["a/b", "a"], ["a", "a"]] {
+            assert!(lay(&dir, &inside.map(one)).is_err(), "{inside:?}");
+        }
+        let drive = lay(&dir, &[one("0")]).unwrap();
         // It stays readable for the guest when the cache is cleared away.
         fs::rename(tree.join("a"), tree.join("b")).unwrap();
         fs::remove_file(tree.join("b")).unwrap();

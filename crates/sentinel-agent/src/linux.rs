@@ -310,7 +310,7 @@ fn boot() -> io::Result<()> {
 
 /// Waits for the drive with the caches to take the place of the empty one and mounts each at its path, see
 /// [`Request::Caches`].
-fn show_caches(sectors: u64, paths: &[String]) -> io::Result<()> {
+fn show_caches(sectors: u64, paths: &[String], workspace: bool) -> io::Result<()> {
     let drive = if engine::wanted() { "vdd" } else { "vdc" };
     let size = format!("/sys/block/{drive}/size");
     let until = std::time::Instant::now() + DRIVE_TIMEOUT;
@@ -326,24 +326,35 @@ fn show_caches(sectors: u64, paths: &[String]) -> io::Result<()> {
         if !path.starts_with(&format!("{JOB_ROOT}/")) {
             return Err(io::Error::other(format!("{path} is outside the job root")));
         }
-        let (lower, own) = (
-            format!("/caches/{index}"),
-            format!("/scratch/caches/{index}"),
-        );
-        let (upper, work) = (format!("{own}/upper"), format!("{own}/work"));
-        std::fs::create_dir_all(&upper)?;
-        std::fs::create_dir(&work)?;
-        // The merged root is this directory, and has to look as the cache's own does.
-        let meta = std::fs::metadata(&lower)?;
-        std::fs::set_permissions(&upper, meta.permissions())?;
-        std::fs::set_times(
-            &upper,
-            std::fs::FileTimes::new().set_modified(meta.modified()?),
+        lay_over(&index.to_string(), path, "")?;
+    }
+    if workspace {
+        // One mount, so that a job can remove or replace a cached directory in it like any other. Giving the files to the
+        // user of a step copies none of them.
+        lay_over(
+            "workspace",
+            &format!("{JOB_ROOT}/workspace"),
+            ",metacopy=on",
         )?;
-        let layers = format!("lowerdir={lower},upperdir={upper},workdir={work},xino=on");
-        mount("overlay", path, "overlay", 0, &layers)?;
     }
     Ok(())
+}
+
+/// Mounts the directory `name` of the drive at `path`, below a layer of its own on the guest's disk.
+fn lay_over(name: &str, path: &str, options: &str) -> io::Result<()> {
+    let (lower, own) = (format!("/caches/{name}"), format!("/scratch/caches/{name}"));
+    let (upper, work) = (format!("{own}/upper"), format!("{own}/work"));
+    std::fs::create_dir_all(&upper)?;
+    std::fs::create_dir(&work)?;
+    // The merged root is this directory, and has to look as the cache's own does.
+    let meta = std::fs::metadata(&lower)?;
+    std::fs::set_permissions(&upper, meta.permissions())?;
+    std::fs::set_times(
+        &upper,
+        std::fs::FileTimes::new().set_modified(meta.modified()?),
+    )?;
+    let layers = format!("lowerdir={lower},upperdir={upper},workdir={work},xino=on{options}");
+    mount("overlay", path, "overlay", 0, &layers)
 }
 
 /// Adds what a container's `/dev` has and the kernel's own lacks: terminals, message queues and the names of the standard
@@ -703,8 +714,12 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                     before.pack_changes(Path::new(&root), out).map(drop)
                 })?;
             }
-            Request::Caches { sectors, paths } => {
-                let reply = match show_caches(sectors, &paths) {
+            Request::Caches {
+                sectors,
+                paths,
+                workspace,
+            } => {
+                let reply = match show_caches(sectors, &paths, workspace) {
                     Ok(()) => Reply::Done,
                     Err(e) => Reply::Failed {
                         message: format!("caches: {e}"),
@@ -1171,22 +1186,14 @@ fn resolve_identity(root: &str, spec: &str) -> io::Result<Option<Identity>> {
 }
 
 /// Gives `path` and everything below it (symlinks themselves, never their targets) to the step's user.
-fn chown_tree(
-    path: &Path,
-    identity: &Identity,
-    noted: &mut Option<(&String, &mut touched::Noted)>,
-) {
+fn chown_tree(path: &Path, identity: &Identity, noted: &mut [(&Path, &mut touched::Noted)]) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
     if (meta.uid(), meta.gid()) != (identity.uid, identity.gid) {
-        let change = || {
+        touched::unnoticed(noted, path, || {
             let _ = std::os::unix::fs::lchown(path, Some(identity.uid), Some(identity.gid));
-        };
-        match noted {
-            Some((root, noted)) => noted.through(Path::new(root), path, change),
-            None => change(),
-        }
+        });
     }
     if meta.is_dir()
         && let Ok(entries) = std::fs::read_dir(path)
@@ -1214,7 +1221,11 @@ fn start(
     if let Some(identity) = &identity {
         // The workspace was unpacked by root; the step's user has to be able to write it.
         let workdir = PathBuf::from(format!("{}{}", exec.root, exec.workdir));
-        let mut noted = noted.iter_mut().find(|(root, _)| workdir.starts_with(root));
+        let mut noted: Vec<_> = noted
+            .iter_mut()
+            .map(|(root, noted)| (Path::new(root), noted))
+            .filter(|(root, _)| workdir.starts_with(root) || root.starts_with(&workdir))
+            .collect();
         chown_tree(&workdir, identity, &mut noted);
     }
     let mut command = Command::new(&resolved);

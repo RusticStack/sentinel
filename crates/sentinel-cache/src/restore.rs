@@ -44,6 +44,9 @@ pub struct Context<'a> {
     /// Where the scratch directories of overlay mounts go, on the workspace's file system and outside the workspace.
     /// `None` when the job's sandbox cannot mount one: every target is then a copy.
     pub overlay: Option<&'a Path>,
+    /// Whether an overlay can also show a directory of the workspace. The job must not see it as a mount, which it could
+    /// not remove.
+    pub views: bool,
 }
 
 pub fn restore(
@@ -388,7 +391,7 @@ pub(crate) fn materialize(
         let src = gen_dir.join("payload").join(index.to_string());
         // A sealed tree can only be shown as it is: with times that none has, it has to be copied.
         if let Some(scratch) = env.overlay
-            && target.mount
+            && (target.mount || env.views && is_empty(&target.dir))
             && let Some(shown) = shown
             && let Some((_, mtime)) = tree.dirs.iter().find(|(rel, _)| rel.is_empty())
         {
@@ -431,7 +434,7 @@ pub(crate) fn materialize(
     attached.keeps = attached.at.is_some()
         && shown.is_none()
         && env.overlay.is_some()
-        && targets.iter().all(|target| target.mount);
+        && targets.iter().all(|target| target.mount || env.views);
     attached.newest = newest;
     for (target, overlay) in attached.targets.iter_mut().zip(overlays) {
         target.overlay = overlay;
@@ -539,6 +542,11 @@ fn target(env: &Context<'_>, name: &str, index: usize, declared: &str) -> (Targe
             Some(miss),
         ),
     }
+}
+
+/// Whether the checkout has nothing in `dir`, which an overlay would hide from the job.
+fn is_empty(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 fn create_under(root: &Path, rel: &Path) -> Result<(), Miss> {
@@ -722,6 +730,7 @@ mod tests {
             backend: Backend::Copy,
             compiled: &[],
             overlay: None,
+            views: false,
         }
     }
 
@@ -1160,6 +1169,7 @@ mod tests {
             let env = Context {
                 compiled: &built,
                 overlay: None,
+                views: false,
                 ..env(&root, &ws)
             };
             let a = restore(&env, &dd, Some(KEY.to_owned()), ds.clone(), "attempt-1");
@@ -1185,6 +1195,7 @@ mod tests {
         let env = Context {
             compiled: &compiled,
             overlay: Some(&scratch),
+            views: false,
             ..env(root, ws)
         };
         let deps = restore(&env, &dd, Some(KEY.to_owned()), ds.clone(), "attempt-1");

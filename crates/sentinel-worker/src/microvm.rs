@@ -1511,8 +1511,13 @@ struct Writable {
     /// Where the copy is.
     root: String,
     host: PathBuf,
-    /// `host` takes only what the job changes, over the sealed tree that was copied.
-    layer: bool,
+    /// The sealed tree the guest has it from, when `host` takes only what the job changes.
+    lower: Option<PathBuf>,
+}
+
+/// Where a directory of the job lies in its workspace.
+fn in_workspace(container: &str) -> Option<&str> {
+    container.strip_prefix(WORKSPACE_MOUNT)?.strip_prefix('/')
 }
 
 /// A running job VM; the counterpart of [`crate::podman::Container`].
@@ -2198,11 +2203,19 @@ impl Vm {
             other_bounds: None,
             caches_copied: None,
         };
+        let (views, own): (Vec<&Mount>, Vec<&Mount>) = shown
+            .iter()
+            .partition(|mount| in_workspace(&mount.container).is_some());
         let lay = || {
-            let trees = shown
-                .iter()
-                .filter_map(|mount| Some(&*mount.overlay.as_ref()?.lower));
-            Some(drive::lay(links.as_deref()?, &trees.collect::<Vec<_>>()))
+            let mut places: Vec<drive::Place<'_>> = Vec::with_capacity(shown.len());
+            for (index, mount) in own.iter().enumerate() {
+                places.push((index.to_string(), &mount.overlay.as_ref()?.lower));
+            }
+            for mount in &views {
+                let name = format!("workspace/{}", in_workspace(&mount.container)?);
+                places.push((name, &mount.overlay.as_ref()?.lower));
+            }
+            Some(drive::lay(links.as_deref()?, &places))
         };
         // Beside the boot, which does not need it yet.
         let (started, laid) = thread::scope(|scope| {
@@ -2256,14 +2269,14 @@ impl Vm {
                 bytes: limits.memory_bytes,
             })?;
             vm.client.expect_done("memory limit")?;
+            if let Some(drive) = &vm.drive {
+                vm.put_drive(drive, &own, !views.is_empty())?;
+            }
             vm.client.put_dir(
                 workspace,
                 &guest_path(WORKSPACE_MOUNT),
                 &[sentinel_cache::attach::PRIVATE_DIR],
             )?;
-            if let Some(drive) = &vm.drive {
-                vm.put_drive(drive, &shown)?;
-            }
             let trees = copied.iter().map(|mount| {
                 let host = mount.overlay.as_ref().map_or(&mount.host, |o| &o.lower);
                 (guest_path(&mount.container), host.as_path())
@@ -2271,15 +2284,14 @@ impl Vm {
             vm.put_trees(&trees.collect::<Vec<_>>(), limits.cpu_millis.div_ceil(1000))?;
             for mount in mounts {
                 let root = guest_path(&mount.container);
-                let layer = mount.overlay.is_some();
-                if layer {
+                if mount.overlay.is_some() {
                     vm.client.note(&root)?;
                 }
                 if !mount.read_only {
                     vm.writable.push(Writable {
                         root,
                         host: mount.host.clone(),
-                        layer,
+                        lower: mount.overlay.as_ref().map(|overlay| overlay.lower.clone()),
                     });
                 }
             }
@@ -2298,8 +2310,9 @@ impl Vm {
         Ok(vm)
     }
 
-    /// Has the guest find `drive` where the empty one was and mount the caches `shown` from it.
-    fn put_drive(&self, drive: &drive::Drive, shown: &[&Mount]) -> Result<()> {
+    /// Has the guest find `drive` where the empty one was and show the caches `shown` from it, and with `workspace` those that
+    /// lie there.
+    fn put_drive(&self, drive: &drive::Drive, shown: &[&Mount], workspace: bool) -> Result<()> {
         fcapi::call(
             &self.dir.join("api.sock"),
             "PATCH",
@@ -2316,6 +2329,7 @@ impl Vm {
                 .iter()
                 .map(|mount| guest_path(&mount.container))
                 .collect(),
+            workspace,
         })?;
         self.client.expect_done("caches")
     }
@@ -2757,17 +2771,28 @@ impl Vm {
         for rel in &caches.views {
             // Only a real directory is replaced: a path the job's checkout made a link or a file, or one that
             // lies behind such a link, is left to publication, which resolves it without following links.
-            if clear_view(workspace, rel)? {
-                bring(&guest_path(WORKSPACE_MOUNT), rel, workspace, false)?;
+            if !clear_view(workspace, rel)? {
+                continue;
+            }
+            let host = workspace.join(rel);
+            let shown = self.writable.iter().find(|one| one.host == host);
+            match shown.and_then(|one| Some((one, one.lower.as_ref()?))) {
+                Some((one, lower)) => {
+                    // As for a mount below, but an artifact may have come here, and gone again.
+                    let time = fs::metadata(lower)?.modified()?;
+                    fs::File::open(&host)?.set_modified(time)?;
+                    bring(&one.root, ".", &host, true)?;
+                }
+                None => bring(&guest_path(WORKSPACE_MOUNT), rel, workspace, false)?,
             }
         }
-        for Writable { root, host, layer } in &self.writable {
+        for Writable { root, host, lower } in &self.writable {
             if caches.mounts.contains(host) {
                 // The layer's own time stands for the tree below it, until the guest says that the job changed it.
-                if !layer {
+                if lower.is_none() {
                     clear_dir(host)?;
                 }
-                bring(root, ".", host, *layer)?;
+                bring(root, ".", host, lower.is_some())?;
             }
         }
         Ok(())

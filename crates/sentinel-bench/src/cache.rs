@@ -44,6 +44,7 @@ impl Bench {
             backend: self.backend,
             compiled: &[],
             overlay: None,
+            views: false,
         };
         restore::restore(
             &env,

@@ -338,22 +338,34 @@ fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_bac
         fs::File::open(path).unwrap().set_modified(time).unwrap();
     }
     let edited = fs::metadata(sealed.join("edited")).unwrap();
+    // One in the workspace, which the job may remove like any directory it made itself.
+    let built = temp.path().join("built");
+    fs::create_dir_all(built.join("debug/deps")).unwrap();
+    for name in ["debug/app", "debug/deps/lib", "stamp"] {
+        fs::write(built.join(name), name).unwrap();
+    }
 
     // The first start builds the snapshot, the second restores it, the third boots cold.
     for (turn, snapshots) in [(0, true), (1, true), (2, false)] {
         let own = temp.path().join(format!("attempt-{turn}"));
         let (workspace, upper) = (own.join("workspace"), own.join("upper"));
-        fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("crates/target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(workspace.join("crates/source"), "checked out").unwrap();
         fs::create_dir_all(&upper).unwrap();
-        let mounts = [Mount {
-            host: upper.clone(),
-            container: "/cache/c".into(),
+        let shown = |host: &std::path::Path, container: &str, lower: &std::path::Path| Mount {
+            host: host.to_owned(),
+            container: container.into(),
             read_only: false,
             overlay: Some(sentinel_cache::attach::Overlay {
-                lower: sealed.clone(),
+                lower: lower.to_owned(),
                 work: own.join("work"),
             }),
-        }];
+        };
+        let mounts = [
+            shown(&upper, "/cache/c", &sealed),
+            shown(&target, "/workspace/crates/target", &built),
+        ];
         let setup = Setup {
             snapshots,
             ..setup.clone()
@@ -401,11 +413,42 @@ fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_bac
         );
         assert_eq!(told[5], "the end");
 
-        vm.sync_out(&workspace, &[]).unwrap();
+        let (script, left): (_, &[&str]) = match turn {
+            0 => (
+                "cat source target/stamp target/debug/app; ln target/debug/app target/again; mv target/debug target/release",
+                &[
+                    "again",
+                    "debug",
+                    "release",
+                    "release/app",
+                    "release/deps",
+                    "release/deps/lib",
+                ],
+            ),
+            1 => ("cat source target/stamp target/debug/app", &[]),
+            _ => (
+                "cat source target/stamp target/debug/app; rm -rf target; mkdir target; echo > target/fresh",
+                &["debug", "fresh", "stamp"],
+            ),
+        };
+        let ran = vm
+            .exec(
+                &StepCommand {
+                    workdir: Some("crates".into()),
+                    ..sh(script, 60)
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(ran.code, Some(0), "{}", text(&ran.stderr));
+        assert_eq!(text(&ran.stdout), "checked outstampdebug/app");
+
+        vm.sync_out(&workspace, &["crates/target/*".into()])
+            .unwrap();
         assert!(vm.caches_are_sound());
         let caches = [Caches {
             mounts: vec![upper.clone()],
-            ..Caches::default()
+            views: vec!["crates/target".into()],
         }];
         let until = Instant::now() + Duration::from_secs(60);
         let came = vm.bring_caches(&workspace, &caches, &AtomicBool::new(false), until);
@@ -418,6 +461,19 @@ fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_bac
         assert_eq!(names, ["edited", "gone", "made", "many"]);
         assert_eq!(fs::read_dir(upper.join("many")).unwrap().count(), 1);
         assert_eq!(fs::read(upper.join("edited")).unwrap(), b"changed\n");
+        let mut names = Vec::new();
+        let mut unread = vec![target.clone()];
+        while let Some(dir) = unread.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                names.push(path.strip_prefix(&target).unwrap().display().to_string());
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
+                    unread.push(path);
+                }
+            }
+        }
+        names.sort();
+        assert_eq!(names, left);
         vm.destroy().unwrap();
         // The next job is shown what this one was.
         assert_eq!(fs::read(sealed.join("edited")).unwrap(), b"sealed");

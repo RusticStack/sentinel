@@ -133,10 +133,12 @@ pub enum Request {
         root: String,
     },
     /// Shows the caches on the guest's last drive, which has `sectors` once the worker has put it in place: its directory
-    /// `i` at `paths[i]`, an absolute guest path, below what the job writes there. Answers `Done` or `Failed`.
+    /// `i` at `paths[i]`, an absolute guest path, below what the job writes there, and with `workspace` its directory
+    /// `workspace` below the workspace, before anything is put there. Answers `Done` or `Failed`.
     Caches {
         sectors: u64,
         paths: Vec<String>,
+        workspace: bool,
     },
 }
 

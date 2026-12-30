@@ -45,22 +45,6 @@ impl Noted {
         Ok(Self(noted))
     }
 
-    /// Makes a change to a file that is not the job's, such as of its owner: what was as noted before stays so.
-    pub(super) fn through(&mut self, root: &Path, path: &Path, change: impl FnOnce()) {
-        let same = path
-            .strip_prefix(root)
-            .ok()
-            .and_then(|name| self.0.get_mut(name))
-            .filter(|then| Stamp::of(path).is_ok_and(|now| now == **then));
-        change();
-        if let Some(then) = same
-            && let Ok(now) = Stamp::of(path)
-        {
-            // Only this, so that a write in the meantime still shows.
-            then.ctime = now.ctime;
-        }
-    }
-
     pub(super) fn write_touched(&self, root: &Path, out: &mut impl Write) -> io::Result<()> {
         for (path, then) in &self.0 {
             // What cannot be looked at any more is not known to be the same.
@@ -134,6 +118,25 @@ impl Noted {
             packer.append_removed(path)?;
         }
         packer.finish()
+    }
+}
+
+/// Makes a change to the file at `path` that is not the job's, such as of its owner: what was as noted before, in any of
+/// `noted` with the directory each is of, stays so.
+pub(super) fn unnoticed(noted: &mut [(&Path, &mut Noted)], path: &Path, change: impl FnOnce()) {
+    let before = Stamp::of(path).ok();
+    change();
+    let (Some(before), Ok(now)) = (before, Stamp::of(path)) else {
+        return;
+    };
+    for (root, noted) in noted {
+        if let Ok(name) = path.strip_prefix(root)
+            && let Some(then) = noted.0.get_mut(name)
+            && *then == before
+        {
+            // Only this, so that a write in the meantime still shows.
+            then.ctime = now.ctime;
+        }
     }
 }
 
@@ -275,7 +278,7 @@ mod tests {
         fs::write(root.join("edited"), "two").unwrap();
         for name in ["same", "edited"] {
             let path = root.join(name);
-            noted.through(root, &path, || {
+            unnoticed(&mut [(root, &mut noted)], &path, || {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             });
         }

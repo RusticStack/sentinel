@@ -1592,7 +1592,11 @@ fn restore_caches(
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
     let cache_root = job.cache_root(root);
-    let overlay = overlays.then(|| crate::workspace::overlays_beside(workspace));
+    // A guest mounts what it is shown itself. A Docker engine could not keep its data there.
+    let views = job.spec.pipeline.jobs.get(job.job_index).is_some_and(|j| {
+        !j.spec.docker && matches!(job.runtime.for_job(&j.spec.runs_on), Ok(Isolation::Microvm))
+    });
+    let overlay = (overlays || views).then(|| crate::workspace::overlays_beside(workspace));
     let env = sentinel_cache::restore::Context {
         cache_root: &cache_root,
         workspace,
@@ -1600,6 +1604,7 @@ fn restore_caches(
         backend: sentinel_cache::clone::detect(&cache_root),
         compiled: &[],
         overlay: overlay.as_deref(),
+        views,
     };
     let tenant = job.context.tenant;
     let platform = sentinel_cache::Platform {
@@ -1677,7 +1682,7 @@ fn restore_caches(
     job.caches
         .iter()
         .flat_map(|a| a.targets.iter())
-        .filter(|t| t.mount)
+        .filter(|t| t.mount || t.overlay.is_some())
         .map(|t| podman::Mount {
             host: t.dir.clone(),
             container: t.container.clone(),
