@@ -590,7 +590,7 @@ fn stage(
     if encoded.len() as u64 > MAX_FILES_BLOB_BYTES {
         return Err(PublishError::FileListTooLarge.into());
     }
-    write_synced(&staging.join(scope::FILES_NAME), &encoded)?;
+    fs::write(staging.join(scope::FILES_NAME), &encoded)?;
     let mut manifest = Manifest::writing(
         &attached.scope,
         &attached.key,
@@ -601,7 +601,7 @@ fn stage(
     manifest.files = entries_len(&blob)?;
     manifest.files_digest = *blake3::hash(&encoded).as_bytes();
     manifest.seal(now);
-    write_synced(&staging.join(scope::MANIFEST_NAME), &manifest.encode())?;
+    fs::write(staging.join(scope::MANIFEST_NAME), manifest.encode())?;
     settled::mark(staging);
     install(entry, staging, generation)?;
     phases.seal_ns = ns_since(sealing);
@@ -666,15 +666,13 @@ fn keep_dated(
     Ok(())
 }
 
-/// Puts a staged generation in place. `current` is swapped only after that, so readers see the old or the new one.
+/// Puts a staged generation in place. `current` is swapped only after that, so readers see the old or the new one. Nothing
+/// is synced, see `settled`.
 pub(crate) fn install(entry: &Path, staging: &Path, generation: &str) -> std::io::Result<()> {
-    sync_dir(staging)?;
     fs::rename(staging, entry.join(generation))?;
-    sync_dir(entry)?;
     let tmp = entry.join(CURRENT_TMP);
-    write_synced(&tmp, generation.as_bytes())?;
-    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))?;
-    sync_dir(entry)
+    fs::write(&tmp, generation)?;
+    fs::rename(&tmp, entry.join(scope::CURRENT_NAME))
 }
 
 fn slash_path(rel: &Path) -> Option<String> {

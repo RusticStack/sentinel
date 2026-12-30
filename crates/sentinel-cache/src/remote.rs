@@ -457,10 +457,7 @@ pub(crate) fn hydrate(
     };
     attached.stats.first_touch_ns = restore::first_touch(&blob, &attached.targets);
     let generation = scope::gen_name(layout.manifest.sealed_ms as i64, lease::rand_u32());
-    let installed = [scope::MANIFEST_NAME, scope::FILES_NAME]
-        .iter()
-        .try_for_each(|name| fs::File::open(stage.join(name))?.sync_data())
-        .and_then(|()| crate::settled::date(&stage, &blob))
+    let installed = crate::settled::date(&stage, &blob)
         .and_then(|()| publish::install(&entry, &stage, &generation));
     attached.basis = blob.basis;
     if installed.is_err() {

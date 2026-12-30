@@ -2985,8 +2985,8 @@ fn settle(
     // reads it.
     let storing = Instant::now();
     let sealed = if synced {
-        // A job can hand an open file to a service, which still runs.
-        let finished = services.is_none();
+        // A job can hand an open file to a service, which still runs. What came out of a guest is the worker's alone.
+        let finished = services.is_none() || keeps_caches;
         publish_caches(root, job, verdict, sources, finished, &away)
     } else {
         Vec::new()
