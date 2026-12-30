@@ -558,8 +558,8 @@ impl SessionHandler for Inner {
         }
     }
 
-    fn log_sync(&self, _worker: WorkerId, attempt: AttemptId) -> bool {
-        self.logs.sync(attempt).is_ok()
+    fn log_sync(&self, _worker: WorkerId, attempt: AttemptId, through: u64) -> bool {
+        self.logs.sync(attempt).is_ok_and(|last| last >= through)
     }
 
     fn log_end(

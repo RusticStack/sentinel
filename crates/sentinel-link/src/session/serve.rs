@@ -170,7 +170,8 @@ pub trait SessionHandler: Send + Sync {
         summary: Option<Vec<u8>>,
     );
     fn log(&self, worker: WorkerId, attempt: AttemptId, frame: Frame) -> LogVerdict;
-    fn log_sync(&self, _worker: WorkerId, _attempt: AttemptId) -> bool {
+    /// Whether every frame up to `through` is on the disk.
+    fn log_sync(&self, _worker: WorkerId, _attempt: AttemptId, _through: u64) -> bool {
         true
     }
     fn log_end(
@@ -556,7 +557,7 @@ fn flush_log_acks(
 ) -> Result<()> {
     *frames = 0;
     for (attempt, through) in unsynced.drain(..) {
-        if !handler.log_sync(worker, attempt) {
+        if !handler.log_sync(worker, attempt, through) {
             return Err(Error::Internal("log store"));
         }
         tx.send(&ServerMessage::LogAck {
