@@ -93,7 +93,8 @@ pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
 
 fn write_faults(data_dir: &Path) -> Vec<String> {
     let uid = rustix::process::geteuid().as_raw();
-    crate::host::disk::Waiting::at(data_dir, uid).map_or_default(|waiting| waiting.faults())
+    crate::host::disk::Waiting::at(data_dir, uid)
+        .map_or_default(|waiting| waiting.faults(&mut crate::host::System))
 }
 
 pub fn run(config: &WorkerConfig, supervisor: &Supervisor) -> Result<(), Error> {

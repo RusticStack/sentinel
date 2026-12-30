@@ -98,10 +98,13 @@ fn bound_writes(layout: &Layout, host: &mut dyn host::Host) -> Result<()> {
     }
     let uid = host::ids(host, ACCOUNT)?.uid;
     let Some(waiting) = host::disk::Waiting::at(&layout.data, uid) else {
-        host::say("writes", "not bounded: the worker has no file system of its own");
+        host::say(
+            "writes",
+            "not bounded: the worker has no file system of its own",
+        );
         return Ok(());
     };
-    let bound = waiting.bound();
+    let bound = waiting.bound(host);
     // It is needed all the more where the bound cannot be set.
     guard::start(layout, host, &waiting)?;
     match bound? {
@@ -109,7 +112,10 @@ fn bound_writes(layout: &Layout, host: &mut dyn host::Host) -> Result<()> {
             "writes",
             format_args!("at most {} MB wait for the limited disk", bytes / 1_000_000),
         ),
-        None => host::say("writes", "not limited, so nothing bounds what waits for them"),
+        None => host::say(
+            "writes",
+            "not limited, so nothing bounds what waits for them",
+        ),
     }
     Ok(())
 }

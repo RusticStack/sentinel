@@ -509,7 +509,7 @@ fi
 guard=:
 if [ -n "$own" ]; then
   guard="[ \"\$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo 0)\" = 0 ] || { $as_root systemctl -q stop sentinel-verify.guard.$name 2>/dev/null; $as_root systemd-run -q --collect --unit=sentinel-verify.guard.$name --description=sentinel-verify.guard.$name -p TimeoutStopSec=90 -p OOMScoreAdjust=-900 \
-    python3 -c \"\$(echo $(packed "$(cat scripts/verify/guard-writes.py)") | base64 -d | gunzip)\" $disk /run/sentinel-verify.guard.$name $slice/$unit $slice user.slice/user-\$(id -u $user).slice; } || exit 90"
+    python3 -c \"\$(echo $(packed "$(cat scripts/verify/guard-writes.py)") | base64 -d | gunzip)\" $disk $slice/$unit $slice user-\$(id -u $user).slice; } || exit 90"
 fi
 run_on_host() {
   git bundle create -q "$work/bundle" "$ref" "$@"
