@@ -183,6 +183,8 @@ impl Drop for Lease {
 }
 
 pub const WRITE_LOCK_NAME: &str = ".lock";
+const LOCK_WAITS: u32 = 3;
+const LOCK_TURNS: u32 = 100;
 
 /// The one writer of an entry. The kernel holds the lock for the open file, so it ends with the process that took it: a
 /// killed writer keeps nobody out, however recently it wrote.
@@ -192,11 +194,13 @@ pub struct WriteLock {
 }
 
 impl WriteLock {
-    /// `None` while another writer has it.
+    /// `None` while another writer has it, also when that is another one each time.
     pub fn acquire(entry: &Path) -> Result<Option<WriteLock>, LeaseError> {
         let dir = entry.join(WRITING_NAME);
         let file = dir.join(WRITE_LOCK_NAME);
-        for turn in 1..=DIR_RACE_TURNS {
+        let mut waits = 0;
+        // Writers that come and go take the file away between any two steps here, which says nothing about the next try.
+        for _ in 0..LOCK_TURNS {
             let mut open = fs::OpenOptions::new();
             let held = match open.write(true).create(true).truncate(false).open(&file) {
                 Ok(held) => held,
@@ -209,7 +213,8 @@ impl WriteLock {
             match held.try_lock() {
                 Ok(()) => {}
                 // It may be only somebody who looks (`writing_lock_live`).
-                Err(TryLockError::WouldBlock) if turn < DIR_RACE_TURNS => {
+                Err(TryLockError::WouldBlock) if waits < LOCK_WAITS => {
+                    waits += 1;
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
@@ -222,10 +227,7 @@ impl WriteLock {
             }
             return Ok(Some(WriteLock { file, _held: held }));
         }
-        Err(LeaseError::Io(std::io::Error::new(
-            ErrorKind::AlreadyExists,
-            "write lock did not settle",
-        )))
+        Ok(None)
     }
 
     pub fn path(&self) -> &Path {
@@ -435,7 +437,8 @@ mod tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for _ in 0..200 {
-                        if let Ok(Some(_held)) = WriteLock::acquire(entry) {
+                        // Writers in each other's way are no error: the job of one would not learn what it left unchanged.
+                        if let Some(_held) = WriteLock::acquire(entry).unwrap() {
                             use std::sync::atomic::Ordering::SeqCst;
                             assert_eq!(writers.fetch_add(1, SeqCst), 0);
                             std::thread::yield_now();

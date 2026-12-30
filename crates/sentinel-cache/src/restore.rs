@@ -587,6 +587,7 @@ mod tests {
         attach,
         manifest::{Beside, DirEntry, FileEntry, Manifest},
         outcome::Hit,
+        publish::{Published, SkipReason},
         scope::{Os, Platform},
     };
 
@@ -1203,6 +1204,29 @@ mod tests {
             &|| false,
         )
         .unwrap()
+    }
+
+    /// What the job's compiler output was built beside is told by this: without it the next job builds all of it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_that_changed_nothing_says_so_also_while_another_job_writes_to_the_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, (cs, cd)) = (temp.path().join("cache"), compiler());
+        let (ds, dd) = (scope(), decl(&["/vendor"]));
+        let (entry, _) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&[("lib", b"lib")]]));
+        seal(&root, &Seal::at(&cs, KEY, &cd, &[&[("app", b"built")]]));
+        let mut left = beside_output(&root, &temp.path().join("left"), &cs, &ds);
+        let mut changed = beside_output(&root, &temp.path().join("changed"), &cs, &ds);
+        fs::write(changed.targets[0].dir.join("lib"), "new").unwrap();
+
+        let writer = lease::WriteLock::acquire(&entry).unwrap().unwrap();
+        for (deps, told) in [
+            (&mut left, SkipReason::Unchanged),
+            (&mut changed, SkipReason::Busy),
+        ] {
+            assert_eq!(put_away(&root, deps), Published::Skipped(told));
+        }
+        drop(writer);
     }
 
     #[cfg(unix)]
