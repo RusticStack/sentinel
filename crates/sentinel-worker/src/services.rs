@@ -143,6 +143,8 @@ struct Shared {
     storage: Roots,
     /// Ends what is still being pulled or started.
     stop: Cancel,
+    /// The containers whose start failed or was cut off, which can have left a process.
+    unfinished: Mutex<Vec<String>>,
 }
 
 pub struct Services {
@@ -228,6 +230,7 @@ impl Services {
             changed: Condvar::new(),
             storage: Roots::default(),
             stop: Arc::new(AtomicBool::new(false)),
+            unfinished: Mutex::default(),
         });
         let (limit, attempt) = (shared.setting.limits.disk_bytes, shared.setting.attempt);
         let guard = Guard::watch(Arc::clone(&shared.storage), limit, {
@@ -355,6 +358,10 @@ impl Services {
             let _ = thread.join();
         }
         let setting = &self.shared.setting;
+        let unfinished = self.shared.unfinished.lock();
+        for name in unfinished.unwrap_or_else(PoisonError::into_inner).iter() {
+            podman::end_unfinished(name, &setting.store)?;
+        }
         podman::remove_pod(&self.shared.pod, &setting.store)?;
         let _ = std::fs::remove_dir_all(&setting.logs);
         self.removed = true;
@@ -461,6 +468,14 @@ impl Shared {
         })
     }
 
+    fn is_unfinished(&self, container: &str) {
+        let mut unfinished = self
+            .unfinished
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unfinished.push(container.to_owned());
+    }
+
     /// Why a start failed: only the command of a service whose container had its image can be missing there.
     fn not_started(&self, container: &str, failed: Failed) -> Failed {
         if failed.class != FailureClass::CommandFailed {
@@ -513,7 +528,8 @@ impl Shared {
                 cmd.args(["pod", "start", "--", &self.pod]);
             },
             "podman pod start",
-        )?;
+        )
+        .inspect_err(|_| self.is_unfinished(&podman::infra_name(setting.attempt)))?;
         // Only what needs the rules waits for them: without a network the others go on while Podman answers.
         let confined = setting.network.is_egress();
         if !confined {
@@ -627,6 +643,7 @@ impl Shared {
             },
             "podman start",
         )
+        .inspect_err(|_| self.is_unfinished(name))
         .map_err(|failed| self.not_started(name, failed))?;
         let layer = podman::writable_layer(name, &setting.store)?;
         let mut storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);

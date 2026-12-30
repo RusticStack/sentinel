@@ -335,24 +335,52 @@ fn a_container_that_podman_had_no_time_to_note_leaves_no_process() {
     let none: [String; 0] = [];
     assert_eq!(slow_runtime::left(&attempt.to_string()), none, "a cancel");
 
-    fs::remove_file(&made).unwrap();
-    let attempt = AttemptId::new();
-    let ws = Workspace::create(temp.path(), attempt).unwrap();
-    let mut podman = podman::command()
-        .args(["run", "--detach", "--network", "none", "--name"])
-        .arg(format!("sentinel-{attempt}"))
-        .arg("--label")
-        .arg(format!("{}={worker}", podman::LABEL_WORKER))
-        .arg("--volume")
-        .arg(format!("{}:/workspace", ws.path().display()))
-        .args([IMAGE, "sleep", "300"])
-        .spawn()
-        .unwrap();
-    slow_runtime::wait_for(&made);
-    podman.kill().unwrap();
-    podman.wait().unwrap();
-    sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
-    assert_eq!(slow_runtime::left(&attempt.to_string()), none, "a crash");
+    // With services a job's container is in their pod, whose cgroup is elsewhere.
+    for in_pod in [false, true] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let label = format!("{}={worker}", podman::LABEL_WORKER);
+        let pod = format!("sentinel-{attempt}-pod");
+        let place = if in_pod {
+            for args in [
+                &[
+                    "create",
+                    "--network",
+                    "none",
+                    "--label",
+                    &label,
+                    "--name",
+                    &pod,
+                ][..],
+                &["start", &pod],
+            ] {
+                let made = podman::command().arg("pod").args(args).status().unwrap();
+                assert!(made.success(), "{args:?}");
+            }
+            ["--pod", &pod]
+        } else {
+            ["--network", "none"]
+        };
+        fs::remove_file(&made).unwrap();
+        let mut podman = podman::command()
+            .args(["run", "--detach", "--name"])
+            .arg(format!("sentinel-{attempt}"))
+            .args(place)
+            .args(["--label", &label, "--volume"])
+            .arg(format!("{}:/workspace", ws.path().display()))
+            .args([IMAGE, "sleep", "300"])
+            .spawn()
+            .unwrap();
+        slow_runtime::wait_for(&made);
+        podman.kill().unwrap();
+        podman.wait().unwrap();
+        sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
+        assert_eq!(
+            slow_runtime::left(&attempt.to_string()),
+            none,
+            "a crash, in a pod: {in_pod}"
+        );
+    }
 }
 
 fn memory_high(name: &str) -> std::path::PathBuf {
