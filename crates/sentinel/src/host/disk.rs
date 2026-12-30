@@ -197,9 +197,9 @@ mod tests {
     /// The name of the file is the kernel's (`fs/ext4/sysfs.c`): it is there when ext4 was built with fs-verity.
     #[test]
     fn verity_is_left_out_where_the_kernel_or_the_tools_do_not_know_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
         let layout = Layout::under(dir.path(), &PRODUCT);
-        for path in [&layout.units, layout.data.parent().unwrap()] {
+        for path in [&layout.units, &layout.prefix, layout.data.parent().unwrap()] {
             fs::create_dir_all(path).unwrap();
         }
         let ids = Account { uid: 998, gid: 998 };
