@@ -24,13 +24,16 @@ use sentinel_store::{
     dispatch::{self, Capacity},
     jobs, local_auth,
     logs::LogStore,
-    objects::{self, Digest, Entry, Expect, Kind, Objects},
+    objects::{self, Digest, Entry, Expect, Kind, Objects, Staged},
     retention, runs, tenancy,
     tenancy::PoolKind,
     tokens::{self, Grant},
     workers::{self, Presentation},
 };
 use serde_json::json;
+
+#[path = "support/hold.rs"]
+mod hold;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const IMAGE: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
@@ -166,8 +169,13 @@ struct Published {
 }
 
 /// Stages each body as an object and publishes them as an artifact of a fresh run, through the calls the
-/// controller's own publication path makes.
-fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i64) -> Published {
+/// controller's own publication path makes. A body given under several names is staged once.
+fn publish(
+    d: &Deployment,
+    name: &str,
+    bodies: &[(&str, impl AsRef<[u8]>)],
+    retain_ms: i64,
+) -> Published {
     let name = name.to_owned();
     let (tenant, repo, store, objects) = (
         d.tenant,
@@ -253,13 +261,21 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
             Ok(attempt)
         })
         .unwrap();
+    hold::hold(&store, worker, attempt);
     let mut entries = Vec::with_capacity(bodies.len());
     let mut payload_len = 0;
-    let mut staged = Vec::with_capacity(bodies.len());
+    let mut staged: Vec<(&[u8], Staged)> = Vec::with_capacity(bodies.len());
     for (path, body) in bodies {
-        let one = objects
-            .stage(tenant, &body[..], u64::MAX, Expect::default())
-            .unwrap();
+        let body = body.as_ref();
+        let known = staged.iter().position(|(of, _)| std::ptr::eq(*of, body));
+        let at = known.unwrap_or_else(|| {
+            let one = objects
+                .stage(tenant, body, u64::MAX, Expect::default())
+                .unwrap();
+            staged.push((body, one));
+            staged.len() - 1
+        });
+        let one = &staged[at].1;
         entries.push(Entry {
             path: (*path).to_owned(),
             digest: one.digest(),
@@ -267,8 +283,8 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
             mode: 0o644,
         });
         payload_len += one.len();
-        staged.push(one);
     }
+    let staged: Vec<Staged> = staged.into_iter().map(|(_, one)| one).collect();
     let listed = entries.clone();
     // Synced to disk before the transaction: a write to the store waits for its answer only so long.
     let manifest = objects
@@ -1231,22 +1247,20 @@ fn resident(pid: u32) -> u64 {
         .expect("a resident set size")
 }
 
-/// The child: publishes a 4 GiB artifact of many entries, announces its address, and serves until killed.
+/// The child: publishes a 4 GiB artifact of many entries, which take 256 MiB on the disk, announces its address, and
+/// serves until killed.
 fn serve_four_gib() -> ! {
     let root = std::path::PathBuf::from(std::env::var("SENTINEL_ARCHIVE_SERVE").unwrap());
     let d = deployment_at(Some(root));
-    let chunk = vec![0x5Au8; 64 << 20];
-    let mut bodies: Vec<(&str, Vec<u8>)> = Vec::with_capacity(64);
-    for i in 0..64u8 {
-        let mut body = chunk.clone();
-        body[..16].copy_from_slice(&[i; 16]);
-        bodies.push((
-            Box::leak(format!("blob-{i:02}.bin").into_boxed_str()) as &str,
-            body,
-        ));
-    }
+    let blobs: [Vec<u8>; 4] = std::array::from_fn(|i| vec![i as u8; 64 << 20]);
+    let names: Vec<String> = (0..64).map(|i| format!("blob-{i:02}.bin")).collect();
+    let bodies: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(blobs.iter().cycle())
+        .map(|(name, blob)| (name.as_str(), &blob[..]))
+        .collect();
     let p = publish(&d, "four-gib", &bodies, 7 * DAY_MS);
-    drop(bodies);
+    drop(blobs);
     assert_eq!(p.payload_len, 4 << 30);
     println!("READY {} {} {} {}", d.base, d.token, p.run, p.artifact);
     std::io::stdout().flush().unwrap();

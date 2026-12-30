@@ -29,6 +29,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/hold.rs"]
+mod hold;
+
 struct Deployment {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
@@ -238,7 +241,8 @@ fn dispatch(d: &Deployment) -> (RunId, JobId) {
 
 fn lease(d: &Deployment, job: JobId) -> (WorkerId, AttemptId, Fence) {
     let tenant = d.tenant;
-    d.store
+    let leased = d
+        .store
         .writer()
         .write(move |tx| {
             let now = UnixMillis::now();
@@ -249,7 +253,9 @@ fn lease(d: &Deployment, job: JobId) -> (WorkerId, AttemptId, Fence) {
             dispatch::acknowledge(tx, worker, attempt, fence, now)?;
             Ok((worker, attempt, fence))
         })
-        .unwrap()
+        .unwrap();
+    hold::hold(&d.store, leased.0, leased.1);
+    leased
 }
 
 fn enrolled_worker(
