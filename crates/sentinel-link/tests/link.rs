@@ -2387,6 +2387,62 @@ fn an_upload_that_is_being_synced_when_its_job_ends_does_not_hold_up_the_next_of
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_log_that_is_being_flushed_when_its_job_ends_does_not_hold_up_the_next_offer() {
+    let d = deployment();
+    let half = half_sent(&d);
+    let attempt = half.offer.attempt;
+    let deadline = Duration::from_secs(10);
+    // The other job of the same run.
+    half.offers.recv_timeout(deadline).unwrap();
+    half.reporter.log(attempt, &line(1)).unwrap();
+    eventually("the line is stored", || {
+        let acks = half.recorder.log_acks.lock().unwrap();
+        acks.contains(&(attempt, 1))
+    });
+    // The end of the log goes into a pipe that nobody reads, so the log is in hand until the test reads it.
+    let dir = d.logs.attempt_dir(half.offer.run, half.offer.job, attempt);
+    let pipe = dir.join("end.tmp");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    half.reporter.log_end(attempt, 1, &[]).unwrap();
+    thread::sleep(Duration::from_millis(500));
+
+    d.store.leases().cut(half.worker, attempt, UnixMillis(0));
+    d.controller().wake();
+    eventually("the job has ended", || {
+        d.state(half.offer.job).is_terminal()
+    });
+    let (_, jobs) = d.run(PAIR_PIPELINE);
+    let next = half.offers.recv_timeout(deadline).unwrap().0;
+    assert!(jobs.contains(&next.job));
+
+    let log_state = || {
+        let (tenant, run, job) = (d.tenant, half.offer.run, half.offer.job);
+        let run = d
+            .store
+            .read(|c| sentinel_store::status::run(c, tenant, run));
+        let jobs = run.unwrap().jobs;
+        jobs.iter().find(|j| j.id == job).unwrap().log_state
+    };
+    assert_eq!(log_state(), Some(dispatch::LogState::Incomplete));
+
+    // Only a pipe somebody is writing to has anything in it.
+    assert!(!std::fs::read(&pipe).unwrap().is_empty());
+    // It cannot be synced either, so storing the end fails. The worker has no answer and says it again.
+    eventually("the log is complete after all", || {
+        let reporter = half.recorder.reporter.lock().unwrap().clone();
+        let _ = reporter.unwrap().log_end(attempt, 1, &[]);
+        thread::sleep(Duration::from_millis(100));
+        log_state() == Some(dispatch::LogState::Complete)
+    });
+    eventually("the end is acknowledged", || {
+        half.recorder.log_ends.lock().unwrap().contains(&attempt)
+    });
+    half.process.stop().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_job_that_ends_before_its_output_is_synced_does_not_cost_the_worker_its_connection() {
     let d = deployment();
     let half = half_sent(&d);
