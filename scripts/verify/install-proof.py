@@ -1868,6 +1868,8 @@ print(json.dumps(seen))
             text = s.ok("sudo sentinel server rollback --discard-changes")
         self.show("last week's build is back with the data of before", self.release() == old and self.intact(kept), f"{text}; {new} -> {self.release()}, schema {self.schema()}")
         self.retry(self.connected, 120)
+        # The copy was taken while the worker was drained, and that is what came back.
+        self.api.call("POST", f"/api/v1/workers/{worker}/undrain")
         ran = self.quick()
         self.show("this week's worker runs a job for last week's controller", ran["state"] == "passed", self.ended(ran))
         text = w.ok("sudo sentinel-worker rollback")
