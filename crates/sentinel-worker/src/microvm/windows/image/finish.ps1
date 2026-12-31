@@ -9,6 +9,10 @@ Set-Service sshd -StartupType Disabled
 Remove-Item C:\ProgramData\ssh\administrators_authorized_keys, C:\ProgramData\ssh\ssh_host_*
 Remove-Item -Recurse HKLM:\SOFTWARE\OpenSSH
 Disable-LocalUser Administrator
+# What the operator's updates were installed from.
+Stop-Service wuauserv, UsoSvc, BITS, DoSvc -Force -ErrorAction Ignore
+Remove-Item -Recurse -Force C:\Windows\SoftwareDistribution\Download\* -ErrorAction Ignore
+& C:\sentinel\flush.ps1 on
 Remove-Item -Recurse C:\sentinel, C:\Windows\Setup\Scripts
 'finish done'
 # This cuts the connection the script was started through; what it did shows after the next start (build.sh).

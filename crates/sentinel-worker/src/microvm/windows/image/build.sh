@@ -72,7 +72,7 @@ crlf s/disk.txt >add/disk.txt
 crlf s/winpeshl.ini >add/winpeshl.ini
 sed "s/@ADMINPW@/$(password)/; s/@JOBPW@/$job/" s/unattend.xml >med/sentinel/unattend.xml
 crlf s/SetupComplete.cmd >med/sentinel/SetupComplete.cmd
-cp s/setup.ps1 /tmp/ssh/key.pub sentinel-agent.exe med/sentinel/
+cp s/setup.ps1 s/flush.ps1 /tmp/ssh/key.pub sentinel-agent.exe med/sentinel/
 echo "$job" >med/sentinel/job.pw
 mv iso/sources/boot.wim boot.wim
 wimextract boot.wim 2 /Windows/System32/config/SYSTEM --dest-dir=add --no-acls >/dev/null
@@ -159,13 +159,17 @@ again() { # SECONDS
 # another start.
 settled() {
   local n ended
-  for n in 1 2 3; do
+  for n in 1 2 3 4 5 6; do
     ended=0
     # shellcheck disable=SC2016
     there '$until = (Get-Date).AddMinutes(45); $cbs = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing"; $quiet = 0; while ((Get-Date) -lt $until) { $s = Get-Service TrustedInstaller; if ($s.Status -ne "Stopped" -or (Get-Process TiWorker, OOBEFodSetup -ErrorAction Ignore)) { $quiet = 0 } elseif ((++$quiet) -gt 25) { if ((Test-Path "$cbs\RebootPending") -or (Test-Path "$cbs\PackagesPending")) { exit 3 }; if ($s.StartType -eq "Manual") { exit 0 } }; Start-Sleep 3 }; exit 1' || ended=$?
-    [ $ended != 0 ] || return 0
-    [ $ended = 3 ] || break
-    again 2400
+    case $ended in
+      0) return 0 ;;
+      3) again 2400 ;;
+      # From ssh itself: after some updates Windows starts once more on its own.
+      255) sleep 20; answers 2400 ;;
+      *) break ;;
+    esac
   done
   fail "Windows does not come to rest"
 }

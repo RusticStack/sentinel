@@ -44,7 +44,7 @@ const EVALUATION: &str = "windows-server-2025-evaluation.iso";
 const EVALUATION_URL: &str = "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso";
 const EVALUATION_SHA256: &str = "d0ef4502e350e3c6c53c15b1b3020d38a5ded011bf04998e950720ac8579b23d";
 
-const FILES: [(&str, &str); 19] = [
+const FILES: [(&str, &str); 20] = [
     ("Containerfile", include_str!("image/Containerfile")),
     ("bcd.py", include_str!("image/bcd.py")),
     ("box-in.sh", include_str!("image/box-in.sh")),
@@ -53,6 +53,7 @@ const FILES: [(&str, &str); 19] = [
     ("disk.txt", include_str!("image/disk.txt")),
     ("display.ps1", include_str!("image/display.ps1")),
     ("finish.ps1", include_str!("image/finish.ps1")),
+    ("flush.ps1", include_str!("image/flush.ps1")),
     ("hive.py", include_str!("image/hive.py")),
     ("pe.cmd", include_str!("image/pe.cmd")),
     ("pwsh.ps1", include_str!("image/pwsh.ps1")),
@@ -439,19 +440,21 @@ mod tests {
     /// Windows Server 2025 without its Defender says so itself: its installer is done, and waits for another start.
     #[test]
     fn a_windows_that_waits_for_another_start_gets_it_and_not_for_ever() {
-        for (answers, code, said) in [
+        for (ends, code, said) in [
             ("0", 0, "0"),
             ("3 0", 0, "1"),
-            ("3 3 3 3", 1, "failed after 3"),
+            // It starts once more by itself, which ends the connection.
+            ("3 255 0", 0, "1"),
+            ("3 3 3 3 3 3", 1, "failed after 6"),
+            ("255 255 255 255 255 255", 1, "failed after 0"),
             ("1", 1, "failed after 0"),
-            ("255", 1, "failed after 0"),
         ] {
             let stubs = format!(
-                "answers=({answers}) asked=0\nagain() {{ starts=$((starts + 1)); }}\n\
-                 there() {{ asked=$((asked + 1)); return \"${{answers[asked - 1]}}\"; }}"
+                "ends=({ends}) asked=0\nanswers() {{ :; }}\nagain() {{ starts=$((starts + 1)); }}\n\
+                 there() {{ asked=$((asked + 1)); return \"${{ends[asked - 1]}}\"; }}"
             );
             let ran = ran("settled", &stubs, "settled");
-            assert_eq!(ran, (Some(code), said.to_owned()), "{answers}");
+            assert_eq!(ran, (Some(code), said.to_owned()), "{ends}");
         }
     }
 
@@ -466,6 +469,17 @@ mod tests {
             "again 60; starts=$(wc -l <\"$asked\"); rm \"$asked\"",
         );
         assert_eq!(ran, (Some(0), "6".to_owned()));
+    }
+
+    /// In a Windows that takes its disk for safe, `Write-VolumeCache` of activate.ps1 asks the disk for nothing.
+    #[test]
+    fn a_finished_image_has_its_disk_confirm_what_was_written() {
+        let file = |name: &str| FILES.iter().find(|(n, _)| *n == name).unwrap().1;
+        assert!(file("setup.ps1").contains(r"C:\sentinel\flush.ps1 off"));
+        let finish = file("finish.ps1");
+        let on = finish.find("\n& C:\\sentinel\\flush.ps1 on\n").unwrap();
+        assert!(on < finish.find(r"Remove-Item -Recurse C:\sentinel").unwrap());
+        assert!(finish.starts_with("# The last step") && !finish.contains("flush.ps1 off"));
     }
 
     /// Podman's own words, and the longest directory of an account that systemd makes.

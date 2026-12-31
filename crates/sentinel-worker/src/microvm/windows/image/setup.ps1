@@ -1,6 +1,8 @@
 # Runs once, as the system, when Windows has set itself up. ssh is there only while the image is built (finish.ps1).
 function Say($t){ Write-Output "$(Get-Date -Format o) $t" }
 Say 'begin'
+# Without it everything only takes longer.
+try { & C:\sentinel\flush.ps1 off } catch { Say "$_" }
 $n = Get-NetAdapter | Select-Object -First 1
 Set-NetIPInterface -InterfaceIndex $n.ifIndex -Dhcp Disabled
 New-NetIPAddress -InterfaceIndex $n.ifIndex -IPAddress 10.211.0.2 -PrefixLength 30 -DefaultGateway 10.211.0.1 | Out-Null
