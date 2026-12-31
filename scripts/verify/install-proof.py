@@ -1534,7 +1534,8 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         pipeline = self.pipeline("microvm", "", json.dumps(cached)).replace("    steps:", brings)
         run = self.wait(self.push(pipeline, "fills a cache"), limit=900)
         self.show("a job fills a cache of 7 GiB", run["state"] == "passed", self.ended(run))
-        self.retry(lambda: w.ok("! pgrep -x vmm"), 900)
+        # It is checked and put in its place only after the machine has ended.
+        self.retry(lambda: w.ok("! pgrep -x vmm && sudo sh -c 'ls /var/lib/sentinel-worker/cache/*/*/current'"), 1200)
         w.ok(limit.format(50))
         w.ok("sudo rm -f /tmp/full.stop; sudo sh -c 'python3 full.py >/tmp/full.out 2>&1 </dev/null &'")
         began = time.monotonic()
