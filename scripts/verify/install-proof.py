@@ -1178,8 +1178,8 @@ $as run --rm --pull never --network none --security-opt label=level:{categories}
             state = self.stored()
             same = all(state[key] == first[key] for key in ("layers", "links", "containers", "image_layers"))
             # An image that was just pulled goes with all its layers, and the next jobs run only if they get a whole one.
-            # One that the disk had before that stays.
-            older = not state["containers"] and state["layers"] == state["links"] < first["layers"]
+            # One that the disk had before that stays. Podman makes the short link of a layer again when it is missing.
+            older = not state["containers"] and state["links"] <= state["layers"] < first["layers"]
             self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or older), f"{facts}; with the jobs {busy}; after the start {state}")
         ran = self.wait(self.push(pinned("echo it ran"), "after the last round"))
         self.show("a job after that", ran["state"] == "passed", self.ended(ran))
