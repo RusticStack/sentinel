@@ -656,6 +656,8 @@ mod tests {
     #[test]
     fn an_upgrade_switches_the_release_and_the_unit_and_rollback_switches_back() {
         let (_dir, layout, source) = machine();
+        let disk = layout.unit("sentinel-worker-disk.service");
+        fs::write(&disk, "[Service]\nType=oneshot\n").unwrap();
         upgrade_to(&layout, &mut up(), &source)
             .map_err(|f| f.message)
             .unwrap();
@@ -664,6 +666,10 @@ mod tests {
         assert_eq!(layout.linked("previous").as_deref(), Some("0.0.1-old"));
         let unit = fs::read_to_string(layout.unit(SERVICE)).unwrap();
         assert!(unit.contains("/run/user/998") && !unit.contains(UID));
+        // An installation from before the guard gets it with this alone: its disk keeps the unit it was made with.
+        assert!(unit.contains("/current/sentinel worker bound-writes\n"));
+        let disk = fs::read_to_string(disk).unwrap();
+        assert_eq!(disk, "[Service]\nType=oneshot\n");
 
         // The same release again changes nothing.
         let mut host = up();
