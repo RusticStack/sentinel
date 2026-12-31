@@ -32,7 +32,8 @@ pub fn start(layout: &Layout, host: &mut dyn Host, waiting: &disk::Waiting) -> R
     if waiting.patience().is_none() || matches!(waiting.limits(host), Ok([None, None])) {
         return Ok(());
     }
-    let mount = mount(layout, host)?;
+    // systemd-run takes the value for quoted words, in which a backslash stands for the next character.
+    let mount = mount(layout, host)?.replace('\\', r"\\");
     let program = layout.prefix.join("current/sentinel").display().to_string();
     must(
         host,
@@ -111,10 +112,10 @@ fn mount(layout: &Layout, host: &mut dyn Host) -> Result<String> {
 /// Whether systemd is taking the mount away, as when the machine goes down.
 fn goes(host: &mut dyn Host, mount: &str) -> bool {
     let jobs = host
-        .run(&["systemctl", "list-jobs", "--no-legend", "--plain", mount])
+        .run(&["systemctl", "list-jobs", "--no-legend", "--plain"])
         .out;
     jobs.lines()
-        .any(|job| job.split_whitespace().nth(2) == Some("stop"))
+        .any(|job| job.split_whitespace().skip(1).take(2).eq([mount, "stop"]))
 }
 
 /// A thread in one uninterruptible wait. Another wait of the same thread has other switches, as for the kernel's own check.
@@ -544,10 +545,8 @@ mod tests {
         assert!(host.did("systemd-run "));
     }
 
-    /// The unit of the disk can be inactive while the disk is mounted, as a oneshot is after its work: systemd refuses what is
-    /// bound to one. It may also not exist, where somebody else mounts the disk.
-    #[test]
-    fn the_guard_is_bound_to_the_mount_and_not_to_the_unit_that_made_it() {
+    /// The command line that starts the guard where systemd-escape gives `mount`.
+    fn started_with(mount: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let kernel = dir.path().join("proc/sys/kernel");
         fs::create_dir_all(&kernel).unwrap();
@@ -557,10 +556,7 @@ mod tests {
         let waiting = disk::Waiting::of(dir.path(), 998, Box::new(|| Some("7:3".into())));
         fs::create_dir_all(dir.path().join("sys/class/block/loop3")).unwrap();
         fs::write(dir.path().join("sys/class/block/loop3/dev"), "7:3\n").unwrap();
-        let mount = "var-lib-sentinel\\x2dworker.mount";
-        machine.host = machine
-            .host
-            .answer("systemd-escape", true, &format!("{mount}\n"));
+        machine.host = machine.host.answer("systemd-escape", true, mount);
         let layout = Layout::under(dir.path(), &crate::worker_host::PRODUCT);
         start(&layout, &mut machine.host, &waiting).unwrap();
         let line = machine
@@ -568,11 +564,57 @@ mod tests {
             .ran
             .iter()
             .find(|line| line.starts_with("systemd-run "));
-        let line = line.expect("the guard");
+        line.expect("the guard").clone()
+    }
+
+    /// The unit of the disk can be inactive while the disk is mounted, as a oneshot is after its work: systemd refuses what is
+    /// bound to one. It may also not exist, where somebody else mounts the disk.
+    #[test]
+    fn the_guard_is_bound_to_the_mount_and_not_to_the_unit_that_made_it() {
+        let line = started_with("var-lib-sentinel\\x2dworker.mount\n");
+        let mount = r"var-lib-sentinel\\x2dworker.mount";
         assert!(line.contains(&format!(
             " --property=BindsTo={mount} --property=After={mount} "
         )));
         assert!(!line.contains("disk.service"), "{line}");
+    }
+
+    /// Only systemd-run itself says how it reads its arguments. It names the unit it looked for and did not find.
+    #[test]
+    #[ignore = "needs the user manager of systemd"]
+    fn systemd_run_reads_the_name_of_the_mount_as_it_is() {
+        let run = |program: &str, args: &[&str]| {
+            // A verification host gives a run another directory, without the manager.
+            let runtime = format!("/run/user/{}", rustix::process::getuid().as_raw());
+            let ran = std::process::Command::new(program)
+                .args(args)
+                .env("XDG_RUNTIME_DIR", runtime)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy_owned([ran.stdout, ran.stderr].concat())
+        };
+        let mount = run(
+            "systemd-escape",
+            &["--path", "--suffix=mount", "/var/lib/no-such-disk"],
+        );
+        assert_eq!(mount.trim(), r"var-lib-no\x2dsuch\x2ddisk.mount");
+        let line = started_with(&mount);
+        let value = |name: &str| line.split(' ').find_map(|word| word.strip_prefix(name));
+        let binds = value("--property=BindsTo=").unwrap();
+        assert_eq!(value("--property=After="), Some(binds));
+        let said = run(
+            "systemd-run",
+            &[
+                "--user",
+                "--collect",
+                &format!("--property=BindsTo={binds}"),
+                "true",
+            ],
+        );
+        assert!(
+            said.contains(&format!("Unit {} not found", mount.trim())),
+            "{said}"
+        );
     }
 
     #[test]
@@ -658,6 +700,10 @@ mod tests {
         ));
         assert!(!goes(
             &mut jobs("1234 var-lib-x.mount start running\n"),
+            "var-lib-x.mount"
+        ));
+        assert!(!goes(
+            &mut jobs("1234 var-lib-y.mount stop running\n"),
             "var-lib-x.mount"
         ));
         assert!(!goes(&mut jobs(""), "var-lib-x.mount"));
