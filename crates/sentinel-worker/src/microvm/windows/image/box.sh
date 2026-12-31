@@ -3,8 +3,12 @@
 # Runs COMMAND in the tools' file system, with a network that leads out but not to this machine.
 set -euo pipefail
 work=$1 kept=$2; shift 2
-# A store of its own, so that nothing of it is ever among the images of jobs.
-own=(podman --log-level=error --events-backend=none --root "$work/podman" --runroot "$work/run")
+# A store of its own, so that nothing of it is ever among the images of jobs. Podman refuses a runroot of more than 50
+# characters, and how long the way to the work is depends on the operator's data directory.
+run=$XDG_RUNTIME_DIR/sentinel-windows-build
+own=(podman --log-level=error --events-backend=none --root "$work/podman" --runroot "$run")
+trap 'rm -rf "$run"' EXIT
+rm -rf "$run"
 "${own[@]}" build -q -t tools - <"$work/s/Containerfile" >/dev/null
 mkdir "$work/root"
 made=$("${own[@]}" create tools true)
@@ -15,7 +19,7 @@ made=$("${own[@]}" create tools true)
 "${own[@]}" unshare bash -c 'echo $$ >"$1/outer"; exec unshare --mount --net --pid --fork --kill-child bash "$1/s/box-in.sh" "$@"' box "$work" "$kept" "$@" &
 box=$!
 # Everything inside goes with its first process, which goes with "outer" (--kill-child).
-trap 'kill -KILL "$(cat "$work/outer")" $box 2>/dev/null || true' EXIT
+trap 'kill -KILL "$(cat "$work/outer")" $box 2>/dev/null || true; rm -rf "$run"' EXIT
 inner='' net=''
 until [ -n "$net" ] && [ "$net" != "$(readlink /proc/self/ns/net)" ]; do
   kill -0 $box

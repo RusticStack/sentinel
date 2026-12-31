@@ -420,6 +420,36 @@ mod tests {
         }
     }
 
+    /// Podman's own words, and the longest directory of an account that systemd makes.
+    #[test]
+    fn podman_takes_the_way_to_its_files_wherever_the_worker_has_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir
+            .path()
+            .join("a-data-directory-with-a-long-name/microvm/windows/.build");
+        fs::create_dir_all(work.join("s")).unwrap();
+        for (name, text) in FILES {
+            fs::write(work.join("s").join(name), text).unwrap();
+        }
+        let podman = dir.path().join("podman");
+        fs::write(
+            &podman,
+            "#!/bin/bash\nwhile [ \"$1\" != --runroot ]; do shift; done\n[ ${#2} -le 50 ] || { echo 'Error: the specified runroot is longer than 50 characters' >&2; exit 125; }\necho \"podman was asked\" >&2; exit 3\n",
+        )
+        .unwrap();
+        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+        let ran = std::process::Command::new("bash")
+            .arg(work.join("s/box.sh"))
+            .args([&work, dir.path()])
+            .arg("true")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("XDG_RUNTIME_DIR", "/run/user/4294967294")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(3), "{said}");
+    }
+
     /// Whatever runs of Microsoft's installer runs as administrator in the image of every job.
     #[test]
     fn the_build_tools_are_run_by_nothing_that_does_not_look_at_their_signature() {

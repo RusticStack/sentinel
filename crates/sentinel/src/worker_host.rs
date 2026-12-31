@@ -153,6 +153,9 @@ fn as_account(layout: &Layout, host: &mut dyn host::Host) -> Result<Command> {
         // The operator's directory may be closed to the account.
         .current_dir("/")
         .env("HOME", &layout.data)
+        // In Podman's namespace runc takes itself for the machine's root while the name is still root's.
+        .env("USER", ACCOUNT)
+        .env("LOGNAME", ACCOUNT)
         .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
         .env_remove("DBUS_SESSION_BUS_ADDRESS");
     Ok(command)
@@ -281,10 +284,15 @@ mod tests {
             args.join(" "),
             "--reuid=sentinel-worker --regid=sentinel-worker --init-groups -- podman --transient-store ps -a"
         );
-        let runtime = command
-            .get_envs()
-            .find(|(name, _)| *name == "XDG_RUNTIME_DIR");
-        assert_eq!(runtime.unwrap().1.unwrap(), "/run/user/998");
+        let given = |wanted: &str| {
+            let mut all = command.get_envs();
+            all.find(|(name, _)| *name == wanted)
+                .and_then(|(_, value)| value?.to_str())
+        };
+        assert_eq!(given("XDG_RUNTIME_DIR"), Some("/run/user/998"));
+        // Whoever runs it, root's own name does not stay.
+        assert_eq!(given("USER"), Some("sentinel-worker"));
+        assert_eq!(given("LOGNAME"), Some("sentinel-worker"));
 
         let brings = ["--log-level".into(), "debug".into(), "load".into()];
         let command = podman(&layout, &mut host, &brings).unwrap();
