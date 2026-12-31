@@ -762,7 +762,15 @@ fn an_image_is_activated_only_after_the_whole_proof_and_asked_for_once() {
     assert_eq!(ask(wrong).0, 403);
     assert_eq!(shown()["images"][0]["activation"], Value::Null);
 
+    // Microsoft was asked for this image before.
     let (status, body) = ask(json!({ "proof": proof }));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("another activation of your key"),
+        "{body}"
+    );
+    assert_eq!(shown()["images"][0]["activation"], Value::Null);
+    let (status, body) = ask(json!({ "proof": proof, "another_activation": true }));
     assert_eq!(status, 200, "{body}");
     let image = &body["images"][0];
     assert_eq!(image["licence"]["state"], "refused");

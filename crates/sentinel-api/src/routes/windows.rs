@@ -83,8 +83,17 @@ fn licence(licence: &Licence) -> serde_json::Value {
         Licence::Activated { edition, channel } => {
             json!({ "state": "activated", "edition": edition, "channel": channel })
         }
-        Licence::Refused { reason } => json!({ "state": "refused", "reason": reason }),
+        Licence::Refused { reason } => {
+            json!({ "state": "refused", "reason": reason, "kept": licence.is_kept() })
+        }
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ActivateBody {
+    proof: Option<Proof>,
+    another_activation: bool,
 }
 
 /// Every one may use up an activation of the key, and none is taken back.
@@ -93,13 +102,28 @@ fn activate(state: &State, request: &mut Request, worker: &str) -> Route {
     let worker: WorkerId = worker
         .parse()
         .map_err(|_| err(ErrorCode::NotFound, "no such worker"))?;
-    let given = Final::read(request)?;
+    let bytes = body(request)?;
+    let given: ActivateBody = if bytes.iter().all(u8::is_ascii_whitespace) {
+        ActivateBody::default()
+    } else {
+        parse(&bytes)?
+    };
     last_step(state, request, &who, given.proof.as_ref(), NAME)?;
     let (authority, user) = (who.authority(), who.user);
+    let another = given.another_activation;
     state
         .store
         .writer()
-        .write(move |tx| windows_images::ask(tx, authority, Some(user), worker, UnixMillis::now()))
+        .write(move |tx| {
+            windows_images::ask(
+                tx,
+                authority,
+                Some(user),
+                worker,
+                another,
+                UnixMillis::now(),
+            )
+        })
         .map_err(store_error)?;
     show(state, request)
 }

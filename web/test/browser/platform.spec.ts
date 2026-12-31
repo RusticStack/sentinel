@@ -380,6 +380,25 @@ test("a Windows image is activated once, with the password", async ({ page }) =>
   await expect(image.getByRole("button")).toHaveCount(0);
 });
 
+test("a refused image asks for another activation by its name, and a kept copy goes on without one", async ({ page, fake }) => {
+  const refused = (kept: boolean) => ({ state: "refused", reason: "Error: 0xC004C020", kept });
+  const image = (n: number, kept: boolean) => ({ worker: `wrk_${n}`, worker_name: `build-${n}`, name: "server-2025", licence: refused(kept), refusal: "it is not activated", failed: null, said_ms: 1, activation: null });
+  const key = { edition: "ServerDatacenter", ends_in: "EEE12", by: null, set_ms: 1 };
+  await fake("office", { set: { windows: { editions: ["ServerDatacenter"], key, images: [image(1, false), image(2, true)] } } });
+  await page.goto("/platform/windows");
+  const row = (n: number) => page.locator("#main").getByRole("listitem").filter({ hasText: `on build-${n}` });
+  await row(1).getByRole("button", { name: "Activate again" }).click();
+  await expect(page.getByRole("dialog")).toContainText("This may use another activation of your key.");
+  await confirmed(page, "windows", "Use another activation");
+  await expect(row(1)).toContainText("Waits for the worker to be activated");
+  expect((await fake("changes")).at(-1).body).toMatchObject({ another_activation: true });
+  await row(2).getByRole("button", { name: "Go on" }).click();
+  await expect(page.getByRole("dialog")).toContainText("uses no other activation");
+  await confirmed(page, "windows", "Go on");
+  await expect(row(2)).toContainText("Waits for the worker to be activated");
+  expect((await fake("changes")).at(-1).body).not.toHaveProperty("another_activation");
+});
+
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);

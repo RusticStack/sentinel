@@ -2997,7 +2997,14 @@ fn the_product_key_goes_once_to_the_worker_whose_image_is_activated() {
         d.store
             .writer()
             .write(move |tx| {
-                windows_images::ask(tx, Authority::HostLocal, None, worker, UnixMillis::now())
+                windows_images::ask(
+                    tx,
+                    Authority::HostLocal,
+                    None,
+                    worker,
+                    false,
+                    UnixMillis::now(),
+                )
             })
             .unwrap();
         d.controller().wake();

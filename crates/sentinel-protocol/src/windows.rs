@@ -18,6 +18,22 @@ pub enum Licence {
     Refused { reason: String },
 }
 
+/// The reason of a worker that keeps a copy which Microsoft may have activated. Every version shows it, and those that know it
+/// let an administrator go on from there without asking about another activation.
+const KEPT: &str = "Microsoft may have activated it, and this worker keeps that copy. Activate it again to go on from there: that asks Microsoft for nothing";
+
+impl Licence {
+    pub fn kept() -> Self {
+        Self::Refused {
+            reason: KEPT.into(),
+        }
+    }
+
+    pub fn is_kept(&self) -> bool {
+        matches!(self, Self::Refused { reason } if reason == KEPT)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub name: String,

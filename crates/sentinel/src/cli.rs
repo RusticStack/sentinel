@@ -288,6 +288,9 @@ pub enum WindowsCommand {
     Activate {
         #[arg(long)]
         worker: sentinel_core::WorkerId,
+        /// Microsoft was asked for this image before: this may use another activation of your key
+        #[arg(long)]
+        another_activation: bool,
     },
     /// Read the key from standard input and keep it sealed, in the place of the one before
     SetKey {
@@ -1184,6 +1187,10 @@ pub struct WindowsImageArgs {
     /// Run this PowerShell script as administrator when everything else is in the image
     #[arg(long, value_name = "FILE")]
     pub script: Option<PathBuf>,
+
+    /// Build nothing: give up the copy of an image that Microsoft may have activated, and with it that activation
+    #[arg(long, conflicts_with_all = ["medium", "build_tools", "rust", "script", "name"])]
+    pub discard_activation: bool,
 
     /// You have read and accept Microsoft's terms for Windows Server, and for the Build Tools if you add them
     #[arg(long)]

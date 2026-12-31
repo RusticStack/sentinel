@@ -171,7 +171,7 @@ fn fill(store: &Store, dir: &std::path::Path) {
                 failed: None,
             };
             crate::windows_images::said(tx, worker, &image, NOW)?;
-            crate::windows_images::ask(tx, local, Some(root), worker, NOW)?;
+            crate::windows_images::ask(tx, local, Some(root), worker, false, NOW)?;
             let level = Level::Repo(tenant, repo);
             shorter::wait(tx, &local, level, Kind::Logs, Some(86_400_000), NOW)?;
             Ok(())

@@ -227,6 +227,20 @@ pub fn windows_image(
     let windows = windows(config).ok_or_else(|| {
         Error::config("the worker's configuration has no [microvm.windows], which names the files and the image")
     })?;
+    if args.discard_activation {
+        let discarded =
+            sentinel_worker::microvm::windows::discard_activation(&config.common.data_dir)
+                .map_err(|error| Error::runtime(error.to_string()))?;
+        sentinel::outln!(
+            "{}",
+            if discarded {
+                "the copy is gone, and its activation with it"
+            } else {
+                "no copy is kept"
+            }
+        );
+        return Ok(());
+    }
     if !args.accept_microsoft_terms {
         return Err(Error::config(
             "this installs Microsoft's software: read its terms, then add --accept-microsoft-terms",

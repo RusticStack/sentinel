@@ -6,6 +6,7 @@
 
 mod build;
 mod licence;
+mod paid;
 
 pub use build::Order;
 pub use licence::Key;
@@ -13,7 +14,8 @@ pub use sentinel_protocol::windows::Licence;
 
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::Duration,
@@ -134,16 +136,36 @@ impl Image {
         if !is_name(&self.name) || self.disk != dir(root).join(&self.name).join(DISK) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let meta = self.disk.with_file_name(META);
-        let staged = self.disk.with_file_name(".image.json");
-        let text = serde_json::json!({
+        self.write(&dir(root).join(&self.name))
+    }
+
+    /// Writes the record into `at` and returns once it is on the disk: an activation is paid for, and neither its beginning
+    /// nor its end may be forgotten with the power.
+    fn write(&self, at: &Path) -> io::Result<()> {
+        let staged = at.join(".image.json");
+        let mut file = fs::File::create(&staged)?;
+        file.write_all(self.record().as_bytes())?;
+        file.sync_all()?;
+        fs::rename(staged, at.join(META))?;
+        crate::sync_dir(at)
+    }
+
+    fn record(&self) -> String {
+        serde_json::json!({
             "format": META_FORMAT,
+            "name": self.name,
             "id": self.id,
             "bytes": self.bytes,
             "licence": self.licence,
-        });
-        fs::write(&staged, text.to_string())?;
-        fs::rename(staged, meta)
+        })
+        .to_string()
+    }
+
+    /// The image that a record outside its directory is of.
+    fn recorded(root: &Path, text: &[u8]) -> Option<Image> {
+        let value: serde_json::Value = serde_json::from_slice(text).ok()?;
+        let name = value.get("name")?.as_str().filter(|name| is_name(name))?;
+        Image::parse(name, dir(root).join(name).join(DISK), text)
     }
 
     /// Why the image takes no jobs at `now`, if it does not. Neither a passed nor a failed job may come from a Windows that
@@ -181,6 +203,11 @@ pub(super) fn keys(root: &Path) -> Vec<String> {
         .filter_map(|entry| Image::open(root, entry.file_name().to_str()?).ok())
         .map(|image| image.key())
         .collect()
+}
+
+/// Gives a copy up that Microsoft may have activated, and with it that activation. Whether there was one.
+pub fn discard_activation(root: &Path) -> Result<bool> {
+    paid::discard(root)
 }
 
 impl Windows {

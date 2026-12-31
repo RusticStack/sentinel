@@ -92,6 +92,17 @@ pub(super) struct Overlay {
 
 impl Overlay {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, 0)
+    }
+
+    /// Also one whose monitor was killed. "Dirty" says that the counts of references may be wrong, which nothing here reads;
+    /// the tables are those of the last flush (QEMU's `docs/interop/qcow2.rst`, incompatible features).
+    pub(super) fn open_cut_off(path: &Path) -> io::Result<Self> {
+        const DIRTY: u64 = 1;
+        Self::open_with(path, DIRTY)
+    }
+
+    fn open_with(path: &Path, allowed: u64) -> io::Result<Self> {
         let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
         let mut header = [0; HEADER_BYTES as usize];
         file.read_exact_at(&mut header, 0)?;
@@ -103,7 +114,7 @@ impl Overlay {
             return Err(unread("another format"));
         }
         // A feature that has to be known, one of which says that its monitor did not close it.
-        if long(72) != 0 {
+        if long(72) & !allowed != 0 {
             return Err(unread("it was not closed"));
         }
         let bytes = long(24);
@@ -214,8 +225,23 @@ fn unread(what: &str) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// What a monitor that was killed leaves of a machine that wrote `fill` over a disk of one cluster at most.
+    pub(in crate::microvm) fn cut_off(path: &Path, bytes: u64, fill: u8) {
+        assert!(bytes <= CLUSTER);
+        create(path, bytes, "/x", Below::Raw).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(6 * CLUSTER).unwrap();
+        for (at, value) in [(3 * CLUSTER, 4 * CLUSTER), (4 * CLUSTER, 5 * CLUSTER)] {
+            file.write_all_at(&(value | 1 << 63).to_be_bytes(), at)
+                .unwrap();
+        }
+        file.write_all_at(&[fill; CLUSTER as usize], 5 * CLUSTER)
+            .unwrap();
+        file.write_all_at(&1_u64.to_be_bytes(), 72).unwrap();
+    }
 
     #[test]
     fn a_disk_over_another_is_laid_out_as_the_format_says() {
@@ -314,5 +340,9 @@ mod tests {
         // The first feature that has to be known: its monitor did not close it.
         entry(72, 1);
         assert!(Overlay::open(&path).is_err());
+        assert!(Overlay::open_cut_off(&path).is_ok());
+        // The second says that it is damaged.
+        entry(72, 3);
+        assert!(Overlay::open_cut_off(&path).is_err());
     }
 }

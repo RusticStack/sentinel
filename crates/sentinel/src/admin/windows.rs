@@ -39,11 +39,16 @@ pub fn windows(host: &Host, args: &WindowsArgs, now: UnixMillis) -> Result<(), E
             out!(host, "{}", json!({ "key": key, "images": images }));
             Ok(())
         }
-        WindowsCommand::Activate { worker } => {
-            let worker = *worker;
+        WindowsCommand::Activate {
+            worker,
+            another_activation,
+        } => {
+            let (worker, another) = (*worker, *another_activation);
             host.store
                 .writer()
-                .write(move |tx| windows_images::ask(tx, Authority::HostLocal, None, worker, now))
+                .write(move |tx| {
+                    windows_images::ask(tx, Authority::HostLocal, None, worker, another, now)
+                })
                 .map_err(failed)?;
             note!(
                 host,
