@@ -61,6 +61,19 @@ pub fn fetch_limit_scope<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
     out
 }
 
+thread_local! {
+    static WINDOWS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether what this thread checks out while `f` runs goes to a Windows machine. Its files have no executable bit, and
+/// Git there would call every file that has one in the commit changed.
+pub fn windows_scope<T>(windows: bool, f: impl FnOnce() -> T) -> T {
+    let previous = WINDOWS.replace(windows);
+    let out = f();
+    WINDOWS.set(previous);
+    out
+}
+
 /// Git writes small files of its own beside a pack.
 const LEAST_ROOM: u64 = 1 << 20;
 
@@ -564,6 +577,13 @@ pub(crate) fn init(work: &Path, deadline: Instant) -> Result<()> {
     let mut init = git(work);
     init.args(["init", "-q", "--initial-branch=main", "."]);
     step(init, deadline, "git init", &[])?;
+    if WINDOWS.get() {
+        // The last word counts, and Git has just said the opposite.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(work.join(".git/config"))?
+            .write_all(b"[core]\n\tfilemode = false\n")?;
+    }
     Ok(())
 }
 

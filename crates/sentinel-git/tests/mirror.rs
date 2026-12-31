@@ -87,6 +87,34 @@ fn the_pinned_commit_lands_with_separate_phases_and_a_private_store() {
     fs::rename(temp.path().join("mirror-away"), &mirror).unwrap();
 }
 
+/// What `git status` of a machine whose files have no executable bit says of a checkout with a script.
+#[test]
+fn what_goes_to_windows_is_unchanged_there() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = repository(temp.path());
+    let script = repo.path.join("build.sh");
+    fs::write(&script, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    git(&repo.path, &["add", "."]);
+    git(&repo.path, &["commit", "-qm", "a script"]);
+    let source = source(&repo, &git(&repo.path, &["rev-parse", "HEAD"]), None);
+    let mirrors = Mirrors::open(&temp.path().join("mirrors")).unwrap();
+    let limit = Duration::from_secs(60);
+    for (windows, status) in [(true, ""), (false, "M build.sh")] {
+        for mirrored in [true, false] {
+            let ws = work(temp.path(), &format!("{windows}-{mirrored}"));
+            sentinel_git::windows_scope(windows, || match mirrored {
+                true => mirrors.checkout(&ws, &RepoId::new(), &source, None, "att", limit),
+                false => sentinel_git::checkout(&ws, &source, None, limit),
+            })
+            .unwrap();
+            fs::set_permissions(ws.join("build.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+            let said = git(&ws, &["status", "--porcelain"]);
+            assert_eq!(said, status, "{windows} {mirrored}");
+        }
+    }
+}
+
 #[test]
 fn fetches_are_incremental_and_accumulate_history() {
     let temp = tempfile::tempdir().unwrap();

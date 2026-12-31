@@ -1201,6 +1201,7 @@ fn prepare(
                 let declared = declared_checkouts;
                 let extras = job.context.checkouts.clone();
                 let cancel = Arc::clone(cancel);
+                let for_windows = windows.is_some();
                 move || -> Result<(checkout::Outcome, Option<u64>)> {
                     #[cfg(test)]
                     CHECKOUTS_STARTED
@@ -1210,7 +1211,7 @@ fn prepare(
                     // The checkout may outlive an attempt that gives up on it.
                     let _home = home;
                     let canceled = Arc::clone(&cancel);
-                    sentinel_git::cancel_scope(cancel, || {
+                    let all = || {
                         let started = Instant::now();
                         // One deadline covers the run's own checkout and every additional one, so a job can
                         // never fetch past the checkout budget by declaring more repositories.
@@ -1284,6 +1285,9 @@ fn prepare(
                             )?;
                         }
                         Ok((outcome, ns(started)))
+                    };
+                    sentinel_git::windows_scope(for_windows, || {
+                        sentinel_git::cancel_scope(cancel, all)
                     })
                 }
             })
