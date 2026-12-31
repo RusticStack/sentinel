@@ -20,8 +20,9 @@ pub(super) struct Template {
     pub root: PathBuf,
     pub setup: Setup,
     pub guest: GuestImage,
+    pub image_key: String,
     pub engine: Option<GuestImage>,
-    pub initrd: PathBuf,
+    pub initrd: Option<PathBuf>,
     pub limits: Limits,
     pub shape: snapshot::Shape,
     pub name: String,
@@ -111,7 +112,12 @@ fn build(template: Template, vm: AttemptId, cancel: &AtomicBool) -> Result<()> {
     let root = &template.root;
     let disk = crate::spool::free_bytes(root);
     if snapshot::open(root, &template.name).is_some()
-        || !has_room(template.shape.mib, available_memory(), disk)
+        || !has_room(
+            &template.setup,
+            template.shape.mib,
+            available_memory(),
+            disk,
+        )
     {
         return Ok(());
     }
@@ -120,8 +126,9 @@ fn build(template: Template, vm: AttemptId, cancel: &AtomicBool) -> Result<()> {
         root,
         setup: &template.setup,
         guest: &template.guest,
+        image_key: &template.image_key,
         engine: template.engine.as_ref(),
-        initrd: &template.initrd,
+        initrd: template.initrd.as_deref(),
         limits: template.limits,
         network: Network::None,
         shape: template.shape,
@@ -160,9 +167,9 @@ pub(super) fn settle(root: &Path) {
 
 /// Whether a guest with this much memory can be made beside the jobs. The disk was looked at when the snapshot was asked
 /// for, but others were made since.
-fn has_room(mib: u64, memory: Option<u64>, disk: Option<u64>) -> bool {
+fn has_room(setup: &Setup, mib: u64, memory: Option<u64>, disk: Option<u64>) -> bool {
     short_of_memory(mib, memory).is_none()
-        && snapshot::leaves_room(disk, saved::expected_bytes(mib))
+        && snapshot::leaves_room(disk, setup.monitor.expected_bytes(mib))
 }
 
 /// What to say where a guest with this much memory cannot be made now. Jobs have been promised the memory of this machine,
@@ -193,10 +200,26 @@ mod tests {
     #[test]
     fn a_snapshot_that_waited_is_made_only_where_memory_and_disk_still_have_room() {
         const GIB: u64 = 1 << 30;
-        assert!(has_room(4096, Some(4 * GIB), Some(100 * GIB)));
-        assert!(has_room(4096, None, None));
-        assert!(!has_room(4096, Some(4 * GIB - 1), Some(100 * GIB)));
-        assert!(!has_room(4096, Some(4 * GIB), Some(GIB)));
+        let mut setup = setup();
+        let room = |setup: &Setup, memory, disk| has_room(setup, 4096, memory, disk);
+        assert!(room(&setup, Some(4 * GIB), Some(20 * GIB)));
+        assert!(room(&setup, None, None));
+        assert!(!room(&setup, Some(4 * GIB - 1), Some(20 * GIB)));
+        assert!(!room(&setup, Some(4 * GIB), Some(GIB)));
+        // It writes the whole memory.
+        setup.monitor = Monitor::CloudHypervisor("/nowhere/cloud-hypervisor".into());
+        assert!(!room(&setup, Some(4 * GIB), Some(20 * GIB)));
+    }
+
+    fn setup() -> Setup {
+        Setup {
+            monitor: Monitor::Firecracker("/nowhere/firecracker".into()),
+            kernel: "/nowhere/vmlinux".into(),
+            agent: "/nowhere/agent".into(),
+            guest_agent: None,
+            snapshots: true,
+            warm_up: None,
+        }
     }
 
     #[test]
@@ -216,12 +239,7 @@ mod tests {
         let rootfs = images_dir(root).join("image.ext4");
         Template {
             root: root.to_owned(),
-            setup: Setup {
-                firecracker: "/nowhere/firecracker".into(),
-                kernel: "/nowhere/vmlinux".into(),
-                agent: "/nowhere/agent".into(),
-                snapshots: true,
-            },
+            setup: setup(),
             guest: GuestImage {
                 lease: ImageLease::take(&rootfs),
                 rootfs,
@@ -235,7 +253,8 @@ mod tests {
                 },
             },
             engine: None,
-            initrd: "/nowhere/initrd".into(),
+            image_key: String::new(),
+            initrd: Some("/nowhere/initrd".into()),
             limits: Limits {
                 cpu_millis: 1000,
                 memory_bytes: 128 << 20,
@@ -244,6 +263,7 @@ mod tests {
                 lifetime_secs: 60,
             },
             shape: snapshot::Shape {
+                system: System::Linux,
                 vcpus: 1,
                 mib: 128,
                 scratch_bytes: 1 << 30,

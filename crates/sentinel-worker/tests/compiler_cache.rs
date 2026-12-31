@@ -96,6 +96,7 @@ fn mounts_of(a: &sentinel_cache::attach::Attached) -> Vec<Mount> {
 
 fn sh(script: &str) -> StepCommand {
     StepCommand {
+        script: None,
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: Vec::new(),
         values: Vec::new(),

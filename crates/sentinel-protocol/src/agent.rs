@@ -10,6 +10,9 @@
 //! While a command runs the agent keeps reading requests, so [`Request::Signal`] reaches it mid-step, and
 //! output frames for that command interleave with the replies to other requests.
 
+#[cfg(feature = "agent-auth")]
+pub mod auth;
+
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].
@@ -40,11 +43,18 @@ pub fn container_args() -> [String; 2] {
     ["container".to_owned(), VERSION.to_string()]
 }
 
-/// The vsock port the agent listens on.
+/// The first argument of an agent that is the host's way to the agent of a Windows machine; the socket to listen on and the
+/// machine's address follow.
+pub const RELAY_ARG: &str = "relay";
+
+/// The port the agent listens on, of vsock in a Linux guest and of TCP in a Windows one.
 pub const PORT: u32 = 1024;
 
 /// Upper bound of one frame body; `Data` and `Output` chunks stay well below it.
 pub const MAX_FRAME: usize = 1 << 20;
+
+/// The account that runs the agent on Windows.
+pub const SYSTEM: &str = "SYSTEM";
 
 /// Bytes of a data or output chunk.
 pub const CHUNK: usize = 256 << 10;
@@ -93,7 +103,8 @@ pub enum Request {
     /// First request to a guest restored from a snapshot: the restored guest knows neither the time that
     /// passed nor that it is not the only copy of the snapshot. The agent credits `entropy` to the kernel's
     /// random pool (bytes the worker drew fresh for this attempt, so no two restores share a random stream),
-    /// sets the wall clock to `realtime_ns` nanoseconds since the Unix epoch and answers `Done`.
+    /// sets the wall clock to `realtime_ns` nanoseconds since the Unix epoch and answers `Done`. Windows takes no
+    /// entropy: there the agent waits until the system has renewed its own, and answers `Failed` when it does not.
     Resume {
         #[serde(with = "crate::bytes")]
         entropy: Vec<u8>,
@@ -153,7 +164,8 @@ pub struct Exec {
     pub workdir: String,
     /// The command's root in a microVM: the job image's file system, entered with `chroot`.
     pub root: String,
-    /// The image's `USER` in a microVM (`name`, `uid`, `name:group` or `uid:gid`); empty runs the step as root.
+    /// The image's `USER` in a microVM (`name`, `uid`, `name:group` or `uid:gid`); empty runs the step as root. On
+    /// Windows [`SYSTEM`], for what the worker itself does to an image, or empty for a step.
     pub user: String,
 }
 

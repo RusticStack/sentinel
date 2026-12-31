@@ -17,6 +17,7 @@ use sentinel_link::session::{
     ArtifactCode, Capacity, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
 };
 use sentinel_pipeline::RunSpec;
+use sentinel_protocol::negotiate::Capabilities;
 use sentinel_protocol::{
     limits::MAX_LIST_ITEMS,
     summary::{AttemptSummary, Settlement},
@@ -40,6 +41,8 @@ pub enum Notice {
     Started(AttemptId),
     Finished(AttemptId, Verdict),
     SpecRefused(AttemptId),
+    /// Whether this worker takes Windows jobs from now on, or why not.
+    Windows(std::result::Result<(), String>),
     HandedBack(AttemptId),
     Stopped(AttemptId),
     Canceled {
@@ -776,6 +779,14 @@ impl Watch {
     }
 }
 
+/// How far the activation of the Windows image is that the controller asked for last.
+#[derive(Default)]
+struct Activation {
+    running: bool,
+    /// Why it left the image as it was.
+    failed: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Executor(Arc<Inner>);
 
@@ -800,6 +811,9 @@ pub struct Inner {
     admission_floor: std::sync::atomic::AtomicU64,
     measured_disk: std::sync::atomic::AtomicBool,
     refusal_noted: Mutex<Option<Instant>>,
+    /// When the Windows image was last looked at, and why it takes no jobs.
+    windows_seen: Mutex<Option<(Instant, std::result::Result<(), String>)>>,
+    activation: Mutex<Activation>,
     /// What this worker states about runner mode, set once at start (no image: no runners at all).
     runner_policy: std::sync::OnceLock<crate::runner::Policy>,
     /// The runner image is not ready to start from yet: every offer is declined.
@@ -1091,6 +1105,8 @@ impl Executor {
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
             measured_disk: std::sync::atomic::AtomicBool::new(false),
             refusal_noted: Mutex::new(None),
+            windows_seen: Mutex::new(None),
+            activation: Mutex::default(),
             runner_policy: std::sync::OnceLock::new(),
             runner_waits: AtomicBool::new(false),
             notify,
@@ -1629,25 +1645,31 @@ impl Inner {
     fn first_sweep(inner: &Arc<Inner>) -> bool {
         let known = inner.runner_policy.get().is_some();
         if known {
-            let setup = inner.state().runtime.microvm.clone();
-            Inner::sweep_beside(inner, setup);
+            Inner::sweep_beside(inner, true);
         }
         known
     }
 
-    /// A sweep on a thread of its own. The first one names the setup of the microVMs: what a former one left goes before
-    /// the budget is looked at, or images would have to make room for it.
-    fn sweep_beside(inner: &Arc<Inner>, first: Option<Arc<crate::microvm::Setup>>) {
+    /// A sweep on a thread of its own. In the `first` one, what a former setup of the microVMs left goes before the budget is
+    /// looked at, or images would have to make room for it.
+    fn sweep_beside(inner: &Arc<Inner>, first: bool) {
         let watched = Arc::downgrade(inner);
         let _ = thread::Builder::new()
             .name("sentinel-cache-gc".into())
             .spawn(move || {
                 if let Some(inner) = watched.upgrade() {
-                    if let Some(setup) = first
-                        && let Ok(removed @ 1..) =
-                            crate::microvm::remove_former(&inner.root, &setup)
-                    {
-                        (inner.notify)(Notice::FormerRemoved(removed));
+                    if first {
+                        let (microvm, windows) = {
+                            let state = inner.state();
+                            (state.runtime.microvm.clone(), state.runtime.windows.clone())
+                        };
+                        let removed = microvm.map_or(0, |setup| {
+                            crate::microvm::remove_former(&inner.root, &setup).unwrap_or(0)
+                        }) + windows
+                            .map_or(0, |windows| windows.remove_former(&inner.root).unwrap_or(0));
+                        if removed > 0 {
+                            (inner.notify)(Notice::FormerRemoved(removed));
+                        }
                     }
                     inner.sweep_caches();
                     inner.sweep_images(inner.image_budget());
@@ -2836,6 +2858,85 @@ impl LinkExecutor for Executor {
         self.ready.load(Ordering::Acquire)
     }
 
+    /// An image can be built, replaced or run out while the worker runs.
+    fn unable(&self) -> Capabilities {
+        const LOOK_AGAIN: Duration = Duration::from_secs(30);
+        // Its machines and those of jobs would share the memory, and its end exchanges the disk.
+        if self
+            .activation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .running
+        {
+            return Capabilities::OS_WINDOWS;
+        }
+        let mut seen = self.windows_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let due = seen
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= LOOK_AGAIN);
+        if due && let Some(windows) = self.state().runtime.windows.clone() {
+            let found = windows.check(&self.root, UnixMillis::now()).map(|_| ());
+            if seen.as_ref().is_none_or(|(_, before)| *before != found) {
+                (self.notify)(Notice::Windows(found.clone()));
+            }
+            *seen = Some((Instant::now(), found));
+        }
+        match &*seen {
+            Some((_, Err(_))) => Capabilities::OS_WINDOWS,
+            _ => Capabilities(0),
+        }
+    }
+
+    fn windows_image(&self) -> Option<sentinel_protocol::windows::Image> {
+        let windows = self.state().runtime.windows.clone()?;
+        let activation = self.activation.lock().unwrap_or_else(|p| p.into_inner());
+        let mut said = windows.said(&self.root, UnixMillis::now())?;
+        said.activating = activation.running;
+        if activation.running {
+            said.refusal = Some("it is being activated".into());
+        }
+        said.failed.clone_from(&activation.failed);
+        Some(said)
+    }
+
+    fn activate_windows(
+        &self,
+        image: String,
+        edition: String,
+        key: sentinel_protocol::secrets::SecretBytes,
+    ) {
+        let (windows, network) = {
+            let state = self.state();
+            (state.runtime.windows.clone(), state.network.clone())
+        };
+        let Some(windows) = windows else { return };
+        let mut activation = self.activation.lock().unwrap_or_else(|p| p.into_inner());
+        if activation.running {
+            return;
+        }
+        let inner = Arc::clone(&self.0);
+        let key = crate::microvm::windows::Key { edition, key };
+        let spawned = thread::Builder::new()
+            .name("sentinel-windows".into())
+            .spawn(move || {
+                let ended = windows.activate(&inner.root, &image, &key, network);
+                drop(key);
+                let mut activation = inner.activation.lock().unwrap_or_else(|p| p.into_inner());
+                *activation = Activation {
+                    running: false,
+                    failed: ended.err().map(|error| error.to_string()),
+                };
+                // Whether it takes jobs is looked at again now.
+                *inner.windows_seen.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            });
+        *activation = Activation {
+            running: spawned.is_ok(),
+            failed: spawned
+                .err()
+                .map(|error| format!("no thread for it: {error}")),
+        };
+    }
+
     fn withhold(&self) -> Capacity {
         let mut state = self.state();
         let overdue: Vec<(AttemptId, Capacity)> = state
@@ -2851,11 +2952,8 @@ impl LinkExecutor for Executor {
             .fold(Capacity::default(), |sum, (attempt, asked)| Capacity {
                 cpu_millis: sum.cpu_millis.saturating_add(asked.cpu_millis),
                 memory_bytes: sum.memory_bytes.saturating_add(
-                    if crate::microvm::exists(&self.root, attempt) {
-                        sentinel_protocol::microvm::reserved_bytes(asked.memory_bytes)
-                    } else {
-                        asked.memory_bytes
-                    },
+                    crate::microvm::reserved(&self.root, attempt, asked.memory_bytes)
+                        .unwrap_or(asked.memory_bytes),
                 ),
             })
     }
@@ -2894,7 +2992,7 @@ impl LinkExecutor for Executor {
 
     fn disk_room(&self) -> Option<u64> {
         if self.images_due() {
-            Inner::sweep_beside(&self.0, None);
+            Inner::sweep_beside(&self.0, false);
         }
         if !self
             .measured_disk
@@ -3406,6 +3504,8 @@ impl Drop for ReapDone<'_> {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // Its threads hold the images, and through them whoever is told of a failed pull.
+        self.prefetch.stop();
         for live in self.state().live.values() {
             live.cancel.store(true, Ordering::Release);
         }
@@ -4091,6 +4191,74 @@ mod bookkeeping_tests {
         let notices = notices.lock().unwrap();
         let failed = notices.iter().filter(|n| n.contains("WipeFailed")).count();
         assert!((2..=4).contains(&failed), "{failed}: {:?}", notices.first());
+    }
+
+    #[test]
+    fn an_executor_that_is_gone_leaves_no_thread_that_fetches_images() {
+        const SOON: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let held = Arc::new(());
+        let inside = Arc::clone(&held);
+        let images = Images::with_download(move |_, _, _, _, _| {
+            let _ = &inside;
+            Ok(false)
+        });
+        let prefetch = crate::prefetch::Prefetcher::new(
+            images.clone(),
+            crate::prefetch::Bounds::default(),
+            crate::prefetch::PodmanProbe::new(),
+        );
+        let executor = Executor::assemble(
+            dir.path().to_path_buf(),
+            sentinel_core::WorkerId::new(),
+            images,
+            prefetch,
+            None,
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        executor.prefetch(&[format!("{}@{}", super::live::IMAGE, super::live::DIGEST)]);
+        assert!(Arc::strong_count(&held) > 1);
+        drop(executor);
+        super::live::eventually("the thread is gone", SOON, || Arc::strong_count(&held) == 1);
+    }
+
+    #[test]
+    fn a_worker_without_a_usable_windows_image_says_so_once_and_offers_no_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, notices) = executor(dir.path());
+        assert_eq!(executor.unable(), Capabilities(0), "nothing is set up");
+        executor.state().runtime.windows = Some(Arc::new(crate::microvm::windows::Windows {
+            cloud_hypervisor: dir.path().join("cloud-hypervisor"),
+            firmware: dir.path().join("CLOUDHV.fd"),
+            agent: dir.path().join("sentinel-agent.exe"),
+            image: "server".into(),
+            trial: true,
+        }));
+        let refusals = || {
+            let notices = notices.lock().unwrap();
+            notices.iter().filter(|n| n.contains("Windows(Err")).count()
+        };
+        for _ in 0..3 {
+            assert_eq!(executor.unable(), Capabilities::OS_WINDOWS);
+        }
+        assert_eq!(refusals(), 1);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        executor.windows_seen.lock().unwrap().as_mut().unwrap().0 = long_ago;
+        assert_eq!(executor.unable(), Capabilities::OS_WINDOWS);
+        assert_eq!(refusals(), 1, "the same reason is not told again");
+    }
+
+    #[test]
+    fn an_image_that_is_being_activated_takes_no_jobs_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        *executor.windows_seen.lock().unwrap() = Some((Instant::now(), Ok(())));
+        assert_eq!(executor.unable(), Capabilities(0));
+        executor.activation.lock().unwrap().running = true;
+        assert_eq!(executor.unable(), Capabilities::OS_WINDOWS);
+        executor.activation.lock().unwrap().running = false;
+        assert_eq!(executor.unable(), Capabilities(0));
     }
 
     fn said(executor: &Executor) -> Vec<Word> {

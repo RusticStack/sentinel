@@ -60,6 +60,13 @@ macro_rules! in_microvm_sql {
     };
 }
 
+/// What a VM of the job is counted with beside what the job asked for: `capacity::system_bytes` is the same rule.
+macro_rules! system_sql {
+    () => {
+        "(j.runtime & 2048 <> 0) * 872415232"
+    };
+}
+
 /// What a worker must have to run a job, labels included. Filtered after the page limit instead, a page of jobs it cannot
 /// run would hide one it can.
 macro_rules! eligible_sql {
@@ -71,7 +78,9 @@ macro_rules! eligible_sql {
            AND j.cpu_millis <= :cpu
            AND j.memory_bytes <= CASE WHEN ",
             in_microvm_sql!(),
-            " THEN :vm_memory ELSE :memory END
+            " THEN :vm_memory - ",
+            system_sql!(),
+            " ELSE :memory END
            AND (j.disk_bytes = 0 OR j.disk_bytes <= :disk)
            AND (j.labels = X'' OR sentinel_labels_subset(j.labels, :labels))
            AND (CASE WHEN j.runtime = 0 THEN (:worker_runtime & 1024) <> 0
@@ -91,6 +100,10 @@ const _: () = {
             && C::ISOLATION_CONTAINER.0 | C::ISOLATION_MICROVM.0 | C::ISOLATION_NATIVE.0 == 896
             && C::MICROVM_DEFAULT.0 == 8192,
         "eligible_sql hardcodes the isolations; capacity::in_microvm is the same rule"
+    );
+    assert!(
+        C::OS_WINDOWS.0 == 2048 && sentinel_protocol::microvm::WINDOWS == 872_415_232,
+        "system_sql hardcodes both; capacity::system_bytes is the same rule"
     );
 };
 
@@ -178,14 +191,18 @@ macro_rules! candidates_sql {
                         AND (:cpu - j.cpu_millis < :path_cpu OR :disk - j.disk_bytes < :path_disk
                              OR j.memory_bytes > CASE WHEN ",
             in_microvm_sql!(),
-            " THEN :path_vm_memory ELSE :path_memory END))
+            " THEN :path_vm_memory - ",
+            system_sql!(),
+            " ELSE :path_memory END))
                AND NOT (j.pull_request = 0 AND j.queued_ms > :overdue
                         AND :cpu - j.cpu_millis < :pr_reserve)
                AND j.cpu_millis <= :room_cpu
                AND NOT (j.queued_ms >= :own_since
                         AND (j.cpu_millis > :own_cpu OR j.memory_bytes > CASE WHEN ",
             in_microvm_sql!(),
-            " THEN :own_vm_memory ELSE :own_memory END))
+            " THEN :own_vm_memory - ",
+            system_sql!(),
+            " ELSE :own_memory END))
                AND (:exclusive = 0 OR j.cpu_millis > :far_cpu OR j.memory_bytes > :far_memory
                     OR j.disk_bytes > :far_disk)
                AND ",

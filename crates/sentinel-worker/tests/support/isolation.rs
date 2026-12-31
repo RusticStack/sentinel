@@ -7,6 +7,9 @@
 
 #![allow(dead_code)]
 
+#[path = "monitor.rs"]
+mod monitor;
+
 use std::{path::Path, sync::Arc};
 
 use sentinel_core::{AttemptId, WorkerId};
@@ -51,11 +54,13 @@ fn setup() -> Option<Arc<Setup>> {
         )
     };
     let setup = Setup {
-        firecracker: path("SENTINEL_FIRECRACKER"),
+        monitor: monitor::monitor(),
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         // One is made beside the job, and a test that ends before it would leave its VM.
+        guest_agent: None,
         snapshots: false,
+        warm_up: None,
     };
     setup.check().unwrap();
     Some(Arc::new(setup))
@@ -64,6 +69,7 @@ fn setup() -> Option<Arc<Setup>> {
 /// The worker's runtime for this run: microVMs as the default executor, or `None` for the container default.
 pub fn runtime() -> Option<Runtime> {
     Some(Runtime {
+        windows: None,
         default: Some(Isolation::Microvm),
         microvm: Some(setup()?),
         overlays: false,

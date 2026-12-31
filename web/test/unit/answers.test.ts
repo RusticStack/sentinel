@@ -43,6 +43,8 @@ const SELDOM = [
   "Comparison.head",
   "Comparison.delta_ns",
   "Backups.scheduler",
+  "Windows.images[].licence.edition",
+  "Windows.images[].licence.channel",
   "Durations.jobs[].phases.checkout_fetch",
   "Durations.jobs[].phases.checkout_materialize",
 ];

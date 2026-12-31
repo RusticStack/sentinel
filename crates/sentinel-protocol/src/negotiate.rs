@@ -10,7 +10,7 @@ pub struct ProtocolVersion(pub u16);
 /// 2. The controller says how fast it takes the copy of a cache ([`CACHE_CREDIT`]).
 /// 3. The worker says how fast it takes one ([`FETCH_CREDIT`]).
 pub const SUPPORTED_MIN: ProtocolVersion = ProtocolVersion(1);
-pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(3);
+pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(4);
 
 /// From this version on a worker sends the copy of a cache only as fast as the controller takes it. No other worker may
 /// send one: what waits to be written would hold up the logs behind it on the same connection, or fill the memory.

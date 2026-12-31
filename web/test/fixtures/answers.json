@@ -2898,6 +2898,38 @@
   },
   {
     "answer": {
+      "editions": [
+        "ServerStandard",
+        "ServerDatacenter"
+      ],
+      "images": [
+        {
+          "activation": null,
+          "failed": null,
+          "licence": {
+            "ends_ms": 1806409495135,
+            "state": "trial"
+          },
+          "name": "server",
+          "refusal": null,
+          "said_ms": 1798633495135,
+          "worker": "wrk_2d295c3b-fa7b-4000-870b-967ca2fe3ada",
+          "worker_name": "builder-1"
+        }
+      ],
+      "key": {
+        "by": "Dana",
+        "edition": "ServerDatacenter",
+        "ends_in": "EEE12",
+        "set_ms": 1798633495135
+      }
+    },
+    "module": "administration",
+    "request": "/admin/windows",
+    "type": "Windows"
+  },
+  {
+    "answer": {
       "events": [
         {
           "actor": null,

@@ -60,6 +60,7 @@ fn a_present_image_still_checks_registry_authorization() {
 
 fn sh(script: &str, timeout_secs: u64) -> StepCommand {
     StepCommand {
+        script: None,
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: Vec::new(),
         values: Vec::new(),
@@ -770,6 +771,7 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
         let _inner = RemoveOnFailure(container.name().to_owned());
         let step = scope.spawn(|| {
             let sleep = StepCommand {
+                script: None,
                 argv: vec!["sleep".into(), "300".into()],
                 env: Vec::new(),
                 values: Vec::new(),

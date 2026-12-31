@@ -37,15 +37,40 @@ impl JobToken {
 
     /// `gh` reads `GH_TOKEN` for github.com and the subdomains of ghe.com, and `GH_ENTERPRISE_TOKEN` for every other host,
     /// which it takes from `GH_HOST` where no repository names it.
-    pub(crate) fn write(&self, file: &mut std::fs::File, token: &[u8]) -> Result<()> {
-        use super::attempt::write_export;
-        write_export(file, "GITHUB_TOKEN", token)?;
-        write_export(file, "GH_TOKEN", token)?;
-        if self.host != "github.com" {
-            if !self.host.ends_with(".ghe.com") {
-                write_export(file, "GH_ENTERPRISE_TOKEN", token)?;
+    fn named<'a>(&'a self, token: &'a [u8]) -> impl Iterator<Item = (&'static str, &'a [u8])> {
+        let other = self.host != "github.com";
+        let enterprise = other && !self.host.ends_with(".ghe.com");
+        [
+            Some(("GITHUB_TOKEN", token)),
+            Some(("GH_TOKEN", token)),
+            enterprise.then_some(("GH_ENTERPRISE_TOKEN", token)),
+            other.then_some(("GH_HOST", self.host.as_bytes())),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The same as variables, for a machine whose shell reads no file of exports. `count` is what the job itself set of
+    /// Git's settings.
+    pub(crate) fn variables(&self, token: &str, count: usize) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .named(token.as_bytes())
+            .map(|(name, value)| (name.to_owned(), String::from_utf8_lossy(value).into_owned()))
+            .collect();
+        if self.git {
+            for (at, value) in [(count, ""), (count + 1, HELPER)] {
+                let key = format!("credential.https://{}.helper", self.host);
+                out.push((format!("GIT_CONFIG_KEY_{at}"), key));
+                out.push((format!("GIT_CONFIG_VALUE_{at}"), value.to_owned()));
             }
-            write_export(file, "GH_HOST", self.host.as_bytes())?;
+            out.push(("GIT_CONFIG_COUNT".to_owned(), (count + 2).to_string()));
+        }
+        out
+    }
+
+    pub(crate) fn write(&self, file: &mut std::fs::File, token: &[u8]) -> Result<()> {
+        for (name, value) in self.named(token) {
+            super::attempt::write_export(file, name, value)?;
         }
         if !self.git {
             return Ok(());
@@ -159,6 +184,41 @@ mod tests {
         assert_eq!(of("github.com"), "t \n");
         assert_eq!(of("acme.ghe.com"), "t acme.ghe.com\n");
         assert_eq!(of("git.example:8443"), "te git.example:8443\n");
+    }
+
+    #[test]
+    fn as_variables_git_and_gh_find_the_same_token() {
+        let of = |remote: &str| {
+            JobToken::of(remote, &permission(Scope::Contents))
+                .unwrap()
+                .unwrap()
+        };
+        let mut git = Command::new("git");
+        git.args(["credential", "fill"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "!echo password=image; :")
+            .envs(of("https://github.com/acme/app.git").variables(TOKEN, 1))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = git.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input
+            .write_all(b"protocol=https\nhost=github.com\n\n")
+            .unwrap();
+        drop(input);
+        let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        assert!(out.contains(&format!("password={TOKEN}\n")), "{out}");
+        let names: Vec<String> = of("https://git.example/a/b.git")
+            .variables(TOKEN, 0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names[..4],
+            ["GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST"]
+        );
     }
 
     #[test]

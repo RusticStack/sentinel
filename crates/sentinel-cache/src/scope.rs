@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 #[repr(u8)]
 pub enum Os {
     Linux = 0,
+    Windows = 1,
 }
 
 impl Os {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Linux => "linux",
+            Self::Windows => "windows",
         }
     }
 }

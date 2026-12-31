@@ -3,7 +3,7 @@
 # one that was built (docs/deployment.md).
 #
 #   scripts/release/package.sh build  [--out DIR] [--allow-dirty] [--skip-microvm] [--skip-web] [--assets DIR]
-#   scripts/release/package.sh fetch-assets [--assets DIR]
+#   scripts/release/package.sh fetch-assets [--assets DIR] [--accept-microsoft-terms]
 #   scripts/release/package.sh assemble [--out DIR]
 #   scripts/release/package.sh verify [--out DIR] [--skip-microvm] [--skip-web]
 #
@@ -21,22 +21,25 @@
 # architecture it builds on. The agent needs the <arch>-unknown-linux-musl
 # standard library (`rustup target add`).
 #
-# The x86_64 worker package also carries microvm/: the pinned Firecracker and the guest
-# kernel (docs/releasing.md#microvm-assets). Their pinned digests are in scripts/release/pins.env.
-# The inputs are in --assets DIR (default <target dir>/release-assets): `fetch-assets` downloads Firecracker,
-# checks it against the pin, and builds the kernel with bench/microvm/build-kernel.sh in a container unless it is
-# there. --skip-microvm builds an
-# x86_64 worker without them (development).
+# The x86_64 worker package also carries microvm/: the pinned Firecracker and the guest kernel, and for Windows jobs the
+# pinned Cloud Hypervisor and its firmware (docs/releasing.md#microvm-assets). Their pinned digests are in
+# scripts/release/pins.env. The inputs are in --assets DIR (default <target dir>/release-assets): `fetch-assets`
+# downloads them, checks them against the pins, and builds the kernel with bench/microvm/build-kernel.sh in a container
+# unless it is there. --skip-microvm builds an x86_64 worker without them (development).
 #
 # The server package carries the web interface, built with pnpm (web/package.json names the version) and Go, and the
 # pinned Node that runs it, which `fetch-assets` downloads for the architecture of the host. --skip-web builds a server
 # package without them (development): `sentinel server install` refuses it.
 #
+# The agent for the machines of Windows jobs is built here too, with the linker that comes with Rust and two archives of
+# Microsoft's libraries, which `fetch-assets --accept-microsoft-terms` downloads. Without them the x86_64 worker has none.
+# It needs `rustup target add x86_64-pc-windows-msvc`.
+#
 # The Windows CLI is built by scripts/release/package.ps1 on a Windows host
 # (sentinel-<version>-x86_64-windows-cli.zip). Copy the archives of every host
 # into one directory and run `assemble` in the checkout of the release commit:
-# it puts the worker packages of both architectures into every server package and
-# rewrites SHA256SUMS and release-manifest.json over everything in there.
+# it puts the worker packages of both architectures into every server package and rewrites SHA256SUMS and
+# release-manifest.json over everything in there.
 #
 # The tarballs are deterministic for a given set of binaries (sorted entries,
 # the commit's timestamp, root ownership, `gzip -n`); the binaries themselves
@@ -61,6 +64,7 @@ out=
 allow_dirty=0
 skip_microvm=0
 skip_web=0
+accepted=0
 assets=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -68,6 +72,7 @@ while [ $# -gt 0 ]; do
     --allow-dirty) allow_dirty=1; shift ;;
     --skip-microvm) skip_microvm=1; shift ;;
     --skip-web) skip_web=1; shift ;;
+    --accept-microsoft-terms) accepted=1; shift ;;
     --assets) assets=${2:?--assets needs a directory}; shift 2 ;;
     *) die "unknown option $1" ;;
   esac
@@ -96,12 +101,29 @@ expected() {
       ;;
     worker)
       echo "bin/sentinel bin/sentinel-agent BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/worker.toml examples/sentinel-worker.service examples/Containerfile.worker examples/compose.worker.yaml"
-      if [ $with_microvm = 1 ]; then echo "microvm/firecracker microvm/vmlinux microvm/vmlinux.config microvm/vmlinux.build microvm/build-kernel.sh microvm/SOURCES.md microvm/SHA256SUMS microvm/licenses/firecracker-LICENSE microvm/licenses/firecracker-NOTICE microvm/licenses/firecracker-THIRD-PARTY"; fi
+      if [ $with_microvm = 1 ]; then echo "microvm/firecracker microvm/vmlinux microvm/vmlinux.config microvm/vmlinux.build microvm/build-kernel.sh microvm/SOURCES.md microvm/SHA256SUMS microvm/licenses/firecracker-LICENSE microvm/licenses/firecracker-NOTICE microvm/licenses/firecracker-THIRD-PARTY microvm/cloud-hypervisor microvm/CLOUDHV.fd microvm/licenses/cloud-hypervisor-Apache-2.0 microvm/licenses/cloud-hypervisor-BSD-3-Clause microvm/licenses/CLOUDHV-License.txt"; fi
       ;;
     cli) echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md" ;;
   esac
 }
 archive_name() { echo "sentinel-$version-$arch-linux-$1"; }
+
+# What the machines of Windows jobs need beside the agent: <file in microvm/> <mode> <sha256> <url>, one to a line.
+windows_files() {
+  local ch=cloud-hypervisor/cloud-hypervisor edk=cloud-hypervisor/edk2
+  echo "cloud-hypervisor 0755 $CLOUD_HYPERVISOR_X86_64_SHA256 https://github.com/$ch/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static
+CLOUDHV.fd 0644 $CLOUDHV_FIRMWARE_X86_64_SHA256 https://github.com/$edk/releases/download/$CLOUDHV_FIRMWARE_VERSION/CLOUDHV.fd
+licenses/cloud-hypervisor-Apache-2.0 0644 $CLOUD_HYPERVISOR_APACHE_SHA256 https://raw.githubusercontent.com/$ch/$CLOUD_HYPERVISOR_VERSION/LICENSES/Apache-2.0.txt
+licenses/cloud-hypervisor-BSD-3-Clause 0644 $CLOUD_HYPERVISOR_BSD_SHA256 https://raw.githubusercontent.com/$ch/$CLOUD_HYPERVISOR_VERSION/LICENSES/BSD-3-Clause.txt
+licenses/CLOUDHV-License.txt 0644 $CLOUDHV_FIRMWARE_LICENSE_SHA256 https://raw.githubusercontent.com/$edk/$CLOUDHV_FIRMWARE_VERSION/License.txt"
+}
+
+# The libraries the Windows agent is linked with: <file in the assets> <sha256> <url>, one to a line.
+windows_libraries() {
+  local sdk=microsoft.windows.sdk.cpp.x64
+  echo "windows/crt-$WINDOWS_CRT_VERSION.zip $WINDOWS_CRT_SHA256 $WINDOWS_CRT_URL
+windows/sdk-$WINDOWS_SDK_VERSION.zip $WINDOWS_SDK_SHA256 https://api.nuget.org/v3-flatcontainer/$sdk/$WINDOWS_SDK_VERSION/$sdk.$WINDOWS_SDK_VERSION.nupkg"
+}
 
 # helper <name> <version> <arch> <sha256> <license> <source> <archive sha256 or ""> <package> <path in package>:
 # one entry of the manifest's helpers array, for an executable inside a package (verify-manifest.py hashes it there).
@@ -144,6 +166,12 @@ helpers_json() {
     helper kernel "$KERNEL_VERSION" x86_64 "$KERNEL_SHA256" GPL-2.0-only \
       "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KERNEL_VERSION.tar.xz" \
       "" worker microvm/vmlinux
+    helper cloud-hypervisor "$CLOUD_HYPERVISOR_VERSION" x86_64 "$CLOUD_HYPERVISOR_X86_64_SHA256" "Apache-2.0 AND BSD-3-Clause" \
+      "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/tag/$CLOUD_HYPERVISOR_VERSION" \
+      "" worker microvm/cloud-hypervisor
+    helper cloudhv-firmware "$CLOUDHV_FIRMWARE_VERSION" x86_64 "$CLOUDHV_FIRMWARE_X86_64_SHA256" BSD-2-Clause-Patent \
+      "https://github.com/cloud-hypervisor/edk2/releases/tag/$CLOUDHV_FIRMWARE_VERSION" \
+      "" worker microvm/CLOUDHV.fd
   fi
 }
 
@@ -152,6 +180,26 @@ pack() {
   (cd "$1" && find "$2" -type d -exec chmod 0755 {} + \
     && tar --sort=name --mtime="@$(git -C "$root" log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner -cf - "$2" \
       | gzip -n -9 >"$out/$2.tar.gz")
+}
+
+# embed_agent: put the Windows agent into the x86_64 worker package, in the place of its archive. It is of the same commit:
+# a worker gives every Windows machine its own version.
+embed_agent() {
+  local work worker agent=sentinel-$version-x86_64-windows-agent commit
+  [ -f "$out/$agent.zip" ] || return 0
+  worker=sentinel-$version-x86_64-linux-worker
+  [ -f "$out/$worker.tar.gz" ] || die "$out has the Windows agent and no x86_64 worker package for it"
+  work=$(mktemp -d)
+  tar -xzf "$out/$worker.tar.gz" -C "$work"
+  commit=$(grep '^commit: ' "$work/$worker/BUILD-INFO")
+  [ "$(member "$out/$agent.zip" "$agent/BUILD-INFO" | tr -d '\r' | grep '^commit: ')" = "$commit" ] \
+    || die "$agent.zip is of another commit than the worker"
+  [ -d "$work/$worker/microvm" ] || die "the worker package has no microvm/ for the Windows agent"
+  member "$out/$agent.zip" "$agent/bin/sentinel-agent.exe" >"$work/$worker/microvm/sentinel-agent.exe"
+  chmod 0644 "$work/$worker/microvm/sentinel-agent.exe"
+  (cd "$work/$worker/microvm" && sha256sum sentinel-agent.exe >>SHA256SUMS)
+  pack "$work" "$worker"
+  rm -rf "$work" "${out:?}/$agent.zip"
 }
 
 # embed_workers: put every Linux worker package in $out into every server package there. A controller installs its
@@ -175,9 +223,10 @@ embed_workers() {
   rm -rf "$work"
 }
 
-# assemble: the workers in the server packages, then SHA256SUMS and release-manifest.json over every archive in $out.
+# assemble: the Windows agent in the worker, the workers in the server packages, then SHA256SUMS and release-manifest.json over every archive in $out.
 assemble() {
   [ -d "$out" ] || die "$out does not exist"
+  embed_agent
   embed_workers
   local commit file base rest first=1 sha bytes kind os a
   commit=$(git -C "$root" rev-parse HEAD)
@@ -247,10 +296,10 @@ stage_web() {
   rm -rf "$unpack"
 }
 
-# fetch-assets: what a build needs and $assets lacks: the pinned Node and Firecracker, downloaded, and the guest kernel,
+# fetch-assets: what a build needs and $assets lacks: the pinned Node, Firecracker and Cloud Hypervisor, downloaded, and the guest kernel,
 # built in a container.
 fetch_assets() {
-  local node name kernel
+  local node name kernel sha url
   node=$(node_archive)
   mkdir -p "$assets"
   has "$node.tar.gz" "$(node_pin TGZ_SHA256)" || {
@@ -266,10 +315,19 @@ fetch_assets() {
     check_digest "$assets/$name.part" "$FIRECRACKER_X86_64_TGZ_SHA256" "$name"
     mv "$assets/$name.part" "$assets/$name"
   }
+  while read -r name _ sha url; do
+    name=windows/$name
+    has "$name" "$sha" && continue
+    mkdir -p "$(dirname "$assets/$name")"
+    curl -fsSL -o "$assets/$name.part" "$url" || die "cannot download $url"
+    check_digest "$assets/$name.part" "$sha" "$name"
+    mv "$assets/$name.part" "$assets/$name"
+  done < <(windows_files; [ $accepted = 0 ] || windows_libraries | sed 's,^windows/\([^ ]*\),\1 0644,')
   kernel=vmlinux-$KERNEL_VERSION
   has "$kernel" "$KERNEL_SHA256" || "$root/bench/microvm/build-kernel.sh" "$(realpath "$assets")"
   check_digest "$assets/$kernel" "$KERNEL_SHA256" "the guest kernel"
-  echo "$assets has $node.tar.gz, $name and $kernel"
+  echo "$assets has $node.tar.gz, Firecracker, Cloud Hypervisor and $kernel"
+  [ $accepted = 1 ] || echo "without Microsoft's libraries there is no agent for Windows jobs: read the terms (docs/releasing.md), then add --accept-microsoft-terms"
 }
 
 # has <file> <sha256>: whether $assets holds exactly that file.
@@ -277,7 +335,7 @@ has() { [ -f "$assets/$1" ] && printf '%s  %s\n' "$2" "$assets/$1" | sha256sum -
 
 # stage_microvm <top>: add microvm/ to the x86_64 worker package under <top>.
 stage_microvm() {
-  local top=$1 tgz kernel unpack fc f
+  local top=$1 tgz kernel unpack fc f mode sha
   tgz=$assets/firecracker-$FIRECRACKER_VERSION-x86_64.tgz
   kernel=$assets/vmlinux-$KERNEL_VERSION
   for f in "$tgz" "$kernel" "$kernel.config" "$kernel.build"; do
@@ -301,7 +359,12 @@ stage_microvm() {
   for f in LICENSE NOTICE THIRD-PARTY; do
     install -m 0644 "$fc/$f" "$top/microvm/licenses/firecracker-$f"
   done
-  (cd "$top/microvm" && sha256sum firecracker vmlinux vmlinux.config >SHA256SUMS && chmod 0644 SHA256SUMS)
+  while read -r f mode sha _; do
+    [ -f "$assets/windows/$f" ] || die "$assets/windows/$f is missing; run package.sh fetch-assets, or pass --skip-microvm"
+    check_digest "$assets/windows/$f" "$sha" "$f"
+    install -m "$mode" "$assets/windows/$f" "$top/microvm/$f"
+  done < <(windows_files)
+  (cd "$top/microvm" && sha256sum firecracker vmlinux vmlinux.config cloud-hypervisor CLOUDHV.fd >SHA256SUMS && chmod 0644 SHA256SUMS)
   rm -rf "$unpack"
 }
 
@@ -424,6 +487,51 @@ package() {
   echo "packaged $name.tar.gz"
 }
 
+# package_agent: the agent of Windows machines in an archive of its own, for embed_agent.
+package_agent() {
+  local name=sentinel-$version-x86_64-windows-agent triple=x86_64-pc-windows-msvc libraries=$stage/windows file sha archives=()
+  while read -r file sha _; do
+    [ -f "$assets/$file" ] || { echo "no agent for Windows jobs: $assets/$file is missing (docs/releasing.md)"; return 0; }
+    check_digest "$assets/$file" "$sha" "$file"
+    archives+=("$assets/$file")
+  done < <(windows_libraries)
+  # In small letters: a linker on Linux does not find kernel32.lib in kernel32.Lib.
+  python3 -I - "$libraries" "${archives[@]}" <<'PY'
+import pathlib, re, sys, zipfile
+to = pathlib.Path(sys.argv[1])
+to.mkdir()
+for archive in sys.argv[2:]:
+    with zipfile.ZipFile(archive) as files:
+        for name in files.namelist():
+            found = re.fullmatch(r"(?:c/um|c/ucrt|Contents/VC/Tools/MSVC/[^/]+/lib)/x64/([^/]+\.lib)", name, re.IGNORECASE)
+            if found:
+                (to / found[1].lower()).write_bytes(files.read(name))
+PY
+  # Neither the time nor a path of this build goes into the file.
+  LIB=$libraries CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld cargo build --locked --release -p sentinel-agent --target "$triple" \
+    --config 'target.x86_64-pc-windows-msvc.rustflags = ["-C", "link-arg=/Brepro", "-C", "link-arg=/DEBUG:NONE"]'
+  {
+    echo "package: agent"
+    echo "version: $version"
+    echo "commit: $commit"
+    echo "dirty: $dirty"
+    echo "arch: x86_64"
+    echo "rustc: $(rustc --version)"
+    echo "libraries: Visual C++ $WINDOWS_CRT_VERSION, Windows SDK $WINDOWS_SDK_VERSION"
+  } >"$stage/agent-info"
+  python3 -I - "$out/$name.zip" "$name" "$(git log -1 --format=%ct)" "$target_dir/$triple/release/sentinel-agent.exe" "$stage/agent-info" <<'PY'
+import sys, time, zipfile
+archive, name, seconds, program, info = sys.argv[1:]
+files = {"BUILD-INFO": info, "LICENSE": "LICENSE", "THIRD-PARTY-LICENSES.md": "THIRD-PARTY-LICENSES.md", "bin/sentinel-agent.exe": program}
+with zipfile.ZipFile(archive, "w") as made:
+    for entry, path in files.items():
+        with open(path, "rb") as file:
+            made.writestr(zipfile.ZipInfo(f"{name}/{entry}", time.gmtime(int(seconds))[:6]), file.read())
+PY
+  rm -rf "$libraries"
+  echo "packaged $name.zip"
+}
+
 triple=$arch-unknown-linux-musl
 cargo build --locked --release -p sentinel-agent --target "$triple"
 agent_binary=$target_dir/$triple/release/sentinel-agent
@@ -435,6 +543,7 @@ package worker "$target_dir/release/sentinel" examples/worker.toml examples/sent
   examples/Containerfile.worker examples/compose.worker.yaml
 cargo build --locked --release -p sentinel
 package cli "$target_dir/release/sentinel"
+if [ $with_microvm = 1 ]; then package_agent; fi
 
 assemble
 verify

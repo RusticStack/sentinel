@@ -261,6 +261,44 @@ pub enum AdminCommand {
     Worker(WorkerArgs),
     /// Show what takes the space, and delete logs or artifacts before their time
     Storage(StorageArgs),
+    /// The product key for the Windows images of this deployment
+    Windows(WindowsArgs),
+}
+
+#[derive(Args)]
+pub struct WindowsArgs {
+    #[command(subcommand)]
+    pub command: WindowsCommand,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum WindowsEdition {
+    #[value(name = "ServerStandard")]
+    Standard,
+    #[value(name = "ServerDatacenter")]
+    Datacenter,
+}
+
+#[derive(Subcommand)]
+pub enum WindowsCommand {
+    /// Whether there is a key, for which edition, its last group, and the images of the workers
+    Show,
+    /// Have the image of a worker activated with the key: once, and it may use up one of the key's activations. An image
+    /// built later needs another
+    Activate {
+        #[arg(long)]
+        worker: sentinel_core::WorkerId,
+        /// Microsoft was asked for this image before: this may use another activation of your key
+        #[arg(long)]
+        another_activation: bool,
+    },
+    /// Read the key from standard input and keep it sealed, in the place of the one before
+    SetKey {
+        #[arg(long)]
+        edition: WindowsEdition,
+    },
+    /// Forget the key
+    RemoveKey,
 }
 
 #[derive(Args)]
@@ -1123,6 +1161,48 @@ pub enum WorkerHostCommand {
     Enroll(EnrollArgs),
     /// Run Podman as the worker does, to look at the containers and images of its jobs
     Podman(PodmanArgs),
+    /// Build the image this worker's Windows jobs start from
+    WindowsImage(WindowsImageArgs),
+}
+
+/// Takes half an hour or more and 70 GiB of the worker's disk. What was fetched is kept for the next build.
+#[derive(Args)]
+pub struct WindowsImageArgs {
+    /// The image, as `[microvm.windows]` names it; one of that name is replaced [default: the one named there]
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// An installation medium of Windows Server 2025 to use instead of Microsoft's evaluation
+    #[arg(long, value_name = "ISO")]
+    pub medium: Option<PathBuf>,
+
+    /// Add Microsoft's Build Tools with the C++ workload
+    #[arg(long)]
+    pub build_tools: bool,
+
+    /// Add this version of Rust, for example 1.101.0
+    #[arg(long, value_name = "VERSION")]
+    pub rust: Option<String>,
+
+    /// Run this PowerShell script as administrator when everything else is in the image
+    #[arg(long, value_name = "FILE")]
+    pub script: Option<PathBuf>,
+
+    /// Build nothing: give up the copy of an image that Microsoft may have activated, and with it that activation
+    #[arg(long, conflicts_with_all = ["medium", "build_tools", "rust", "script", "name"])]
+    pub discard_activation: bool,
+
+    /// You have read and accept Microsoft's terms for Windows Server, and for the Build Tools if you add them
+    #[arg(long)]
+    pub accept_microsoft_terms: bool,
+
+    /// The worker's configuration file
+    #[arg(
+        long,
+        value_name = "FILE",
+        default_value = "/etc/sentinel-worker/worker.toml"
+    )]
+    pub config: PathBuf,
 }
 
 #[derive(Args)]

@@ -122,7 +122,7 @@ def verify(manifest_path, directory, pins_path):
         if not isinstance(helper.get("license"), str) or not helper["license"]:
             fail(f"{label}: license is missing")
         if pins is not None:
-            key = f"{name.upper()}_{arch.upper()}_SHA256"
+            key = f"{name.upper().replace('-', '_')}_{arch.upper()}_SHA256"
             if name == "kernel":
                 key = "KERNEL_SHA256"
             if pins.get(key) != sha:

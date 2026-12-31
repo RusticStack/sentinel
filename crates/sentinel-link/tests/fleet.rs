@@ -286,8 +286,9 @@ impl Deployment {
                 for (tenant, repo, spec) in prepared {
                     let ids =
                         runs::create_run(tx, tenant, repo, RunId::new(), &spec, UnixMillis::now())?;
-                    for job in &ids {
-                        runs::resolve_image(tx, tenant, *job, DIGEST, "linux/amd64")?;
+                    for (job, image) in ids.iter().zip(&spec.images) {
+                        let digest = image.digest.as_deref().unwrap_or(DIGEST);
+                        runs::resolve_image(tx, tenant, *job, digest, "linux/amd64")?;
                     }
                     out.push(ids);
                 }
@@ -1839,7 +1840,6 @@ const WINDOWS_NATIVE_JOB: &str = "schema: 1
 on: [push]
 jobs:
   win:
-    image: alpine:3
     runs_on: { os: windows, isolation: native }
     resources: { cpu: \"0.25\", memory: 128MiB, disk: 1GiB }
     steps: [{ id: s, run: 'true' }]
@@ -1849,7 +1849,6 @@ const WINDOWS_MICROVM_JOB: &str = "schema: 1
 on: [push]
 jobs:
   winvm:
-    image: alpine:3
     runs_on: { os: windows, isolation: microvm }
     resources: { cpu: \"0.25\", memory: 128MiB, disk: 1GiB }
     steps: [{ id: s, run: 'true' }]

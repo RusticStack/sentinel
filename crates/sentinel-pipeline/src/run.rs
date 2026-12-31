@@ -7,7 +7,7 @@ use crate::input::InputValue;
 use crate::{
     compile::CompiledPipeline,
     expr::{Context, EvalError, Template},
-    schema::{Job, Shell, Step},
+    schema::{Job, Os, Shell, Step},
 };
 
 /// `ref_name` is provenance only; fetches use the pinned `sha`.
@@ -199,6 +199,27 @@ impl RunSpec {
         postcard::to_extend(self, vec![SPEC_FORMAT]).map_err(|_| SpecError::Encode)
     }
 
+    /// Makes the spec readable for a worker of before there were Windows jobs, if `job` is one it can run: it does not know
+    /// their shells. Answers whether anything changed.
+    pub fn without_windows_shells(&mut self, job: usize) -> bool {
+        let windows = |job: &crate::compile::CompiledJob| job.spec.runs_on.os == Some(Os::Windows);
+        if self.pipeline.jobs.get(job).is_none_or(windows) {
+            return false;
+        }
+        let mut changed = false;
+        for job in self.pipeline.jobs.iter_mut().filter(|job| windows(job)) {
+            job.spec
+                .steps
+                .iter_mut()
+                .for_each(|step| step.shell = Shell::Sh);
+            if let Some(finalize) = &mut job.spec.finalize {
+                finalize.shell = Shell::Sh;
+            }
+            changed = true;
+        }
+        changed
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, SpecError> {
         let Some((&SPEC_FORMAT, body)) = bytes.split_first() else {
             return Err(SpecError::Decode);
@@ -226,6 +247,8 @@ impl RunSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepCommand {
     pub argv: Vec<String>,
+    /// For a Windows shell, which reads its commands from a file: its name in [`SCRIPT_DIR`] and what is in it.
+    pub script: Option<(&'static str, String)>,
     /// Worker SENTINEL_* variables come after these so a pipeline cannot spoof them.
     pub env: Vec<(String, String)>,
     /// Variables the run decides. They are text from strangers, so they reach the command in a file it sources, never
@@ -237,8 +260,60 @@ pub struct StepCommand {
     pub timeout_secs: u64,
 }
 
+/// Where a Windows machine has the script of the step that runs, without its drive.
+pub const SCRIPT_DIR: &str = "/run/sentinel-step";
+
+/// PowerShell 7 ends a script at a program that failed, and leaves 1 for its exit code: the step gets the program's own.
+const PWSH: &str = "$PSNativeCommandUseErrorActionPreference = $true
+trap { if ($_.Exception -isnot [Management.Automation.NativeCommandExitException]) { break }; \
+[Console]::Error.WriteLine(\"$_`n$($_.InvocationInfo.PositionMessage)\"); exit $_.Exception.ExitCode }
+";
+
+/// What runs `script` with a job's `shell`, and the file it reads if it needs one.
+///
+/// PowerShell goes on after a program that failed, unless one from 7.4 on is told not to. It ends with the exit code of the
+/// last one, so that in Windows PowerShell at least a script that ends in a failure is one.
+fn shell_command(
+    windows: bool,
+    shell: Shell,
+    script: &str,
+) -> (Vec<String>, Option<(&'static str, String)>) {
+    const POWERSHELL: [&str; 5] = [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+    ];
+    let (program, preference) = match shell {
+        Shell::Powershell => ("powershell", ""),
+        Shell::Pwsh => ("pwsh", PWSH),
+        Shell::Bash if windows => {
+            let mut argv = shell_argv(shell);
+            argv.pop();
+            argv.push(format!("C:{SCRIPT_DIR}/step.sh"));
+            return (argv, Some(("step.sh", script.to_owned())));
+        }
+        Shell::Sh | Shell::Bash => {
+            let mut argv = shell_argv(shell);
+            argv.push(script.to_owned());
+            return (argv, None);
+        }
+    };
+    let mut argv = vec![program.to_owned()];
+    argv.extend(POWERSHELL.map(str::to_owned));
+    argv.extend(["-File".to_owned(), format!("C:{SCRIPT_DIR}/step.ps1")]);
+    // Windows PowerShell takes a file for the system's old code page unless a mark says otherwise.
+    let text = format!(
+        "\u{feff}$ErrorActionPreference = 'Stop'\n{preference}{script}\nif (Test-Path -LiteralPath variable:\\LASTEXITCODE) {{ exit $LASTEXITCODE }}\n"
+    );
+    (argv, Some(("step.ps1", text)))
+}
+
 fn shell_argv(shell: Shell) -> Vec<String> {
     match shell {
+        // Taken by `shell_command`.
+        Shell::Powershell | Shell::Pwsh => Vec::new(),
         Shell::Sh => vec!["/bin/sh".to_owned(), "-e".to_owned(), "-c".to_owned()],
         Shell::Bash => vec![
             "bash".to_owned(),
@@ -323,8 +398,8 @@ fn split_env(env: Variables<Template>) -> (Variables<String>, Variables<Template
 impl StepCommand {
     /// The finalizer's command: the job's environment and workdir, no secrets, no output file.
     fn finalize(job: &Job, finalize: &crate::schema::Finalize) -> Self {
-        let mut argv = shell_argv(finalize.shell);
-        argv.push(finalize.run.clone());
+        let windows = job.runs_on.os == Some(Os::Windows);
+        let (argv, script) = shell_command(windows, finalize.shell, &finalize.run);
         let (env, values) = split_env(merged_env(&job.env, &finalize.env));
         let workdir = match (&job.workdir, &finalize.workdir) {
             (None, None) => None,
@@ -334,6 +409,7 @@ impl StepCommand {
         };
         Self {
             argv,
+            script,
             env,
             values,
             secrets: Vec::new(),
@@ -344,8 +420,8 @@ impl StepCommand {
     }
 
     fn new(job: &Job, step: &Step) -> Self {
-        let mut argv = shell_argv(step.shell);
-        argv.push(step.run.clone());
+        let windows = job.runs_on.os == Some(Os::Windows);
+        let (argv, script) = shell_command(windows, step.shell, &step.run);
         let (env, values) = split_env(merged_env(&job.env, &step.env));
         // Both workdirs are validated as normalised relative paths, so joining cannot escape.
         let workdir = match (&job.workdir, &step.workdir) {
@@ -356,6 +432,7 @@ impl StepCommand {
         };
         Self {
             argv,
+            script,
             env,
             values,
             secrets: step.secrets.clone(),
@@ -389,6 +466,73 @@ mod tests {
             compile_str(&text).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_windows_shell_reads_its_script_from_a_file() {
+        let text = "schema: 1\non: [push]\njobs:\n  a:\n    runs_on: {os: windows}\n    steps:\n      - {id: p, run: \"echo \\\"é\\\"\"}\n      - {id: c, run: b, shell: powershell}\n      - {id: b, run: c, shell: bash}\n";
+        let spec = RunSpec::new(
+            PinnedSource::new("repo", SHA, None).unwrap(),
+            compile_str(text).unwrap(),
+        )
+        .unwrap();
+        let step = |index| spec.step_command(0, index).unwrap();
+        let (own, old, bash) = (step(0), step(1), step(2));
+        assert_eq!(own.argv[0], "pwsh");
+        assert_eq!(own.argv[6..], ["-File", "C:/run/sentinel-step/step.ps1"]);
+        let (name, script) = own.script.unwrap();
+        assert_eq!(name, "step.ps1");
+        assert!(script.starts_with(&format!(
+            "\u{feff}$ErrorActionPreference = 'Stop'\n{PWSH}echo \"é\"\n"
+        )));
+        assert!(script.ends_with("{ exit $LASTEXITCODE }\n"));
+        assert_eq!(old.argv[0], "powershell");
+        assert!(
+            old.script
+                .unwrap()
+                .1
+                .starts_with("\u{feff}$ErrorActionPreference = 'Stop'\nb\n")
+        );
+        assert_eq!(
+            bash.argv,
+            [
+                "bash",
+                "-e",
+                "-o",
+                "pipefail",
+                "C:/run/sentinel-step/step.sh"
+            ]
+        );
+        assert_eq!(bash.script.unwrap(), ("step.sh", "c".to_owned()));
+        let linux = full_spec().step_command(0, 0).unwrap();
+        assert_eq!(linux.script, None);
+    }
+
+    #[test]
+    fn a_job_beside_a_windows_job_goes_to_a_worker_that_knows_none() {
+        let text = "schema: 1\non: [push]\njobs:\n  l:\n    image: busybox\n    steps: [{id: s, run: a}]\n  w:\n    runs_on: {os: windows}\n    finalize: {run: b}\n    steps: [{id: s, run: c}]\n";
+        let mut spec = RunSpec::new(
+            PinnedSource::new("repo", SHA, None).unwrap(),
+            compile_str(text).unwrap(),
+        )
+        .unwrap();
+        let before = spec.clone();
+        let at = |name: &str| {
+            spec.pipeline
+                .jobs
+                .iter()
+                .position(|j| j.name == name)
+                .unwrap()
+        };
+        let (linux, windows) = (at("l"), at("w"));
+        assert!(!spec.without_windows_shells(windows));
+        assert_eq!(spec, before);
+        assert!(spec.without_windows_shells(linux));
+        let job = &spec.pipeline.jobs[windows].spec;
+        let finalize = job.finalize.as_ref().unwrap();
+        assert_eq!((job.steps[0].shell, finalize.shell), (Shell::Sh, Shell::Sh));
+        assert_eq!(spec.pipeline.jobs[linux], before.pipeline.jobs[linux]);
+        assert!(!full_spec().without_windows_shells(0));
     }
 
     #[test]

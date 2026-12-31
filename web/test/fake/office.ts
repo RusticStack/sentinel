@@ -36,6 +36,7 @@ import type {
   StorageLimits,
   StoragePolicy,
   WaitingRetention,
+  Windows,
   WorkerSetup,
 } from "../../src/api/administration.ts";
 import { workflowRoute, workflows } from "./workflows.ts";
@@ -101,6 +102,7 @@ export interface Office {
   waiting: WaitingRetention[];
   platformStorage: PlatformStorage;
   backups: Backups;
+  windows: Windows;
   audit: PlatformAudit["events"];
   serviceLog: ServiceLog;
   flaky: FlakyTests;
@@ -378,6 +380,12 @@ export function office(now = Date.now()): Office {
       artifact_retention_ms: 90 * DAY,
       run_artifact_bytes: 4 * GIB,
       artifact_classes: { default_class: "standard", classes: [{ name: "long", max_age_ms: 90 * DAY, weight: 1 }, { name: "standard", max_age_ms: 30 * DAY, weight: 1 }] },
+    },
+    windows: { editions: ["ServerStandard", "ServerDatacenter"], key: { edition: "ServerDatacenter", ends_in: "EEE12", by: "Dana Reyes", set_ms: now - 3 * DAY },
+      images: [
+        { worker: id("wrk", 1), worker_name: "build-1", name: "server-2025", licence: { state: "trial", ends_ms: now + 171.5 * DAY }, refusal: "it is an evaluation, and this worker does not take jobs on one", failed: null, said_ms: now - 20_000, activation: null },
+        { worker: id("wrk", 2), worker_name: "build-2", name: "server-2025", licence: { state: "activated", edition: "ServerDatacenter", channel: "Volume:MAK" }, refusal: null, failed: null, said_ms: now - 20_000, activation: null },
+      ],
     },
     backups: {
       configured: true,
@@ -850,6 +858,22 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (a === "backups") {
       if (change) it.backups.scheduler!.running = true;
       return change ? ok({ started: true }, 202) : ok(it.backups);
+    }
+    if (a === "windows" && b === "images") {
+      if (wrong("windows")) return true;
+      const image = it.windows.images.find(({ worker }) => worker === path.split("/").at(-2))!;
+      if (image.licence.state === "refused" && !image.licence.kept && !body.another_activation) return invalid("invalid another_activation: this may use another activation of your key");
+      image.activation = { by: state.me.display_name, asked_ms: now, given: false };
+      return ok(it.windows);
+    }
+    if (a === "windows") {
+      if (method === "DELETE") return wrong("windows") || ((it.windows.key = null), ok({ removed: true }));
+      if (change) {
+        if (!/^([A-Z0-9]{5}-){4}[A-Z0-9]{5}$/i.test(body.key)) return invalid("key: it has five groups of five letters and digits");
+        if (wrong("windows")) return true;
+        it.windows.key = { edition: body.edition, ends_in: body.key.slice(-5).toUpperCase(), by: state.me.display_name, set_ms: now };
+      }
+      return ok(it.windows);
     }
     if (a === "audit") return page(it.audit);
     if (a === "service-log") return ok(it.serviceLog);

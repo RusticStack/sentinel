@@ -276,10 +276,33 @@ fn steers_the_shell(name: &str) -> bool {
         )
 }
 
+/// The same on Windows, where the names of variables have no case. These choose the programs and modules a shell finds.
+fn steers_a_windows_shell(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    steers_the_shell(&name)
+        || name.starts_with("PS")
+        || name.starts_with("PROGRAM")
+        || name.starts_with("COMMONPROGRAM")
+        || matches!(
+            name.as_str(),
+            "PATHEXT"
+                | "COMSPEC"
+                | "SYSTEMROOT"
+                | "SYSTEMDRIVE"
+                | "WINDIR"
+                | "USERPROFILE"
+                | "APPDATA"
+                | "LOCALAPPDATA"
+                | "ALLUSERSPROFILE"
+                | "TEMP"
+                | "TMP"
+        )
+}
+
 fn check_env(
     path: &str,
     env: &[(String, Template)],
-    needs: &[String],
+    job: &Job,
     inputs: &Inputs,
 ) -> Result<(), CompileError> {
     for (name, value) in env {
@@ -287,13 +310,17 @@ fn check_env(
             continue;
         }
         let path = format!("{path}.env.{name}");
-        if steers_the_shell(name) {
+        let steers = match job.runs_on.os {
+            Some(crate::schema::Os::Windows) => steers_a_windows_shell(name),
+            _ => steers_the_shell(name),
+        };
+        if steers {
             return Err(CompileError::Expression {
                 path,
                 message: "this variable takes no value from the run; use another name".to_owned(),
             });
         }
-        check_template(path, value, needs, inputs, Phase::Schedule)?;
+        check_template(path, value, &job.needs, inputs, Phase::Schedule)?;
     }
     Ok(())
 }
@@ -310,10 +337,10 @@ fn check_paths(path: &str, patterns: &[String]) -> Result<(), CompileError> {
 
 fn check_job(name: &str, job: &Job, inputs: &Inputs) -> Result<(), CompileError> {
     check_paths(&format!("jobs.{name}.paths"), &job.paths)?;
-    check_env(&format!("jobs.{name}"), &job.env, &job.needs, inputs)?;
+    check_env(&format!("jobs.{name}"), &job.env, job, inputs)?;
     if let Some(finalize) = &job.finalize {
         let path = format!("jobs.{name}.finalize");
-        check_env(&path, &finalize.env, &job.needs, inputs)?;
+        check_env(&path, &finalize.env, job, inputs)?;
     }
     if let Some(cond) = &job.condition {
         if cond.min_phase() > Phase::Schedule {
@@ -334,7 +361,7 @@ fn check_job(name: &str, job: &Job, inputs: &Inputs) -> Result<(), CompileError>
             });
         }
         let path = format!("jobs.{name}.steps.{}", s.id);
-        check_env(&path, &s.env, &job.needs, inputs)?;
+        check_env(&path, &s.env, job, inputs)?;
         if let Some(cond) = &s.condition {
             let mut refs = Vec::new();
             cond.referenced_needs(&mut refs);

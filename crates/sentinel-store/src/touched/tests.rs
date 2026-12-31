@@ -89,6 +89,8 @@ const QUIET_TABLES: &[&str] = &[
     "storage_cleanups",
     "storage_free",
     "retention_changes",
+    "windows_key",
+    "windows_images",
     "mail_settings",
     "mail_outbox",
 ];

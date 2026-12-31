@@ -3,6 +3,9 @@
 //! images that does not limit anonymous pulls by address.
 //! Runs only with SENTINEL_MICROVM_TESTS=1 and the setup that `tests/microvm.rs` needs.
 
+#[path = "support/monitor.rs"]
+mod monitor;
+
 use std::{
     path::PathBuf,
     sync::atomic::AtomicBool,
@@ -62,10 +65,12 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is required")))
     };
     let setup = Setup {
-        firecracker: path("SENTINEL_FIRECRACKER"),
+        monitor: monitor::monitor(),
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots,
+        warm_up: None,
+        guest_agent: None,
     };
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("source"), "checked out").unwrap();
@@ -97,6 +102,7 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
 impl Job {
     fn exec(&self, script: &str, timeout_secs: u64) -> Exit {
         let step = StepCommand {
+            script: None,
             argv: ["/bin/sh", "-ec", script].map(String::from).to_vec(),
             env: vec![("M".into(), M.into())],
             values: Vec::new(),

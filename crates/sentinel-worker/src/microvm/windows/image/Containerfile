@@ -1,0 +1,5 @@
+# What prepares the medium Windows is installed from and speaks to the machine that becomes the image.
+FROM docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends \
+    7zip ca-certificates curl dosfstools gdisk iproute2 jq mtools netcat-openbsd nftables openssh-client \
+    python3 python3-hivex util-linux wimtools && rm -rf /var/lib/apt/lists/*

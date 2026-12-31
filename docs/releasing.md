@@ -7,7 +7,7 @@ For whoever builds a release, and for whoever wants to check one. There has been
 | Archive | Contents |
 |---|---|
 | `sentinel-VERSION-ARCH-linux-server.tar.gz` | the controller, which [installs itself](deployment.md#install-the-controller); in `web/` the web interface with the Node that runs it; its service files and examples; and in `workers/` the worker packages it hands to machines that join |
-| `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker, the static first process of its sandboxes and its service file; on x86_64 also `microvm/` |
+| `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker, the static first process of its sandboxes and its service file; on x86_64 also [`microvm/`](#microvm-assets) |
 | `sentinel-VERSION-ARCH-linux-cli.tar.gz` | the command line alone |
 | `sentinel-VERSION-x86_64-windows-cli.zip` | the command line for Windows |
 | `SHA256SUMS`, `release-manifest.json` | the digests, for people and for programs |
@@ -29,14 +29,14 @@ A version with a dash becomes a pre-release. To repeat a release that failed, ru
 
 ## Build
 
-The same by hand, from a clean checkout of the release commit, on one x86_64 and one arm64 Linux machine, because nothing is cross-compiled:
+The same by hand, from a clean checkout of the release commit, on one x86_64 and one arm64 Linux machine, because the Linux programs are not cross-compiled:
 
 ```sh
-rustup target add "$(uname -m)-unknown-linux-musl"
+rustup target add "$(uname -m)-unknown-linux-musl" x86_64-pc-windows-msvc
 scripts/release/package.sh build --out dist
 ```
 
-`scripts/release/package.sh fetch-assets` once before that puts the pinned Node and, on x86_64, the [microVM assets](#microvm-assets) in place. The web interface is built with pnpm and Go. The programs need the glibc of the machine that built them or a newer one, and at least 2.39, so build on the oldest distribution they have to run on. For a test build, `--allow-dirty`, `--skip-microvm` and `--skip-web` leave requirements out; `sentinel server install` refuses a package without the web interface. On Windows:
+`scripts/release/package.sh fetch-assets` once before that puts the pinned Node and, on x86_64, the [microVM assets](#microvm-assets) in place; for Windows jobs it also needs [Microsoft's libraries](#the-agent-for-windows-jobs). The web interface is built with pnpm and Go. The programs need the glibc of the machine that built them or a newer one, and at least 2.39, so build on the oldest distribution they have to run on. For a test build, `--allow-dirty`, `--skip-microvm` and `--skip-web` leave requirements out; `sentinel server install` refuses a package without the web interface. On Windows:
 
 ```powershell
 scripts\release\package.ps1 -Out dist
@@ -45,13 +45,27 @@ scripts\release\package.ps1 -Out dist
 Then copy all archives into one directory and, in a checkout of the same commit:
 
 ```sh
-scripts/release/package.sh assemble --out dist   # puts the worker packages into the server packages and writes the digests
+scripts/release/package.sh assemble --out dist   # puts the workers into the server packages and writes the digests
 scripts/release/package.sh verify --out dist
 ```
 
 `verify` checks the digests, that every expected file is there, that each package was built from the manifest's commit, and that the Linux binaries of this architecture start.
 
 The same binaries always give the same archive. The binaries themselves are not claimed to be reproducible.
+
+### The agent for Windows jobs
+
+A worker for [Windows jobs](windows-jobs.md) carries `sentinel-agent.exe`. It is built on Linux together with the other packages, so nobody needs a Windows to begin: the package comes first, and with the agent in it `sentinel-worker windows-image` makes the first Windows. The compiler and the linker are Rust's own. What Rust does not have are Microsoft's libraries: the C runtime that is linked into the program, and those that name the functions of Windows. Read Microsoft's terms for the [Build Tools for Visual Studio 2022](https://go.microsoft.com/fwlink/?LinkId=2179911) and the [Windows SDK](https://aka.ms/WinSDKLicenseURL). If you accept them:
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+scripts/release/package.sh fetch-assets --accept-microsoft-terms
+scripts/release/package.sh build --out dist
+```
+
+That downloads two archives of about 50 MB each from Microsoft, whose digests are in [`pins.env`](../scripts/release/pins.env). They stay in the assets and are in no package. Without them `build` says that there is no agent for Windows jobs, and everything else is built.
+
+The agent and the worker have to be of one commit. In one `build` they are; `assemble` refuses a `sentinel-VERSION-x86_64-windows-agent.zip` of another. The time and the place of a build are not in the file: the same commit, compiler and libraries give the same bytes.
 
 ## Install a build of your own
 
@@ -61,11 +75,14 @@ Without a release, the packages come from a commit. On a Linux machine with Rust
 git clone <repository> sentinel && cd sentinel
 rustup target add "$(uname -m)-unknown-linux-musl"
 scripts/release/package.sh fetch-assets        # once; builds the guest kernel in a container, which takes some minutes
+                                               # for Windows jobs with --accept-microsoft-terms
 scripts/release/package.sh build --out dist
 scp dist/sentinel-*-linux-server.tar.gz ci.example.com:
 ```
 
 That one file is the whole installation: the controller, the web interface with its Node, and the worker package that machines download when they join. From here on it is [onboarding](onboarding.md), step 1. The packages serve the architecture they were built on. For workers of the other one, build there too and `assemble` first, as above.
+
+For [Windows jobs](windows-jobs.md) the worker also needs [an agent for Windows](#the-agent-for-windows-jobs), which the same build makes once it has Microsoft's libraries.
 
 [Runner mode](runner-mode.md) needs an image as well, which every worker pulls by its digest: [build and publish one](runner-images.md#build-and-publish-one).
 
@@ -143,19 +160,22 @@ python3 -I scripts/release/verify-manifest.py dist/release-manifest.json --dir d
 
 ## microVM assets
 
-The x86_64 worker package carries in `microvm/` what Firecracker needs. The installer sets the keys on a machine with KVM:
+The x86_64 worker package carries in `microvm/` what virtual machines need. The installer sets the keys of `[microvm]` on a machine with KVM; those of `[microvm.windows]` are [the operator's](windows-jobs.md):
 
-| File | Key in `[microvm]` |
+| File | Key |
 |---|---|
-| `firecracker`, unchanged from its project | `firecracker` |
-| `vmlinux`, the guest's kernel | `kernel` |
+| `firecracker`, unchanged from its project | `[microvm] firecracker` |
+| `vmlinux`, the guest's kernel | `[microvm] kernel` |
+| `cloud-hypervisor`, unchanged from its project | `[microvm.windows] cloud_hypervisor` |
+| `CLOUDHV.fd`, its firmware, unchanged from its project | `[microvm.windows] firmware` |
+| `sentinel-agent.exe`, [built from this repository](#the-agent-for-windows-jobs) | `[microvm.windows] agent` |
 
 The arm64 package has none: the guest kernel is configured for x86_64 only. `sentinel worker --check` says `microvm=ready` or names everything that is missing.
 
 To build them:
 
 ```sh
-scripts/release/package.sh fetch-assets --assets assets   # downloads Node and Firecracker, checks them, and builds the kernel in a container
+scripts/release/package.sh fetch-assets --assets assets   # downloads what is not built here, checks it, and builds the kernel in a container
 scripts/release/package.sh build --out dist --assets assets
 ```
 
@@ -177,4 +197,4 @@ These need `cargo-deny` and `cargo-about` in the versions that [CI](../.github/w
 
 ### Bundled binaries
 
-Firecracker (Apache-2.0), Node (MIT and the licences of its parts, in `web/NODE-LICENSE`) and the Linux kernel (GPL-2.0-only) are the only programs in a release that are not built from this repository. A new one needs its pin in `pins.env`, an entry in the manifest's `helpers` and a line here.
+Firecracker (Apache-2.0), Cloud Hypervisor (Apache-2.0 and BSD-3-Clause) and its firmware (BSD-2-Clause-Patent), Node (MIT and the licences of its parts, in `web/NODE-LICENSE`) and the Linux kernel (GPL-2.0-only) are the only programs in a release that are not built from this repository. A new one needs its pin in `pins.env`, an entry in the manifest's `helpers` and a line here.

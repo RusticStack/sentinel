@@ -190,6 +190,9 @@ pub enum ClientMessage {
         attempt: [u8; 16],
         frames: u32,
     },
+    /// The image of this worker's Windows jobs, first of all after the profile and on every change
+    /// ([`sentinel_protocol::windows::WINDOWS_IMAGES`]).
+    WindowsImage(sentinel_protocol::windows::Image),
 }
 
 pub(super) struct LogRef<'a> {
@@ -450,6 +453,12 @@ pub enum ServerMessage {
         attempt: [u8; 16],
         ms: u64,
     },
+    /// Activate the Windows image `image` with this key, once. How it goes is in what the worker says of the image.
+    ActivateWindows {
+        image: String,
+        edition: String,
+        key: sentinel_protocol::secrets::SecretBytes,
+    },
 }
 
 /// A runner lease as the wire states it: what the worker needs to accept or refuse one, and nothing
@@ -482,6 +491,7 @@ impl SensitiveFrame for ServerMessage {
             self,
             ServerMessage::SecretChunk { .. }
                 | ServerMessage::RunnerConfig { .. }
+                | ServerMessage::ActivateWindows { .. }
                 | ServerMessage::CheckoutSource { .. }
         )
     }

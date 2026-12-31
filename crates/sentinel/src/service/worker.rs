@@ -13,7 +13,11 @@ use sentinel_worker::{
     attempt::Verdict,
     executor::{Executor, Notice},
     host::Selection,
-    microvm::{Setup, net::Guard},
+    microvm::{
+        Setup,
+        net::Guard,
+        windows::{Order, Windows},
+    },
     podman::Network,
     runner::Sandbox,
 };
@@ -77,11 +81,19 @@ pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
             (Err(why), _) => format!("unavailable: {why}"),
         });
     let selection = select(config, setup.as_ref())?;
+    let windows = windows(config).map(|windows| {
+        match windows.check(&config.common.data_dir, sentinel_core::UnixMillis::now()) {
+            Ok(_) if selection.windows => " windows=ready".to_owned(),
+            Ok(_) => " windows=unavailable: microVMs cannot run here".to_owned(),
+            Err(why) => format!(" windows=unavailable: {why}"),
+        }
+    });
     let mut text = format!(
-        "controller={} controller_fingerprint={}{}; {}",
+        "controller={} controller_fingerprint={}{}{}; {}",
         config.controller,
         hex32(&config.fingerprint),
         microvm.map_or_default(|status| format!(" microvm={status}")),
+        windows.unwrap_or_default(),
         sentinel_worker::host::report(&selection, absent.as_ref())
     );
     for fault in write_faults(&config.common.data_dir) {
@@ -188,11 +200,78 @@ fn stop(running: Running, reason: Reason) -> Result<(), Error> {
 
 fn setup(config: &WorkerConfig) -> Option<Setup> {
     config.microvm.as_ref().map(|files| Setup {
-        firecracker: files.firecracker.clone(),
+        monitor: sentinel_worker::microvm::Monitor::Firecracker(files.firecracker.clone()),
         kernel: files.kernel.clone(),
         agent: sentinel_worker::step_agent::program().to_owned(),
+        guest_agent: None,
         snapshots: true,
+        warm_up: None,
     })
+}
+
+fn windows(config: &WorkerConfig) -> Option<Windows> {
+    let files = config.microvm.as_ref()?.windows.as_ref()?;
+    Some(Windows {
+        cloud_hypervisor: files.cloud_hypervisor.clone(),
+        firmware: files.firmware.clone(),
+        agent: files.agent.clone(),
+        image: files.image.clone(),
+        trial: files.trial,
+    })
+}
+
+pub fn windows_image(
+    config: &WorkerConfig,
+    args: &crate::cli::WindowsImageArgs,
+) -> Result<(), Error> {
+    let windows = windows(config).ok_or_else(|| {
+        Error::config("the worker's configuration has no [microvm.windows], which names the files and the image")
+    })?;
+    if args.discard_activation {
+        let discarded =
+            sentinel_worker::microvm::windows::discard_activation(&config.common.data_dir)
+                .map_err(|error| Error::runtime(error.to_string()))?;
+        sentinel::outln!(
+            "{}",
+            if discarded {
+                "the copy is gone, and its activation with it"
+            } else {
+                "no copy is kept"
+            }
+        );
+        return Ok(());
+    }
+    if !args.accept_microsoft_terms {
+        return Err(Error::config(
+            "this installs Microsoft's software: read its terms, then add --accept-microsoft-terms",
+        ));
+    }
+    let order = Order {
+        name: args.name.clone().unwrap_or_else(|| windows.image.clone()),
+        medium: args.medium.clone(),
+        build_tools: args.build_tools,
+        rust: args.rust.clone(),
+        more: args.script.clone(),
+    };
+    // As for a job: what is on this machine and beside it, and the controller, is out of reach.
+    let guard = Guard {
+        link: config
+            .controller
+            .resolve()
+            .map_err(|error| Error::runtime(format!("the address of the controller: {error}")))?
+            .into(),
+        private: match &config.job_network {
+            Network::Egress(guard) => Arc::clone(&guard.private),
+            Network::None => Arc::default(),
+        },
+    };
+    let image = windows
+        .build(&config.common.data_dir, &order, &guard, &mut |line| {
+            sentinel::outln!("{line}");
+        })
+        .map_err(|error| Error::runtime(error.to_string()))?;
+    sentinel::outln!("image {} is ready", image.name);
+    Ok(())
 }
 
 /// Detects the machine's virtualization and picks the default executor.
@@ -207,7 +286,11 @@ fn select(config: &WorkerConfig, setup: Option<&Setup>) -> Result<Selection, Err
         virtualization,
         absent.as_ref(),
         microvm_ready,
-        false,
+        // Whether its image takes jobs can change while the worker runs, so the link asks for that.
+        config
+            .microvm
+            .as_ref()
+            .is_some_and(|files| files.windows.is_some()),
     )
     .map_err(Error::config)?;
     tracing::info!(
@@ -288,6 +371,7 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let runtime = sentinel_worker::attempt::Runtime {
         default: Some(selection.default),
         microvm: setup.filter(|_| selection.microvm).map(Arc::new),
+        windows: windows(config).filter(|_| selection.windows).map(Arc::new),
         overlays: false,
     };
     let settings = sentinel_link::worker::Config {
@@ -526,6 +610,12 @@ fn executor(
                 stats,
             } => {
                 tracing::warn!(event = "cache_costly_hit", attempt = %attempt, reason = costly.as_str(), copied_bytes = stats.copied_bytes, bytes = stats.bytes, lock_wait_ns = ?stats.lock_wait_ns, clone_ns = ?stats.clone_ns, "nominal hit paid rebuild-scale restore cost (docs/cache.md)");
+            }
+            Notice::Windows(Ok(())) => {
+                tracing::info!(event = "windows_ready", "this worker takes Windows jobs");
+            }
+            Notice::Windows(Err(why)) => {
+                tracing::warn!(event = "windows_refused", reason = %why, "this worker takes no Windows jobs");
             }
             Notice::OfferRefused {
                 attempt,

@@ -268,9 +268,9 @@ impl Sandbox {
         }
     }
 
-    /// Watches the attempt's workspace, its job `/tmp` and what it changes in its system together against `limit` bytes while
-    /// its steps run, when the sandbox has no size bound of its own. Rootless Podman can bound none of them, so the guard measures them ([`crate::quota`]); a microVM's disk is a scratch image of
-    /// exactly the declared size.
+    /// Watches the attempt's workspace, its job `/tmp` and what it changes in its system together against `limit` bytes
+    /// while its steps run, when the sandbox has no size bound of its own. Rootless Podman can bound none of them, so the
+    /// guard measures them ([`crate::quota`]); a Linux microVM's disk is a scratch image of exactly the declared size.
     pub fn guard_storage(&self, workspace: &Path, limit: u64) -> Option<crate::quota::Guard> {
         self.guard_storage_with(workspace, limit, None)
     }
@@ -288,8 +288,13 @@ impl Sandbox {
                 let paths = self.storage(workspace, outputs);
                 Some(crate::quota::Guard::start(paths, limit, c.stopper()))
             }
-            Sandbox::Vm(_) => None,
+            Sandbox::Vm(vm) => vm.guard_storage(limit),
         }
+    }
+
+    /// Whether the steps run on Windows.
+    pub fn is_windows(&self) -> bool {
+        matches!(self, Sandbox::Vm(vm) if vm.is_windows())
     }
 
     /// The directories on the worker's disk that a container's steps write to.

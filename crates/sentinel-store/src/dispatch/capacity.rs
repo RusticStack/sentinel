@@ -350,7 +350,9 @@ impl WorkerFacts {
     pub(super) fn reserved(&self, memory: i64, job: i64) -> i64 {
         match u64::try_from(memory) {
             Ok(asked) if in_microvm(job, self.runtime) => {
-                i64::try_from(sentinel_protocol::microvm::reserved_bytes(asked)).unwrap_or(i64::MAX)
+                let counted = asked.saturating_add(system_bytes(job) as u64);
+                i64::try_from(sentinel_protocol::microvm::reserved_bytes(counted))
+                    .unwrap_or(i64::MAX)
             }
             _ => memory,
         }
@@ -430,15 +432,25 @@ fn in_microvm(job: i64, worker: i64) -> bool {
     }
 }
 
+/// What a VM of a job that requires `job` is counted with beside what the job asked for (the SQL in `vm_job_sql`).
+fn system_bytes(job: i64) -> i64 {
+    use sentinel_protocol::{microvm, negotiate::Capabilities as C};
+    match C(job as u64).contains(C::OS_WINDOWS) {
+        true => microvm::WINDOWS as i64,
+        false => 0,
+    }
+}
+
 /// The most memory a job that requires `job` may ask for to fit into `room` bytes of such a worker.
 pub(super) fn largest_job(room: i64, job: i64, worker: i64) -> i64 {
     if in_microvm(job, worker) {
-        largest_vm_job(room)
+        largest_vm_job(room) - system_bytes(job)
     } else {
         room
     }
 }
 
+/// The same of a job on Linux in a microVM.
 pub(super) fn largest_vm_job(room: i64) -> i64 {
     u64::try_from(room).map_or(room, |room| {
         sentinel_protocol::microvm::largest_job(room) as i64

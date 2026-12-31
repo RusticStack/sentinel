@@ -10,7 +10,9 @@ publish.workspace = true
 
 [dependencies]
 sentinel-core = { path = "../sentinel-core" }
+blake3 = { workspace = true, optional = true }
 crc32fast.workspace = true
+getrandom = { workspace = true, optional = true }
 postcard.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
@@ -24,6 +26,8 @@ rustix = { workspace = true, optional = true }
 [features]
 # The tar streams the worker and the guest agent exchange directories in.
 archive = ["dep:rustix", "dep:tar"]
+# How a worker and the agent of a Windows machine prove themselves to each other.
+agent-auth = ["dep:blake3", "dep:getrandom"]
 
 [dev-dependencies]
 tempfile.workspace = true

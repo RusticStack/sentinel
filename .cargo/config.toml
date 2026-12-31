@@ -12,6 +12,9 @@ advisories = "deny --locked check advisories"
 
 # Linux-only role commands; portable checks above intentionally omit role features.
 lint-linux = "clippy --locked --workspace --all-targets --all-features -- -D warnings"
+# What runs in the machines of Windows jobs, which nothing above compiles. It needs no linker, only
+# `rustup target add x86_64-pc-windows-msvc`.
+lint-windows = "clippy --locked --package sentinel-agent --all-targets --target x86_64-pc-windows-msvc -- -D warnings"
 test-server = "nextest run --locked --workspace --no-fail-fast --features server"
 test-worker = "nextest run --locked --workspace --no-fail-fast --features worker"
 test-linux = "nextest run --locked --workspace --no-fail-fast --all-features"
@@ -33,6 +36,10 @@ LIBSQLITE3_FLAGS = """
 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE
 -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5
 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX"""
+
+# A Windows that was just installed has no runtime of Visual C++, and the agent of its machines has to start there.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
 
 # A new or updated dependency must have been public for a week, so that a hijacked release is found and
 # yanked before it is taken. An urgent fix overrides it: CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE=0.

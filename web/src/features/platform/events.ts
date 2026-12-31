@@ -63,6 +63,9 @@ const EVENTS: Record<string, string> = {
   "storage-cleanup-called-off": "Called a clean-up off",
   "retention-shortened": "Shortened how long logs or artifacts are kept",
   "retention-called-off": "Called a shorter time off",
+  "windows-key-set": "Product key for Windows stored",
+  "windows-key-removed": "Product key for Windows removed",
+  "windows-activation-asked": "Had a Windows image activated",
 };
 
 export function eventWords(event: string): string {

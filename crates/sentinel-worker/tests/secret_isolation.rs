@@ -447,6 +447,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         &Store::Shared,
     );
     let step = |script: &str| sentinel_pipeline::run::StepCommand {
+        script: None,
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: Vec::new(),
         workdir: None,

@@ -9,8 +9,10 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, UnixMillis, WorkerId};
-use sentinel_protocol::negotiate::MAX_CANCEL_PUSH;
-use sentinel_store::{Wake, approvals, dispatch, locks, sweep::Swept, workers};
+use sentinel_protocol::{negotiate::MAX_CANCEL_PUSH, windows::WINDOWS_IMAGES};
+use sentinel_store::{
+    Wake, approvals, dispatch, locks, sweep::Swept, windows_images, windows_key, workers,
+};
 
 use super::{Inner, Peer, deferred::shield};
 use crate::session;
@@ -148,6 +150,7 @@ impl Inner {
         let exposure_told = self.exposure_pass();
         self.placement_pass();
         self.disk_pass();
+        self.activation_pass();
         self.prefetch_pass() && exposure_told
     }
 
@@ -257,6 +260,47 @@ impl Inner {
             }
         }
         told
+    }
+
+    /// Sends the key for the Windows images to the workers whose image an administrator has activated. That it was sent is
+    /// written down first: a controller that stops in between has nothing activated twice.
+    fn activation_pass(&self) {
+        let waiting = match self.store.read(windows_images::waiting) {
+            Ok(waiting) => waiting,
+            Err(e) => return self.failed(true, "windows activation", &e),
+        };
+        for (worker, image) in waiting {
+            let peer = self.peer(worker);
+            let Some(peer) = peer.filter(|peer| peer.protocol >= WINDOWS_IMAGES) else {
+                continue;
+            };
+            let master = self
+                .source_key
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let Some(master) = master else { return };
+            let (edition, key) = match self.store.read(|c| windows_key::open(c, &master)) {
+                Ok(Some(found)) => found,
+                Ok(None) => return,
+                Err(e) => return self.failed(false, "windows activation", &e),
+            };
+            match self.write_store(move |tx| windows_images::give(tx, worker, UnixMillis::now())) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => return self.failed(true, "windows activation", &e),
+            }
+            let message = session::ServerMessage::ActivateWindows {
+                image,
+                edition,
+                key,
+            };
+            // Any other failure may have come after the worker had it. It ends the session, and the next one says how the
+            // image is.
+            if session::push(&peer.sender, &message).is_err_and(|e| session::is_busy(&e)) {
+                let _ = self.write_store(move |tx| windows_images::not_given(tx, worker));
+            }
+        }
     }
 
     /// A worker states its disk only when it moved by [`session::disk_slack`]. Where a job may wait for no more than that,

@@ -60,6 +60,8 @@ fn fill(store: &Store, dir: &std::path::Path) {
         compile_str(&format!("{PIPELINE}{ASKS}")).unwrap(),
     )
     .unwrap();
+    let windows = "AAAAA-BBBBB-CCCCC-DDDDD-EEE12";
+    let windows = crate::windows_key::Sealed::new(&key, "ServerStandard", windows).unwrap();
     store
         .writer()
         .write(move |tx| {
@@ -106,6 +108,13 @@ fn fill(store: &Store, dir: &std::path::Path) {
             };
             intake::accept(tx, repo, &delivery, None, NOW)?;
             crate::forge_repos::set_default_branch(tx, repo, Some("main"))?;
+            crate::windows_key::set(
+                tx,
+                crate::registration::Authority::HostLocal,
+                Some(root),
+                &windows,
+                NOW,
+            )?;
             let pushed = crate::overview::Pushed {
                 tenant,
                 repo,
@@ -153,6 +162,16 @@ fn fill(store: &Store, dir: &std::path::Path) {
             };
             dispatch::report_capacity(tx, worker, capacity)?;
             dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, NOW)?.unwrap();
+            let image = sentinel_protocol::windows::Image {
+                name: "server".into(),
+                id: format!("sha256:{}", "b".repeat(64)),
+                licence: sentinel_protocol::windows::Licence::Trial { ends_ms: NOW.0 },
+                refusal: None,
+                activating: false,
+                failed: None,
+            };
+            crate::windows_images::said(tx, worker, &image, NOW)?;
+            crate::windows_images::ask(tx, local, Some(root), worker, false, NOW)?;
             let level = Level::Repo(tenant, repo);
             shorter::wait(tx, &local, level, Kind::Logs, Some(86_400_000), NOW)?;
             Ok(())
@@ -261,6 +280,7 @@ fn an_upgrade_keeps_every_row_even_of_a_table_it_rebuilds() {
         "approvals",
         "retention_changes",
         "github_commits",
+        "windows_key",
     ] {
         let filled = before
             .iter()
