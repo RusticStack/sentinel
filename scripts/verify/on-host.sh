@@ -8,7 +8,8 @@
 # account. <name> picks a persistent checkout on the host, so repeated runs build incrementally; use one per
 # line of work, and -d removes it once the work is merged. What one name has compiled, the others reuse (mbx).
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
-# exclusively, for measurements. The first line of the output says which commit of which worktree was checked out.
+# exclusively, for measurements. Without -H it runs on reference; -H kvm is for what needs KVM.
+# The first line of the output says which commit of which worktree was checked out.
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
 # one and reference two, and the others wait in the order they came and say who is on. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
@@ -32,7 +33,8 @@ set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
-host=kvm lock=-s force=0 end=0 plain=0
+# Not kvm: that one also runs the controller, so nothing is to land there because nobody named a host.
+host=reference lock=-s force=0 end=0 plain=0
 while getopts H:xfpkdh opt; do
   case $opt in H) host=$OPTARG ;; x) lock=-x ;; f) force=1 ;; p) plain=1 ;; k) end=1 ;; d) end=2 ;; *) usage ;; esac
 done
