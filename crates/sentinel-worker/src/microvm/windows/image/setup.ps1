@@ -38,6 +38,9 @@ New-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Forc
 Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' EnableFirstLogonAnimation 0
 Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' DisableCAD 1
 Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' LongPathsEnabled 1
+# Any user may make symbolic links. Windows lets them only in this mode, and only programs that ask for it.
+$d='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+New-Item $d -Force | Out-Null; Set-ItemProperty $d AllowDevelopmentWithoutDevLicense 1 -Type DWord
 Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' RealTimeIsUniversal 1 -Type DWord
 Say 'defender'
 Uninstall-WindowsFeature Windows-Defender | Out-String | Write-Output

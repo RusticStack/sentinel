@@ -146,12 +146,13 @@ settled() {
   for n in 1 2 3; do
     ended=0
     # shellcheck disable=SC2016
-    there '$until = (Get-Date).AddMinutes(15); $cbs = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing"; $quiet = 0; while ((Get-Date) -lt $until) { $s = Get-Service TrustedInstaller; if ($s.Status -ne "Stopped" -or (Get-Process TiWorker, OOBEFodSetup -ErrorAction Ignore)) { $quiet = 0 } elseif ((++$quiet) -gt 25) { if ((Test-Path "$cbs\RebootPending") -or (Test-Path "$cbs\PackagesPending")) { exit 3 }; if ($s.StartType -eq "Manual") { exit 0 } }; Start-Sleep 3 }; exit 1' || ended=$?
+    there '$until = (Get-Date).AddMinutes(45); $cbs = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing"; $quiet = 0; while ((Get-Date) -lt $until) { $s = Get-Service TrustedInstaller; if ($s.Status -ne "Stopped" -or (Get-Process TiWorker, OOBEFodSetup -ErrorAction Ignore)) { $quiet = 0 } elseif ((++$quiet) -gt 25) { if ((Test-Path "$cbs\RebootPending") -or (Test-Path "$cbs\PackagesPending")) { exit 3 }; if ($s.StartType -eq "Manual") { exit 0 } }; Start-Sleep 3 }; exit 1' || ended=$?
     [ $ended != 0 ] || return 0
     [ $ended = 3 ] || break
     there 'Restart-Computer -Force' || true
     sleep 20
-    answers 600
+    # Updates finish before it lets anybody in.
+    answers 2400
   done
   fail "Windows does not come to rest"
 }
