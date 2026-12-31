@@ -704,6 +704,12 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                     before.pack_changes(Path::new(&root), out).map(drop)
                 })?;
             }
+            Request::Disposable => send(
+                &writer,
+                &Reply::Failed {
+                    message: "only Windows is asked not to wait for its disk".into(),
+                },
+            )?,
             Request::Caches {
                 sectors,
                 paths,

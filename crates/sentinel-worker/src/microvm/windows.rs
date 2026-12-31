@@ -25,7 +25,7 @@ use sentinel_core::{AttemptId, UnixMillis};
 use sentinel_protocol::summary::GuestImageRecord;
 
 use super::{
-    DIR, GuestImage, ImageLease, Monitor, Mount, Network, SYSTEMCTL, Setup, System, Vm,
+    DIR, Disk, GuestImage, ImageLease, Monitor, Mount, Network, SYSTEMCTL, Setup, System, Vm,
     canceled_start, memory, qcow2, snapshot, undo_start, vm_dir,
 };
 use crate::{Error, Result, podman::Limits};
@@ -280,6 +280,7 @@ pub fn start(
         workspace,
         mounts,
         network,
+        Disk::Disposable,
         cancel,
     )
 }
@@ -295,6 +296,7 @@ fn boot(
     workspace: &Path,
     mounts: &[Mount],
     network: Network,
+    disk: Disk,
     cancel: &AtomicBool,
 ) -> Result<Vm> {
     let shape = snapshot::Shape {
@@ -334,6 +336,7 @@ fn boot(
         workspace,
         mounts,
         network,
+        disk,
         cancel,
         &dir,
     );

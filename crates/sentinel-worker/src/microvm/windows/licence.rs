@@ -24,7 +24,7 @@ use sentinel_protocol::{agent::SYSTEM, secrets::SecretBytes};
 use super::{DISK, Image, Licence, Windows, build, paid::Paid};
 use crate::{
     Error, Result,
-    microvm::{Network, SCRUB, Vm, qcow2::Overlay, snapshot::clone_file, templates},
+    microvm::{Disk, Network, SCRUB, Vm, qcow2::Overlay, snapshot::clone_file, templates},
     podman::{Exit, Limits},
     sync_dir,
 };
@@ -40,7 +40,13 @@ const MAX_REASON: usize = 400;
 const WRITTEN: u64 = 20 << 30;
 
 /// The key is in the environment of this one process. DISM takes it only as an argument, and writes that to its log.
-const CONVERT_SCRIPT: &str = include_str!("image/convert.ps1");
+/// Whatever the image says, Windows waits for its disk from the first machine on.
+const CONVERT_SCRIPT: &str = concat!(
+    "try { & {\n",
+    include_str!("image/flush.ps1"),
+    "} on } catch { \"Error: $_\"; exit 1 }\n",
+    include_str!("image/convert.ps1")
+);
 const CLEAR_SCRIPT: &str = concat!(
     include_str!("image/key.ps1"),
     include_str!("image/clear.ps1"),
@@ -460,6 +466,8 @@ impl Windows {
             empty,
             &[],
             network,
+            // What Microsoft answers has to be on it.
+            Disk::AsItIs,
             &false.into(),
         )?;
         vm.user = SYSTEM.to_owned();
@@ -736,6 +744,9 @@ mod tests {
         });
         assert!(why.unwrap().unwrap().contains("still in HKLM"));
         assert_eq!(scripts, [CONVERT_SCRIPT, CLEAR_SCRIPT, STATE_SCRIPT]);
+        // An activation that is not on the disk is lost with the power.
+        let waits = CONVERT_SCRIPT.find("\n} on } catch").unwrap();
+        assert!(waits < CONVERT_SCRIPT.find("dism.exe").unwrap());
     }
 
     const UNLICENSED: &str = "state 5 0 ServerDatacenter Volume:MAK";

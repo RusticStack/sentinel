@@ -16,7 +16,7 @@ pub mod auth;
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 
 /// The word on the guest's kernel command line that says its third drive has a Docker engine, which the agent starts.
 pub const ENGINE_ARG: &str = "sentinel.engine";
@@ -151,6 +151,9 @@ pub enum Request {
         paths: Vec<String>,
         workspace: bool,
     },
+    /// Nobody wants the disk of this Windows machine once it has ended, so Windows need not wait until something is on it.
+    /// Answers `Done` or `Failed`.
+    Disposable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

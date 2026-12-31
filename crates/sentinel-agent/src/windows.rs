@@ -13,9 +13,10 @@ use std::{
     fs,
     io::{self, BufReader},
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
-    os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket},
+    os::windows::io::{AsRawHandle, AsRawSocket, FromRawSocket, OwnedSocket},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    ptr::null_mut,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -26,7 +27,9 @@ use std::{
 
 use sentinel_protocol::agent::{self, Reply, Request, Stream, auth};
 use windows_sys::Win32::{
-    Foundation::SYSTEMTIME, Networking::WinSock, System::SystemInformation::SetSystemTime,
+    Foundation::SYSTEMTIME,
+    Networking::WinSock,
+    System::{IO::DeviceIoControl, SystemInformation::SetSystemTime},
 };
 
 use crate::{
@@ -364,6 +367,7 @@ fn serve(stream: TcpStream, machine: &Machine) -> io::Result<()> {
                     message: "there is no drive with caches in a Windows machine".into(),
                 },
             )?,
+            Request::Disposable => send(&writer, &answer(trust_disk(), "disk"))?,
             Request::Shutdown => {
                 let asked = std::process::Command::new("C:\\Windows\\System32\\shutdown.exe")
                     .args(["/s", "/t", "0", "/f"])
@@ -376,6 +380,48 @@ fn serve(stream: TcpStream, machine: &Machine) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Has Windows take its disk for one that loses nothing without power. It then no longer waits until the disk has confirmed
+/// what was written, and each of these confirmations is a commit of the host's file system.
+fn trust_disk() -> io::Result<()> {
+    /// `IOCTL_DISK_SET_CACHE_SETTING` of `ntdddisk.h`.
+    const SET: u32 = 0x7C0E4;
+    /// `DISK_CACHE_SETTING` there.
+    #[repr(C)]
+    struct Setting {
+        version: u32,
+        state: i32,
+        power_protected: bool,
+    }
+    let setting = Setting {
+        version: size_of::<Setting>() as u32,
+        state: 0,
+        power_protected: true,
+    };
+    // A machine has one disk.
+    let disk = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\PhysicalDrive0")?;
+    let mut returned = 0;
+    // SAFETY: the disk is open, `setting` has the size given and outlives the call, and nothing is given back.
+    let set = unsafe {
+        DeviceIoControl(
+            disk.as_raw_handle(),
+            SET,
+            (&raw const setting).cast(),
+            size_of_val(&setting) as u32,
+            null_mut(),
+            0,
+            &raw mut returned,
+            null_mut(),
+        )
+    };
+    match set {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// Where a path of the worker's is in this machine.

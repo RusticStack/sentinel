@@ -126,6 +126,16 @@ const WARM_UP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Whether a guest waits until its disk has what it wrote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disk {
+    /// As its system does by itself.
+    AsItIs,
+    /// It does not: nobody wants the disk once the VM has ended. For Windows only; Firecracker keeps from the host what a
+    /// Linux guest asks of its disk.
+    Disposable,
+}
+
 /// The operator's `[microvm]` setup: the program that runs the guests, the pinned guest kernel and the static agent binary.
 #[derive(Clone, Debug)]
 pub struct Setup {
@@ -2325,6 +2335,7 @@ impl Vm {
                 workspace,
                 mounts,
                 network,
+                Disk::AsItIs,
                 cancel,
                 &dir,
             )
@@ -2346,6 +2357,7 @@ impl Vm {
         workspace: &Path,
         mounts: &[Mount],
         network: Network,
+        disk: Disk,
         cancel: &AtomicBool,
         dir: &Path,
     ) -> Result<Vm> {
@@ -2458,6 +2470,10 @@ impl Vm {
                 bytes: limits.memory_bytes,
             })?;
             vm.client.expect_done("memory limit")?;
+            if disk == Disk::Disposable {
+                vm.client.send(&Request::Disposable)?;
+                vm.client.expect_done("disk")?;
+            }
             if let Some(drive) = &vm.drive {
                 vm.put_drive(drive, &own, !views.is_empty())?;
             }
