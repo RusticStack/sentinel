@@ -222,6 +222,10 @@ sudo systemctl start sentinel-worker
 
 This ends running jobs. It works only if `losetup -l` shows 1 under `DIO` for `/var/lib/sentinel-worker.img`, which the installer switches on where the disk can do it: otherwise the machine's memory takes the data first and writes it out without a limit.
 
+What jobs have written and the limit holds back waits in memory, and every `fsync` on the worker's disk waits behind it. So each start of the worker also bounds how much may wait: 50 seconds of writing at the limit, at most half of what the machine lets wait for all its disks, and of that each job its part by its memory. Jobs then notice the limit while they write instead of afterwards. If you change the limit while the worker runs, set the bound again with `sudo sentinel-worker bound-writes`. It needs Linux 6.2; `sentinel worker --check` and the worker's journal (`writes_not_bounded`) say when it is missing.
+
+The bound does not cover direct I/O (`O_DIRECT`) of jobs in containers: a job that means to can queue more than the limit writes in minutes. A microVM's writes are all covered. Where `kernel.hung_task_panic` is set, a machine restarts when a process waits longer than `kernel.hung_task_timeout_secs`, and an `fsync` behind that queue does. On such a machine the worker's start also starts `sentinel-worker-guard.service`. When a process has waited for a third of that time, at most 40 seconds, it lifts the limit for a minute, or up to three while that same wait goes on, in which the queue reaches the disk as fast as the disk can, and says so in its journal. More than three lifts within an hour are a fault, which it names with the job's control group that wrote most. `sentinel worker --check` and the worker's journal also say when the guard is missing. Set or change the limit with `systemctl set-property`, as above: a number written to `io.max` by hand does not last.
+
 To find the number, start with 25 and double it. At each step let a job write for two minutes, because the disk of a rented machine takes a short burst much faster than what it takes for long, and look at the slowest of 100 commits beside it:
 
 ```sh

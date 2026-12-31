@@ -6,6 +6,7 @@
 //! starts the service. "Done" means that the service says it can run jobs, not that a process exists.
 
 mod enroll;
+mod guard;
 mod install;
 mod preflight;
 
@@ -51,11 +52,20 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
         let error = podman(&layout, &mut host, &args.args)?.exec();
         return Err(Failure::failed(format!("cannot run setpriv: {error}")));
     }
+    // Without the lock: an upgrade holds it while the service starts, which runs this.
+    match command {
+        WorkerHostCommand::BoundWrites => return bound_writes(&layout, &mut host),
+        WorkerHostCommand::GuardWrites => return guard::run(&layout, &mut host),
+        _ => {}
+    }
     // An upgrade that still has to fetch its release leaves the lock to the installer in that release.
     let fetches = matches!(&command, WorkerHostCommand::Upgrade(args) if args.source.is_none());
     let _lock = host::claim(&layout, &host, !fetches)?;
     match command {
-        WorkerHostCommand::Enroll(_) | WorkerHostCommand::Podman(_) => {
+        WorkerHostCommand::Enroll(_)
+        | WorkerHostCommand::Podman(_)
+        | WorkerHostCommand::BoundWrites
+        | WorkerHostCommand::GuardWrites => {
             unreachable!("handled above")
         }
         WorkerHostCommand::Install(args) => install::install(&layout, &mut host, &args),
@@ -80,6 +90,34 @@ fn account(host: &mut dyn host::Host) -> Result<String> {
         return Err(Failure::refused("no worker is installed on this machine"));
     }
     Ok(uid.out.trim().to_owned())
+}
+
+fn bound_writes(layout: &Layout, host: &mut dyn host::Host) -> Result<()> {
+    if !host.is_root() {
+        return Err(Failure::refused("run it as root, for example with sudo"));
+    }
+    let uid = host::ids(host, ACCOUNT)?.uid;
+    let Some(waiting) = host::disk::Waiting::at(&layout.data, uid) else {
+        host::say(
+            "writes",
+            "not bounded: the worker has no file system of its own",
+        );
+        return Ok(());
+    };
+    let bound = waiting.bound(host);
+    // It is needed all the more where the bound cannot be set.
+    guard::start(layout, host, &waiting)?;
+    match bound? {
+        Some(bytes) => host::say(
+            "writes",
+            format_args!("at most {} MB wait for the limited disk", bytes / 1_000_000),
+        ),
+        None => host::say(
+            "writes",
+            "not limited, so nothing bounds what waits for them",
+        ),
+    }
+    Ok(())
 }
 
 /// What can bring an image. This program then runs once more as the account, to see it onto the disk.

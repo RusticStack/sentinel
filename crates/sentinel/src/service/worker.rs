@@ -77,13 +77,24 @@ pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
             (Err(why), _) => format!("unavailable: {why}"),
         });
     let selection = select(config, setup.as_ref())?;
-    Ok(format!(
+    let mut text = format!(
         "controller={} controller_fingerprint={}{}; {}",
         config.controller,
         hex32(&config.fingerprint),
         microvm.map_or_default(|status| format!(" microvm={status}")),
         sentinel_worker::host::report(&selection, absent.as_ref())
-    ))
+    );
+    for fault in write_faults(&config.common.data_dir) {
+        text.push_str("\nfault: ");
+        text.push_str(&fault);
+    }
+    Ok(text)
+}
+
+fn write_faults(data_dir: &Path) -> Vec<String> {
+    let uid = rustix::process::geteuid().as_raw();
+    crate::host::disk::Waiting::at(data_dir, uid)
+        .map_or_default(|waiting| waiting.faults(&mut crate::host::System))
 }
 
 pub fn run(config: &WorkerConfig, supervisor: &Supervisor) -> Result<(), Error> {
@@ -614,6 +625,9 @@ fn executor(
             missing_bytes = missing,
             "the file with the worker's file system is not fully reserved: if this machine's disk fills up, the file system is damaged; `sudo sentinel-worker upgrade` reserves it"
         );
+    }
+    for fault in write_faults(data_dir) {
+        tracing::warn!(event = "writes_not_bounded", "{fault}");
     }
     executor.set_storage_budgets(budgets);
     executor.set_measured_disk(true);
