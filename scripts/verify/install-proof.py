@@ -1487,12 +1487,20 @@ for group, most in seen.items():
         if "microvm" not in self.kinds():
             return
         w.ok("cat >full.py", self.FULL)
-        *_, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", Path("/repo/docs/workers.md").read_text().split("## Beside other services")[1].split("\n## ")[0], re.S | re.M)
-        w.ok("set -e\n" + disk.replace("200G", "160G"))
-        # The limit is one of the disk below, and the loop device writes past the page cache.
-        w.ok("sudo losetup --direct-io=on $(findmnt -no SOURCE /var/lib/sentinel-worker); losetup --list --output NAME,DIO")
-        limit = "sudo systemctl set-property user-$(id -u sentinel-worker).slice 'IOWriteBandwidthMax=/var/lib {}M'"
+        # A cache may take a twentieth of the worker's disk, and the installation made a small one.
+        w.ok("""set -e
+sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker)
+sudo umount /var/lib/sentinel-worker
+sudo fallocate --length 160G /var/lib/sentinel-worker.img
+sudo e2fsck -fp /var/lib/sentinel-worker.img || [ $? = 1 ]
+sudo resize2fs /var/lib/sentinel-worker.img
+sudo systemctl restart sentinel-worker-disk""")
+        *_, limits, self.apart = re.findall(r"^```sh\n(.*?)^```$", Path("/repo/docs/workers.md").read_text().split("## Beside other services")[1].split("\n## ")[0], re.S | re.M)
+        # Then the limit on writes holds for the worker itself too.
+        w.ok("set -e\n" + limits.replace("sudo mkdir", "sudo mkdir -p"))
+        limit = 'd=$(findmnt -nro SOURCE /var/lib/sentinel-worker) && sudo systemctl set-property user-$(id -u sentinel-worker).slice IOWriteBandwidthMax= "IOWriteBandwidthMax=$d {}M" && sudo sentinel-worker bound-writes'
         w.ok(limit.format(100))
+        w.ok("losetup --list --output NAME,DIO,BACK-FILE; cat /sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice/io.max; df -h /var/lib/sentinel-worker")
         self.retry(lambda: w.ok("systemctl show sentinel-worker -p StatusText | grep 'connected to'"), 120)
         size = "    resources: {cpu: 3, memory: 8GiB, disk: 5GiB}\n    steps:"
         # Four that hold 1.9 GiB each. Beside them one writes, one computes, and one says how long the guest stood still.
@@ -1514,35 +1522,25 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
             run = self.wait(self.push(self.pipeline("microvm", "", json.dumps(command)).replace("    steps:", size), "a guest that is full"), limit=seconds + 600)
             most = w.ok("sudo touch /tmp/full.stop; for i in $(seq 20); do pgrep -f [f]ull.py >/dev/null || break; sleep 1; done; cat /tmp/full.out; sudo dmesg | grep -E 'oom-kill|Killed process' | tail -n 3")
             self.show(f"a job of 8 GiB in a microVM whose memory is in use writes for {seconds} s at {rate} MB/s", run["state"] == "passed", f"{time.monotonic() - began:.0f} s: {self.ended(run)}; {most}")
-        # What the worker brings in goes the same way before the first step, and fills the guest's memory with files.
+        # A job sees its cache at once, and what it reads of it fills the guest's memory with files.
         w.ok(limit.format(1000))
         brings = """    resources: {cpu: 3, memory: 4GiB, disk: 12GiB}
     cache:
       - {name: much, class: downloads, key: much, paths: [/cache/much]}
     steps:"""
-        cached = "ls /cache/much | wc -l; for n in 1 2 3 4 5 6 7; do [ -e /cache/much/$n ] || dd if=/dev/zero of=/cache/much/$n bs=1M count=1024 2>/dev/null || exit 1; done"
+        cached = "ls /cache/much | wc -l; cat /cache/much/* 2>/dev/null | wc -c; for n in 1 2 3 4 5 6 7; do [ -e /cache/much/$n ] || dd if=/dev/zero of=/cache/much/$n bs=1M count=1024 2>/dev/null || exit 1; done"
         pipeline = self.pipeline("microvm", "", json.dumps(cached)).replace("    steps:", brings)
         run = self.wait(self.push(pipeline, "fills a cache"), limit=900)
         self.show("a job fills a cache of 7 GiB", run["state"] == "passed", self.ended(run))
         self.retry(lambda: w.ok("! pgrep firecracker"), 900)
-        for rate in (100, 50):
-            w.ok(limit.format(rate))
-            w.ok("sudo rm -f /tmp/full.stop; sudo sh -c 'python3 full.py >/tmp/full.out 2>&1 </dev/null &'")
-            began = time.monotonic()
-            run = self.wait(self.push(pipeline, "a cache comes in"), limit=900)
-            took = time.monotonic() - began
-            most = w.ok("sudo touch /tmp/full.stop; for i in $(seq 600); do pgrep -f [f]ull.py >/dev/null || break; sleep 1; done; cat /tmp/full.out; sudo dmesg | grep -E 'oom-kill|Killed process' | tail -n 3")
-            ended = self.ended(run)
-            self.show(f"a cache of 7 GiB goes into a microVM of 4 GiB at {rate} MB/s", run["state"] == "passed" and "log: 7" in ended, f"{took:.0f} s: {ended}; {most}")
-        run = self.push(pipeline, "a cache comes in and its machine is killed")
-        self.retry(lambda: w.ok("[ $(cat /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/sentinel-vm*.scope/memory.stat | awk '$1 == \"file\" { print $2 }') -gt 500000000 ] && sudo pkill -KILL -x firecracker"), 120)
-
-        def told():
-            return self.api.call("GET", f"/api/v1/runs/{run}")["jobs"][0]["earlier"][0]["failure"]["message"]
-
-        told = self.retry(told, 60)
-        ended = self.wait(run)
-        self.show("a microVM that is killed while a cache goes in is named, and the job runs again", "killed from outside" in told and ended["state"] == "passed", f"{told}; {self.ended(ended)}")
+        w.ok(limit.format(50))
+        w.ok("sudo rm -f /tmp/full.stop; sudo sh -c 'python3 full.py >/tmp/full.out 2>&1 </dev/null &'")
+        began = time.monotonic()
+        run = self.wait(self.push(pipeline, "reads the cache"), limit=900)
+        took = time.monotonic() - began
+        most = w.ok("sudo touch /tmp/full.stop; for i in $(seq 600); do pgrep -f [f]ull.py >/dev/null || break; sleep 1; done; cat /tmp/full.out; sudo dmesg | grep -E 'oom-kill|Killed process' | tail -n 3")
+        ended = self.ended(run)
+        self.show("a job in a microVM of 4 GiB reads the cache of 7 GiB that another one left", run["state"] == "passed" and f"log: 7 {7 << 30}" in " ".join(ended.split()), f"{took:.0f} s: {ended}; {most}")
         w.ok(limit.format(1000))
         run = self.wait(self.push(self.pipeline("microvm", "", json.dumps("for n in 1 2 3 4 5 6 7 8; do tail /dev/zero & done; wait; exit 1")).replace("    steps:", size), "needs too much"))
         why = self.ended(run)
