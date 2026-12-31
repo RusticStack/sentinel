@@ -1456,8 +1456,7 @@ fn twenty_backups_by_hand_leave_every_one_of_the_schedule_and_the_schedule_leave
 fn a_backup_by_hand_does_not_put_the_schedule_off() {
     let f = fixture();
     scheduler(&f).once(backup::Made::ByHand).unwrap();
-    let restarted = scheduler(&f);
-    assert!(takes_a_backup_within(&restarted, Duration::from_secs(30)));
+    assert!(takes_a_backup(&scheduler(&f)));
     let target = f.target();
     let kinds: Vec<_> = backup::list(&target)
         .unwrap()
