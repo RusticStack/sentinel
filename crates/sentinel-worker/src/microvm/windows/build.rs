@@ -420,36 +420,52 @@ mod tests {
         }
     }
 
+    /// Runs `run` with a function of the script that makes the image and `stubs` for the machine. Its exit code and output.
+    fn ran(function: &str, stubs: &str, run: &str) -> (Option<i32>, String) {
+        let script = FILES.iter().find(|(n, _)| *n == "build.sh").unwrap().1;
+        let (_, body) = script.split_once(&format!("\n{function}() {{")).unwrap();
+        let (body, _) = body.split_once("\n}\n").unwrap();
+        let script = format!(
+            "set -euo pipefail\nfail() {{ echo \"failed after $starts\"; exit 1; }}\nsleep() {{ :; }}\nstarts=0\n{stubs}\n{function}() {{{body}\n}}\n{run}\necho \"$starts\"\n"
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (out.status.code(), said)
+    }
+
     /// Windows Server 2025 without its Defender says so itself: its installer is done, and waits for another start.
     #[test]
     fn a_windows_that_waits_for_another_start_gets_it_and_not_for_ever() {
-        let script = FILES.iter().find(|(n, _)| *n == "build.sh").unwrap().1;
-        let (_, settled) = script.split_once("\nsettled() {").unwrap();
-        let (settled, _) = settled.split_once("\n}\n").unwrap();
-        for (said, ends, starts) in [
-            ("0", 0, 0),
-            ("3 0", 0, 1),
-            ("3 3 3 3", 1, 3),
-            ("1", 1, 0),
-            ("255", 1, 0),
+        for (answers, code, said) in [
+            ("0", 0, "0"),
+            ("3 0", 0, "1"),
+            ("3 3 3 3", 1, "failed after 3"),
+            ("1", 1, "failed after 0"),
+            ("255", 1, "failed after 0"),
         ] {
-            let script = format!(
-                "set -euo pipefail\nfail() {{ echo \"$starts\"; exit 1; }}\nsleep() {{ :; }}\nanswers() {{ :; }}\nsaid=({said}) starts=0 asked=0\n\
-                 there() {{ case $1 in Restart*) starts=$((starts + 1)); return 255;; *) asked=$((asked + 1)); return \"${{said[asked - 1]}}\";; esac; }}\n\
-                 settled() {{{}\n}}\nsettled\necho \"$starts\"\n",
-                settled
+            let stubs = format!(
+                "answers=({answers}) asked=0\nagain() {{ starts=$((starts + 1)); }}\n\
+                 there() {{ asked=$((asked + 1)); return \"${{answers[asked - 1]}}\"; }}"
             );
-            let run = std::process::Command::new("bash")
-                .args(["-c", &script])
-                .output()
-                .unwrap();
-            let shown = String::from_utf8_lossy(&run.stdout);
-            assert_eq!(
-                (run.status.code(), shown.trim()),
-                (Some(ends), &*starts.to_string()),
-                "{said}"
-            );
+            let ran = ran("settled", &stubs, "settled");
+            assert_eq!(ran, (Some(code), said.to_owned()), "{answers}");
         }
+    }
+
+    /// It answers twice more before it goes down, then not at all, and then it is another start.
+    #[test]
+    fn a_windows_that_still_goes_down_has_not_started_again() {
+        let stubs = "machine=$$ started=when asked=$(mktemp)\n\
+            there() { case $1 in Restart*) return 255;; esac; echo >>\"$asked\"; case $(wc -l <\"$asked\") in 1|2|3) printf 1000;; 4|5) return 255;; *) printf 1300;; esac; }";
+        let ran = ran(
+            "again",
+            stubs,
+            "again 60; starts=$(wc -l <\"$asked\"); rm \"$asked\"",
+        );
+        assert_eq!(ran, (Some(0), "6".to_owned()));
     }
 
     /// Podman's own words, and the longest directory of an account that systemd makes.

@@ -119,7 +119,12 @@ start() { # DISK [SECOND]
   machine=$!
 }
 options=(-i /tmp/ssh/key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
-  -o ConnectTimeout=3 -o ServerAliveInterval=5)
+  -o ConnectTimeout=3
+  # Windows is silent for minutes while it installs its updates.
+  -o ServerAliveInterval=5 -o ServerAliveCountMax=120)
+# When it started, in seconds.
+# shellcheck disable=SC2016
+started='$t = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime; Write-Host -NoNewline ([DateTimeOffset]$t).ToUnixTimeSeconds()'
 # Whatever does not end in the machine ends here.
 there() { timeout 7200 ssh "${options[@]}" Administrator@10.211.0.2 "$@"; }
 bring() { scp -q -r "${options[@]}" "$@" Administrator@10.211.0.2:C:/sentinel/; }
@@ -139,6 +144,17 @@ script() { # NAME ARGUMENT...
   grep -q " done$" said || fail "$name.ps1 broke off, see above"
 }
 off() { there 'Stop-Computer -Force' || true; end 300; }
+# One that finishes its updates goes on answering for a while after it was told to start again.
+again() { # SECONDS
+  local since=$SECONDS before now
+  before=$(there "$started")
+  there 'Restart-Computer -Force' || true
+  until now=$(there "$started" 2>/dev/null) && [ "${now:-0}" -gt $((before + 5)) ]; do
+    kill -0 "$machine" 2>/dev/null || { tail -c 2000 monitor; fail "the machine ended"; }
+    [ $((SECONDS - since)) -lt "$1" ] || fail "the machine does not start again"
+    sleep 3
+  done
+}
 # Windows goes on installing itself after a start, but begins only within the first minute, and some of that ends only with
 # another start.
 settled() {
@@ -149,10 +165,7 @@ settled() {
     there '$until = (Get-Date).AddMinutes(45); $cbs = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing"; $quiet = 0; while ((Get-Date) -lt $until) { $s = Get-Service TrustedInstaller; if ($s.Status -ne "Stopped" -or (Get-Process TiWorker, OOBEFodSetup -ErrorAction Ignore)) { $quiet = 0 } elseif ((++$quiet) -gt 25) { if ((Test-Path "$cbs\RebootPending") -or (Test-Path "$cbs\PackagesPending")) { exit 3 }; if ($s.StartType -eq "Manual") { exit 0 } }; Start-Sleep 3 }; exit 1' || ended=$?
     [ $ended != 0 ] || return 0
     [ $ended = 3 ] || break
-    there 'Restart-Computer -Force' || true
-    sleep 20
-    # Updates finish before it lets anybody in.
-    answers 2400
+    again 2400
   done
   fail "Windows does not come to rest"
 }
