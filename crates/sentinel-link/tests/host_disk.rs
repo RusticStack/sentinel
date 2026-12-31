@@ -315,7 +315,10 @@ fn a_job_does_not_wait_for_disk_that_is_free_but_was_not_worth_stating() {
     eventually("the offer", Duration::from_secs(20), || {
         executor.offered.load(Ordering::SeqCst) > 0
     });
-    assert_eq!(d.offered_disk(id), Some((103 * GIB) as i64));
+    // Until its refusal arrives, the job holds what it was offered.
+    eventually("the stated disk", Duration::from_secs(20), || {
+        d.offered_disk(id) == Some((103 * GIB) as i64)
+    });
 }
 
 #[test]
