@@ -7,7 +7,7 @@ Sentinel contains no Windows and fetches none by itself. You build the image fro
 ## What the worker needs
 
 - x86_64 with `/dev/kvm`, and [microVMs](workers.md) that work.
-- 70 GiB of free disk while an image is built. A finished one takes 15 to 35 GiB.
+- 70 GiB of free disk while an image is built. A finished one takes about 20 GiB with the Build Tools and Rust, and 10 GiB of downloads stay beside it.
 - Memory for a job's machine: what the job asks for, 4 GiB at least, and as much again for the short time in which a [snapshot](#start-times) is made.
 - `job_network = "egress"` for jobs that use the network, and for activation.
 
@@ -29,7 +29,7 @@ Then, as root:
 sentinel-worker windows-image --accept-microsoft-terms --build-tools --rust 1.101.0
 ```
 
-This takes an hour or more. It downloads Microsoft's evaluation of Windows Server 2025, checks it against the digest in Sentinel, installs it in a virtual machine and adds:
+This takes about 45 minutes on a disk that writes 25 MB a second, and downloads about 10 GB. It fetches Microsoft's evaluation of Windows Server 2025, checks it against the digest in Sentinel, installs it in a virtual machine and adds:
 
 | Part | From | Licence |
 |---|---|---|
@@ -58,7 +58,7 @@ With a product key of your own:
 1. On **Platform > Windows**, enter the edition and the key. Sentinel stores it sealed and shows only its last group. On the command line it is `sentinel admin windows set-key`, which reads the key from standard input.
 2. Press **Activate** beside the image, or run `sentinel admin windows activate --worker ID`.
 
-The worker then works on a copy of the image. It changes the edition in a machine without a network, starts it again and removes the key where users could read it. After one more start it looks at the edition and checks that the key is still gone. What goes wrong up to here costs no activation and leaves the image as it was, so that an evaluation goes on taking jobs; the page shows the reason. Only then does a machine get to Microsoft, once, to activate. The image is replaced only by a Windows that says it is activated; if Microsoft refuses, the page shows its reason and the image takes no jobs. It takes none either while all this runs. Sentinel never tries again by itself. An image that was sent to Microsoft once is sent again only when you say that this may use another activation: on the page, or with `--another-activation` on the command line.
+The worker then works on a copy of the image. On a disk that writes 25 MB a second the copy alone takes a quarter of an hour. It changes the edition in a machine without a network, starts it again and removes the key where users could read it. After one more start it looks at the edition and checks that the key is still gone. What goes wrong up to here costs no activation and leaves the image as it was, so that an evaluation goes on taking jobs; the page shows the reason. Only then does a machine get to Microsoft, once, to activate. The image is replaced only by a Windows that says it is activated; if Microsoft refuses, the page shows its reason and the image takes no jobs. It takes none either while all this runs. Sentinel never tries again by itself. An image that was sent to Microsoft once is sent again only when you say that this may use another activation: on the page, or with `--another-activation` on the command line.
 
 From the moment Microsoft is asked, the worker keeps the copy until Windows says how it went. If the worker is stopped, the machine does not shut down or a disk is full in between, the page says that a copy is kept. **Go on** then finishes the image from that copy, without a network and without another activation. Nothing removes the copy but you, with `sudo sentinel-worker windows-image --discard-activation` on the worker's machine; it takes as much space as the image. An activation that still waits for its worker is withdrawn when the key is replaced or removed.
 
