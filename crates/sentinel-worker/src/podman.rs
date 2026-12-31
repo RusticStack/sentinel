@@ -2434,10 +2434,26 @@ fn container_id(cgroup: &std::ffi::OsStr) -> Option<String> {
 
 /// Kills everything in a container's cgroup and answers whether nothing is left within `limit`.
 fn end_all(cgroup: &Path, limit: Duration) -> bool {
-    let killed = kill_all(cgroup);
-    // Podman removes the cgroup of a container that ended, and the kernel lets it only once no process is in it.
-    (killed && settled(cgroup, "populated 0", Instant::now() + limit))
-        || matches!(cgroup.try_exists(), Ok(false))
+    let until = Instant::now() + limit;
+    (kill_all(cgroup) && settled(cgroup, "populated 0", until)) || removed(cgroup, until)
+}
+
+/// Whether the cgroup is gone. Podman removes that of a container that ended, and the kernel lets it only once no process
+/// is in it. The files go a moment before the directory, so one without its events is waited for.
+fn removed(cgroup: &Path, until: Instant) -> bool {
+    loop {
+        match cgroup.try_exists() {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= until
+            || !matches!(cgroup.join("cgroup.events").try_exists(), Ok(false))
+        {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
 }
 
 /// Waits until the cgroup's events hold the line `want`.
@@ -2848,6 +2864,9 @@ mod tests {
 
         std::thread::scope(|threads| {
             threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                // As the kernel does it: first the files, then the directory.
+                std::fs::remove_file(&events).unwrap();
                 std::thread::sleep(Duration::from_millis(100));
                 std::fs::remove_dir_all(&cgroup).unwrap();
             });
