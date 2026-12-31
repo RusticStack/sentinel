@@ -10,6 +10,11 @@ Sentinel contains no Windows and fetches none by itself. You build the image fro
 - 70 GiB of free disk while an image is built. A finished one takes about 20 GiB with the Build Tools and Rust, and 10 GiB of downloads stay beside it.
 - Memory for a job's machine: what the job asks for, 4 GiB at least, and as much again for the short time in which a [snapshot](#start-times) is made.
 - `job_network = "egress"` for jobs that use the network, and for activation.
+- If you refuse private addresses to the worker's account, with `IPAddressDeny` of its slice for example, the exception `10.211.0.0/30`. The worker reaches a Windows machine there, in a network that exists for this machine alone:
+
+  ```sh
+  sudo systemctl set-property user-$(id -u sentinel-worker).slice IPAddressAllow=10.211.0.0/30
+  ```
 
 ## Build an image
 

@@ -420,6 +420,38 @@ mod tests {
         }
     }
 
+    /// Windows Server 2025 without its Defender says so itself: its installer is done, and waits for another start.
+    #[test]
+    fn a_windows_that_waits_for_another_start_gets_it_and_not_for_ever() {
+        let script = FILES.iter().find(|(n, _)| *n == "build.sh").unwrap().1;
+        let (_, settled) = script.split_once("\nsettled() {").unwrap();
+        let (settled, _) = settled.split_once("\n}\n").unwrap();
+        for (said, ends, starts) in [
+            ("0", 0, 0),
+            ("3 0", 0, 1),
+            ("3 3 3 3", 1, 3),
+            ("1", 1, 0),
+            ("255", 1, 0),
+        ] {
+            let script = format!(
+                "set -euo pipefail\nfail() {{ echo \"$starts\"; exit 1; }}\nsleep() {{ :; }}\nanswers() {{ :; }}\nsaid=({said}) starts=0 asked=0\n\
+                 there() {{ case $1 in Restart*) starts=$((starts + 1)); return 255;; *) asked=$((asked + 1)); return \"${{said[asked - 1]}}\";; esac; }}\n\
+                 settled() {{{}\n}}\nsettled\necho \"$starts\"\n",
+                settled
+            );
+            let run = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&run.stdout);
+            assert_eq!(
+                (run.status.code(), shown.trim()),
+                (Some(ends), &*starts.to_string()),
+                "{said}"
+            );
+        }
+    }
+
     /// Podman's own words, and the longest directory of an account that systemd makes.
     #[test]
     fn podman_takes_the_way_to_its_files_wherever_the_worker_has_its_data() {

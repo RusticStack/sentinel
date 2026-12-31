@@ -95,6 +95,10 @@ rm -rf iso virtio boot.wim med add
 ip tuntap add dev vmtap mode tap
 ip addr add 10.211.0.1/30 dev vmtap
 ip link set vmtap up
+# Nothing listens there, so an answer comes at once unless a filter of the machine keeps it from this account.
+ended=0
+timeout 3 bash -c ': </dev/tcp/10.211.0.1/1' 2>/dev/null || ended=$?
+[ $ended != 124 ] || fail "a filter keeps the worker's account from 10.211.0.0/30, the network of its own Windows machines; see IPAddressAllow in docs/windows-jobs.md"
 machine=
 end() { # SECONDS: the machine shuts itself down
   local since=$SECONDS
@@ -135,10 +139,21 @@ script() { # NAME ARGUMENT...
   grep -q " done$" said || fail "$name.ps1 broke off, see above"
 }
 off() { there 'Stop-Computer -Force' || true; end 300; }
-# Windows goes on installing itself after its first start.
+# Windows goes on installing itself after a start, but begins only within the first minute, and some of that ends only with
+# another start.
 settled() {
-  # shellcheck disable=SC2016
-  there '$until = (Get-Date).AddMinutes(15); while ((Get-Date) -lt $until) { $s = Get-Service TrustedInstaller; if ($s.StartType -eq "Manual" -and $s.Status -eq "Stopped" -and !(Get-Process TiWorker, OOBEFodSetup -ErrorAction Ignore)) { exit 0 }; Start-Sleep 3 }; exit 1' || fail "Windows does not come to rest"
+  local n ended
+  for n in 1 2 3; do
+    ended=0
+    # shellcheck disable=SC2016
+    there '$until = (Get-Date).AddMinutes(15); $cbs = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing"; $quiet = 0; while ((Get-Date) -lt $until) { $s = Get-Service TrustedInstaller; if ($s.Status -ne "Stopped" -or (Get-Process TiWorker, OOBEFodSetup -ErrorAction Ignore)) { $quiet = 0 } elseif ((++$quiet) -gt 25) { if ((Test-Path "$cbs\RebootPending") -or (Test-Path "$cbs\PackagesPending")) { exit 3 }; if ($s.StartType -eq "Manual") { exit 0 } }; Start-Sleep 3 }; exit 1' || ended=$?
+    [ $ended != 0 ] || return 0
+    [ $ended = 3 ] || break
+    there 'Restart-Computer -Force' || true
+    sleep 20
+    answers 600
+  done
+  fail "Windows does not come to rest"
 }
 
 say "installing Windows"
