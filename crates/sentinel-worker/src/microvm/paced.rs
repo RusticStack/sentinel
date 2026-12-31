@@ -49,8 +49,8 @@ mod tests {
 
     const PIECE: usize = 1 << 20;
 
-    /// How much of `file` waits in memory for the disk.
-    fn dirty(file: &fs::File) -> u64 {
+    /// How much of `file` waits in memory for the disk. The kernel of our own microVMs is built without the call that says it.
+    fn dirty(file: &fs::File) -> Option<u64> {
         const CACHESTAT: libc::c_long = 451;
         let range = [0_u64; 2];
         // Pages in the cache, dirty, being written, evicted, recently evicted.
@@ -65,24 +65,36 @@ mod tests {
                 0,
             )
         };
-        assert_eq!(ended, 0, "cachestat: {}", io::Error::last_os_error());
+        if ended != 0 {
+            let error = io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS),
+                "cachestat: {error}"
+            );
+            return None;
+        }
         // SAFETY: takes no pointers.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        (pages[1] + pages[2]) * page as u64
+        Some((pages[1] + pages[2]) * page as u64)
     }
 
     #[test]
     fn little_waits_for_the_disk_however_much_is_written() {
         let dir = tempfile::tempdir_in("/var/tmp").unwrap();
         let file = fs::File::create_new(dir.path().join("disk")).unwrap();
+        if dirty(&file).is_none() {
+            eprintln!("skipped: this kernel does not say what waits for the disk");
+            return;
+        }
         let mut paced = Paced::new(&file);
         let piece = vec![7; PIECE];
         for at in 0..200 {
             paced.write_all_at(&piece, at << 20).unwrap();
-            assert!(dirty(&file) < WAITING, "after {at} MiB");
+            assert!(dirty(&file).unwrap() < WAITING, "after {at} MiB");
         }
         paced.finish().unwrap();
-        assert_eq!(dirty(&file), 0);
+        assert_eq!(dirty(&file), Some(0));
     }
 
     /// An `fsync` beside a copy waits for a piece of it, not for all. It shows a difference only on a disk that takes
