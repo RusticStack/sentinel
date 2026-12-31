@@ -484,8 +484,12 @@ fn a_job_and_its_services_share_the_jobs_memory_and_the_failed_step_shows_their_
         panic!("the job had its limit for itself: {}", ran.log);
     };
     assert_eq!(*class, FailureClass::OutOfMemory, "{why}");
+    // The kernel may take the service too, while what the step held is still being freed.
     assert!(
-        ran.log.contains("--- service cache: running"),
+        ran.log.contains("--- service cache: running")
+            || ran
+                .log
+                .contains("--- service cache: ended for want of memory"),
         "{}",
         ran.log
     );
@@ -551,7 +555,7 @@ fn setting(
         credential: [0; 32],
         hosts: services::hosts_mount(workspace, wanted).unwrap(),
         system: podman::system_mounts(root, &Network::None).unwrap(),
-        logs: sentinel_worker::step_files::service_logs(root, attempt).unwrap(),
+        logs: sentinel_worker::step_files::service_logs(root, attempt, &[0; 16]).unwrap(),
     }
 }
 
@@ -749,10 +753,12 @@ fn all_that_a_service_makes_podman_do_is_below_the_jobs_limits() {
         fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap()
     };
     let (own, monitor) = (cgroup("{{.State.Pid}}"), cgroup("{{.State.ConmonPid}}"));
-    assert_eq!(
-        Path::new(own.trim()).parent(),
-        Path::new(monitor.trim()).parent(),
-        "what passes the log on is not beside the service"
+    // crun from 1.29 on has the service one directory further down.
+    let beside = Path::new(monitor.trim()).parent().unwrap();
+    assert!(
+        Path::new(own.trim()).starts_with(beside)
+            && beside.to_string_lossy().contains("libpod_pod"),
+        "what passes the log on is not beside the service: {own}{monitor}"
     );
     // Podman runs a health check from outside the container.
     let job = Container::start(

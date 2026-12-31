@@ -86,6 +86,9 @@ pub fn generic(
     )
 }
 
+/// A push that comes this long after it was made was not delivered at once. GitHub waits 10 seconds for an answer.
+const LATE_MS: i64 = 60_000;
+
 /// A delivery to the address of `app`, signed with its secret. What it names is looked up among that App's
 /// installations alone.
 pub fn github(
@@ -626,6 +629,19 @@ fn accept(
             }
             if terms.as_ref().is_some_and(|pr| pr.action == "closed") {
                 intake::settle(tx, id, intake::Resolution::Ignored("pr_closed"), now)?;
+            }
+            // Whoever saw that the push did not arrive may have started its commit by hand.
+            if delivery.event == "push"
+                && let Some(pushed) = about.pushed_ms.map(UnixMillis)
+                && now.0.saturating_sub(pushed.0) >= LATE_MS
+                && intake::started_by_hand(
+                    tx,
+                    repo,
+                    (delivery.ref_name, delivery.new_sha),
+                    (pushed, now),
+                )?
+            {
+                intake::settle(tx, id, intake::Resolution::Ignored("duplicate"), now)?;
             }
         }
         Ok(accepted)

@@ -152,6 +152,7 @@ impl Plan {
     /// Runs the entry point to its end, with a watcher that stops the guest's processes on a cancel.
     fn listen(&self, vm: &Vm, cancel: &AtomicBool) -> Result<Exit> {
         let command = StepCommand {
+            script: None,
             argv: vec![START.to_owned()],
             env: self.environment(),
             values: Vec::new(),
@@ -217,10 +218,12 @@ mod tests {
 
     fn setup() -> Arc<microvm::Setup> {
         Arc::new(microvm::Setup {
-            firecracker: PathBuf::from("/usr/local/bin/firecracker"),
+            monitor: microvm::Monitor::Firecracker("/usr/local/bin/firecracker".into()),
             kernel: PathBuf::from("/var/lib/sentinel/vmlinux"),
             agent: PathBuf::from("/var/lib/sentinel/sentinel-agent"),
+            guest_agent: None,
             snapshots: true,
+            warm_up: None,
         })
     }
 

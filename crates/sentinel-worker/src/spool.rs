@@ -896,14 +896,17 @@ mod tests {
         free.store((1 << 20) + 10, Ordering::SeqCst);
         space.set_limits(1 << 20, u64::MAX);
         let before = calls.load(Ordering::SeqCst);
+        let began = Instant::now();
         for _ in 0..500 {
             assert!(spool.append(0, Stream::Stdout, b"lost").unwrap().is_none());
             assert_eq!(spool.last_refusal(), Some(Refusal::LowSpace));
         }
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            before + 1,
-            "one probe per back-off"
+        // On a slow disk they take longer than one back-off.
+        let most = 1 + began.elapsed().as_millis() / PROBE_BACKOFF.as_millis();
+        let probes = calls.load(Ordering::SeqCst) - before;
+        assert!(
+            (1..=most).contains(&(probes as u128)),
+            "{probes} probes, one per back-off are {most}"
         );
         assert_eq!(spool.gaps(), &[(1_001, 1_500)]);
 

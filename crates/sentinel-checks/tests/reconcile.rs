@@ -11,7 +11,7 @@ use std::{
 };
 
 use sentinel_auth::sealed::Key;
-use sentinel_checks::reconcile::{Config, Reconcile};
+use sentinel_checks::reconcile::{Config, Notice, Reconcile};
 use sentinel_core::{InstallationId, RepoId, TenantId, UnixMillis, UserId};
 use sentinel_protocol::source::{Binding, Credential};
 use sentinel_store::{
@@ -53,6 +53,8 @@ struct Data {
     installation_status: Option<u16>,
     installation: Option<serde_json::Value>,
     listed: Option<Vec<serde_json::Value>>,
+    /// The list of webhook attempts by page, newest first.
+    attempts: Vec<Vec<serde_json::Value>>,
     requests: Vec<String>,
 }
 
@@ -129,21 +131,24 @@ fn serve(mut stream: TcpStream, data: &Arc<Mutex<Data>>) {
         let Some((method, path)) = read_request(&mut stream) else {
             return;
         };
-        let (status, body) = {
+        let ((status, body), link) = {
             let mut data = data.lock().unwrap();
             data.requests.push(format!("{method} {path}"));
-            data.scripted
+            let link = next_page(&data, &path);
+            let answer = data
+                .scripted
                 .iter()
                 .position(|(m, p, _, _)| *m == method && (p.is_empty() || path.contains(p)))
                 .map(|index| {
                     let (_, _, status, body) = data.scripted.remove(index).unwrap();
                     (status, body)
                 })
-                .unwrap_or_else(|| default_reply(&data, &method, &path))
+                .unwrap_or_else(|| default_reply(&data, &method, &path));
+            (answer, link)
         };
         let text = body.to_string();
         let response = format!(
-            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: keep-alive\r\n\r\n",
+            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\ncontent-type: application/json\r\n{link}connection: keep-alive\r\n\r\n",
             text.len()
         );
         if stream.write_all(response.as_bytes()).is_err()
@@ -151,6 +156,24 @@ fn serve(mut stream: TcpStream, data: &Arc<Mutex<Data>>) {
         {
             return;
         }
+    }
+}
+
+/// The page a request for the list of webhook attempts names, and nothing for another request.
+fn page_of(path: &str) -> Option<usize> {
+    let query = path.strip_prefix("/app/hook/deliveries?per_page=100")?;
+    let cursor = query.strip_prefix("&cursor=v1_");
+    Some(cursor.map_or(0, |page| page.parse().unwrap()))
+}
+
+/// The `link` header of the documentation's "Using pagination in the REST API".
+fn next_page(data: &Data, path: &str) -> String {
+    match page_of(path) {
+        Some(page) if page + 1 < data.attempts.len() => format!(
+            "link: <https://api.github.com/app/hook/deliveries?per_page=100&cursor=v1_{}>; rel=\"next\"\r\n",
+            page + 1
+        ),
+        _ => String::new(),
     }
 }
 
@@ -246,6 +269,17 @@ fn default_reply(data: &Data, method: &str, path: &str) -> (u16, serde_json::Val
             .clone()
             .unwrap_or_else(|| vec![listed(GITHUB_REPO, "account", ACCOUNT, "app")]);
         return (200, serde_json::json!({"repositories": repos}));
+    }
+    if method == "GET"
+        && let Some(page) = page_of(path)
+    {
+        return (
+            200,
+            data.attempts.get(page).cloned().unwrap_or_default().into(),
+        );
+    }
+    if method == "POST" && path.starts_with("/app/hook/deliveries/") {
+        return (202, serde_json::json!({}));
     }
     (404, serde_json::json!({"message": "not found"}))
 }
@@ -367,8 +401,10 @@ fn start(f: &Fixture, notices: Arc<Mutex<Vec<String>>>) -> Reconcile {
             ..Config::default()
         },
         move |notice| {
-            eprintln!("reconcile: {}", notice.outcome);
-            notices.lock().unwrap().push(notice.outcome.clone());
+            eprintln!("reconcile: {notice:?}");
+            if let Notice::Installation { outcome } = notice {
+                notices.lock().unwrap().push(outcome.clone());
+            }
         },
     )
 }
@@ -465,7 +501,8 @@ fn one_pass_asks_for_the_installation_once_and_changes_nothing_that_is_in_step()
     let (meta, _) = binding(&f);
     assert_eq!((meta.revoked, meta.version), (false, 1));
     let requests = f.stub.requests();
-    assert_eq!(requests.len(), 3, "{requests:?}");
+    let of_it = |path: &&String| !path.contains("/app/hook/");
+    assert_eq!(requests.iter().filter(of_it).count(), 3, "{requests:?}");
 }
 
 #[test]
@@ -605,7 +642,11 @@ fn a_lane_with_nothing_due_wakes_for_a_commit_without_polling() {
                 idle: Duration::from_secs(120),
                 ..Config::default()
             },
-            move |notice| notices.lock().unwrap().push(notice.outcome.clone()),
+            move |notice| {
+                if let Notice::Installation { outcome } = notice {
+                    notices.lock().unwrap().push(outcome.clone());
+                }
+            },
         )
     };
     until_stub(&f, "the first passes", || {
@@ -627,4 +668,228 @@ fn dropping_the_lane_joins_its_thread() {
     let started = Instant::now();
     drop(lane);
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+const MINUTE: i64 = 60_000;
+
+/// An attempt as "List deliveries for an app webhook" of GitHub's REST documentation shows it; the words of `status` are
+/// those of its page about troubleshooting webhooks. The guid "is constant across redeliveries of the same delivery", says
+/// its page about redelivering them by a script.
+fn attempt(id: u64, guid: &str, age_ms: i64, again: bool, code: u16) -> serde_json::Value {
+    let at = time::OffsetDateTime::now_utc() - time::Duration::milliseconds(age_ms);
+    let at = at.format(&time::format_description::well_known::Rfc3339);
+    serde_json::json!({
+        "id": id, "guid": guid, "delivered_at": at.unwrap(), "redelivery": again, "duration": 0.03,
+        "status": if code == 200 { "OK" } else { "timed out" }, "status_code": code, "event": "push",
+        "action": null, "installation_id": INSTALLATION, "repository_id": GITHUB_REPO, "throttled_at": null,
+    })
+}
+
+/// The lane with a look at the webhooks every 50 ms, and what it said about them.
+fn looking(f: &Fixture) -> (Reconcile, Arc<Mutex<Vec<Notice>>>) {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let lane = Reconcile::start(
+        Arc::clone(&f.store),
+        sentinel_github::apps::Apps::only(
+            sentinel_store::github_app::stand_in_id(),
+            Arc::clone(&f.app),
+        ),
+        Config {
+            idle: Duration::from_millis(20),
+            look: Duration::from_millis(50),
+            ..Config::default()
+        },
+        {
+            let told = Arc::clone(&told);
+            move |notice| told.lock().unwrap().push(notice.clone())
+        },
+    );
+    (lane, told)
+}
+
+fn requests_with(f: &Fixture, start: &str) -> Vec<String> {
+    let mut requests = f.stub.requests();
+    requests.retain(|request| request.starts_with(start));
+    requests
+}
+
+const LISTS: &str = "GET /app/hook/deliveries?";
+const ASKS: &str = "POST /app/hook/deliveries/";
+
+#[test]
+fn a_webhook_that_no_attempt_brought_here_is_asked_for_once_and_the_others_are_not() {
+    let f = fixture();
+    f.stub.data.lock().unwrap().attempts = vec![
+        vec![
+            attempt(9, "arrived", 2 * MINUTE, false, 200),
+            attempt(8, "arrived-since", 3 * MINUTE, true, 200),
+            attempt(7, "refused", 15 * MINUTE, false, 502),
+        ],
+        vec![
+            attempt(6, "arrived-since", 30 * MINUTE, false, 504),
+            // Nothing answered: outside of what GitHub's own filter calls a failure.
+            attempt(5, "unanswered", 40 * MINUTE, false, 0),
+            attempt(4, "too-old", 25 * 60 * MINUTE, false, 504),
+        ],
+    ];
+    let (lane, told) = looking(&f);
+    until_stub(&f, "several looks", || requests_with(&f, LISTS).len() > 6);
+    drop(lane);
+    // In the order they were sent in, each once although it is looked at again and again.
+    let path = |id: u64| format!("{ASKS}{id}/attempts");
+    assert_eq!(requests_with(&f, ASKS), [path(5), path(7)]);
+    // What was read is not read again.
+    assert_eq!(
+        requests_with(&f, &format!("{LISTS}per_page=100&cursor=")).len(),
+        1
+    );
+    let told = told.lock().unwrap();
+    let asked = told.iter().find_map(|notice| match notice {
+        Notice::AskedAgain {
+            delivery,
+            age_ms,
+            accepted,
+        } => Some((delivery, *age_ms, *accepted)),
+        _ => None,
+    });
+    let (delivery, age_ms, accepted) = asked.unwrap();
+    assert_eq!(delivery.event.as_deref(), Some("push"));
+    assert_eq!(delivery.repository, Some(GITHUB_REPO));
+    assert_eq!(delivery.status.as_deref(), Some("timed out"));
+    assert!((40 * MINUTE..42 * MINUTE).contains(&age_ms) && accepted);
+}
+
+/// An attempt that was asked for says nothing about the age of what it brings.
+#[test]
+fn a_webhook_first_sent_more_than_a_day_ago_is_not_asked_for() {
+    let f = fixture();
+    f.stub.data.lock().unwrap().attempts = vec![vec![
+        attempt(9, "old", 60 * MINUTE, true, 504),
+        attempt(8, "young", 60 * MINUTE, true, 504),
+        attempt(7, "young", 23 * 60 * MINUTE, false, 504),
+        attempt(6, "old", 25 * 60 * MINUTE, false, 504),
+    ]];
+    let (lane, _) = looking(&f);
+    until_stub(&f, "several looks", || requests_with(&f, LISTS).len() > 3);
+    drop(lane);
+    assert_eq!(requests_with(&f, ASKS), [format!("{ASKS}8/attempts")]);
+}
+
+#[test]
+fn a_list_without_an_end_is_cut_and_what_was_read_of_it_is_asked_for() {
+    let f = fixture();
+    let mut pages = vec![vec![attempt(1_000, "lost", 60 * MINUTE, false, 504)]];
+    pages.extend((1..60).map(|n| {
+        vec![attempt(
+            1_000 - n,
+            &format!("arrived-{n}"),
+            61 * MINUTE,
+            false,
+            200,
+        )]
+    }));
+    f.stub.data.lock().unwrap().attempts = pages;
+    let (lane, told) = looking(&f);
+    until_stub(&f, "the lost one to be asked for", || {
+        !requests_with(&f, ASKS).is_empty()
+    });
+    drop(lane);
+    let requests = f.stub.requests();
+    let asked = requests.iter().position(|r| r.starts_with(ASKS)).unwrap();
+    let before = requests[..asked].iter().filter(|r| r.starts_with(LISTS));
+    assert_eq!(before.count(), 50);
+    let told = told.lock().unwrap();
+    assert!(
+        told.iter()
+            .any(|notice| matches!(notice, Notice::Cut { pages: 50, .. })),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn only_a_webhook_that_starts_work_is_asked_for() {
+    let f = fixture();
+    let events = [
+        "installation",
+        "installation_repositories",
+        "repository",
+        "organization",
+        "member",
+        "check_run",
+        "check_suite",
+        "push",
+        "pull_request",
+        "merge_group",
+        "workflow_job",
+    ];
+    let mut list: Vec<_> = events
+        .iter()
+        .zip(1..)
+        .map(|(event, id)| {
+            let mut one = attempt(id, event, 60 * MINUTE, false, 504);
+            one["event"] = (*event).into();
+            one
+        })
+        .collect();
+    list.reverse();
+    f.stub.data.lock().unwrap().attempts = vec![list];
+    let (lane, _) = looking(&f);
+    until_stub(&f, "several looks", || requests_with(&f, LISTS).len() > 3);
+    drop(lane);
+    let path = |id: u64| format!("{ASKS}{id}/attempts");
+    assert_eq!(requests_with(&f, ASKS), [8, 9, 10, 11].map(path));
+}
+
+#[test]
+fn how_often_a_webhook_was_tried_is_known_from_the_list_after_a_restart() {
+    let f = fixture();
+    let failed = |id, guid, age| attempt(id, guid, age * MINUTE, id % 10 > 0, 504);
+    let mut list = vec![
+        failed(11, "just-tried", 1),
+        failed(21, "tried-once-more", 10),
+        failed(10, "just-tried", 60),
+        failed(20, "tried-once-more", 60),
+    ];
+    // One attempt and five that were asked for.
+    list.extend((0..6).map(|n| failed(35 - n, "given-up", 20 * 60 + n as i64)));
+    f.stub.data.lock().unwrap().attempts = vec![list];
+    let (lane, _) = looking(&f);
+    until_stub(&f, "several looks", || requests_with(&f, LISTS).len() > 3);
+    drop(lane);
+    assert_eq!(requests_with(&f, ASKS), [format!("{ASKS}21/attempts")]);
+}
+
+#[test]
+fn a_rate_limit_and_an_error_of_github_only_delay_the_webhooks_and_nothing_else() {
+    let f = fixture();
+    f.stub.data.lock().unwrap().attempts = vec![vec![attempt(7, "lost", MINUTE, false, 504)]];
+    let sorry = serde_json::json!({"message": "You have exceeded a secondary rate limit."});
+    f.stub.script("GET", "/app/hook/deliveries", 403, sorry);
+    f.stub
+        .script("GET", "/app/hook/deliveries", 502, serde_json::json!({}));
+    f.stub.script(
+        "POST",
+        "/app/hook/deliveries/7/",
+        500,
+        serde_json::json!({}),
+    );
+    let (lane, told) = looking(&f);
+    until_stub(&f, "the webhook to be asked for", || {
+        let told = told.lock().unwrap();
+        told.iter()
+            .any(|notice| matches!(notice, Notice::AskedAgain { accepted: true, .. }))
+    });
+    drop(lane);
+    assert_eq!(requests_with(&f, ASKS).len(), 2);
+    let told = told.lock().unwrap();
+    let count = |of: fn(&Notice) -> bool| told.iter().filter(|notice| of(notice)).count();
+    assert_eq!(
+        count(|n| matches!(n, Notice::Unlisted { .. })),
+        1,
+        "{told:?}"
+    );
+    assert_eq!(
+        count(|n| matches!(n, Notice::Installation { outcome } if outcome == "refreshed")),
+        1
+    );
 }

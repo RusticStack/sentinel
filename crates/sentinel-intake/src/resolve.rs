@@ -662,6 +662,73 @@ impl Resolver {
         }
     }
 
+    /// Whether a push that does not follow what ran last is about a commit the branch has left behind. `tip` is what ran
+    /// last, and `None` when that was the branch's deletion.
+    fn outdated(
+        &self,
+        delivery: &Delivery,
+        binding: &source::Binding,
+        access: &sentinel_protocol::source::Access,
+        tip: Option<&str>,
+        new_sha: &str,
+    ) -> Result<bool, sentinel_git::Error> {
+        let work = self.work_root.join(format!("{}-ancestry", delivery.id));
+        let _scratch = Scratch(work.clone());
+        fs::create_dir(&work).map_err(sentinel_git::Error::Io)?;
+        let part_of = |tip: &str, dir: &str| {
+            let work = work.join(dir);
+            fs::create_dir(&work).map_err(sentinel_git::Error::Io)?;
+            self.fetch.is_ancestor(AncestryRequest {
+                work: &work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                ancestor: new_sha,
+                tip,
+                depth: self.config.ancestry_depth,
+                budget: self.config.budget,
+            })
+        };
+        if let Some(tip) = tip
+            && part_of(tip, "last")?
+        {
+            return Ok(true);
+        }
+        // Not in what ran last: the branch was rewritten either by this push or since. Only the branch itself knows.
+        let current = match self.ref_now(delivery, binding, access, &work.join("ref")) {
+            Ok(Some(current)) => current,
+            Ok(None) => return Ok(true),
+            // A name that cannot be asked for alone.
+            Err(sentinel_git::Error::Preparation(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // A server that answers from a copy may not have the push yet, and dropping it then would lose it.
+        if current == new_sha || Some(&*current) == delivery.old_sha.as_deref() {
+            return Ok(false);
+        }
+        Ok(Some(&*current) == tip || !part_of(&current, "now")?)
+    }
+
+    /// The commit the delivery's ref has at the remote now.
+    fn ref_now(
+        &self,
+        delivery: &Delivery,
+        binding: &source::Binding,
+        access: &sentinel_protocol::source::Access,
+        dir: &std::path::Path,
+    ) -> Result<Option<String>, sentinel_git::Error> {
+        let Some(ref_name) = delivery.ref_name.as_deref() else {
+            return Err(sentinel_git::Error::Preparation("no ref is named".into()));
+        };
+        let asked = self.lister.tip(&TipRequest {
+            dir,
+            remote: &binding.metadata.binding.remote,
+            access: Some(access),
+            ref_name,
+            budget: self.config.budget,
+        })?;
+        Ok(asked.tip.map(|tip| tip.peeled.unwrap_or(tip.oid)))
+    }
+
     /// Reads a source with its own credential, in a directory that goes afterwards.
     fn reading<T>(
         &self,
@@ -874,18 +941,7 @@ impl Resolver {
 
         // A run for a commit behind the newest dispatched tip would cancel that tip's run under cancel_in_progress.
         if let (Some(tip), Some(new_sha)) = (prove_stale, delivery.new_sha.as_deref()) {
-            let work = self.work_root.join(format!("{}-ancestry", delivery.id));
-            let _scratch = Scratch(work.clone());
-            fs::create_dir(&work)?;
-            match self.fetch.is_ancestor(AncestryRequest {
-                work: &work,
-                remote: &binding.metadata.binding.remote,
-                access: Some(&access),
-                ancestor: new_sha,
-                tip: &tip,
-                depth: self.config.ancestry_depth,
-                budget: self.config.budget,
-            }) {
+            match self.outdated(delivery, &binding, &access, tip.as_deref(), new_sha) {
                 Ok(true) => return self.settle(delivery, Outcome::Ignored("superseded"), now),
                 Ok(false) => {}
                 Err(sentinel_git::Error::UnsupportedPlatform) => {
@@ -1082,6 +1138,18 @@ impl Resolver {
             }
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
+        // Told late, a deletion would take down what belongs to the ref that stands there again.
+        if plan.kind == EventKind::Delete {
+            let work = self.work_root.join(format!("{}-ref", delivery.id));
+            let _scratch = Scratch(work.clone());
+            match self.ref_now(delivery, &binding, &access, &work) {
+                Ok(None) | Err(sentinel_git::Error::Preparation(_)) => {}
+                Ok(Some(_)) => {
+                    return self.settle(delivery, Outcome::Ignored("superseded"), now);
+                }
+                Err(error) => return self.unreachable(delivery, &error, now),
+            }
+        }
         let left_out = self.left_out(
             &plan,
             &binding,
@@ -2362,7 +2430,10 @@ fn retargeted(pr: &PrDelivery) -> bool {
 enum Order {
     New,
     Settle(Outcome),
-    Prove { tip: String },
+    /// Against what ran last, which has no commit when it was the deletion.
+    Prove {
+        tip: Option<String>,
+    },
 }
 
 fn order(delivery: &Delivery, previous: Option<&Delivery>, kind: EventKind) -> Order {
@@ -2385,11 +2456,9 @@ fn order(delivery: &Delivery, previous: Option<&Delivery>, kind: EventKind) -> O
         return Order::Settle(Outcome::Ignored("superseded"));
     }
     match previous.new_sha.as_deref() {
-        Some(tip) if kind == EventKind::Push && !sentinel_protocol::intake::is_zero_sha(tip) => {
-            Order::Prove {
-                tip: tip.to_owned(),
-            }
-        }
+        Some(tip) if kind == EventKind::Push => Order::Prove {
+            tip: (!sentinel_protocol::intake::is_zero_sha(tip)).then(|| tip.to_owned()),
+        },
         _ => Order::New,
     }
 }
@@ -2546,7 +2615,9 @@ mod tests {
         let tip = transition('c', 'd');
         assert_eq!(
             order(&transition('a', 'b'), Some(&tip), EventKind::Push),
-            Order::Prove { tip: sha('d') }
+            Order::Prove {
+                tip: Some(sha('d'))
+            }
         );
         assert_eq!(
             order(&transition('a', 'b'), Some(&tip), EventKind::Tag),

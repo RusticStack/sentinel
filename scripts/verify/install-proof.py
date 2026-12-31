@@ -297,7 +297,8 @@ class Machine:
         """What an administrator may care about: every file outside the places that change by themselves, the accounts and
         the units that start by themselves."""
         text = self.run(
-            "sudo find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run -o -path /var/tmp -o -path /var/log "
+            # /var has a file system of its own on Fedora.
+            "sudo find / /var -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run -o -path /var/tmp -o -path /var/log "
             "-o -path /var/cache -o -path /var/lib/apt -o -path /var/lib/dpkg -o -path /var/lib/dnf -o -path /usr/lib/sysimage "
             "-o -path /var/lib/systemd -o -path /home -o -path /root -o -path /var/lib/cloud -o -path /var/lib/docker -o -path /var/lib/containerd \\) -prune -o -print; "
             "for f in passwd group subuid subgid; do sudo sed \"s|^|$f: |\" /etc/$f; done; "
@@ -392,8 +393,8 @@ class Proof:
         return ""
 
     def journals(self):
-        for machine, units in ((self.server, "-u sentinel-server -u sentinel-web"), (self.worker, "-u sentinel-worker")):
-            text = machine.run(f"sudo journalctl --no-pager -n 60 -o short-monotonic {units}; sudo dmesg | grep -iE 'denied|audit' | tail -20", timeout=60)[1]
+        for machine, units in ((self.server, "-u sentinel-server -u sentinel-web -u caddy"), (self.worker, "-u sentinel-worker")):
+            text = machine.run(f"sudo journalctl --no-pager -n 60 -o short-monotonic {units}; sudo dmesg | grep -iE 'denied|audit' | tail -20; sudo journalctl --no-pager _TRANSPORT=audit | grep 'avc: *denied' | tail -20", timeout=60)[1]
             print(textwrap.indent(text[-6000:], f"  {machine.name}| "), flush=True)
 
     def all(self) -> bool:
@@ -408,7 +409,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if not self.args.tcg and (not self.args.only or "full" in self.args.only) else {"memory": 6144}))
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
+                    for name in ("job", "selinux", "beside", "stress", "near", "inside", "marked", "together", "journal", "kept", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -464,7 +465,7 @@ class Proof:
         self.server.ok(f"""set -e; cd "$(mktemp -d)"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=The owner' -keyout ca.key -out ca.pem -addext keyUsage=critical,keyCertSign 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj /CN=old.example.com -keyout privkey.pem -out site.csr 2>/dev/null
-printf 'subjectAltName=DNS:old.example.com,DNS:{NAME}' >names
+printf 'subjectAltName=DNS:old.example.com,DNS:{NAME}\\nsubjectKeyIdentifier=hash\\nauthorityKeyIdentifier=keyid' >names
 openssl x509 -req -in site.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 30 -extfile names -out site.pem 2>/dev/null
 sudo mkdir -p /etc/ssl/sentinel; cat site.pem ca.pem | sudo tee /etc/ssl/sentinel/fullchain.pem >/dev/null; sudo cp privkey.pem ca.pem /etc/ssl/sentinel/""")
 
@@ -744,7 +745,7 @@ services:
         s = self.server
         # A public authority gives no certificate here, so Caddy signs with its own; the machines trust it as they would a public one.
         s.ok("sudo sed -i '1i {\\n\\tlocal_certs\\n}' /etc/caddy/Caddyfile && sudo systemctl restart caddy")
-        find = "sudo sh -c 'cat $(find / -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
+        find = "sudo sh -c 'cat $(find / /var -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
         for _ in range(60 * self.slow):
             self.ca = s.run(find, quiet=True)[1]
             if "BEGIN CERTIFICATE" in self.ca:
@@ -756,6 +757,7 @@ services:
     def behind_nginx(self, text: str):
         s = self.server
         self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text, text)
+        s.ok("[ ! -e /sys/fs/selinux/enforce ] || sudo setsebool -P httpd_can_network_connect on")
         self.show("nginx takes the file of the installer", *(lambda ran: (ran[0] == 0, ran[1]))(
             s.run("sudo cp /etc/sentinel/proxy/nginx.conf /etc/nginx/conf.d/sentinel.conf && sudo nginx -t && sudo systemctl reload nginx")))
         self.show("the old site is still there", self.old_site(), "https://old.example.com/ answers as before")
@@ -910,13 +912,16 @@ services:
         return self.api.call("GET", "/api/v1/runs?repository=acme/app")["runs"]
 
     def wait(self, run: str, states=None, limit=900):
+        ends = ("passed", "failed", "infra_failed", "timed_out", "canceled", "skipped")
         deadline = time.monotonic() + limit * self.slow
         while time.monotonic() < deadline:
             with contextlib.suppress(OSError, http.client.HTTPException, Failed):
                 seen = self.api.call("GET", f"/api/v1/runs/{run}")
                 state = seen["state"] if states is None else seen["jobs"][0]["state"]
-                if state in (states or ("passed", "failed", "infra_failed", "timed_out", "canceled", "skipped")):
+                if state in (states or ends):
                     return seen
+                if seen["state"] in ends:
+                    break
             time.sleep(1)
         raise Failed(f"{run} did not get there: {json.dumps(self.api.call('GET', f'/api/v1/runs/{run}'))[:1500]}; queue {json.dumps(self.api.call('GET', '/api/v1/queue?tenant=acme'))[:600]}")
 
@@ -1002,10 +1007,44 @@ services:
             run = self.push(job, "its machine is killed")
             self.wait(run, ("running",))
             time.sleep(3)
-            self.worker.ok("sudo pkill -KILL -x firecracker")
+            self.worker.ok("sudo pkill -KILL -x vmm")
             ended = self.wait(run)
             told = self.ended(ended)
             self.show(f"a microVM that is killed{', of a job that may run twice' if again else ''}", ended["state"] == "passed" if again else ended["state"] == "infra_failed" and "killed from outside" in told, told)
+
+    def selinux(self):
+        """What one job can use of another's where SELinux is on, and what it could reach out of its container."""
+        w = self.worker
+        if w.run("[ -e /sys/fs/selinux/enforce ]")[0] != 0:
+            return
+        cache = "    cache:\n      - {name: labels, class: downloads, key: labels, paths: [/cache/labels]}\n    steps:"
+        command = "cat /proc/self/attr/current && echo && for label in $(ls /cache/labels); do cat /cache/labels/$label || exit 1; done && date +%s >/cache/labels/$(date +%s) && echo of the job >mine && sleep SECONDS"
+        run = lambda seconds: self.push(self.pipeline("container", "", command.replace("SECONDS", str(seconds))).replace("    steps:", cache), "labels")
+        first, second = (self.wait(run(1)) for _ in range(2))
+        level = re.findall(r"container_t:(s0:c[\dc.,]+)", self.log(first) + self.log(second))
+        self.show("jobs of one organization have the same categories and read each other's cache",
+                  first["state"] == second["state"] == "passed" and len(level) == 2 and level[0] == level[1] and re.search(r"\b\d{10}\b", self.log(second)) is not None, f"{self.ended(first)}; {self.ended(second)}")
+        running = run(60)
+        self.wait(running, ("running",))
+        data = "/var/lib/sentinel-worker"
+        mine = self.retry(lambda: w.ok(f"sudo find {data} -path '*/workspaces/*' -name mine | grep .").strip(), 30).removeprefix(data)
+
+        def reads(categories: str, path: str) -> bool:
+            """Whether a container with everything of the worker's account in it, and only SELinux in its way, reads the file."""
+            return w.run(f"""cd / && as="sudo -H -u sentinel-worker XDG_RUNTIME_DIR=/run/user/$(id -u sentinel-worker) podman --transient-store"
+$as run --rm --pull never --network none --security-opt label=level:{categories} --volume {data}:/d:ro $($as images --quiet | head -n 1) cat /d{path}""")[0] == 0
+
+        stored = w.ok(f"sudo find {data} -path '*/cache/*/payload/*' -type f | grep .").splitlines()[0].removeprefix(data)
+        labels = w.ok(f"sudo ls -dZ {data}/workspaces {data}{Path(mine).parent} {data}{mine} {data}{stored}; rpm -q container-selinux selinux-policy; findmnt -no OPTIONS {data}")
+        other = "s0:c1,c2" if level[0] != "s0:c1,c2" else "s0:c1,c3"
+        # They lie outside the data directory, and only root gets as far as to list them.
+        steps = w.ok("sudo sh -c 'ls -dZ /run/user/*/sentinel-*/step-delivery/*'")
+        self.show("the files of the job's steps have the categories of its organization", all(f":container_file_t:{level[0]} " in line for line in steps.strip().splitlines()), steps)
+        self.show("a container of the same organization reads the job's files and its cache, one of another does not",
+                  all(reads(level[0], path) and not reads(other, path) for path in (mine, stored)), labels)
+        self.show("no container reads the worker's own files", not any(reads(level[0], path) for path in ("/worker.key", "/registry-auth/anonymous.json")),
+                  w.ok(f"sudo ls -lZ {data} {data}/registry-auth"))
+        self.wait(running)
 
     def reboot(self):
         s, w = self.server, self.worker
@@ -1139,8 +1178,8 @@ services:
             state = self.stored()
             same = all(state[key] == first[key] for key in ("layers", "links", "containers", "image_layers"))
             # An image that was just pulled goes with all its layers, and the next jobs run only if they get a whole one.
-            # One that the disk had before that stays.
-            older = not state["containers"] and state["layers"] == state["links"] < first["layers"]
+            # One that the disk had before that stays. Podman makes the short link of a layer again when it is missing.
+            older = not state["containers"] and state["links"] <= state["layers"] < first["layers"]
             self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or older), f"{facts}; with the jobs {busy}; after the start {state}")
         ran = self.wait(self.push(pinned("echo it ran"), "after the last round"))
         self.show("a job after that", ran["state"] == "passed", self.ended(ran))
@@ -1410,7 +1449,9 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
             began = time.monotonic()
             run = self.wait(self.push(job(kind, mib, "for n in 1 2 3 4 5 6 7 8; do tail /dev/zero & done; wait; exit 1", more), "needs too much"))
             took, why = time.monotonic() - began, self.ended(run)
-            self.show(f"a job that needs more than {mib} MiB fails for that soon, {kind}{' with services' if more else ''}", run["state"] == "failed" and "out_of_memory" in why and took < 30, f"after {took:.0f} s: {why[-300:]}")
+            # Memory is short only once the disk has what the service wrote: at most 1 GiB, at 25 MB/s.
+            soon = 60 if more else 30
+            self.show(f"a job that needs more than {mib} MiB fails for that soon, {kind}{' with services' if more else ''}", run["state"] == "failed" and "out_of_memory" in why and took < soon, f"after {took:.0f} s: {why[-300:]}")
 
     # Follows the control groups of the VMs and says of each, once it is gone, the most it held.
     FULL = r"""import glob, os, time
@@ -1448,12 +1489,20 @@ for group, most in seen.items():
         if "microvm" not in self.kinds():
             return
         w.ok("cat >full.py", self.FULL)
-        *_, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", Path("/repo/docs/workers.md").read_text().split("## Beside other services")[1].split("\n## ")[0], re.S | re.M)
-        w.ok("set -e\n" + disk.replace("200G", "160G"))
-        # The limit is one of the disk below, and the loop device writes past the page cache.
-        w.ok("sudo losetup --direct-io=on $(findmnt -no SOURCE /var/lib/sentinel-worker); losetup --list --output NAME,DIO")
-        limit = "sudo systemctl set-property user-$(id -u sentinel-worker).slice 'IOWriteBandwidthMax=/var/lib {}M'"
+        # A cache may take a twentieth of the worker's disk, and the installation made a small one.
+        w.ok("""set -e
+sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker)
+sudo umount /var/lib/sentinel-worker
+sudo fallocate --length 160G /var/lib/sentinel-worker.img
+sudo e2fsck -fp /var/lib/sentinel-worker.img || [ $? = 1 ]
+sudo resize2fs /var/lib/sentinel-worker.img
+sudo systemctl restart sentinel-worker-disk""")
+        *_, limits, self.apart = re.findall(r"^```sh\n(.*?)^```$", Path("/repo/docs/workers.md").read_text().split("## Beside other services")[1].split("\n## ")[0], re.S | re.M)
+        # Then the limit on writes holds for the worker itself too.
+        w.ok("set -e\n" + limits.replace("sudo mkdir", "sudo mkdir -p"))
+        limit = 'd=$(findmnt -nro SOURCE /var/lib/sentinel-worker) && sudo systemctl set-property user-$(id -u sentinel-worker).slice IOWriteBandwidthMax= "IOWriteBandwidthMax=$d {}M" && sudo sentinel-worker bound-writes'
         w.ok(limit.format(100))
+        w.ok("losetup --list --output NAME,DIO,BACK-FILE; cat /sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice/io.max; df -h /var/lib/sentinel-worker")
         self.retry(lambda: w.ok("systemctl show sentinel-worker -p StatusText | grep 'connected to'"), 120)
         size = "    resources: {cpu: 3, memory: 8GiB, disk: 5GiB}\n    steps:"
         # Four that hold 1.9 GiB each. Beside them one writes, one computes, and one says how long the guest stood still.
@@ -1475,35 +1524,26 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
             run = self.wait(self.push(self.pipeline("microvm", "", json.dumps(command)).replace("    steps:", size), "a guest that is full"), limit=seconds + 600)
             most = w.ok("sudo touch /tmp/full.stop; for i in $(seq 20); do pgrep -f [f]ull.py >/dev/null || break; sleep 1; done; cat /tmp/full.out; sudo dmesg | grep -E 'oom-kill|Killed process' | tail -n 3")
             self.show(f"a job of 8 GiB in a microVM whose memory is in use writes for {seconds} s at {rate} MB/s", run["state"] == "passed", f"{time.monotonic() - began:.0f} s: {self.ended(run)}; {most}")
-        # What the worker brings in goes the same way before the first step, and fills the guest's memory with files.
+        # A job sees its cache at once, and what it reads of it fills the guest's memory with files.
         w.ok(limit.format(1000))
         brings = """    resources: {cpu: 3, memory: 4GiB, disk: 12GiB}
     cache:
       - {name: much, class: downloads, key: much, paths: [/cache/much]}
     steps:"""
-        cached = "ls /cache/much | wc -l; for n in 1 2 3 4 5 6 7; do [ -e /cache/much/$n ] || dd if=/dev/zero of=/cache/much/$n bs=1M count=1024 2>/dev/null || exit 1; done"
+        cached = "ls /cache/much | wc -l; cat /cache/much/* 2>/dev/null | wc -c; for n in 1 2 3 4 5 6 7; do [ -e /cache/much/$n ] || dd if=/dev/zero of=/cache/much/$n bs=1M count=1024 2>/dev/null || exit 1; done"
         pipeline = self.pipeline("microvm", "", json.dumps(cached)).replace("    steps:", brings)
         run = self.wait(self.push(pipeline, "fills a cache"), limit=900)
         self.show("a job fills a cache of 7 GiB", run["state"] == "passed", self.ended(run))
-        self.retry(lambda: w.ok("! pgrep firecracker"), 900)
-        for rate in (100, 50):
-            w.ok(limit.format(rate))
-            w.ok("sudo rm -f /tmp/full.stop; sudo sh -c 'python3 full.py >/tmp/full.out 2>&1 </dev/null &'")
-            began = time.monotonic()
-            run = self.wait(self.push(pipeline, "a cache comes in"), limit=900)
-            took = time.monotonic() - began
-            most = w.ok("sudo touch /tmp/full.stop; for i in $(seq 600); do pgrep -f [f]ull.py >/dev/null || break; sleep 1; done; cat /tmp/full.out; sudo dmesg | grep -E 'oom-kill|Killed process' | tail -n 3")
-            ended = self.ended(run)
-            self.show(f"a cache of 7 GiB goes into a microVM of 4 GiB at {rate} MB/s", run["state"] == "passed" and "log: 7" in ended, f"{took:.0f} s: {ended}; {most}")
-        run = self.push(pipeline, "a cache comes in and its machine is killed")
-        self.retry(lambda: w.ok("[ $(cat /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/sentinel-vm*.scope/memory.stat | awk '$1 == \"file\" { print $2 }') -gt 500000000 ] && sudo pkill -KILL -x firecracker"), 120)
-
-        def told():
-            return self.api.call("GET", f"/api/v1/runs/{run}")["jobs"][0]["earlier"][0]["failure"]["message"]
-
-        told = self.retry(told, 60)
-        ended = self.wait(run)
-        self.show("a microVM that is killed while a cache goes in is named, and the job runs again", "killed from outside" in told and ended["state"] == "passed", f"{told}; {self.ended(ended)}")
+        # It is checked and put in its place only after the machine has ended.
+        self.retry(lambda: w.ok("! pgrep -x vmm && sudo sh -c 'ls /var/lib/sentinel-worker/cache/*/*/current'"), 1200)
+        w.ok(limit.format(50))
+        w.ok("sudo rm -f /tmp/full.stop; sudo sh -c 'python3 full.py >/tmp/full.out 2>&1 </dev/null &'")
+        began = time.monotonic()
+        run = self.wait(self.push(pipeline, "reads the cache"), limit=900)
+        took = time.monotonic() - began
+        most = w.ok("sudo touch /tmp/full.stop; for i in $(seq 600); do pgrep -f [f]ull.py >/dev/null || break; sleep 1; done; cat /tmp/full.out; sudo dmesg | grep -E 'oom-kill|Killed process' | tail -n 3")
+        ended = self.ended(run)
+        self.show("a job in a microVM of 4 GiB reads the cache of 7 GiB that another one left", run["state"] == "passed" and f"log: 7 {7 << 30}" in " ".join(ended.split()), f"{took:.0f} s: {ended}; {most}")
         w.ok(limit.format(1000))
         run = self.wait(self.push(self.pipeline("microvm", "", json.dumps("for n in 1 2 3 4 5 6 7 8; do tail /dev/zero & done; wait; exit 1")).replace("    steps:", size), "needs too much"))
         why = self.ended(run)
@@ -1541,8 +1581,12 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
                     caches = self.api.call("GET", f"/api/v1/attempts/{run['jobs'][0]['attempt']}/summary").get("caches") or []
                     kept.append(caches[0].get("outcome") if caches else None)
                 self.retry(lambda: w.ok("! sudo find /var/lib/sentinel-worker/tenants -name workspaces -o -name cache | grep ."), 60)
-                names = w.ok("sudo find /var/lib/sentinel-worker/tenants -mindepth 1 | head -n 12; sudo find /var/lib/sentinel-worker/tenants -type f | wc -l; sudo find /var/lib/sentinel-worker/tenants -type f | head -n 1 | sudo xargs cat 2>&1 | head -c 200")
-                self.show("where others have root nothing can be read between jobs, and the caches come back", "not available" in names and all(o in ("hit", "exact", "restored") for o in kept[len(kept) // 2:]), f"outcomes: {kept}; what root sees: {names}")
+                names = w.ok("sudo find /var/lib/sentinel-worker/tenants -mindepth 1 | head -n 12; sudo find /var/lib/sentinel-worker/tenants -type f | wc -l")
+                files = int(names.split()[-1])
+                # Of all of them, and without the paths, which are longer than what is shown.
+                read = int(w.ok("sudo find /var/lib/sentinel-worker/tenants -type f -exec cat {} + 2>/dev/null | wc -c"))
+                refused = int(w.ok("sudo find /var/lib/sentinel-worker/tenants -type f -exec cat {} + 2>&1 >/dev/null | grep -c 'Required key not available' || true"))
+                self.show("where others have root nothing can be read between jobs, and the caches come back", files > 0 and read == 0 and refused == files and all(o in ("hit", "exact", "restored") for o in kept[len(kept) // 2:]), f"outcomes: {kept}; root reads {read} bytes of {files} files, {refused} without a key; what root sees: {names}")
         try:
             ran = self.wait(self.push(self.pipeline("container", "", "echo it ran"), "after the mark"), limit=90)
             self.show("a machine that is no longer marked takes jobs", ran["state"] == "passed", self.ended(ran))
@@ -1624,6 +1668,52 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         limited("after a restart of the machine")
         inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
         self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "350000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
+
+    def kept(self):
+        """The space of the worker's file system stays reserved, and what was lost comes back below a file system in use."""
+        w, data = self.worker, "/var/lib/sentinel-worker"
+        device = w.ok(f"findmnt -nro SOURCE {data}").strip().removeprefix("/dev/")
+        queue = f"/sys/block/{device}/queue"
+
+        def lacks() -> int:
+            w.ok("sync")
+            size, blocks = map(int, w.ok(f"sudo stat -c '%s %b' {data}.img").split())
+            return size - blocks * 512
+
+        # The unit's command that turns discards off begins with "-", because a worker has to start also where the kernel
+        # does not take the setting. So systemd reports the service as started when the command failed, too: only the
+        # setting of the device and the space of the file tell.
+        before = lacks()
+        said = w.run(f"cat {queue}/discard_max_bytes; sudo fstrim --verbose {data}; sudo fstrim --all --verbose; sudo systemctl start fstrim.service; systemctl show fstrim.service -p Result")[1]
+        self.show("an fstrim leaves the worker's disk what it has", said.startswith("0") and before == lacks() < 20 << 20, f"{before} bytes are missing before and {lacks()} after; {said}")
+
+        # What the device says it can do is no multiple of its block, which the kernel refuses to be told.
+        w.ok(f"echo {1 << 31} | sudo tee {queue}/discard_max_bytes && sudo fstrim {data}")
+        lost = lacks()
+        # It writes while the holes are filled, past the page cache, and knows what has to be there.
+        w.ok(f"sudo mkdir {data}/kept && sudo sh -c 'cd {data}/kept && head -c 200M /dev/urandom >old && sha256sum old >sums' && sync")
+        writes = f"""cd {data}/kept
+while [ ! -e end ]; do
+  n=$(( (n + 1) % 40 ))
+  head -c 8M /dev/urandom >/run/block
+  dd if=/run/block of=new$n bs=1M oflag=direct status=none && sha256sum </run/block | sed "s/-/new$n/" >sum$n
+done"""
+        w.ok(f"echo {shlex.quote(writes)} | sudo tee /run/writes && sudo systemd-run --quiet --unit=writes sh /run/writes")
+        w.ok("sudo systemctl restart sentinel-worker")
+        self.retry(lambda: w.ok("systemctl show sentinel-worker -p StatusText | grep 'connected to'"), 120)
+        told = w.run("sudo journalctl -b --no-pager -o cat -u sentinel-worker | grep disk_not_reserved | tail -n 1")[1]
+        self.show("the worker says that its disk is not reserved", lost > 10 << 30 and "missing_bytes" in told, f"{lost} bytes are missing; {told}")
+        text = w.ok("sudo sentinel-worker upgrade", timeout=900)
+        left = lacks()
+        w.ok(f"sleep 3; sudo touch {data}/kept/end; while systemctl is-active --quiet writes; do sleep 1; done; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches")
+        code, sums = w.run(f"sudo sh -c 'cd {data}/kept && cat sums sum[0-9]* | sha256sum --check --quiet && ls new* | wc -l'")
+        self.show("an update reserves it again while it is written to, and it holds the same", "reserved the" in text and left < 20 << 20 and code == 0, f"{left} bytes are missing; {text}; files written meanwhile: {sums}")
+        ran = self.quick()
+        w.ok(f"sudo rm -r {data}/kept; sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker).service; sudo umount {data}")
+        code, checked = w.run(f"sudo e2fsck -fn {data}.img 2>&1")
+        w.ok("sudo systemctl restart sentinel-worker-disk && sudo systemctl start user@$(id -u sentinel-worker).service sentinel-worker")
+        self.retry(lambda: w.ok("systemctl show sentinel-worker -p StatusText | grep 'connected to'"), 120)
+        self.show("the file system is whole", ran["state"] == "passed" and code == 0, f"{self.ended(ran)}; {checked}")
 
     def journal(self):
         """What both machines write by themselves, for a reader to judge."""
@@ -1785,6 +1875,8 @@ print(json.dumps(seen))
             text = s.ok("sudo sentinel server rollback --discard-changes")
         self.show("last week's build is back with the data of before", self.release() == old and self.intact(kept), f"{text}; {new} -> {self.release()}, schema {self.schema()}")
         self.retry(self.connected, 120)
+        # The copy was taken while the worker was drained, and that is what came back.
+        self.api.call("POST", f"/api/v1/workers/{worker}/undrain")
         ran = self.quick()
         self.show("this week's worker runs a job for last week's controller", ran["state"] == "passed", self.ended(ran))
         text = w.ok("sudo sentinel-worker rollback")

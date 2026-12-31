@@ -15,12 +15,17 @@
 //! restored from it with a copy-on-write memory mapping and a clone of the snapshot's scratch disk. Anything
 //! that goes wrong with a warm start falls back to a cold boot of the same attempt.
 
+mod door;
 mod drive;
 mod fcapi;
+mod monitor;
 pub mod net;
+mod paced;
+mod qcow2;
 mod saved;
 mod snapshot;
 mod templates;
+pub mod windows;
 
 use std::{
     collections::HashSet,
@@ -43,12 +48,14 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, WorkerId};
-use sentinel_pipeline::run::StepCommand;
+use sentinel_pipeline::run::{SCRIPT_DIR, StepCommand};
 use sentinel_protocol::{
     agent::{self, Reply, Request},
     archive, microvm as memory,
     summary::GuestImageRecord,
 };
+
+pub use monitor::Monitor;
 
 use crate::{
     Error, Result,
@@ -77,16 +84,19 @@ const JAIL_IMAGE: &str = "/image.ext4";
 pub const ENGINE_IMAGE: &str = "public.ecr.aws/docker/library/docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c";
 const JAIL_ENGINE: &str = "/engine.ext4";
 const JAIL_SCRATCH: &str = "/scratch.ext4";
+/// In the directory of a VM whose disk is overwritten before it is deleted, by whoever deletes it.
+const SCRUB: &str = "scrub";
 /// The drive a guest starts with in the place of the one with its caches, and that one.
 const JAIL_EMPTY: &str = "/empty.vmdk";
 const JAIL_CACHES: &str = "/caches";
 const JAIL_VSOCK: &str = "/vsock.sock";
 const JAIL_CPU_CONFIG: &str = "/cpu.json";
 const JAIL_API: &str = "/api.sock";
-const JAIL_CONFIG: &str = "/vm.json";
 /// Where a restoring VMM sees the snapshot's directory.
 const JAIL_SNAPSHOT: &str = "/snap";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Until somebody is signed in, which a machine whose files are read for the first time takes long for.
+const WINDOWS_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longer than the agent waits for the engine, so that its own answer says what went wrong.
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(70);
@@ -107,19 +117,37 @@ const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 const SYSTEMCTL: &str = "systemctl";
 /// How long a launcher has to get its VM into the scope, once somebody waits for it to remove the VM.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Firecracker's `PUT /snapshot/create` writes all memory the guest has written to.
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Saving a guest writes all memory it has written to, no faster than about half of what the disk takes
+/// ([`crate::memory::write_in_pieces`]): 16 GiB at 30 MB/s. One that takes longer, or stands still, is ended and its shape
+/// boots cold. The jobs beside it do not wait for it.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Until PowerShell has run once in a Windows that was just started.
+const WARM_UP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The operator's `[microvm]` setup: Firecracker, the pinned guest kernel and the static agent binary.
+/// Whether a guest waits until its disk has what it wrote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disk {
+    /// As its system does by itself.
+    AsItIs,
+    /// It does not: nobody wants the disk once the VM has ended. For Windows only; Firecracker keeps from the host what a
+    /// Linux guest asks of its disk.
+    Disposable,
+}
+
+/// The operator's `[microvm]` setup: the program that runs the guests, the pinned guest kernel and the static agent binary.
 #[derive(Clone, Debug)]
 pub struct Setup {
-    pub firecracker: PathBuf,
+    pub monitor: Monitor,
     pub kernel: PathBuf,
     pub agent: PathBuf,
+    /// The agent of the guest where that is not `agent`: a Windows image has one of its own, which is exchanged for this one.
+    pub guest_agent: Option<PathBuf>,
     /// Whether VMs start from snapshots of a booted guest. Off, every VM boots cold.
     pub snapshots: bool,
+    /// What runs once in the guest before its snapshot is saved, so that what it leaves in memory is there in every job.
+    pub warm_up: Option<Vec<String>>,
 }
 
 impl Setup {
@@ -130,10 +158,11 @@ impl Setup {
             fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         };
         let mut missing = Vec::new();
-        if !executable(&self.firecracker) {
+        if !executable(self.monitor.program()) {
             missing.push(format!(
-                "firecracker {}: not an executable file",
-                self.firecracker.display()
+                "{} {}: not an executable file",
+                self.monitor.name(),
+                self.monitor.program().display()
             ));
         }
         if !fs::metadata(&self.kernel).is_ok_and(|m| m.is_file()) {
@@ -153,6 +182,22 @@ impl Setup {
                 missing.join("; ")
             ))
         }
+    }
+
+    /// What the snapshots of this setup depend on.
+    fn basis(&self, initrd: Option<&Path>) -> io::Result<String> {
+        snapshot::basis(
+            initrd,
+            &self.kernel,
+            self.monitor.program(),
+            self.guest_agent.as_deref(),
+        )
+    }
+
+    /// Removes the snapshots that its monitor made with something else.
+    fn remove_former_snapshots(&self, root: &Path, initrd: Option<&Path>) -> io::Result<usize> {
+        let basis = self.basis(initrd)?;
+        Ok(snapshot::keep_only(root, self.monitor.name(), &basis))
     }
 }
 
@@ -383,16 +428,42 @@ fn store_key(store: &Store) -> String {
     blake3::hash(place).to_hex()[..16].to_owned()
 }
 
-/// Removes every root file system and snapshot that was made from images of this store.
-pub(crate) fn remove_images_of(root: &Path, store: &Store) {
+/// Removes every root file system and snapshot that was made from images of this store. False when one is still there.
+pub(crate) fn remove_images_of(root: &Path, store: &Store) -> bool {
     let of = store_key(store);
     // A build holds its image, which would stay.
     templates::stop(root, |name| name.starts_with(&of));
-    for image in guest_images(root) {
-        if image.key.starts_with(&of) {
-            remove_guest_image(root, &image.key);
+    // Not only whole images: the file of one can stay behind when its marker is gone.
+    let left = || -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for dir in [images_dir(root), snapshot::dir(root)] {
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                names.extend(entry?.file_name().into_string().ok());
+            }
+        }
+        names.retain(|name| name.starts_with(&of));
+        Ok(names)
+    };
+    let keys: HashSet<String> = left()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| name.get(..32).map(str::to_owned))
+        .collect();
+    for key in keys {
+        remove_guest_image(root, &key);
+    }
+    // A build that was killed leaves its file under a name of its own, which no job is given.
+    for name in left().unwrap_or_default() {
+        if !name.ends_with(".ext4") {
+            let _ = fs::remove_file(images_dir(root).join(name));
         }
     }
+    left().is_ok_and(|names| names.is_empty())
 }
 
 fn is_image_key(text: &str) -> bool {
@@ -428,12 +499,11 @@ pub fn settle_templates(root: &Path) {
     templates::settle(root);
 }
 
-/// Removes what a former agent, kernel or Firecracker left: its snapshots, which nothing will restore, and its
+/// Removes what a former agent, kernel or VMM left: its snapshots, which nothing will restore, and its
 /// initramfs. The count removed.
 pub fn remove_former(root: &Path, setup: &Setup) -> Result<usize> {
     let own = initramfs(root, setup)?;
-    let basis = snapshot::basis(&own, &setup.kernel, &setup.firecracker)?;
-    let mut removed = snapshot::keep_only(root, saved::VMM, &basis);
+    let mut removed = setup.remove_former_snapshots(root, Some(&own))?;
     let writing = format!(".{}.", std::process::id());
     for entry in fs::read_dir(root.join(DIR))?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -896,9 +966,13 @@ fn orphans(files: &[(String, Duration)]) -> Vec<&str> {
 /// Removes the image directory's orphans; the count removed.
 pub fn sweep_guest_orphans(root: &Path) -> usize {
     let dir = images_dir(root);
+    let windows = windows::keys(root);
     let snapshots = snapshot::sweep(
         root,
-        |key| is_image_key(key) && dir.join(format!("{key}.json")).is_file(),
+        |key| {
+            is_image_key(key) && dir.join(format!("{key}.json")).is_file()
+                || windows.iter().any(|image| image == key)
+        },
         ORPHAN_AGE,
     );
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -940,8 +1014,10 @@ struct Client {
     replies: Mutex<mpsc::Receiver<Reply>>,
 }
 
-/// Firecracker's host side of vsock is a Unix socket: `CONNECT <port>` opens a stream to the guest port.
+/// The host's side of a guest's vsock is a Unix socket: `CONNECT <port>` opens a stream to the guest port. The way to a
+/// guest without vsock is the same socket, and there both ends prove who they are ([`door`]).
 fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) -> Result<Client> {
+    let door = socket.parent().and_then(door::of);
     loop {
         let attempt = (|| -> io::Result<Client> {
             let mut stream = fcapi::dial(socket)?;
@@ -950,11 +1026,16 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
             stream.set_read_timeout(Some(
                 left.clamp(Duration::from_millis(50), Duration::from_secs(5)),
             ))?;
+            // A guest that reads nothing more would otherwise hold a request, and the job's place, for good.
+            stream.set_write_timeout(Some(CONTROL_TIMEOUT))?;
             stream.write_all(format!("CONNECT {}\n", agent::PORT).as_bytes())?;
             let mut line = String::new();
             BufReader::new(stream.try_clone()?).read_line(&mut line)?;
             if !line.starts_with("OK ") {
                 return Err(io::Error::other(format!("vsock: {}", line.trim())));
+            }
+            if let Some(door) = &door {
+                door.enter(&mut stream)?;
             }
             agent::write(
                 &mut stream,
@@ -964,11 +1045,18 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
             )?;
             match agent::read::<Reply>(&mut stream)? {
                 Some(Reply::Ready { version, .. }) if version == agent::VERSION => {}
+                Some(Reply::Ready { version, .. }) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "it speaks version {version} and this worker {}",
+                            agent::VERSION
+                        ),
+                    ));
+                }
                 other => return Err(io::Error::other(format!("agent answered {other:?}"))),
             }
             stream.set_read_timeout(None)?;
-            // A guest that reads nothing more would otherwise hold a request, and the job's place, for good.
-            stream.set_write_timeout(Some(CONTROL_TIMEOUT))?;
             let (tx, rx) = mpsc::sync_channel(REPLY_FRAMES);
             let mut reader = BufReader::with_capacity(agent::CHUNK, stream.try_clone()?);
             thread::Builder::new()
@@ -994,6 +1082,12 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
                 if Instant::now() >= deadline {
                     return Err(Error::Preparation(format!(
                         "the guest agent did not answer: {e}"
+                    )));
+                }
+                // It answered, and will say the same again.
+                if e.kind() == io::ErrorKind::Unsupported {
+                    return Err(Error::Preparation(format!(
+                        "the guest agent does not fit: {e}"
                     )));
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -1525,6 +1619,23 @@ impl Start {
     }
 }
 
+/// What a guest runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System {
+    Linux,
+    Windows,
+}
+
+impl System {
+    /// What a job that asked for `memory` bytes is counted as when its VM is sized.
+    pub(crate) fn counted(self, memory: u64) -> u64 {
+        match self {
+            System::Linux => memory,
+            System::Windows => memory.saturating_add(memory::WINDOWS),
+        }
+    }
+}
+
 /// What the start of a VM decided and measured, for diagnostics and for the warm-start measurements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartReport {
@@ -1567,6 +1678,7 @@ fn in_workspace(container: &str) -> Option<&str> {
 /// A running job VM; the counterpart of [`crate::podman::Container`].
 pub struct Vm {
     attempt: AttemptId,
+    system: System,
     dir: PathBuf,
     /// The systemd scope the VM runs in (`unit_name`), stopped on destroy.
     unit: String,
@@ -1602,30 +1714,19 @@ impl std::fmt::Debug for Vm {
     }
 }
 
-/// The kernel command line of a guest. `swiotlb`: a guest with memory above 4 GiB would set 64 MiB aside for devices that
-/// cannot reach there, and it has none.
-fn boot_args(shape: &snapshot::Shape) -> String {
-    let mut args = String::from(
-        "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd quiet swiotlb=noforce",
-    );
-    if shape.net {
-        args.push_str(&net::boot_args());
-    }
-    if shape.engine {
-        args.push_str(&format!(" {}=1", agent::ENGINE_ARG));
-    }
-    args
-}
-
 /// A VM start in progress: everything the cold boot, the snapshot build and the restore share.
 struct Plan<'a> {
     root: &'a Path,
     setup: &'a Setup,
     guest: &'a GuestImage,
+    /// Whose the snapshots are.
+    image_key: &'a str,
     /// The Docker engine's image, for a job that asks for one.
     engine: Option<&'a GuestImage>,
-    initrd: &'a Path,
+    /// A Linux guest's.
+    initrd: Option<&'a Path>,
     limits: Limits,
+    /// What the job may reach. A Windows guest has a network without egress too, for its agent.
     network: Network,
     shape: snapshot::Shape,
     /// Where the drive with the caches is made, when there is to be one.
@@ -1637,14 +1738,63 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    /// The nftables rules of a VM granted egress (none for a VM without a network).
+    /// The nftables rules of a VM with a network.
     fn rules(&self) -> Result<Option<String>> {
-        let Network::Egress(guard) = &self.network else {
+        if !self.shape.net {
             return Ok(None);
+        }
+        let mut policy = match &self.network {
+            Network::Egress(guard) => {
+                let host = net::host_addresses()
+                    .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
+                net::Policy::new(&host, guard)
+            }
+            // A template never runs a job either.
+            _ => net::Policy::new(&[], &net::Guard::default()),
         };
-        let host = net::host_addresses()
-            .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
-        Ok(Some(net::Policy::new(&host, guard).guest_rules()))
+        if self.shape.system == System::Windows {
+            policy = policy.with_agent();
+        }
+        if !self.network.is_egress() {
+            policy = policy.without_egress();
+        }
+        Ok(Some(policy.guest_rules()))
+    }
+
+    /// Prepares the way to the agent of a guest without vsock. One that is `booted` has the agent of its image, while a
+    /// snapshot was made with this worker's.
+    fn open_door(&self, dir: &Path, keyed: bool, booted: bool) -> Result<()> {
+        if self.shape.system == System::Windows {
+            let agent = self.setup.guest_agent.as_deref().filter(|_| booted);
+            let agent = agent.map(fs::read).transpose()?;
+            door::open(dir, keyed, agent.map(Into::into))?;
+        }
+        Ok(())
+    }
+
+    /// A disk for a guest that nobody used before.
+    fn new_scratch(&self, dir: &Path) -> Result<()> {
+        let path = dir.join(snapshot::SCRATCH);
+        match self.shape.system {
+            System::Linux => scratch_disk(&path, self.shape.scratch_bytes),
+            System::Windows => {
+                let bytes = self.shape.scratch_bytes;
+                Ok(qcow2::create(&path, bytes, JAIL_IMAGE, qcow2::Below::Raw)?)
+            }
+        }
+    }
+
+    /// The disk of the snapshot for this attempt alone.
+    fn copy_scratch(&self, snap: &snapshot::Snapshot) -> Result<()> {
+        let path = self.dir.join(snapshot::SCRATCH);
+        match self.shape.system {
+            System::Linux => Ok(snapshot::clone_file(&snap.scratch, &path)?),
+            System::Windows => {
+                let below = format!("{JAIL_SNAPSHOT}/{}", snapshot::SCRATCH);
+                let bytes = self.shape.scratch_bytes;
+                Ok(qcow2::create(&path, bytes, &below, qcow2::Below::Overlay)?)
+            }
+        }
     }
 
     /// Starts the VMM in its scope, in a chroot that is `dir` with the kernel, the initramfs, the guest image and
@@ -1661,12 +1811,41 @@ impl Plan<'_> {
         tap: Option<(&str, bool)>,
         args: &[OsString],
     ) -> Result<Vmm> {
-        fs::write(dir.join("empty.vmdk"), drive::empty())?;
+        if self.setup.monitor.shares_caches() {
+            fs::write(dir.join("empty.vmdk"), drive::empty())?;
+        }
         net::install(
             dir,
             tap.map(|(rules, _)| rules),
             tap.is_some_and(|(_, uplink)| uplink),
         )?;
+        let mut binds = vec![
+            net::Bind::file(self.setup.monitor.program(), net::VMM),
+            net::Bind::file(&self.setup.kernel, "kernel"),
+            net::Bind::read_only(&self.guest.rootfs, "image.ext4"),
+            net::Bind::device("/dev/kvm"),
+        ];
+        if let Some(initrd) = self.initrd {
+            binds.push(net::Bind::file(initrd, "initrd"));
+        }
+        if let Some(engine) = self.engine {
+            binds.push(net::Bind::read_only(&engine.rootfs, "engine.ext4"));
+        }
+        if tap.is_some() {
+            binds.push(net::Bind::device("/dev/net/tun"));
+        }
+        for device in self.setup.monitor.devices() {
+            binds.push(net::Bind::device(device));
+        }
+        if let Some(snapshot) = snapshot {
+            binds.push(net::Bind::directory(snapshot, "snap"));
+        }
+        if let Some(caches) = caches {
+            binds.push(net::Bind::sealed(caches, "caches"));
+        }
+        if self.shape.system == System::Windows {
+            binds.push(net::Bind::file(&self.setup.agent, net::RELAY));
+        }
         let (console, output) = Console::open()?;
         // Held by `systemd-run` until the launch script runs in the scope and lets go of its input. Killed before
         // that, this worker leaves a process no scope names yet ([`stop_vm`]).
@@ -1676,8 +1855,8 @@ impl Plan<'_> {
         // job that outgrows it is OOM-killed there and the agent stays able to say so. Out here only the files the
         // guest's disk is written to can fill the scope: Firecracker writes them through the page cache, which counts
         // to it. `MemoryHigh` makes the VMM wait for the disk instead of the kernel ending it.
-        let high = memory::high_bytes(self.limits.memory_bytes);
-        let max = memory::reserved_bytes(self.limits.memory_bytes);
+        let job = self.shape.system.counted(self.limits.memory_bytes);
+        let (high, max) = (memory::high_bytes(job), memory::reserved_bytes(job));
         let mut command = systemd_user("systemd-run");
         command
             .args(["--scope", "--quiet", "--collect", "--unit"])
@@ -1688,30 +1867,26 @@ impl Plan<'_> {
             .args(["--", "/bin/sh"])
             .arg(net::launch_script(dir))
             .arg(dir)
-            .arg(&self.setup.kernel)
-            .arg(self.initrd)
-            .arg(&self.guest.rootfs)
-            .arg(
-                self.engine
-                    .map_or(OsStr::new("-"), |engine| engine.rootfs.as_os_str()),
-            )
-            .arg(snapshot.map_or(OsStr::new("-"), Path::as_os_str))
-            .arg(caches.map_or(OsStr::new("-"), Path::as_os_str))
-            .arg(&self.setup.firecracker)
+            .args(binds.iter().flat_map(net::Bind::words))
+            .arg("--")
             .args(args)
             .stdin(launching)
             .stdout(output.try_clone()?)
             .stderr(output);
         let child = command
             .spawn()
-            .map_err(|e| Error::Preparation(format!("firecracker: {e}")))?;
+            .map_err(|e| Error::Preparation(format!("{}: {e}", self.setup.monitor.name())))?;
         Ok(Vmm { child, console })
     }
 
     /// Connects to the guest agent of a VMM just started in `dir`; a VMM that ends or a cancel stops the wait
     /// and the VM with it.
     fn await_agent(&self, vmm: &mut Vmm, dir: &Path, unit: &str) -> Result<Client> {
-        let deadline = Instant::now() + BOOT_TIMEOUT;
+        let deadline = Instant::now()
+            + match self.shape.system {
+                System::Linux => BOOT_TIMEOUT,
+                System::Windows => WINDOWS_BOOT_TIMEOUT,
+            };
         let client = connect(&dir.join("vsock.sock"), deadline, &mut || {
             matches!(vmm.child.try_wait(), Ok(None)) && !self.cancel.load(Ordering::Acquire)
         });
@@ -1735,8 +1910,9 @@ impl Plan<'_> {
 
     /// The cold boot: the pinned kernel, the initramfs, the image and a fresh scratch disk.
     fn cold(&self) -> Result<(Vmm, Client)> {
-        scratch_disk(&self.dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
-        self.write_config(self.dir, &vm_config(&self.shape))?;
+        self.new_scratch(self.dir)?;
+        self.open_door(self.dir, true, true)?;
+        let args = self.setup.monitor.boot(self.dir, &self.shape, false)?;
         let rules = self.rules()?;
         let mut vmm = self.spawn(
             self.dir,
@@ -1744,13 +1920,8 @@ impl Plan<'_> {
             self.limits,
             None,
             self.caches,
-            rules.as_deref().map(|r| (r, true)),
-            &[
-                "--api-sock".into(),
-                JAIL_API.into(),
-                "--config-file".into(),
-                JAIL_CONFIG.into(),
-            ],
+            rules.as_deref().map(|r| (r, self.network.is_egress())),
+            &args,
         )?;
         let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
         if let Err(e) = self.await_engine(&client) {
@@ -1758,16 +1929,6 @@ impl Plan<'_> {
             return Err(e);
         }
         Ok((vmm, client))
-    }
-
-    /// The VMM's configuration and CPU template, as files of the VM directory (the chroot).
-    fn write_config(&self, dir: &Path, config: &serde_json::Value) -> Result<()> {
-        fs::write(dir.join("cpu.json"), CPU_CONFIG)?;
-        fs::write(
-            dir.join("vm.json"),
-            serde_json::to_vec_pretty(config).map_err(io::Error::other)?,
-        )?;
-        Ok(())
     }
 
     /// The warm start. `Ok(None)` when there is no snapshot and the VM should boot cold; `wanted` is then the snapshot to
@@ -1781,26 +1942,20 @@ impl Plan<'_> {
         if let Some(engine) = self.engine {
             rootfs_id = format!("{rootfs_id}+{}", snapshot::file_identity(&engine.rootfs)?);
         }
-        let image_key = self
-            .guest
-            .rootfs
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let basis = snapshot::basis(self.initrd, &self.setup.kernel, &self.setup.firecracker)?;
+        let basis = self.setup.basis(self.initrd)?;
         let name = snapshot::name(
-            image_key,
+            self.image_key,
             &rootfs_id,
             &basis,
             &self.shape,
-            &boot_args(&self.shape),
+            &self.setup.monitor.boot_args(&self.shape),
         );
         let Some(snap) = snapshot::open(self.root, &name) else {
             if let Some(why) = snapshot::recently_failed(&name) {
                 report.fallback = Some(format!("building the snapshot failed lately: {why}"));
             } else if !snapshot::leaves_room(
                 crate::spool::free_bytes(self.root),
-                saved::expected_bytes(self.shape.mib),
+                self.setup.monitor.expected_bytes(self.shape.mib),
             ) {
                 report.fallback = Some("a snapshot would take the disk space jobs need".into());
             } else {
@@ -1811,8 +1966,9 @@ impl Plan<'_> {
                     root: self.root.to_owned(),
                     setup: self.setup.clone(),
                     guest: self.guest.clone(),
+                    image_key: self.image_key.to_owned(),
                     engine: self.engine.cloned(),
-                    initrd: self.initrd.to_owned(),
+                    initrd: self.initrd.map(Path::to_owned),
                     limits: self.limits,
                     shape: self.shape,
                     name,
@@ -1838,6 +1994,7 @@ impl Plan<'_> {
     fn build_snapshot(&self, name: &str, basis: &str, builder: AttemptId) -> Result<()> {
         fs::create_dir_all(self.dir)?;
         let built = self.build_in(name, basis, builder);
+        door::close(self.dir);
         // The template VM never outlives the build; its directory stays while its scope could still be running.
         if stop_unit(OsStr::new(SYSTEMCTL), self.unit).is_ok() {
             let _ = fs::remove_dir_all(self.dir);
@@ -1847,15 +2004,12 @@ impl Plan<'_> {
 
     fn build_in(&self, name: &str, basis: &str, builder: AttemptId) -> Result<()> {
         let (dir, unit) = (self.dir, self.unit);
-        scratch_disk(&dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
-        let mut config = vm_config(&self.shape);
-        saved::track(&mut config);
-        self.write_config(dir, &config)?;
+        self.new_scratch(dir)?;
+        // Each machine of the snapshot is claimed by its own attempt.
+        self.open_door(dir, false, true)?;
+        let args = self.setup.monitor.boot(dir, &self.shape, true)?;
         // The template has the tap and the rules a VM of its shape has, but no uplink: it never runs a job.
-        let rules = self
-            .shape
-            .net
-            .then(|| net::Policy::new(&[], &net::Guard::default()).guest_rules());
+        let rules = self.rules()?;
         let limits = Limits {
             cpu_millis: u32::try_from(self.shape.vcpus * 1000).unwrap_or(u32::MAX),
             ..self.limits
@@ -1867,21 +2021,21 @@ impl Plan<'_> {
             None,
             None,
             rules.as_deref().map(|r| (r, false)),
-            &[
-                "--api-sock".into(),
-                JAIL_API.into(),
-                "--config-file".into(),
-                JAIL_CONFIG.into(),
-            ],
+            &args,
         )?;
         let saved = (|| -> Result<()> {
             let client = self.await_agent(&mut vmm, dir, unit)?;
             // A restored guest then has an engine that runs already.
             self.await_engine(&client)?;
+            if let Some(argv) = &self.setup.warm_up {
+                self.warm_up(&client, argv)?;
+            }
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
-            saved::save(&vmm.child, dir)
+            // Before its first byte. Whoever cannot be held back does not write beside a job.
+            crate::memory::write_in_pieces(vmm.child.id())?;
+            self.setup.monitor.save(&vmm.child, dir)
         })();
         kill_vmm(&mut vmm.child, unit);
         saved?;
@@ -1892,10 +2046,9 @@ impl Plan<'_> {
         let staged = snapshot::staging(self.root, name, &builder.to_string())?;
         let _new = unwritten::note(&images_dir(self.root), name)?;
         let moved = (|| -> Result<()> {
-            for file in ["state", "mem", "scratch.ext4"] {
-                fs::rename(dir.join(file), staged.join(file))?;
-            }
-            snapshot::publish(self.root, name, saved::VMM, basis, &staged)?;
+            monitor::stage(&self.setup.monitor, dir, &staged)?;
+            let vmm = self.setup.monitor.name();
+            snapshot::publish(self.root, name, vmm, basis, &staged)?;
             Ok(())
         })();
         if moved.is_err() {
@@ -1904,33 +2057,56 @@ impl Plan<'_> {
         moved
     }
 
+    fn warm_up(&self, client: &Client, argv: &[String]) -> Result<()> {
+        client.send(&Request::Exec(agent::Exec {
+            id: 0,
+            argv: argv.to_vec(),
+            env: Vec::new(),
+            workdir: "/".into(),
+            root: JOB_ROOT.to_owned(),
+            user: String::new(),
+        }))?;
+        let deadline = Instant::now() + WARM_UP_TIMEOUT;
+        let replies = client
+            .replies
+            .lock()
+            .map_err(|_| Error::Runtime("agent reader".into()))?;
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(canceled_start());
+            }
+            let look_up = Instant::now() + Duration::from_millis(100);
+            match recv_before(&replies, look_up.min(deadline)) {
+                Ok(Reply::Exited { code: Some(0), .. }) => return Ok(()),
+                Ok(Reply::Exited { code, .. }) => {
+                    return Err(Error::Runtime(format!("the warm-up ended with {code:?}")));
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(_) => return Err(Error::Timeout("the warm-up of a machine")),
+            }
+        }
+    }
+
     /// Restores a VM from `snap`: the snapshot's scratch disk cloned for this attempt, the image bound into its chroot, a VMM
     /// with no configuration that loads the snapshot, then the agent told the time and given fresh entropy.
     fn restore(&self, snap: &snapshot::Snapshot) -> Result<(Vmm, Client)> {
-        snapshot::clone_file(&snap.scratch, &self.dir.join("scratch.ext4"))?;
+        self.copy_scratch(snap)?;
+        self.open_door(self.dir, true, false)?;
+        let args = self.setup.monitor.wait();
         let rules = self.rules()?;
         let mut vmm = self.spawn(
             self.dir,
             self.unit,
             self.limits,
-            snap.state.parent(),
+            Some(&snap.dir),
             self.caches,
-            rules.as_deref().map(|r| (r, true)),
-            &["--api-sock".into(), JAIL_API.into()],
+            rules.as_deref().map(|r| (r, self.network.is_egress())),
+            &args,
         )?;
         let resumed = (|| -> Result<Client> {
             self.await_api(&mut vmm)?;
-            fcapi::call(
-                &self.dir.join("api.sock"),
-                "PUT",
-                "/snapshot/load",
-                Some(&serde_json::json!({
-                    "snapshot_path": format!("{JAIL_SNAPSHOT}/state"),
-                    "mem_backend": { "backend_path": format!("{JAIL_SNAPSHOT}/mem"), "backend_type": "File" },
-                    "resume_vm": true,
-                })),
-                RESTORE_TIMEOUT,
-            )?;
+            self.setup.monitor.load(self.dir)?;
             let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
             let mut entropy = vec![0u8; 64];
             fs::File::open("/dev/urandom")?.read_exact(&mut entropy)?;
@@ -2000,7 +2176,7 @@ impl Plan<'_> {
                 )));
             }
             if Instant::now() >= deadline {
-                return Err(Error::Timeout("firecracker API"));
+                return Err(Error::Timeout("the API of the VMM"));
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -2131,10 +2307,39 @@ impl Vm {
         let dir = vm_dir(root, attempt);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
-        let started = Vm::boot(
-            root, setup, attempt, image, engine, limits, workspace, mounts, store, network, cancel,
-            &dir,
-        );
+        let started = (|| {
+            let guest = guest_image_canceled(root, image, store, cancel)?;
+            // Public, so it is in the store every tenant shares, wherever the job's own image is.
+            let engine = engine
+                .map(|engine| guest_image_canceled(root, engine, &Store::Shared, cancel))
+                .transpose()?;
+            let initrd = initramfs(root, setup)?;
+            let shape = snapshot::Shape {
+                system: System::Linux,
+                vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
+                mib: (memory::guest_bytes(limits.memory_bytes) >> 20).max(128),
+                scratch_bytes: limits.disk_bytes.max(1 << 30),
+                net: network.is_egress(),
+                engine: engine.is_some(),
+            };
+            Vm::boot(
+                root,
+                setup,
+                attempt,
+                &image_key(store, image),
+                guest,
+                engine,
+                Some(&initrd),
+                shape,
+                limits,
+                workspace,
+                mounts,
+                network,
+                Disk::AsItIs,
+                cancel,
+                &dir,
+            )
+        })();
         started.map_err(|error| undo_start(OsStr::new(SYSTEMCTL), root, attempt, error))
     }
 
@@ -2143,30 +2348,27 @@ impl Vm {
         root: &Path,
         setup: &Setup,
         attempt: AttemptId,
-        image: &str,
-        engine: Option<&str>,
+        image_key: &str,
+        guest: GuestImage,
+        engine: Option<GuestImage>,
+        initrd: Option<&Path>,
+        shape: snapshot::Shape,
         limits: Limits,
         workspace: &Path,
         mounts: &[Mount],
-        store: &Store,
         network: Network,
+        disk: Disk,
         cancel: &AtomicBool,
         dir: &Path,
     ) -> Result<Vm> {
-        let guest = guest_image_canceled(root, image, store, cancel)?;
-        // Public, so it is in the store every tenant shares, wherever the job's own image is.
-        let engine = engine
-            .map(|engine| guest_image_canceled(root, engine, &Store::Shared, cancel))
-            .transpose()?;
-        let initrd = initramfs(root, setup)?;
         if cancel.load(Ordering::Acquire) {
             return Err(canceled_start());
         }
         let unit = unit_name(root, attempt);
         // The data of a Docker engine cannot lie on an overlay, and a job with one may keep it in a cache.
-        let (shown, copied): (Vec<&Mount>, Vec<&Mount>) = mounts
-            .iter()
-            .partition(|mount| mount.overlay.is_some() && engine.is_none());
+        let (shown, copied): (Vec<&Mount>, Vec<&Mount>) = mounts.iter().partition(|mount| {
+            mount.overlay.is_some() && engine.is_none() && setup.monitor.shares_caches()
+        });
         // Beside the workspace, because it links to the cached files, and gone with it.
         let links =
             (!shown.is_empty()).then(|| crate::workspace::overlays_beside(workspace).join("drive"));
@@ -2181,16 +2383,11 @@ impl Vm {
             root,
             setup,
             guest: &guest,
+            image_key,
             engine: engine.as_ref(),
-            initrd: &initrd,
+            initrd,
             limits,
-            shape: snapshot::Shape {
-                vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
-                mib: (memory::guest_bytes(limits.memory_bytes) >> 20).max(128),
-                scratch_bytes: limits.disk_bytes.max(1 << 30),
-                net: network.is_egress(),
-                engine: engine.is_some(),
-            },
+            shape,
             network,
             caches: links.as_deref(),
             dir,
@@ -2241,16 +2438,15 @@ impl Vm {
         let mut relief = None;
         if let Some(scope) = crate::podman::cgroup_of(vmm.child.id() as i32) {
             let bound = |name| fs::read_to_string(scope.join(name)).unwrap_or_default();
-            report.other_bounds = other_bounds(
-                limits.memory_bytes,
-                bound("memory.high").trim(),
-                bound("memory.max").trim(),
-            );
+            let job = shape.system.counted(limits.memory_bytes);
+            report.other_bounds =
+                other_bounds(job, bound("memory.high").trim(), bound("memory.max").trim());
             // Best effort: only a VMM that holds more than it ever should has any use for it.
-            relief = Relief::start(&scope, memory::high_bytes(limits.memory_bytes)).ok();
+            relief = Relief::start(&scope, memory::high_bytes(job)).ok();
         }
         let mut vm = Vm {
             attempt,
+            system: shape.system,
             dir: dir.to_path_buf(),
             unit,
             guest: guest.record,
@@ -2274,6 +2470,10 @@ impl Vm {
                 bytes: limits.memory_bytes,
             })?;
             vm.client.expect_done("memory limit")?;
+            if disk == Disk::Disposable {
+                vm.client.send(&Request::Disposable)?;
+                vm.client.expect_done("disk")?;
+            }
             if let Some(drive) = &vm.drive {
                 vm.put_drive(drive, &own, !views.is_empty())?;
             }
@@ -2462,6 +2662,11 @@ impl Vm {
                 Some(slot) => slot.1 = v.clone(),
                 None => env.push((k.clone(), v.clone())),
             }
+        }
+        if let Some((name, script)) = &step.script {
+            self.client.put(&guest_path(SCRIPT_DIR), |packer| {
+                packer.append_bytes(Path::new(name), script.as_bytes(), 0o644)
+            })?;
         }
         let workdir = match &step.workdir {
             Some(dir) => format!("{WORKSPACE_MOUNT}/{dir}"),
@@ -2846,6 +3051,24 @@ impl Vm {
         self.remove()
     }
 
+    pub fn is_windows(&self) -> bool {
+        self.system == System::Windows
+    }
+
+    /// Ends the machine once its disk holds more than `limit` bytes of its own. A Linux guest's has that size; a Windows
+    /// guest's is as large as the image's, whose free space is no promise of the host's.
+    pub fn guard_storage(&self, limit: u64) -> Option<crate::quota::Guard> {
+        if !self.is_windows() {
+            return None;
+        }
+        let unit = self.unit.clone();
+        Some(crate::quota::Guard::start(
+            vec![self.dir.clone()],
+            limit,
+            move || stop_unit(OsStr::new(SYSTEMCTL), &unit).is_ok(),
+        ))
+    }
+
     /// Stops the machine; once is enough. What it ran from stays, so that files which cannot be removed are never
     /// mistaken for a machine that still runs.
     pub fn halt(&self) -> Result<()> {
@@ -2870,13 +3093,7 @@ impl Vm {
             return Ok(());
         }
         self.halt()?;
-        fs::remove_dir_all(&self.dir).or_else(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        })?;
+        remove_dir(&self.dir)?;
         self.gone.store(true, Ordering::Release);
         Ok(())
     }
@@ -2936,45 +3153,6 @@ pub(crate) const CPU_CONFIG: &str = r#"{
   ]
 }
 "#;
-
-/// The Firecracker configuration of one VM. The guest gets the image (read-only), its scratch disk, the vsock
-/// the agent speaks on and the CPU configuration above, so it sees no hardware virtualization (`/dev/kvm` and
-/// nested KVM stay off). A network interface is attached only to a guest the worker granted egress; nothing
-/// else is.
-fn vm_config(shape: &snapshot::Shape) -> serde_json::Value {
-    let mut config = serde_json::json!({
-        "boot-source": {
-            "kernel_image_path": JAIL_KERNEL,
-            "initrd_path": JAIL_INITRD,
-            "boot_args": boot_args(shape),
-        },
-        "drives": [
-            { "drive_id": "image", "path_on_host": JAIL_IMAGE, "is_root_device": false, "is_read_only": true },
-            { "drive_id": "scratch", "path_on_host": JAIL_SCRATCH, "is_root_device": false, "is_read_only": false },
-        ],
-        "machine-config": { "vcpu_count": shape.vcpus, "mem_size_mib": shape.mib, "smt": false },
-        "cpu-config": JAIL_CPU_CONFIG,
-        "vsock": { "guest_cid": GUEST_CID, "uds_path": JAIL_VSOCK },
-    });
-    if shape.engine
-        && let Some(drives) = config["drives"].as_array_mut()
-    {
-        drives.push(serde_json::json!({
-            "drive_id": "engine", "path_on_host": JAIL_ENGINE, "is_root_device": false, "is_read_only": true
-        }));
-    }
-    // The last one, where the agent looks for it.
-    if let Some(drives) = config["drives"].as_array_mut() {
-        drives.push(serde_json::json!({
-            "drive_id": "caches", "path_on_host": JAIL_EMPTY, "is_root_device": false, "is_read_only": true,
-            "image_format": "Vmdk"
-        }));
-    }
-    if shape.net {
-        config["network-interfaces"] = net::interface();
-    }
-    config
-}
 
 /// The literal paths to fetch for glob `patterns`: each pattern's leading components that hold no glob
 /// character (the whole pattern when it has none), `.` when it starts with a glob. Paths under another
@@ -3374,15 +3552,52 @@ fn remove_named_with(systemctl: &OsStr, root: &Path, attempt: AttemptId) -> Resu
 }
 
 fn remove_dir(dir: &Path) -> Result<()> {
+    door::close(dir);
+    if dir.join(SCRUB).exists() {
+        scrub(&dir.join(snapshot::SCRATCH))?;
+    }
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::Io(e)),
         _ => Ok(()),
     }
 }
 
+/// Overwrites a file that is about to be deleted, so that its blocks do not keep what was in it.
+fn scrub(path: &Path) -> io::Result<()> {
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        file => file?,
+    };
+    let length = file.metadata()?.len();
+    let mut paced = paced::Paced::new(&file);
+    let zeros = vec![0; 1 << 20];
+    let mut at = 0;
+    while at < length {
+        let piece = &zeros[..(length - at).min(1 << 20) as usize];
+        paced.write_all_at(piece, at)?;
+        at += piece.len() as u64;
+    }
+    paced.finish()
+}
+
 /// Whether the attempt runs in a VM here (its directory exists from the start of its start to destroy).
 pub fn exists(root: &Path, attempt: AttemptId) -> bool {
     vm_dir(root, attempt).is_dir()
+}
+
+/// What the VM of an attempt that asked for `memory` bytes takes of this machine, if it is there.
+pub(crate) fn reserved(root: &Path, attempt: AttemptId, memory: u64) -> Option<u64> {
+    let dir = vm_dir(root, attempt);
+    let system = match door::of(&dir) {
+        Some(_) => System::Windows,
+        None => System::Linux,
+    };
+    dir.is_dir()
+        .then(|| memory::reserved_bytes(system.counted(memory)))
 }
 
 /// The attempts whose VM directories remain, for startup reconciliation.
@@ -3487,6 +3702,26 @@ mod tests {
     }
 
     #[test]
+    fn a_root_file_system_without_its_marker_goes_with_the_store_it_was_made_from() {
+        let root = tempfile::tempdir().unwrap();
+        let [one, other] = ["one", "other"].map(|name| Store::found(&root.path().join(name)));
+        let file = |store: &Store| {
+            let key = format!("{}{}", store_key(store), "0".repeat(16));
+            images_dir(root.path()).join(format!("{key}.ext4"))
+        };
+        fs::create_dir_all(images_dir(root.path())).unwrap();
+        fs::write(file(&one), "").unwrap();
+        fs::write(file(&other), "").unwrap();
+        let half = file(&one).with_extension("ext4.7.1");
+        fs::write(&half, "").unwrap();
+        assert!(remove_images_of(root.path(), &one));
+        assert!(!file(&one).exists() && !half.exists() && file(&other).exists());
+        // What cannot be removed is not said to be gone.
+        fs::create_dir(file(&one)).unwrap();
+        assert!(!remove_images_of(root.path(), &one));
+    }
+
+    #[test]
     fn a_start_mode_is_spelled_one_way_in_logs() {
         assert_eq!(Start::Cold.as_str(), "cold");
         assert_eq!(Start::Restored.as_str(), "restored");
@@ -3501,10 +3736,12 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         };
         let setup = Setup {
-            firecracker: dir.path().join("firecracker"),
+            monitor: Monitor::Firecracker(dir.path().join("firecracker")),
             kernel: dir.path().join("vmlinux"),
             agent: dir.path().join("sentinel-agent"),
+            guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         let error = setup.check().unwrap_err();
         assert!(error.contains("firecracker "), "{error}");
@@ -3547,10 +3784,12 @@ mod tests {
         let agent = root.path().join("agent");
         fs::write(&agent, vec![7u8; 256 << 10]).unwrap();
         let setup = Setup {
-            firecracker: "/nonexistent/firecracker".into(),
+            monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent,
+            guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         for _ in 0..20 {
             let data = tempfile::tempdir().unwrap();
@@ -3573,10 +3812,12 @@ mod tests {
     #[test]
     fn a_setup_with_missing_files_says_which() {
         let setup = Setup {
-            firecracker: "/nonexistent/firecracker".into(),
+            monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
+            guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         assert!(setup.check().unwrap_err().contains("firecracker"));
     }
@@ -3590,6 +3831,36 @@ mod tests {
         fs::create_dir_all(vms.join("not-an-attempt")).unwrap();
         assert_eq!(owned(&dir), vec![attempt]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_held_a_key_is_overwritten_by_whoever_removes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let systemctl = FakeSystemctl::new(root.path(), "inactive", "", 0);
+        for held in [true, false] {
+            let attempt = AttemptId::new();
+            let dir = vm_dir(root.path(), attempt);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(snapshot::SCRATCH), [7; 100_000]).unwrap();
+            if held {
+                fs::write(dir.join(SCRUB), "").unwrap();
+            }
+            // Another name for the same blocks.
+            let blocks = root.path().join("blocks");
+            let _ = fs::remove_file(&blocks);
+            fs::hard_link(dir.join(snapshot::SCRATCH), &blocks).unwrap();
+            // As the start of a worker removes what a killed one left.
+            remove_named_with(systemctl.program.as_os_str(), root.path(), attempt).unwrap();
+            assert!(!dir.exists());
+            let left = if held { 0 } else { 7 };
+            assert_eq!(fs::read(&blocks).unwrap(), [left; 100_000]);
+        }
+        // Killed before it had a disk.
+        let dir = root.path().join("early");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(SCRUB), "").unwrap();
+        remove_dir(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     // ------------------------------------------------------------ guest images
@@ -4229,10 +4500,12 @@ mod tests {
             path
         };
         let setup = Setup {
-            firecracker: file("firecracker"),
+            monitor: Monitor::Firecracker(file("firecracker")),
             kernel: file("vmlinux"),
             agent: file("agent"),
+            guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         let own = initramfs(root.path(), &setup).unwrap();
         let dir = own.parent().unwrap();
@@ -4371,95 +4644,6 @@ mod tests {
         assert_eq!(cleared("0x1", "ecx"), 1 << 5, "VMX");
         assert_eq!(cleared("0x80000001", "ecx"), 1 << 2, "SVM");
         assert_eq!(config["cpuid_modifiers"].as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn the_guest_is_given_no_way_to_nest_virtualization() {
-        let mut shape = snapshot::Shape {
-            vcpus: 2,
-            mib: 512,
-            scratch_bytes: 1 << 30,
-            net: false,
-            engine: false,
-        };
-        let config = vm_config(&shape);
-        // A new top-level section (a device could carry /dev/kvm) must be reviewed against the isolation
-        // contract before this test is changed.
-        let mut sections: Vec<&str> = config
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        sections.sort_unstable();
-        assert_eq!(
-            sections,
-            [
-                "boot-source",
-                "cpu-config",
-                "drives",
-                "machine-config",
-                "vsock"
-            ]
-        );
-        assert_eq!(config["cpu-config"], "/cpu.json");
-        // Every path is inside the VMM's chroot: nothing names the worker's data directory, so a snapshot
-        // that saves them restores wherever that directory has gone.
-        assert_eq!(config["boot-source"]["kernel_image_path"], "/kernel");
-        assert_eq!(config["boot-source"]["initrd_path"], "/initrd");
-        assert_eq!(config["vsock"]["uds_path"], "/vsock.sock");
-        let machine = config["machine-config"].as_object().unwrap();
-        assert!(!machine.contains_key("cpu_template"));
-        assert!(!config.to_string().to_ascii_lowercase().contains("kvm"));
-        let drives = config["drives"].as_array().unwrap();
-        assert_eq!(drives.len(), 3);
-        assert_eq!(
-            drives[0]["is_read_only"], true,
-            "the job image is read-only"
-        );
-        assert_eq!(drives[0]["path_on_host"], "/image.ext4");
-        assert_eq!(drives[1]["path_on_host"], "/scratch.ext4");
-        assert_eq!(drives[2]["path_on_host"], "/empty.vmdk");
-        assert_eq!(drives[2]["is_read_only"], true, "sealed caches are");
-        assert_eq!(config["machine-config"]["vcpu_count"], 2);
-        assert_eq!(config["machine-config"]["mem_size_mib"], 512);
-        assert!(
-            !config["boot-source"]["boot_args"]
-                .as_str()
-                .unwrap()
-                .contains("sentinel.ip")
-        );
-
-        // A guest granted egress gets exactly one more section: its one network interface, backed by the tap.
-        shape.net = true;
-        let granted = vm_config(&shape);
-        let mut sections: Vec<&str> = granted
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        sections.sort_unstable();
-        assert_eq!(
-            sections,
-            [
-                "boot-source",
-                "cpu-config",
-                "drives",
-                "machine-config",
-                "network-interfaces",
-                "vsock"
-            ]
-        );
-        assert_eq!(granted["network-interfaces"].as_array().unwrap().len(), 1);
-        assert_eq!(granted["network-interfaces"][0]["host_dev_name"], net::TAP);
-        assert!(
-            granted["boot-source"]["boot_args"]
-                .as_str()
-                .unwrap()
-                .contains("sentinel.ip=10.211.0.2/30")
-        );
-        assert!(!granted.to_string().to_ascii_lowercase().contains("kvm"));
     }
 
     // ------------------------------------------------------------ reconciliation, without a KVM host
@@ -4764,6 +4948,29 @@ mod tests {
             .unwrap();
             serve(stream)
         })
+    }
+
+    #[test]
+    fn an_agent_of_another_version_ends_the_wait_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("a.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let agent = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = [0; 64];
+            assert!(stream.read(&mut line).unwrap() > 0);
+            stream.write_all(b"OK 1\n").unwrap();
+            let _: Request = agent::read(&mut stream).unwrap().unwrap();
+            let ready = Reply::Ready {
+                version: agent::VERSION - 1,
+                kernel: "test".into(),
+            };
+            agent::write(&mut stream, &ready).unwrap();
+        });
+        let far = Instant::now() + Duration::from_secs(3600);
+        let error = connect(&socket, far, &mut || true).err().unwrap();
+        assert!(error.to_string().contains("does not fit"), "{error}");
+        agent.join().unwrap();
     }
 
     fn client_of(socket: &Path) -> Client {
@@ -5245,10 +5452,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("d");
         let setup = Setup {
-            firecracker: "/nonexistent/firecracker".into(),
+            monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
+            guest_agent: None,
             snapshots: true,
+            warm_up: None,
         };
         let limits = Limits {
             cpu_millis: 1000,

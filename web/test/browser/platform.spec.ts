@@ -345,6 +345,60 @@ test("a disk that will soon be full is said in time, on the first page of the pl
   await expect(note).toContainText("Open an organization below");
 });
 
+test("a product key for Windows goes in with the password and shows only its last group", async ({ page }) => {
+  await page.goto("/platform/windows");
+  const main = page.locator("#main");
+  await expect(main.getByText("Windows Server Datacenter, key ends in EEE12")).toBeVisible();
+  await page.getByRole("button", { name: "Remove key" }).click();
+  await confirmed(page, "windows", "Remove key");
+  await expect(main.getByText("There is no key.")).toBeVisible();
+  await page.getByRole("button", { name: "Enter key" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Edition").selectOption("ServerStandard");
+  await dialog.getByLabel("Product key").fill("AAAAA-BBBBB");
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await expect(dialog.getByText("Enter five groups of five")).toBeVisible();
+  await dialog.getByLabel("Product key").fill("AAAAA-BBBBB-CCCCC-DDDDD-FFF34");
+  await confirmed(page, "windows", "Store key", "not it at all");
+  await expect(dialog.getByText("That password was not accepted.")).toBeVisible();
+  await dialog.getByLabel("Your password").fill("correct horse");
+  await dialog.getByRole("button", { name: "Store key" }).click();
+  await expect(main.getByText("Windows Server Standard, key ends in FFF34")).toBeVisible();
+  await expect(main).not.toContainText("BBBBB");
+});
+
+test("a Windows image is activated once, with the password", async ({ page }) => {
+  await page.goto("/platform/windows");
+  const image = page.locator("#main").getByRole("listitem").filter({ hasText: "on build-1" });
+  await expect(image).toContainText("Takes no jobs: it is an evaluation");
+  await expect(page.locator("#main").getByRole("listitem").filter({ hasText: "on build-2" }).getByRole("button")).toHaveCount(0);
+  await image.getByRole("button", { name: "Activate" }).click();
+  await expect(page.getByRole("dialog")).toContainText("the key that ends in EEE12");
+  await expect(page.getByRole("dialog")).toContainText("an image you build later needs another");
+  await confirmed(page, "windows", "Activate");
+  await expect(image).toContainText("Waits for the worker to be activated");
+  await expect(image.getByRole("button")).toHaveCount(0);
+});
+
+test("a refused image asks for another activation by its name, and a kept copy goes on without one", async ({ page, fake }) => {
+  const refused = (kept: boolean) => ({ state: "refused", reason: "Error: 0xC004C020", kept });
+  const image = (n: number, kept: boolean) => ({ worker: `wrk_${n}`, worker_name: `build-${n}`, name: "server-2025", licence: refused(kept), refusal: "it is not activated", failed: null, said_ms: 1, activation: null });
+  const key = { edition: "ServerDatacenter", ends_in: "EEE12", by: null, set_ms: 1 };
+  await fake("office", { set: { windows: { editions: ["ServerDatacenter"], key, images: [image(1, false), image(2, true)] } } });
+  await page.goto("/platform/windows");
+  const row = (n: number) => page.locator("#main").getByRole("listitem").filter({ hasText: `on build-${n}` });
+  await row(1).getByRole("button", { name: "Activate again" }).click();
+  await expect(page.getByRole("dialog")).toContainText("This may use another activation of your key.");
+  await confirmed(page, "windows", "Use another activation");
+  await expect(row(1)).toContainText("Waits for the worker to be activated");
+  expect((await fake("changes")).at(-1).body).toMatchObject({ another_activation: true });
+  await row(2).getByRole("button", { name: "Go on" }).click();
+  await expect(page.getByRole("dialog")).toContainText("uses no other activation");
+  await confirmed(page, "windows", "Go on");
+  await expect(row(2)).toContainText("Waits for the worker to be activated");
+  expect((await fake("changes")).at(-1).body).not.toHaveProperty("another_activation");
+});
+
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);
@@ -371,6 +425,7 @@ test("storage, backups and the audit", async ({ page, fake }) => {
     ["/storage", "/admin/backups", "the backups"],
     ["/storage", "/admin/settings", "the limits"],
     ["/servers", "/admin/settings", "the settings"],
+    ["/windows", "/admin/windows", "the product key"],
     ["/audit", "/admin/audit", "the audit"],
   ] as const) {
     await fake("mend");

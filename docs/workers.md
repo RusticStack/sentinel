@@ -117,9 +117,11 @@ sudo sentinel-worker podman images
 sudo sentinel-worker podman load <image.tar
 ```
 
-An image that you load or pull this way is safely on the disk when the command returns.
+An image that you load or pull this way is safely on the disk when the command returns. Images that jobs pulled in the 20 minutes before the machine stopped may be damaged: the worker removes them when it starts again, names them in its log (`unwritten_images_removed`), and pulls them when a job needs them. After such a stop, start the worker before you load an image, or it is removed with them.
 
 It calls Podman as the worker's account and with that option. Do not call `podman` under that account in any other way, and use the account for nothing else: without the option even `podman ps` can take the files from a container that is just starting, whose job then fails.
+
+Where SELinux is on (Fedora, RHEL), jobs in containers stay confined by it. The worker gives its own directories the type `container_file_t` when it starts, and those of a job and its caches the categories of its organization, which keep the containers of the others out. So do not run `restorecon` on `/var/lib/sentinel-worker`: jobs could then not read the caches that are there. If it has happened, stop the worker, delete `/var/lib/sentinel-worker/cache` and `/var/lib/sentinel-worker/tenants` and start it again. The second is there instead of the first on a machine [where others have root](#a-machine-where-others-have-root), with a directory for each organization.
 
 `systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, in the end about every 30 seconds. One that was removed on the controller stops for good with status 3.
 
@@ -163,7 +165,8 @@ Not covered:
 - Sizes, times and the number of files and directories stay visible.
 - An older encrypted copy of the same files that somebody puts back opens. A job then works with what an earlier one left.
 - Where the kernel refuses an organization's key, its directory is not encrypted and is removed with its last job. The worker writes `storage_key_refused` to the journal.
-- A file that a process still has open stays readable until it is closed. The worker tries again after every job, and writes `storage_still_readable` to the journal when that did not help either.
+- A file that a process still has open stays readable until it is closed. The worker tries again every half minute, and writes `storage_still_readable` to the journal when that did not help either.
+- Private images and other things that could not be removed after the organization's last job stay readable until a later try removes them. The worker tries again every half minute, and writes `storage_not_removed` with the reason to the journal when that did not help either.
 - A worker that is killed and never starts again leaves the keys of the organizations that had a job in the kernel, until the file system is unmounted. The next start takes them back.
 - A job in a container can give the kernel keys of its own through the worker's account. It can use up what the account may have, which costs caches as above. It cannot see another organization's key or directory.
 - Podman's database keeps for some minutes or until the next job the random id of a container that is gone, when it ended and its exit code. Of a GitHub runner it also keeps its random name and the runner image, until a job of a pipeline ends there.
@@ -199,7 +202,7 @@ One repository holds at most [two thirds of a machine](tenancy.md#what-one-repos
 
 On a machine that also runs other things, jobs share processors, memory and disk with them. The [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered. The limits here hold whatever a job does.
 
-**Disk.** The installer gives the worker an ext4 file system of its own, in the file `/var/lib/sentinel-worker.img`, which nothing jobs do can outgrow. It takes half of the free space, at most 200 GiB, and all of it at once. Some hosting companies run `fstrim` in a rented machine from outside, which gives back what the worker does not use yet: `df` then shows it as free, but do not fill it with something else. `--disk GIB` after `--with-packages` in the install command sets another size, and `--disk 0` makes none; then the worker leaves only 2 GiB of the machine's disk free. With less than 40 GiB free it makes none either, unless you name a size. To change it later, uninstall the worker and add it again. A file system that you mounted at `/var/lib/sentinel-worker` yourself, over `/etc/fstab`, is not the installer's. If it lies in a file, `X-fstrim.notrim` among its options keeps the weekly `fstrim` from giving back the space of that file (util-linux 2.38 or newer, older ones ignore it). Before you uninstall, stop the worker, unmount it and take its line away.
+**Disk.** The installer gives the worker an ext4 file system of its own, in the file `/var/lib/sentinel-worker.img`, which nothing jobs do can outgrow. It takes half of the free space, at most 200 GiB, and all of it at once, so nothing else on the machine can take that space. At each start of the worker its loop device is told to ignore `fstrim`, which would give back what the worker does not use yet. If the file has lost some of its space all the same, the worker's journal says so (`disk_not_reserved`), and `sudo sentinel-worker upgrade` reserves it again if 2 GiB stay free beside it. Where the newest release runs already, that does not restart the worker. `--disk GIB` after `--with-packages` in the install command sets another size, and `--disk 0` makes none; then the worker leaves only 2 GiB of the machine's disk free. With less than 40 GiB free it makes none either, unless you name a size. To change it later, uninstall the worker and add it again. A file system that you mounted at `/var/lib/sentinel-worker` yourself, over `/etc/fstab`, is not the installer's. If it lies in a file, the same is done for that file, and `X-fstrim.notrim` among its options keeps the weekly `fstrim` away before the worker has started too. Before you uninstall, stop the worker, unmount it and take its line away.
 
 If the file system cannot be mounted one day, the machine starts without it and the worker does not: `systemctl status sentinel-worker` says `Dependency failed`. Jobs never fall back to the machine's own disk.
 
@@ -218,6 +221,15 @@ sudo systemctl start sentinel-worker
 ```
 
 This ends running jobs. It works only if `losetup -l` shows 1 under `DIO` for `/var/lib/sentinel-worker.img`, which the installer switches on where the disk can do it: otherwise the machine's memory takes the data first and writes it out without a limit.
+
+What jobs have written and the limit holds back waits in memory, and an `fsync` on the worker's disk can wait behind it. How much that may be the kernel decides: `vm.dirty_ratio` percent of what each job may use, so an `fsync` beside jobs that write as fast as they can takes seconds, and longer the more memory the jobs have and the lower the limit is.
+
+Where `kernel.hung_task_panic` is set, the machine restarts when a process waits longer than `kernel.hung_task_timeout_secs`, as such an `fsync` can. On such a machine each start of the worker does two things more:
+
+- It bounds how much may wait: 50 seconds of writing at the limit, at most half of what the machine lets wait for all its disks. Jobs then notice the limit while they write instead of afterwards. In containers this slows down whoever writes here and there in a mapped file, as linkers do, so run such jobs in microVMs there. It needs Linux 6.2.
+- It starts `sentinel-worker-guard.service`, because the bound does not cover direct I/O (`O_DIRECT`) of jobs in containers. When a process has waited for a third of that time, at most 40 seconds, the guard lifts the limit for a minute, or up to three while that same wait goes on, in which the queue reaches the disk as fast as the disk can, and says so in its journal. More than three lifts within an hour are a fault, which it names with the job's control group that wrote most.
+
+`sentinel worker --check` and the worker's journal (`writes_not_bounded`) say when either is missing. If you change the limit or one of these settings while the worker runs, run `sudo sentinel-worker bound-writes`. Set or change the limit with `systemctl set-property`, as above: a number written to `io.max` by hand does not last.
 
 To find the number, start with 25 and double it. At each step let a job write for two minutes, because the disk of a rented machine takes a short burst much faster than what it takes for long, and look at the slowest of 100 commits beside it:
 

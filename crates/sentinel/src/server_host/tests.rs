@@ -52,7 +52,12 @@ const ACTIVE: &str = "ActiveState=active\nStatusText=serving\nNRestarts=0\n";
 fn up() -> Fake {
     // SAFETY: neither call has preconditions or can fail.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    Fake::default()
+    // Caddy runs already.
+    let machine = Fake {
+        taken: vec![443],
+        ..Fake::default()
+    };
+    machine
         .answer("getent passwd", false, "")
         .answer("id -u", true, &format!("{uid}\n"))
         .answer("id -g", true, &format!("{gid}\n"))
@@ -175,6 +180,53 @@ fn an_installation_is_complete_and_uninstall_takes_all_of_it_away() {
     }
     ok(uninstall(&layout, &mut up(), false));
     assert_eq!(state(&layout.root), before);
+}
+
+#[test]
+fn an_installation_does_not_say_that_caddy_answers_when_it_does_not_run() {
+    // Fedora 45, where SELinux does not know Caddy's port: systemd takes the start for a success, and Caddy is gone.
+    let said = "listen tcp 127.0.0.1:2019: bind: permission denied";
+    let ended = ("systemctl show caddy", true, "ActiveState=failed\n".into());
+    for (answers, reason) in [(vec![ended], said), (vec![], "does not listen on port 443")] {
+        let (_dir, layout, source) = machine();
+        let before = state(&layout.root);
+        let mut host = up().answer("journalctl --unit caddy", true, said);
+        host.answers.splice(0..0, answers);
+        host.taken.clear();
+        let failed = install(&layout, &mut host, &source, &args(true)).unwrap_err();
+        assert_eq!(failed.code, 1, "{}", failed.message);
+        assert!(failed.message.contains(reason), "{}", failed.message);
+        assert_eq!(state(&layout.root), before);
+    }
+}
+
+#[test]
+fn selinux_is_told_of_caddys_port_before_caddy_starts() {
+    let (_dir, layout, source) = machine();
+    write(&layout.root, "etc/os-release", "ID=fedora\n");
+    write(&layout.root, "sys/fs/selinux/enforce", "1");
+    let stopped = || {
+        let mut host = up().answer("systemctl is-active --quiet caddy", false, "");
+        host.taken.clear();
+        host
+    };
+    let refused = install(&layout, &mut stopped(), &source, &args(true)).unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("dnf install --assumeyes policycoreutils-python-utils"),
+        "{}",
+        refused.message
+    );
+    ok(install(&layout, &mut stopped(), &source, &args(false)));
+    ok(uninstall(&layout, &mut up(), false));
+
+    write(&layout.root, "usr/sbin/semanage", "");
+    let mut host = up();
+    ok(install(&layout, &mut host, &source, &args(true)));
+    let at = |command: &str| host.ran.iter().position(|ran| ran.starts_with(command));
+    let told = at("semanage port --add --type http_port_t --proto tcp 2019");
+    assert!(told.is_some() && told < at("systemctl reload-or-restart caddy"));
 }
 
 #[test]

@@ -23,7 +23,7 @@ name=bench
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-on_host() { SENTINEL_VERIFY_MAX=14400 scripts/verify/on-host.sh "$@"; }
+on_host() { SENTINEL_VERIFY_MAX=14400 scripts/verify/on-host.sh -H kvm "$@"; }
 # keep <file>: appends the records among what a measurement printed.
 keep() { grep '^{"schema"' "$work/out" >>"bench/records/$1" || die "nothing was measured"; }
 # A build that failed must not leave an older binary to be measured.

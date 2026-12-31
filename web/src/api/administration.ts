@@ -559,3 +559,28 @@ export interface IssuedEnrollment {
   secret: string;
   script: { url: string; sha256: string };
 }
+
+/** The product key for the Windows images. The key itself never comes back. */
+export interface Windows {
+  /** As Windows names them. */
+  editions: string[];
+  key: { edition: string; ends_in: string; /** Null from the command line of the controller's machine. */ by: string | null; set_ms: number } | null;
+  images: WindowsImage[];
+}
+
+export type WindowsLicence = { state: "trial"; ends_ms: number } | { state: "activated"; edition: string; /** Which kind of key it was, in Windows' words. */ channel: string } | { state: "refused"; reason: string; /** The worker keeps a copy that may be activated: going on with it uses no other activation. */ kept: boolean };
+
+/** The image that a worker's Windows jobs start from. */
+export interface WindowsImage {
+  worker: string;
+  worker_name: string;
+  name: string;
+  licence: WindowsLicence;
+  /** Why it takes no jobs. */
+  refusal: string | null;
+  /** Why the last activation left the image as it was. */
+  failed: string | null;
+  said_ms: number;
+  /** One that has not ended. */
+  activation: { by: string | null; asked_ms: number; /** Whether the worker has the key. */ given: boolean } | null;
+}

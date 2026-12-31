@@ -18,6 +18,7 @@
 
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fmt::Write as _,
     fs, io,
     net::{Ipv4Addr, SocketAddr},
@@ -113,12 +114,24 @@ pub struct Guard {
     pub private: Arc<[Net]>,
 }
 
+/// What of the guest's the namespace itself takes. Nothing the guest begins is among it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answers {
+    None,
+    /// Those of the agent, which the worker reaches over this network and not over vsock.
+    Agent,
+    All,
+}
+
 /// The destinations a sandbox granted egress is refused, as nftables rules for its own network namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     nets: BTreeSet<Net>,
     private: BTreeSet<Net>,
     endpoints: BTreeSet<(Ipv4Addr, u16)>,
+    answers: Answers,
+    /// Whether the guest gets out at all.
+    egress: bool,
 }
 
 impl Policy {
@@ -138,6 +151,24 @@ impl Policy {
                     SocketAddr::V6(_) => None,
                 })
                 .collect(),
+            answers: Answers::None,
+            egress: true,
+        }
+    }
+
+    /// Lets the answers of the guest's agent in, and still nothing that the guest begins.
+    pub fn with_agent(self) -> Policy {
+        Policy {
+            answers: Answers::Agent,
+            ..self
+        }
+    }
+
+    /// A network that leads nowhere: for a guest without egress whose agent is on it.
+    pub fn without_egress(self) -> Policy {
+        Policy {
+            egress: false,
+            ..self
         }
     }
 
@@ -216,6 +247,17 @@ impl Policy {
             out,
             "\t\ttype filter hook input priority filter; policy accept;"
         );
+        let from = match self.answers {
+            Answers::None => None,
+            Answers::Agent => Some(format!(" tcp sport {}", sentinel_protocol::agent::PORT)),
+            Answers::All => Some(String::new()),
+        };
+        if let Some(from) = from {
+            let _ = writeln!(
+                out,
+                "\t\tiifname \"{TAP}\" ip saddr {GUEST}{from} ct state established ct direction reply accept"
+            );
+        }
         let _ = writeln!(out, "\t\tiifname \"{TAP}\" drop");
         let _ = writeln!(out, "\t}}");
         // Forwarding is closed unless a rule below opens it, and the guest speaks only as its own address.
@@ -224,22 +266,24 @@ impl Policy {
             out,
             "\t\ttype filter hook forward priority filter; policy drop;"
         );
-        let _ = writeln!(out, "\t\tct state established,related accept");
-        let _ = writeln!(
-            out,
-            "\t\tiifname \"{TAP}\" ip saddr {GUEST} ip daddr {DNS} meta l4proto {{ udp, tcp }} th dport 53 accept"
-        );
-        let _ = writeln!(
-            out,
-            "\t\tiifname \"{TAP}\" ip daddr {}/{} drop",
-            VM_NET.0, VM_NET.1
-        );
-        // The first verdict ends the chain, so the refusals have to come before the accept that lets the rest out.
-        Policy::refusals(&mut out, &format!("iifname \"{TAP}\""));
-        let _ = writeln!(
-            out,
-            "\t\tiifname \"{TAP}\" oifname != \"{TAP}\" ip saddr {GUEST} accept"
-        );
+        if self.egress {
+            let _ = writeln!(out, "\t\tct state established,related accept");
+            let _ = writeln!(
+                out,
+                "\t\tiifname \"{TAP}\" ip saddr {GUEST} ip daddr {DNS} meta l4proto {{ udp, tcp }} th dport 53 accept"
+            );
+            let _ = writeln!(
+                out,
+                "\t\tiifname \"{TAP}\" ip daddr {}/{} drop",
+                VM_NET.0, VM_NET.1
+            );
+            // The first verdict ends the chain, so the refusals have to come before the accept that lets the rest out.
+            Policy::refusals(&mut out, &format!("iifname \"{TAP}\""));
+            let _ = writeln!(
+                out,
+                "\t\tiifname \"{TAP}\" oifname != \"{TAP}\" ip saddr {GUEST} accept"
+            );
+        }
         let _ = writeln!(out, "\t}}");
         let _ = writeln!(out, "\tchain postrouting {{");
         let _ = writeln!(
@@ -270,6 +314,19 @@ impl Policy {
         let _ = writeln!(out, "}}");
         out
     }
+}
+
+/// The rules of the namespace in which the image of a guest is built. Programs in it fetch the parts and speak to the guest,
+/// so they are refused what a container is, and the guest what every guest is.
+pub(super) fn build_rules(host_addresses: &[Ipv4Addr], guard: &Guard) -> String {
+    let policy = Policy::new(host_addresses, guard);
+    let mut beside = policy.clone();
+    beside.private = disjoint(beside.private.into_iter().chain([VM_NET]));
+    let guest = Policy {
+        answers: Answers::All,
+        ..policy
+    };
+    beside.container_rules() + &guest.guest_rules()
 }
 
 fn mask(prefix: u8) -> u32 {
@@ -368,24 +425,16 @@ pub fn interface() -> serde_json::Value {
 /// joins; that user namespace's mount namespace is shared by every `podman unshare` of the account, so the VMM
 /// takes a mount namespace of its own or its bind mounts would be every other VM's): builds the tap and loads the
 /// rules when the VM has a network, then puts the VMM in a chroot that is the VM's directory and becomes it.
-/// The chroot holds exactly what the VMM opens, as bind mounts made in this mount namespace: the VMM binary,
-/// the guest kernel and initramfs, the guest image, `/dev/kvm`, `/dev/net/tun` (a VM with a network) and, for a
-/// restore, the snapshot's directory at `/snap`; the VM's own files (scratch disk, sockets, configuration) are
-/// the directory itself. Every path a snapshot saves is therefore the same in every VM and independent of where
-/// the worker's data directory is.
-/// Arguments: the VM directory, the kernel, the initramfs, the guest image, the Docker engine's image, the
-/// snapshot directory and that of the drive with the caches (each or `-`),
-/// then the VMM binary and its arguments.
+/// The chroot holds exactly what the VMM opens, as bind mounts made in this mount namespace ([`Bind`]); the VM's own
+/// files (scratch disk, sockets, configuration) are the directory itself. Every path a snapshot saves is therefore the
+/// same in every VM and independent of where the worker's data directory is.
+///
+/// A guest without vsock is reached over its network, from a [`RELAY`] that runs in the same chroot.
+/// Arguments: the VM directory, the binds as three words each, `--`, then the arguments of the VMM.
 const NETNS_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 dir=$1
-kernel=$2
-initrd=$3
-image=$4
-engine=$5
-snap=$6
-caches=$7
-shift 7
+shift
 PATH="$PATH:/usr/sbin:/sbin"
 if [ -f "$dir/egress.nft" ]; then
 	echo "$$" > "$dir/netns.pid.tmp"
@@ -395,55 +444,97 @@ if [ -f "$dir/egress.nft" ]; then
 	ip addr add 10.211.0.1/30 dev vmtap
 	ip link set vmtap up
 	echo 1 > /proc/sys/net/ipv4/ip_forward
+	# SELinux has a domain for nft that may not read the worker's files.
+	rules=$(cat "$dir/egress.nft")
 	# Without the lines of the rules that nft quotes, see `complaint`.
-	if ! said=$(nft -f "$dir/egress.nft" 2>&1); then
+	if ! said=$(printf '%s\n' "$rules" | nft -f - 2>&1); then
 		printf '%s\n' "$said" | sed -n 's/^.*Error: /sentinel: the rules of the job'"'"'s network: /p' >&2
 		exit 1
 	fi
-fi
-jail_file() {
-	: > "$dir/$2"
-	mount --bind "$1" "$dir/$2"
-}
-vmm=$1
-shift
-jail_file "$vmm" firecracker
-jail_file "$kernel" kernel
-jail_file "$initrd" initrd
-jail_file "$image" image.ext4
-mount -o remount,bind,ro "$dir/image.ext4" 2>/dev/null || true
-if [ "$engine" != "-" ]; then
-	jail_file "$engine" engine.ext4
-	mount -o remount,bind,ro "$dir/engine.ext4" 2>/dev/null || true
+	# It succeeds with no rules when SELinux gives it /dev/null for what it may not read. It loads all or nothing, so the
+	# last table stands for the rest.
+	if ! nft list table ip6 sentinel_vm6 >/dev/null 2>&1; then
+		echo "sentinel: the rules of the job's network: nft did not read them" >&2
+		exit 1
+	fi
 fi
 # Plain mkdir: a VM directory removed under this script (a worker killed during the start, then recovered) must
 # stay removed, and mkdir -p would make it again.
 mkdir "$dir/dev" "$dir/dev/net"
-jail_file /dev/kvm dev/kvm
-if [ -f "$dir/egress.nft" ]; then
-	jail_file /dev/net/tun dev/net/tun
-fi
-if [ "$snap" != "-" ]; then
-	mkdir "$dir/snap"
-	mount --bind "$snap" "$dir/snap"
-	mount -o remount,bind,ro "$dir/snap" 2>/dev/null || true
-fi
-if [ "$caches" != "-" ]; then
-	mkdir "$dir/caches"
-	mount --bind "$caches" "$dir/caches"
-	# What is linked there is the sealed cache itself, which later jobs get, so there is no going on without this.
-	mount -o remount,bind,ro "$dir/caches"
-	# The VMM holds every cached file open.
-	ulimit -n "$(ulimit -Hn)"
+while [ "$1" != -- ]; do
+	case $1 in
+	directory | sealed) mkdir "$dir/$3" ;;
+	*) : > "$dir/$3" ;;
+	esac
+	mount --bind "$2" "$dir/$3"
+	case $1 in
+	file) ;;
+	sealed)
+		# What is linked there is the sealed cache itself, which later jobs get, so there is no going on without this.
+		mount -o remount,bind,ro "$dir/$3"
+		# The VMM holds every cached file open.
+		ulimit -n "$(ulimit -Hn)"
+		;;
+	*) mount -o remount,bind,ro "$dir/$3" 2>/dev/null || true ;;
+	esac
+	shift 3
+done
+shift
+if [ -f "$dir/relay" ]; then
+	chroot "$dir" /relay relay /vsock.sock 10.211.0.2 &
 fi
 code=0
-chroot "$dir" /firecracker "$@" || code=$?
+chroot "$dir" /vmm "$@" || code=$?
 # How the VMM ended, and whether the kernel killed something in this scope for memory: the scope is gone with this shell.
 killed=$(sed -n 's/^oom_kill //p' "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.events") || killed=0
 echo "$code ${killed:-0}" > "$dir/ended.tmp"
 mv "$dir/ended.tmp" "$dir/ended"
 exit "$code"
 "#;
+
+/// The names of the VMM and of the way to the agent of a guest without vsock, in the chroot.
+pub(super) const VMM: &str = "vmm";
+pub(super) const RELAY: &str = "relay";
+
+/// One thing of the host that the VMM finds in its chroot.
+pub(super) struct Bind<'a> {
+    kind: &'static str,
+    from: &'a Path,
+    name: &'static str,
+}
+
+impl<'a> Bind<'a> {
+    pub(super) fn file(from: &'a Path, name: &'static str) -> Self {
+        let kind = "file";
+        Bind { kind, from, name }
+    }
+
+    pub(super) fn read_only(from: &'a Path, name: &'static str) -> Self {
+        let kind = "read-only";
+        Bind { kind, from, name }
+    }
+
+    /// A directory, read-only.
+    pub(super) fn directory(from: &'a Path, name: &'static str) -> Self {
+        let kind = "directory";
+        Bind { kind, from, name }
+    }
+
+    /// A directory with files that others use as well: it is read-only, or the VMM does not start.
+    pub(super) fn sealed(from: &'a Path, name: &'static str) -> Self {
+        let kind = "sealed";
+        Bind { kind, from, name }
+    }
+
+    pub(super) fn device(path: &'static str) -> Bind<'static> {
+        Bind::file(Path::new(path), path.trim_prefix("/"))
+    }
+
+    /// As the launch script takes it.
+    pub(super) fn words(&self) -> [&'a OsStr; 3] {
+        [self.kind.as_ref(), self.from.as_ref(), self.name.as_ref()]
+    }
+}
 
 /// Runs in the VM's systemd scope as the worker account: starts the namespaces and the VMM, and when the VM
 /// has an uplink attaches `pasta` to the new network namespace once its first process has said its pid.
@@ -541,6 +632,31 @@ mod tests {
         assert_eq!(complaint(said), "conflicting intervals specified");
         assert_eq!(complaint(b"10.20.0.0/16\n"), "nft refused them");
         assert!(NETNS_SCRIPT.contains("sed -n 's/^.*Error: /"));
+    }
+
+    #[test]
+    fn a_vm_does_not_start_when_nft_loaded_nothing_and_said_nothing() {
+        let rules = Policy::new(&[], &Guard::default()).guest_rules();
+        let last = rules.rsplit("\ntable ").next().unwrap();
+        assert!(last.starts_with("ip6 sentinel_vm6 {"), "{last}");
+        let (_, load) = NETNS_SCRIPT.split_once("\trules=$(").unwrap();
+        let (load, _) = load.split_once("\nfi\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("egress.nft"), rules).unwrap();
+        // Real nft exits with 0 for `-f - </dev/null` too, and with 1 for `list` of a table that is not there.
+        for (listed, starts) in [(1, false), (0, true)] {
+            let script = format!(
+                "set -eu\ndir=$1\nnft() {{ if [ \"$1\" = list ]; then return {listed}; fi; cat >/dev/null; }}\nrules=$({load}\n"
+            );
+            let run = std::process::Command::new("sh")
+                .args(["-c", &script, "sh"])
+                .arg(dir.path())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stderr);
+            assert_eq!(run.status.success(), starts, "{said}");
+            assert_eq!(said.contains("nft did not read them"), !starts, "{said}");
+        }
     }
 
     #[test]
@@ -717,6 +833,117 @@ mod tests {
         let v6 = rules.split("table ip6 sentinel_vm6").nth(1).unwrap();
         assert!(v6.contains("hook forward priority filter; policy drop;"));
         assert!(!v6.contains("accept\n\t\tiifname"));
+    }
+
+    #[test]
+    fn an_agent_on_the_network_may_answer_and_not_begin() {
+        let closed = policy().guest_rules();
+        assert!(!closed.contains("sport"));
+        let open = policy().with_agent().guest_rules();
+        let input = open.split("chain input").nth(1).unwrap();
+        let answers = input.find("sport 1024 ct state established ct direction reply accept");
+        assert!(answers.unwrap() < input.find("iifname \"vmtap\" drop").unwrap());
+        assert_eq!(open.lines().count(), closed.lines().count() + 1);
+    }
+
+    #[test]
+    fn the_build_of_an_image_reaches_nothing_a_job_does_not() {
+        let guard = Guard {
+            private: [Net::private("10.20.0.0/16").unwrap()].into(),
+            ..Guard::default()
+        };
+        let host = [Ipv4Addr::new(8, 8, 4, 4), Ipv4Addr::new(192, 168, 7, 20)];
+        let rules = build_rules(&host, &guard);
+        let (beside, guest) = rules.split_once("table ip sentinel_vm {").unwrap();
+        let job = Policy::new(&host, &guard);
+        assert!(job.guest_rules().contains("8.8.4.4/32"));
+        // The programs beside the guest speak to it too, and the namespace takes its answers. Nothing else differs.
+        assert_eq!(
+            beside.replace("10.20.0.0/16, 10.211.0.0/30", "10.20.0.0/16"),
+            job.container_rules()
+        );
+        let answers = "\t\tiifname \"vmtap\" ip saddr 10.211.0.2 ct state established ct direction reply accept\n";
+        assert_eq!(guest.matches(answers).count(), 1, "{guest}");
+        assert_eq!(
+            format!("table ip sentinel_vm {{{}", guest.replace(answers, "")),
+            job.guest_rules()
+        );
+    }
+
+    /// In a namespace like the one of a build, with a guest beside it and a way out that only counts what takes it.
+    #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+    fn nothing_of_a_build_gets_to_the_addresses_of_its_machine() {
+        const SCRIPT: &str = r#"
+PATH=$PATH:/usr/sbin:/sbin
+ip link set lo up
+ip link add out type dummy
+ip addr add 192.0.2.1/24 dev out
+ip link set out up
+ip route add default dev out
+ip link add vmtap type veth peer name eth0
+ip addr add 10.211.0.1/30 dev vmtap
+ip link set vmtap up
+echo 1 >/proc/sys/net/ipv4/ip_forward
+unshare --net sleep 60 &
+guest=$!
+trap 'kill $guest' EXIT
+until [ "$(readlink /proc/$guest/ns/net)" != "$(readlink /proc/self/ns/net)" ]; do sleep 0.02; done
+in_guest() { nsenter --target $guest --net "$@"; }
+ip link set eth0 netns $guest
+in_guest ip addr add 10.211.0.2/30 dev eth0
+in_guest ip link set eth0 up
+in_guest ip route add default via 10.211.0.1
+printf '%s' "$1" | nft -f -
+sent() { ip -j -s link show out | sed 's/.*"tx":{"bytes":[0-9]*,"packets":\([0-9]*\).*/\1/'; }
+for address in 8.8.8.8 8.8.4.4 10.9.9.9 10.20.1.1; do
+	for who in beside guest; do
+		before=$(sent)
+		if [ $who = guest ]; then
+			in_guest bash -c "echo x >/dev/udp/$address/9"
+		else
+			(echo x >/dev/udp/$address/9) 2>/dev/null || true
+		fi
+		sleep 0.2
+		[ "$(sent)" = "$before" ] || echo "$who $address"
+	done
+done
+refused() { { timeout 2 "$@" 2>&1 || true; } | grep refused >/dev/null; }
+! refused bash -c '</dev/tcp/10.211.0.2/22' || echo "guest answers"
+! refused nsenter --target $guest --net bash -c '</dev/tcp/10.211.0.1/22' || echo "guest begins"
+"#;
+        let guard = Guard {
+            private: [Net::private("10.20.0.0/16").unwrap()].into(),
+            ..Guard::default()
+        };
+        let run = crate::podman::command()
+            .args(["--transient-store", "unshare", "unshare", "--net", "bash"])
+            .args(["-euo", "pipefail", "-c", SCRIPT, "bash"])
+            .arg(build_rules(&[Ipv4Addr::new(8, 8, 4, 4)], &guard))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            said.lines().collect::<Vec<_>>(),
+            [
+                "beside 8.8.8.8",
+                "guest 8.8.8.8",
+                "beside 10.20.1.1",
+                "guest 10.20.1.1",
+                "guest answers"
+            ],
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    #[test]
+    fn a_network_without_egress_forwards_nothing() {
+        let rules = policy().with_agent().without_egress().guest_rules();
+        let forward = rules.split("chain forward").nth(1).unwrap();
+        let forward = forward.split("chain postrouting").next().unwrap();
+        assert!(forward.contains("policy drop;"));
+        assert!(!forward.contains("accept"), "{forward}");
     }
 
     #[test]

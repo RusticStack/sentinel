@@ -123,8 +123,9 @@ fn run(f: &Fixture, yaml: &str, now: UnixMillis) -> (RunId, Vec<JobId>) {
         .writer()
         .write(move |tx| {
             let ids = runs::create_run(tx, tenant, repo, run, &spec, now)?;
-            for job in &ids {
-                runs::resolve_image(tx, tenant, *job, DIGEST, "linux/amd64")?;
+            for (job, image) in ids.iter().zip(&spec.images) {
+                let digest = image.digest.as_deref().unwrap_or(DIGEST);
+                runs::resolve_image(tx, tenant, *job, digest, "linux/amd64")?;
             }
             Ok(ids)
         })
@@ -2924,7 +2925,17 @@ fn a_job_in_a_microvm_is_counted_with_all_its_vm_takes() {
         .union(Capabilities::ISOLATION_CONTAINER)
         .union(Capabilities::ISOLATION_MICROVM);
     let by_default = microvms.union(Capabilities::MICROVM_DEFAULT);
+    let windows = microvms.union(Capabilities::OS_WINDOWS);
+    let on_windows =
+        sentinel_protocol::microvm::reserved_bytes((1 << 30) + sentinel_protocol::microvm::WINDOWS)
+            as i64;
+    // Windows jobs name no image.
+    let for_windows: String = (stated("microvm").split_inclusive('\n'))
+        .filter(|line| !line.starts_with("    image:"))
+        .collect();
+    let for_windows = for_windows.replace("{isolation:", "{os: windows, isolation:");
     for (yaml, offers, takes) in [
+        (for_windows, windows, on_windows),
         (CHAIN.to_owned(), by_default, vm),
         (CHAIN.to_owned(), microvms, 1 << 30),
         (stated("microvm"), microvms, vm),

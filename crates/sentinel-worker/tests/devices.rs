@@ -78,6 +78,7 @@ fn a_job_opens_a_terminal_and_finds_the_devices_that_programs_expect() {
     );
     let look = StepCommand {
         argv: ["/bin/sh", "-c", LOOK].map(String::from).to_vec(),
+        script: None,
         env: Vec::new(),
         values: Vec::new(),
         secrets: Vec::new(),

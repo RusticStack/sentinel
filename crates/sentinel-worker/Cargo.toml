@@ -15,7 +15,7 @@ sentinel-core = { path = "../sentinel-core", features = ["trust"] }
 sentinel-git = { path = "../sentinel-git" }
 sentinel-link = { path = "../sentinel-link" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }
-sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
+sentinel-protocol = { path = "../sentinel-protocol", features = ["agent-auth", "archive"] }
 serde_json.workspace = true
 blake3.workspace = true
 toml = { workspace = true, features = ["display"] }
@@ -24,6 +24,7 @@ toml = { workspace = true, features = ["display"] }
 aws-lc-rs.workspace = true
 base64.workspace = true
 libc.workspace = true
+memchr.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 ureq.workspace = true

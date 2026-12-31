@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     fs::File,
-    io::{self, Read as _, Seek as _, Write as _},
+    io::{self, Read as _, Write as _},
     mem::DropGuard,
     os::{
         fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
@@ -267,16 +267,21 @@ impl Store {
                     continue;
                 }
                 if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    let graph = entry.path().join("graph");
-                    stores.push(Store::Private {
-                        run: private_run_root(&graph),
-                        graph,
-                        names: None,
-                    });
+                    stores.push(Store::found(&entry.path()));
                 }
             }
         }
         stores
+    }
+
+    /// The store in this directory, for listing and removing.
+    pub(crate) fn found(dir: &Path) -> Store {
+        let graph = dir.join("graph");
+        Store::Private {
+            run: private_run_root(&graph),
+            graph,
+            names: None,
+        }
     }
 
     /// The name `image` has in this store. A private image's address names whose it is, and Podman keeps the name it
@@ -315,9 +320,39 @@ pub(crate) fn remove_store(store: &Store) -> Result<()> {
         return Err(Error::Preparation("the shared image store stays".into()));
     };
     let dir = graph.parent().unwrap_or(graph);
-    // Its layers belong to the ids of the user namespace.
-    remove_in_namespace(dir)?;
-    remove_in_namespace(run)
+    // First, because nothing leads to it once the store is gone. Both belong to the ids of the user namespace.
+    let removed = remove_in_namespace(run);
+    remove_in_namespace(dir).and(removed)
+}
+
+/// Moves a tenant's store to a directory that does not exist yet, from which it is only removed. Whoever pulls into its
+/// old place begins with an empty store, also when the removal takes long or has to be tried again.
+pub(crate) fn move_store(store: &Store, to: &Path) -> std::io::Result<Store> {
+    let moved = Store::found(to);
+    if let (Store::Private { graph, run, .. }, Store::Private { run: new_run, .. }) =
+        (store, &moved)
+    {
+        // First, because a new store must not find what this one had mounted.
+        let had_run = match std::fs::rename(run, new_run) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        std::fs::rename(graph.parent().unwrap_or(graph), to).inspect_err(|_| {
+            if had_run {
+                let _ = std::fs::rename(new_run, run);
+            }
+        })?;
+    }
+    Ok(moved)
+}
+
+/// Removes what [`move_store`] moved to this directory, or any other tree.
+pub(crate) fn remove_moved(dir: &Path) -> Result<()> {
+    if let Store::Private { run, .. } = Store::found(dir) {
+        crate::workspace::remove_tree(&run)?;
+    }
+    crate::workspace::remove_tree(dir)
 }
 
 fn private_run_root(graph: &Path) -> std::path::PathBuf {
@@ -773,14 +808,32 @@ fn layers_in(graph: &Path) -> String {
 /// image, so it is on the disk when this returns, although the disk then writes everybody's data first.
 pub fn run_by_hand(store: &Store, args: &[std::ffi::OsString]) -> Result<std::process::ExitStatus> {
     let graph = graph_of(store)?;
-    let before = layers_in(&graph);
-    let note = unwritten::note(&graph, &before)?;
+    let lists = || [LAYERS, IMAGES].map(|list| read_list(&graph.join(list)).ok());
+    let before = lists();
+    let note = unwritten::note(&graph, &layers_in(&graph))?;
     let status = podman_in(store).args(args).status()?;
-    if layers_in(&graph) != before {
+    // What a job pulled just now is not on the disk either, and then these two change nothing.
+    let brings = args.iter().any(|arg| arg == "load" || arg == "pull");
+    if brings || lists() != before {
+        // Read before the sync: a layer that is listed later may have files that are not written.
+        let layers = whole_layers_in(&graph);
         rustix::fs::syncfs(std::fs::File::open(&graph)?).map_err(std::io::Error::from)?;
+        unwritten::now_written(&graph, &layers)?;
     }
     note.written()?;
     Ok(status)
+}
+
+/// The layers in `graph` that no pull still unpacks: Podman lists one before its files, and marks it until they are there.
+fn whole_layers_in(graph: &Path) -> String {
+    let layers = listed(graph, LAYERS).unwrap_or_default();
+    Vec::from_iter(
+        layers
+            .iter()
+            .filter(|layer| layer.pointer("/flags/incomplete").is_none())
+            .filter_map(|layer| text(layer, "id")),
+    )
+    .join(" ")
 }
 
 /// The stores in which a pod was made. Podman 4 builds an image of its own for the first one.
@@ -809,6 +862,7 @@ pub(crate) fn next_pod_is_first(store: &Store) {
 }
 
 const LAYERS: &str = "overlay-layers/layers.json";
+const IMAGES: &str = "overlay-images/images.json";
 
 /// One of the lists containers/storage keeps in a graph root.
 fn listed(graph: &Path, list: &str) -> Result<Vec<serde_json::Value>> {
@@ -820,12 +874,12 @@ fn text<'a>(entry: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 }
 
 /// Removes the layers that were new when the machine crashed, and every image that has one: Podman lists them, and some
-/// of their files are empty. A pull would take them for good ones.
-pub(crate) fn remove_damaged_images(store: &Store) -> Result<()> {
+/// of their files are empty. A pull would take them for good ones. Returns what the images were called.
+pub(crate) fn remove_damaged_images(store: &Store) -> Result<Vec<String>> {
     let graph = graph_of(store)?;
     let notes = unwritten::damaged(&graph)?;
     if notes.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let layers = listed(&graph, LAYERS)?;
     let mut new = HashSet::new();
@@ -855,13 +909,21 @@ pub(crate) fn remove_damaged_images(store: &Store) -> Result<()> {
                     .any(|id| new.contains(id))
             })
     };
-    let images = listed(&graph, "overlay-images/images.json")?;
-    let damaged = Vec::from_iter(
-        images
-            .iter()
-            .filter(|i| is_damaged(i))
-            .filter_map(|i| text(i, "id")),
-    );
+    let images = listed(&graph, IMAGES)?;
+    let mut called = Vec::new();
+    let mut damaged = Vec::new();
+    for image in images.iter().filter(|image| is_damaged(image)) {
+        let Some(id) = text(image, "id") else {
+            continue;
+        };
+        damaged.push(id);
+        let names = image.get("names").and_then(|names| names.as_array());
+        let names = Vec::from_iter(names.into_iter().flatten().filter_map(|name| name.as_str()));
+        if names.is_empty() {
+            called.push(id.to_owned());
+        }
+        called.extend(names.into_iter().map(str::to_owned));
+    }
     if !damaged.is_empty() {
         // The worker's own containers are gone by now, and `--force` would remove those of others.
         let containers = listed(&graph, "overlay-containers/containers.json")?;
@@ -890,7 +952,7 @@ pub(crate) fn remove_damaged_images(store: &Store) -> Result<()> {
     for (note, _) in notes {
         std::fs::remove_file(note)?;
     }
-    Ok(())
+    Ok(called)
 }
 
 /// Takes layers without an image off Podman's list, for [`remove_lost_layers`]: what a pull that never ended left. No
@@ -1335,38 +1397,62 @@ impl Network {
         let pid = pid.ok_or_else(|| failed(&"the container's first process is not known"))?;
         let host = net::host_addresses().map_err(|e| failed(&e))?;
         let rules = net::Policy::new(&host, guard).container_rules();
-        let nft = nft_in(pid, rules.as_bytes()).map_err(|e| failed(&e))?;
-        let loaded = process::run_canceled(nft, deadline(CONTAINER_START_TIMEOUT), "nft", cancel)
-            .map_err(|e| match e {
-            Error::Io(ref e) if e.kind() == io::ErrorKind::NotFound => {
-                failed(&"nft is not installed on the worker")
-            }
-            e => e,
-        })?;
+        let nft = nft_in(pid).map_err(|e| failed(&e))?;
+        let (loaded, whole) =
+            run_with_input(nft, rules.as_bytes(), cancel).map_err(|e| match e {
+                Error::Io(ref e) if e.kind() == io::ErrorKind::NotFound => {
+                    failed(&"nft is not installed on the worker")
+                }
+                Error::Io(ref e) => failed(e),
+                e => e,
+            })?;
         if !loaded.success() {
             return Err(failed(&net::complaint(&loaded.stderr)));
+        }
+        if !whole {
+            return Err(failed(&"nft did not read them"));
         }
         Ok(())
     }
 }
 
-/// `nft` with `rules` in the network namespace of `pid`. It joins the user namespace that owns the network by itself:
-/// `podman unshare` would do, and takes several times as long as nft.
-fn nft_in(pid: i32, rules: &[u8]) -> io::Result<Command> {
+/// Runs a short command with `input` as its standard input, and says whether that was read to its end. SELinux starts a
+/// program with `/dev/null` in place of a descriptor that its domain may not read, and nft succeeds with no rules. Its domain
+/// may read a pipe of whoever started it, but no file in memory.
+fn run_with_input(
+    mut command: Command,
+    input: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> Result<(process::Output, bool)> {
+    const STDIN: libc::c_int = 0;
+    let (reader, mut writer) = io::pipe()?;
+    // All of it has to fit, because nobody reads yet. The kernel gives an account up to 1 MiB, many thousands of addresses.
+    let size = libc::c_int::try_from(input.len()).map_err(io::Error::other)?;
+    // SAFETY: a plain call on a descriptor that is open here; the result is checked.
+    if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, size) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    writer.write_all(input)?;
+    drop(writer);
+    let rest = reader.try_clone()?;
+    // SAFETY: only an async-signal-safe call between fork and exec. The closure owns the descriptor.
+    unsafe {
+        command.pre_exec(move || match libc::dup2(reader.as_raw_fd(), STDIN) {
+            0.. => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        });
+    }
+    let output = process::run_canceled(command, deadline(CONTAINER_START_TIMEOUT), "nft", cancel)?;
+    let whole = rustix::io::ioctl_fionread(&rest).map_err(io::Error::from)? == 0;
+    Ok((output, whole))
+}
+
+/// `nft`, for rules on its standard input, in the network namespace of `pid`. It joins the user namespace that owns the
+/// network by itself: `podman unshare` would do, and takes several times as long as nft.
+fn nft_in(pid: i32) -> io::Result<Command> {
     /// From linux/nsfs.h: the user namespace that owns a namespace.
     const NS_GET_USERNS: libc::Ioctl = 0xb701;
-    const STDIN: libc::c_int = 0;
 
-    // Unbounded, unlike a pipe: a host can have any number of addresses.
-    // SAFETY: a plain call with a C string literal; the result is checked.
-    let fd = unsafe { libc::memfd_create(c"egress.nft".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just made and nothing else owns it.
-    let mut script = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    script.write_all(rules)?;
-    script.rewind()?;
     let network = File::open(format!("/proc/{pid}/ns/net"))?;
     let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     // Where distributions keep it, and an account's PATH often does not lead.
@@ -1374,7 +1460,7 @@ fn nft_in(pid: i32, rules: &[u8]) -> io::Result<Command> {
     let mut nft = Command::new("nft");
     nft.args(["-f", "-"]).env_clear().env("PATH", path);
     // SAFETY: only async-signal-safe calls between fork and exec, in a child that has one thread, as joining a user
-    // namespace demands. Both files live in the closure, so they are open until the command is dropped.
+    // namespace demands. The file lives in the closure, so it is open until the command is dropped.
     unsafe {
         nft.pre_exec(move || {
             let check = |rc: libc::c_int| match rc {
@@ -1390,7 +1476,6 @@ fn nft_in(pid: i32, rules: &[u8]) -> io::Result<Command> {
             if libc::syscall(libc::SYS_setresuid, 0, 0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            check(libc::dup2(script.as_raw_fd(), STDIN))?;
             Ok(())
         });
     }
@@ -1474,6 +1559,7 @@ fn fixed_file(root: &Path, name: &str, container: &str, text: &str) -> Result<Mo
         std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
         std::fs::rename(&new, &path)?;
     }
+    crate::selinux::open_to_containers([path.as_path()])?;
     Ok(Mount {
         host: path,
         container: container.to_owned(),
@@ -1831,6 +1917,7 @@ impl Container {
             store,
             network,
             None,
+            &[0; 16],
             &std::sync::atomic::AtomicBool::new(false),
         )
     }
@@ -1849,12 +1936,13 @@ impl Container {
         store: &Store,
         network: Network,
         pod: Option<&str>,
+        tenant: &[u8; 16],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Container> {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Preparation("container create canceled".into()));
         }
-        let steps = StepFiles::create(root, attempt)?;
+        let steps = StepFiles::create(root, attempt, tenant)?;
         let name = format!("{NAME_PREFIX}{attempt}");
         let system = system_mounts(root, &network)?;
         let mut cmd = podman_in(store);
@@ -1912,6 +2000,7 @@ impl Container {
                 "{WORKSPACE_MOUNT}/{private}:ro,size=4k,mode=0555,notmpcopyup"
             ));
         }
+        cmd.args(crate::selinux::container_arguments(tenant));
         cmd.args(limits.file_size_argument());
         for mount in mounts.iter().chain(&system).chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {
@@ -2345,10 +2434,26 @@ fn container_id(cgroup: &std::ffi::OsStr) -> Option<String> {
 
 /// Kills everything in a container's cgroup and answers whether nothing is left within `limit`.
 fn end_all(cgroup: &Path, limit: Duration) -> bool {
-    let killed = kill_all(cgroup);
-    // Podman removes the cgroup of a container that ended, and the kernel lets it only once no process is in it.
-    (killed && settled(cgroup, "populated 0", Instant::now() + limit))
-        || matches!(cgroup.try_exists(), Ok(false))
+    let until = Instant::now() + limit;
+    (kill_all(cgroup) && settled(cgroup, "populated 0", until)) || removed(cgroup, until)
+}
+
+/// Whether the cgroup is gone. Podman removes that of a container that ended, and the kernel lets it only once no process
+/// is in it. The files go a moment before the directory, so one without its events is waited for.
+fn removed(cgroup: &Path, until: Instant) -> bool {
+    loop {
+        match cgroup.try_exists() {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= until
+            || !matches!(cgroup.join("cgroup.events").try_exists(), Ok(false))
+        {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
 }
 
 /// Waits until the cgroup's events hold the line `want`.
@@ -2642,6 +2747,20 @@ fn cgroup_named_for(id: &str, text: &str) -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_program_that_was_kept_from_its_input_is_noticed() {
+        let run = |program: &str, input: &[u8]| {
+            let (output, whole) = run_with_input(Command::new(program), input, None).unwrap();
+            assert!(output.success());
+            (output.stdout.clone(), whole)
+        };
+        // More than a pipe holds unasked, and less than a page.
+        let long = b"x".repeat(300_000);
+        assert!(run("cat", &long).1);
+        assert_eq!(run("cat", b"rules\n"), (b"rules\n".to_vec(), true));
+        assert!(!run("true", b"rules\n").1);
+    }
+
     /// As Podman 5.7 has them with runc: under systemd alone and in a pod, and where it manages the cgroups itself.
     #[test]
     fn the_cgroup_of_a_container_is_found_by_its_id_alone() {
@@ -2745,6 +2864,9 @@ mod tests {
 
         std::thread::scope(|threads| {
             threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                // As the kernel does it: first the files, then the directory.
+                std::fs::remove_file(&events).unwrap();
                 std::thread::sleep(Duration::from_millis(100));
                 std::fs::remove_dir_all(&cgroup).unwrap();
             });

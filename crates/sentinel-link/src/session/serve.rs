@@ -148,6 +148,8 @@ pub trait SessionHandler: Send + Sync {
     ) -> Vec<AttemptId> {
         Vec::new()
     }
+    /// What the worker says of its Windows image.
+    fn windows_image(&self, _worker: WorkerId, _image: sentinel_protocol::windows::Image) {}
     /// A message that says how far the attempt is has arrived, and waits to be handled.
     fn arrived(&self, _attempt: AttemptId) {}
     /// It has been handled, or never will be.
@@ -975,6 +977,15 @@ fn serve_connection(
                 }
                 handler.profiled(worker, &profile, capacity)?;
                 *profiled = true;
+            }
+            ClientMessage::WindowsImage(image) => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                if !image.is_sound() {
+                    return Err(Error::Protocol("windows image"));
+                }
+                handler.windows_image(worker, image);
             }
             ClientMessage::Transport(stats) => {
                 if !control {

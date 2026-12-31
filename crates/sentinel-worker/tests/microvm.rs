@@ -3,6 +3,8 @@
 //! Runs only with SENTINEL_MICROVM_TESTS=1 and the setup in SENTINEL_FIRECRACKER, SENTINEL_GUEST_KERNEL and
 //! SENTINEL_AGENT, as an account that can use /dev/kvm and rootless Podman.
 
+#[path = "support/monitor.rs"]
+mod monitor;
 #[path = "support/neighbour.rs"]
 mod neighbour;
 
@@ -38,19 +40,25 @@ fn setup() -> Setup {
     let path = |name: &str| {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is required")))
     };
-    let (firecracker, kernel, agent) = (
-        path("SENTINEL_FIRECRACKER"),
-        path("SENTINEL_GUEST_KERNEL"),
-        path("SENTINEL_AGENT"),
-    );
+    let (kernel, agent) = (path("SENTINEL_GUEST_KERNEL"), path("SENTINEL_AGENT"));
     let setup = Setup {
-        firecracker,
+        monitor: monitor::monitor(),
         kernel,
         agent,
+        guest_agent: None,
         snapshots: true,
+        warm_up: None,
     };
     setup.check().unwrap();
     setup
+}
+
+/// The names of a snapshot's files: the state and the memory.
+fn saved(setup: &Setup) -> (&'static str, &'static str) {
+    match setup.monitor {
+        microvm::Monitor::Firecracker(_) => ("state", "mem"),
+        microvm::Monitor::CloudHypervisor(_) => ("state.json", "memory-ranges"),
+    }
 }
 
 fn pull() {
@@ -76,6 +84,7 @@ fn pull() {
 
 fn sh(script: &str, timeout_secs: u64) -> StepCommand {
     StepCommand {
+        script: None,
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: vec![("STEP".into(), "step-env".into())],
         values: Vec::new(),
@@ -221,7 +230,9 @@ fn what_a_guest_writes_to_its_console_takes_no_disk_of_the_worker() {
 fn a_directory_is_read_in_the_same_order_in_every_guest() {
     // Guests restored from one snapshot share its disk.
     let setup = Setup {
+        guest_agent: None,
         snapshots: false,
+        warm_up: None,
         ..setup()
     };
     pull();
@@ -369,6 +380,7 @@ fn a_sealed_cache_is_shown_to_the_guest_without_a_copy_and_only_changes_come_bac
         ];
         let setup = Setup {
             snapshots,
+            warm_up: None,
             ..setup.clone()
         };
         let started = Instant::now();
@@ -747,6 +759,7 @@ fn a_program_that_does_not_exist_fails_like_a_command_and_the_guest_goes_on() {
     let workspace = tempfile::tempdir().unwrap();
     let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
     let missing = StepCommand {
+        script: None,
         argv: vec!["/no/such/program".into()],
         ..sh("", 60)
     };
@@ -1340,7 +1353,7 @@ fn a_cancel_to_an_unresponsive_guest_still_has_the_vm_gone_within_two_seconds() 
         .into_iter()
         .filter(|pid| {
             fs::read_to_string(format!("/proc/{pid}/comm"))
-                .map(|comm| comm.trim() == "firecracker")
+                .map(|comm| comm.trim() == "vmm")
                 .unwrap_or(false)
         })
         .collect();
@@ -1770,6 +1783,59 @@ fn the_first_vm_of_a_shape_boots_cold_and_the_next_ones_restore_a_snapshot_with_
 
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn machines_of_one_snapshot_have_the_memory_that_was_saved_and_each_its_own() {
+    // No two pages of it are alike, and it lies in memory alone.
+    const WRITE: &str = "seq 1 14000000 > /tmp/saved";
+    const READ: &str = "wc -c < /tmp/saved; sha256sum < /tmp/saved";
+    let mut setup = setup();
+    setup.warm_up = Some(["/bin/sh", "-c", WRITE].map(str::to_owned).to_vec());
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let start = |mode| {
+        let (id, vm) = start_net(root.path(), &setup, workspace.path(), &Network::None);
+        assert_eq!(vm.start_report().mode, mode, "{:?}", vm.start_report());
+        (id, vm)
+    };
+    let said = |vm: &Vm, script: &str| {
+        let exit = vm.exec(&sh(script, 120), &[]).unwrap();
+        assert_eq!(exit.code, Some(0), "{}", text(&exit.stderr));
+        text(&exit.stdout)
+    };
+    let (cold_id, cold) = start(microvm::Start::Cold);
+    let written = said(&cold, &format!("{WRITE}; {READ}"));
+    let bytes: u64 = written.lines().next().unwrap().trim().parse().unwrap();
+    assert!(bytes > 100 << 20, "{written}");
+    cold.destroy().unwrap();
+
+    let (a_id, a) = start(microvm::Start::Restored);
+    let (b_id, b) = start(microvm::Start::Restored);
+    assert_eq!(said(&a, READ), written);
+    // B has not read it yet, so that a page A changed below it would show.
+    let changed = said(
+        &a,
+        &format!(
+            "tr 0-9 a-j < /tmp/saved | dd of=/tmp/saved conv=notrunc bs=1M 2>/dev/null; {READ}"
+        ),
+    );
+    assert_ne!(changed, written);
+    assert_eq!(said(&b, READ), written, "B sees what A wrote");
+    said(
+        &b,
+        "dd if=/dev/zero of=/tmp/saved conv=notrunc bs=1M count=100 2>/dev/null",
+    );
+    assert_eq!(said(&a, READ), changed, "A sees what B wrote");
+    // Nor did either write to the snapshot.
+    let (c_id, c) = start(microvm::Start::Restored);
+    assert_eq!(said(&c, READ), written);
+    for vm in [a, b, c] {
+        vm.destroy().unwrap();
+    }
+    nothing_left(root.path(), &[cold_id, a_id, b_id, c_id]);
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn with_snapshots_off_every_vm_boots_cold_and_makes_none() {
     let mut setup = setup();
     setup.snapshots = false;
@@ -1796,7 +1862,8 @@ fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt()
     first.destroy().unwrap();
     let snap = snapshots(root.path()).remove(0);
     // Damage the saved VM state in a way the marker and the sizes do not show.
-    let state = snap.join("state");
+    let (state, _) = saved(&setup);
+    let state = snap.join(state);
     let len = fs::metadata(&state).unwrap().len() as usize;
     fs::write(&state, vec![0xA5u8; len]).unwrap();
 
@@ -1940,8 +2007,11 @@ fn digest_of(path: &std::path::Path) -> String {
 }
 
 /// The files that make a snapshot and what is in them.
-fn snapshot_digests(snapshot: &std::path::Path) -> Vec<(&'static str, String)> {
-    ["state", "mem", "scratch.ext4"]
+fn snapshot_digests(
+    files: [&'static str; 3],
+    snapshot: &std::path::Path,
+) -> Vec<(&'static str, String)> {
+    files
         .into_iter()
         .map(|file| (file, digest_of(&snapshot.join(file))))
         .collect()
@@ -1960,7 +2030,9 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
     let (a_id, a) = start_net(root.path(), &setup, wa.path(), &Network::None);
     assert_eq!(a.start_report().mode, microvm::Start::Restored);
     let snapshot = snapshots(root.path()).remove(0);
-    let pristine = snapshot_digests(&snapshot);
+    let (state, memory) = saved(&setup);
+    let parts = [state, memory, "scratch.ext4"];
+    let pristine = snapshot_digests(parts, &snapshot);
     let (b_id, b) = start_net(root.path(), &setup, wb.path(), &Network::None);
     assert_eq!(b.start_report().mode, microvm::Start::Restored);
     assert!(b.start_report().fallback.is_none());
@@ -2044,8 +2116,8 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
 
     // While A still holds the secret in its memory, the snapshot's files are what they were: the guest memory
     // is a private mapping, so no page A dirtied went back to the file, and the disk A writes is a clone.
-    assert_eq!(snapshot_digests(&snapshot), pristine);
-    for file in ["state", "mem", "scratch.ext4"] {
+    assert_eq!(snapshot_digests(parts, &snapshot), pristine);
+    for file in parts {
         assert!(
             !file_holds(&snapshot.join(file), secret.as_bytes()),
             "A's secret is in the snapshot's {file}"
@@ -2073,7 +2145,7 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
         .unwrap();
     assert_eq!(text(&fresh.stdout), "clean", "{}", text(&fresh.stderr));
     c.destroy().unwrap();
-    assert_eq!(snapshot_digests(&snapshot), pristine);
+    assert_eq!(snapshot_digests(parts, &snapshot), pristine);
     nothing_left(root.path(), &[a_id, b_id, c_id]);
 }
 
@@ -2186,7 +2258,7 @@ fn a_snapshot_is_as_small_as_what_its_guest_touched_and_the_rest_of_the_memory_w
         };
         let start = || start_with(root.path(), &setup, workspace.path(), &[], limits).1;
         start().destroy().unwrap();
-        let mem = snapshots(root.path()).remove(0).join("mem");
+        let mem = snapshots(root.path()).remove(0).join(saved(&setup).1);
         let meta = fs::metadata(&mem).unwrap();
         let held = meta.blocks() * 512;
         eprintln!("{gib} GiB: {} MiB of {}", held >> 20, meta.len() >> 20);

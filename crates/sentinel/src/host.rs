@@ -365,6 +365,16 @@ pub struct System;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+fn spoken(command: &[&str]) -> Command {
+    let mut spoken = Command::new(command[0]);
+    // The tools of systemd report their exit to the socket, and it complains about every message but the service's own.
+    spoken
+        .args(&command[1..])
+        .env_remove("NOTIFY_SOCKET")
+        .stdin(Stdio::null());
+    spoken
+}
+
 impl Host for System {
     fn is_root(&self) -> bool {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -372,11 +382,7 @@ impl Host for System {
     }
 
     fn run(&mut self, command: &[&str]) -> Ran {
-        let ran = Command::new(command[0])
-            .args(&command[1..])
-            .stdin(Stdio::null())
-            .output();
-        match ran {
+        match spoken(command).output() {
             Ok(output) => Ran {
                 ok: output.status.success(),
                 out: String::from_utf8_lossy_owned(output.stdout)
@@ -486,5 +492,17 @@ pub mod testing {
         fn answers(&mut self, _: &str) -> bool {
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_command_does_not_speak_for_the_service_that_runs_it() {
+        let command = super::spoken(&["systemctl", "show"]);
+        let removed = command
+            .get_envs()
+            .any(|(name, value)| name == "NOTIFY_SOCKET" && value.is_none());
+        assert!(removed, "{command:?}");
     }
 }

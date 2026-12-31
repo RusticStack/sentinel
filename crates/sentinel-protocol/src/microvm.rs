@@ -9,6 +9,9 @@ const VMM: u64 = 192 << 20;
 /// Above the limit from which on the kernel writes those files out before it gives more memory.
 const GAP: u64 = 128 << 20;
 
+/// What Windows itself takes beside the steps. A job on it is counted as one that asked for this much more.
+pub const WINDOWS: u64 = 832 << 20;
+
 /// The memory of the guest of a job that asked for `job` bytes. Its kernel describes every 4 KiB in 64 bytes, and the
 /// steps may hold all they asked for beside that.
 pub const fn guest_bytes(job: u64) -> u64 {

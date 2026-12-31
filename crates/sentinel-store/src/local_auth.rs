@@ -128,7 +128,10 @@ pub enum Event {
     StorageCleanupCalledOff = 105,
     RetentionShortened = 106,
     RetentionCalledOff = 107,
+    WindowsKeySet = 108,
+    WindowsKeyRemoved = 109,
     PoolBounded = 110,
+    WindowsActivationAsked = 111,
 }
 
 impl Event {
@@ -219,6 +222,9 @@ impl Event {
             Event::StorageCleanupCalledOff => "storage-cleanup-called-off",
             Event::RetentionShortened => "retention-shortened",
             Event::RetentionCalledOff => "retention-called-off",
+            Event::WindowsKeySet => "windows-key-set",
+            Event::WindowsKeyRemoved => "windows-key-removed",
+            Event::WindowsActivationAsked => "windows-activation-asked",
         }
     }
 
@@ -308,7 +314,10 @@ impl Event {
             105 => Event::StorageCleanupCalledOff,
             106 => Event::RetentionShortened,
             107 => Event::RetentionCalledOff,
+            108 => Event::WindowsKeySet,
+            109 => Event::WindowsKeyRemoved,
             110 => Event::PoolBounded,
+            111 => Event::WindowsActivationAsked,
             _ => return None,
         })
     }
@@ -1550,8 +1559,8 @@ mod tests {
                 assert!(names.insert(event.name()), "name {} reused", event.name());
             }
         }
-        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94, 98..=107 and 110; a new event must be added to `from_code` too.
-        assert_eq!(known, 62 + 8 + 15, "an event is missing from from_code");
+        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94 and 98..=111; a new event must be added to `from_code` too.
+        assert_eq!(known, 62 + 8 + 18, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
     }
 

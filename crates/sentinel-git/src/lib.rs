@@ -27,6 +27,7 @@ pub use unix::{
     SHALLOW, branches, cancel_scope, changed_files, checkout, checkout_at, checkout_authorized,
     checkout_authorized_at, die_with_parent, fetch_limit_scope, file_at, file_at_merge,
     file_at_parent, head, is_ancestor, ls_remote, ls_remote_ref, overview, run, wait_step,
+    windows_scope,
 };
 
 #[cfg(not(unix))]
@@ -37,7 +38,7 @@ pub use stub::{
     CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, branches, cancel_scope,
     changed_files, checkout, checkout_at, checkout_authorized, checkout_authorized_at,
     fetch_limit_scope, file_at, file_at_merge, file_at_parent, head, is_ancestor, ls_remote,
-    ls_remote_ref, overview, run,
+    ls_remote_ref, overview, run, windows_scope,
 };
 
 use std::fmt;

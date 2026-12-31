@@ -27,12 +27,12 @@ jobs:
         key: "crates-${{ hash_files('Cargo.lock') }}"
         paths: [/cache/cargo]
       - name: toolchain
-        key: rustup-1.101.0-clippy-rustfmt
+        key: rustup-1.101.0-clippy-rustfmt-windows
         paths: [/cache/rustup]
     steps:
       # The image has the compiler, but neither clippy nor rustfmt, and its own directories are read-only.
       - id: toolchain
-        run: "rustup toolchain install 1.101.0 --profile minimal --no-self-update --component clippy,rustfmt"
+        run: "rustup toolchain install 1.101.0 --profile minimal --no-self-update --component clippy,rustfmt --target x86_64-pc-windows-msvc"
       - { id: fmt, run: cargo fmt --all -- --check }
       - id: tools
         run: |
@@ -44,6 +44,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - id: clippy-portable
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - { id: clippy-windows, run: cargo lint-windows }
       - { id: inventory, run: scripts/release/check-inventory.sh }
       - { id: links, run: scripts/check-doc-links.sh }
       - id: shell

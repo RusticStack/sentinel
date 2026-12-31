@@ -382,6 +382,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/admin/storage/shorter",
             "DELETE /api/v1/admin/storage/shorter",
             "GET /api/v1/admin/backups",
+            "GET /api/v1/admin/windows",
             "GET /api/v1/admin/diagnostics",
             "GET /api/v1/admin/pools",
             "POST /api/v1/admin/pools",
@@ -408,6 +409,9 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "POST /api/v1/admin/tenants/{}/storage/cleanups",
             "PUT /api/v1/admin/policy",
             "PATCH /api/v1/admin/settings",
+            "PUT /api/v1/admin/windows/key",
+            "DELETE /api/v1/admin/windows/key",
+            "POST /api/v1/admin/windows/images/{}/activation",
             "POST /api/v1/admin/backups",
             "PUT /api/v1/admin/workers/{}/policy",
             "PUT /api/v1/admin/workers/{}/exposed",
@@ -424,6 +428,9 @@ pub const ACCESS: &[(Who, &[&str])] = &[
 pub const NOT_CONFIGURED: &[&str] = &[
     "POST /api/v1/admin/tenants/{}/storage/cleanups",
     "POST /api/v1/tenants/{}/storage/cleanups",
+    "PUT /api/v1/admin/windows/key",
+    "DELETE /api/v1/admin/windows/key",
+    "POST /api/v1/admin/windows/images/{}/activation",
     "POST /api/v1/admin/tenants/{}/suspend",
     "POST /api/v1/admin/workers/{}/uninstall",
     "DELETE /api/v1/github/app",
@@ -450,7 +457,7 @@ pub fn filled(route: &str, t: &Target) -> String {
             ("{}", Some("artifacts")) => t.artifact.clone(),
             ("{}", Some("objects" | "releases")) => t.digest.clone(),
             ("{}", Some("uploads")) => t.upload.clone(),
-            ("{}", Some("workers")) => t.worker.clone(),
+            ("{}", Some("workers" | "images")) => t.worker.clone(),
             ("{}", Some("pools")) => t.pool.clone(),
             ("{}", Some("grants")) if path.contains("/pools/") => t.org.clone(),
             ("{}", Some("grants")) if path.starts_with("/api/v1/grants") => {
@@ -537,6 +544,10 @@ pub fn accepted_body(route: &str) -> Body {
         }
         "/tenants/{}/runner-mode" => json!({ "enabled": true }),
         "/admin/workers/{}/exposed" => json!({ "exposed": true }),
+        "/admin/windows/key" if method == "PUT" => json!({
+            "edition": "ServerStandard",
+            "key": "AAAAA-BBBBB-CCCCC-DDDDD-EEE12",
+        }),
         "/admin/policy" => json!({
             "registration": "closed",
             "installation_binding": "super_admin_only",

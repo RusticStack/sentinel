@@ -1004,6 +1004,27 @@ pub fn last_dispatched(
     row.map(decode).transpose()
 }
 
+pub(crate) const STARTED_BY_HAND_SQL: &str = "SELECT 1 FROM run_provenance
+     WHERE tenant_id = (SELECT tenant_id FROM repos WHERE id = ?1) AND repo_id = ?1 AND ref_name = ?2
+       AND created_ms BETWEEN ?4 AND ?5 AND pipeline_sha = ?3 AND trigger = 'manual'
+       AND pipeline_path IS NOT NULL LIMIT 1";
+
+/// Whether somebody started this commit of the ref by hand in that time, with the pipeline file it has.
+pub fn started_by_hand(
+    conn: &Connection,
+    repo: RepoId,
+    (ref_name, commit): (&str, &str),
+    (from, to): (UnixMillis, UnixMillis),
+) -> Result<bool> {
+    Ok(conn.prepare_cached(STARTED_BY_HAND_SQL)?.exists(params![
+        repo.as_bytes(),
+        ref_name,
+        commit,
+        from.0,
+        to.0
+    ])?)
+}
+
 pub(crate) const LAST_OF_PULL_SQL: &str = "SELECT d.id FROM pr_deliveries p
      CROSS JOIN webhook_deliveries d ON d.id = p.delivery_id
      WHERE p.repo_id = ?1 AND p.number = ?2 AND p.tenant_id = ?3 AND d.state = 4

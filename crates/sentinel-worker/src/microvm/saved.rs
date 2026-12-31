@@ -72,7 +72,7 @@ fn vmm_in(scope: &Path) -> Option<i32> {
     all.lines()
         .filter(|pid| {
             fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|comm| comm.trim() == "firecracker")
+                .is_ok_and(|comm| comm.trim() == super::net::VMM)
         })
         .find_map(|pid| pid.parse().ok())
 }

@@ -257,8 +257,9 @@ fn run_spec(
         .writer()
         .write(move |tx| {
             let ids = runs::create_run(tx, tenant, repo, run, &spec, now)?;
-            for job in &ids {
-                runs::resolve_image(tx, tenant, *job, DIGEST, "linux/amd64")?;
+            for (job, image) in ids.iter().zip(&spec.images) {
+                let digest = image.digest.as_deref().unwrap_or(DIGEST);
+                runs::resolve_image(tx, tenant, *job, digest, "linux/amd64")?;
             }
             Ok(ids)
         })
@@ -294,8 +295,9 @@ fn run(
         .writer()
         .write(move |tx| {
             let ids = runs::create_run(tx, tenant, repo, run, &spec, now)?;
-            for job in &ids {
-                runs::resolve_image(tx, tenant, *job, DIGEST, "linux/amd64")?;
+            for (job, image) in ids.iter().zip(&spec.images) {
+                let digest = image.digest.as_deref().unwrap_or(DIGEST);
+                runs::resolve_image(tx, tenant, *job, digest, "linux/amd64")?;
             }
             Ok(ids)
         })
@@ -2437,7 +2439,6 @@ jobs:
     resources: { cpu: 1, memory: 1GiB, disk: 1GiB }
     steps: [{ id: s, run: 'true' }]
   win:
-    image: alpine:3
     runs_on: { os: windows, isolation: microvm }
     resources: { cpu: 1, memory: 1GiB, disk: 1GiB }
     steps: [{ id: s, run: 'true' }]
@@ -2529,7 +2530,11 @@ fn a_linux_worker_with_windows_machines_takes_the_jobs_of_both_and_no_native_one
     let w = runtime_worker(&f, both);
     let job = |runs_on: &str| {
         let line = format!("    runs_on: {{ {runs_on} }}\n");
-        run(&f, f.tenant, f.repo, &n_jobs(1, "1", &line), at(2_000)).1[0]
+        let mut text = n_jobs(1, "1", &line);
+        if runs_on.contains("windows") {
+            text = text.replace("    image: alpine:3\n", "");
+        }
+        run(&f, f.tenant, f.repo, &text, at(2_000)).1[0]
     };
     let taken = [
         "os: windows",

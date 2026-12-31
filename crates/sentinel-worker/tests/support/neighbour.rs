@@ -73,6 +73,7 @@ impl Neighbour {
                 values: Vec::new(),
                 secrets: Vec::new(),
                 secret_files: Vec::new(),
+                script: None,
                 workdir: None,
                 timeout_secs: 600,
             };

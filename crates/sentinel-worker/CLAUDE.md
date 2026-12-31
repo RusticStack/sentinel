@@ -5,8 +5,9 @@ An attempt runs in a rootless Podman container or in a Firecracker microVM. `att
 ## Tests with real sandboxes
 
 ```sh
-scripts/verify/on-host.sh NAME 'scripts/verify/sandboxes.sh'                         # Podman, then microVMs
-scripts/verify/on-host.sh NAME 'scripts/verify/sandboxes.sh microvm -- part_of_a_name'
+scripts/verify/on-host.sh NAME 'scripts/verify/sandboxes.sh podman'
+scripts/verify/on-host.sh -H kvm NAME 'scripts/verify/sandboxes.sh microvm -- part_of_a_name'
+scripts/verify/on-host.sh -H kvm NAME 'scripts/verify/sandboxes.sh cloud-hypervisor'  # the same guests in the monitor of Windows
 ```
 
 A test whose environment is missing fails with the variable it wants; that is not a regression.

@@ -957,8 +957,8 @@ fn on_github_only(state: &State, request: &Request, slug: &str, name: &str) -> R
     ok(json!({ "commits": commits }))
 }
 
-/// `GET /tenants/{slug}/repos/{name}/undelivered`: what GitHub says about the last webhook for the repository, if that
-/// did not get here. Nothing else can tell a repository without pushes from a controller that GitHub cannot reach.
+/// `GET /tenants/{slug}/repos/{name}/undelivered`: the newest webhook for the repository that GitHub could not deliver
+/// and that has not arrived since. Nothing else can tell a repository without pushes from a controller that GitHub cannot reach.
 fn undelivered(state: &State, request: &Request, slug: &str, name: &str) -> Route {
     let who = administrator(state, request, false)?;
     let asked = state
@@ -991,15 +991,15 @@ fn undelivered(state: &State, request: &Request, slug: &str, name: &str) -> Rout
     let app = state.github_app.app(live.app)?;
     let _slot = lookup(state, live.tenant)?;
     let away = request.away();
-    let last = app.last_delivery(live.external, repository, UnixMillis::now().0);
+    let found = app.undelivered(live.external, repository, UnixMillis::now().0);
     drop(away);
-    let last = last.map_err(crate::workflows::upstream)?;
+    let found = found.map_err(crate::workflows::upstream)?;
     ok(json!({
-        "undelivered": last.filter(|last| !last.arrived()).map(|last| json!({
-            "event": last.event,
-            "at_ms": last.delivered_ms,
-            "status": last.status,
-            "status_code": (last.status_code > 0).then_some(last.status_code),
+        "undelivered": found.map(|found| json!({
+            "event": found.event,
+            "at_ms": found.delivered_ms,
+            "status": found.status,
+            "status_code": (found.status_code > 0).then_some(found.status_code),
         })),
     }))
 }

@@ -8,7 +8,8 @@
 # account. <name> picks a persistent checkout on the host, so repeated runs build incrementally; use one per
 # line of work, and -d removes it once the work is merged. What one name has compiled, the others reuse (mbx).
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
-# exclusively, for measurements. The first line of the output says which commit of which worktree was checked out.
+# exclusively, for measurements. Without -H it runs on reference; -H kvm is for what needs KVM.
+# The first line of the output says which commit of which worktree was checked out.
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
 # one and reference two, and the others wait in the order they came and say who is on. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
@@ -32,7 +33,8 @@ set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
-host=kvm lock=-s force=0 end=0 plain=0
+# Not kvm: that one also runs the controller, so nothing is to land there because nobody named a host.
+host=reference lock=-s force=0 end=0 plain=0
 while getopts H:xfpkdh opt; do
   case $opt in H) host=$OPTARG ;; x) lock=-x ;; f) force=1 ;; p) plain=1 ;; k) end=1 ;; d) end=2 ;; *) usage ;; esac
 done
@@ -50,15 +52,17 @@ env_file=.env
 # What all runs of a host may use together: the processors, a third of the machine always left, the memory, and how many
 # runs are on at once (nothing: one per three cores). `containers` bounds what the tests start beside their run. On
 # reference and arm64 both bounds, those of the worker there and what the services use add up to less than the memory,
-# because a service that finds none left is ended. How much may wait to be written follows from the memory.
+# because a service that finds none left is ended. None of it goes to the swap, which is on the disk of the services, where
+# no limit on writing holds, so the memory has to hold the largest link: that of the release takes more than 3 GB. How much may
+# wait to be written follows from the memory.
 # `own` is the size of the runs' own file system in GiB, `keep` what has to stay free beside it, `write` the MB a second
 # it takes from the runs, `write_containers` those it takes from what they start in containers and microVMs (what the worker there may write comes on top; kvm compiles nothing, so most of it goes to the microVMs), and `watch` the milliseconds that 99 of 100 fsyncs of the machine have to stay below.
 # On kvm 12 to 23 are the second threads of 0 to 11. Two processors cannot be divided by naming them.
 own= keep= write= write_containers= watch=
 case $host in
-  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 watch=50 own=150 keep=200 write=25 write_containers=50 ;;
-  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 watch=50 own=150 keep=200 write=30 write_containers=15 ;;
-  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= watch=50 own=25 keep=40 write=15 write_containers=7 ;;
+  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30% MemorySwapMax=0' containers='MemoryHigh=20% MemoryMax=25% MemorySwapMax=0' runs=1 watch=50 own=150 keep=200 write=25 write_containers=50 ;;
+  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25% MemorySwapMax=0' containers='MemoryHigh=5% MemoryMax=7% MemorySwapMax=0' runs=2 watch=50 own=150 keep=200 write=30 write_containers=15 ;;
+  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=34% MemoryMax=38% MemorySwapMax=0' containers='MemoryHigh=7% MemoryMax=10% MemorySwapMax=0' runs= watch=50 own=25 keep=40 write=15 write_containers=7 ;;
   local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' containers='MemoryHigh=20% MemoryMax=25%' runs= ;;
   *) usage ;;
 esac
@@ -90,7 +94,7 @@ if [ -n "$own" ]; then
   tmp=$disk/tmp
   ready=$(cat <<'READY'
 set -euo pipefail
-disk=$1 size=$2 keep=$3 user=$4 slice=$5
+disk=$1 size=$2 keep=$3 user=$4 slice=$5 write=$6
 exec 3>/run/sentinel-verify.disk
 flock 3
 if ! mountpoint -q "$disk"; then
@@ -118,6 +122,16 @@ device=$(findmnt -nro SOURCE "$disk")
 case $device in /dev/loop*) ;; *) echo "$disk is on $device and not on a file of its own" >&2; exit 1 ;; esac
 # Without it the data waits in the machine's memory a second time and is written from there without a limit.
 [ "$(losetup -nO DIO "$device" | tr -d ' ')" = 1 ] || losetup --direct-io=on "$device"
+# What the limit holds back waits in memory, and every fsync on this disk behind it, for minutes without a bound: longer than
+# some kernels wait before they restart the machine. As the worker does it for its own disk (host/disk.rs), and like there
+# only for such a kernel: a linker under the bound can write the same pages for an hour.
+bytes=$((write * 50000000)) strict=$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo 0)
+(cd "/sys/class/bdi/$(mountpoint -d "$disk")" && echo 0 >min_ratio && echo 100 >max_ratio && most=$(($(cat max_bytes) / 2)) &&
+  if [ "$strict" = 0 ]; then
+    echo 0 >strict_limit
+  else
+    { [ "$bytes" -le "$most" ] || bytes=$most; } && echo "$bytes" >max_bytes && echo "$bytes" >min_bytes && echo 1 >strict_limit
+  fi) || { echo "nothing was started: what waits for $disk cannot be bounded" >&2; exit 1; }
 [ -d "$disk/tmp" ] || install -d -m 1777 "$disk/tmp"
 # align-toolchain.sh removes the mark when it has changed the tools.
 if [ ! -e "$disk/tools" ]; then
@@ -129,7 +143,7 @@ if [ ! -e "$disk/tools" ]; then
 fi
 READY
 )
-  ready="$as_root bash -c \"\$(echo $(packed "$ready") | base64 -d | gunzip)\" ready $disk $own $keep $user $slice"
+  ready="$as_root bash -c \"\$(echo $(packed "$ready") | base64 -d | gunzip)\" ready $disk $own $keep $user $slice $write"
   place="-p BindPaths=$tmp:/var/tmp -p BindPaths=$disk/home:\$(getent passwd $user | cut -d: -f6) -p ProtectSystem=strict"
   # Cleared first, because the number of the device can change.
   limit="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) ${write}M\""
@@ -498,12 +512,19 @@ WATCH
   watcher="$as_root systemd-run -q --pipe --wait --collect --unit=sentinel-verify.watch.$name --description=sentinel-verify.watch.$name \
     python3 -c \"\$(echo $(packed "$watcher") | base64 -d | gunzip)\" $unit \$(id -u $user) $watch ${own:-0} </dev/null >&2 4<&- & watched=\$!;"
 fi
+# Where the kernel restarts the machine when a process waits for too long, somebody has to end the wait before that: what tests write
+# with direct I/O queues at the limit without a bound.
+guard=:
+if [ -n "$own" ]; then
+  guard="[ \"\$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo 0)\" = 0 ] || { $as_root systemctl -q stop sentinel-verify.guard.$name 2>/dev/null; $as_root systemd-run -q --collect --unit=sentinel-verify.guard.$name --description=sentinel-verify.guard.$name -p TimeoutStopSec=90 -p OOMScoreAdjust=-900 \
+    python3 -c \"\$(echo $(packed "$(cat scripts/verify/guard-writes.py)") | base64 -d | gunzip)\" $disk $slice/$unit $slice user-\$(id -u $user).slice; } || exit 90"
+fi
 run_on_host() {
   git bundle create -q "$work/bundle" "$ref" "$@"
   # Two that start at once both find no unit, so the first also holds a lock.
   on_host "$ready || exit 90; one=$tmp/sentinel-verify.name.$name; [ -e \$one ] || (umask 0; : >\$one); exec 4<\$one || exit 92; \
     if ! flock -n 4 || systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-    $bounds; $before; $watcher \
+    $bounds; $before; $guard; $watcher \
     $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit --slice=$slice \
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp $place \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \

@@ -65,12 +65,14 @@ pub const fn max_bundle_bytes(budget_bytes: u64) -> u64 {
 }
 
 pub const OS_LINUX: u8 = 0;
+pub const OS_WINDOWS: u8 = 1;
 pub const ARCH_X86_64: u8 = 0;
 pub const ARCH_AARCH64: u8 = 1;
 
 pub fn platform_code(platform: Platform) -> (u8, u8) {
     let os = match platform.os {
         Os::Linux => OS_LINUX,
+        Os::Windows => OS_WINDOWS,
     };
     let arch = match platform.arch {
         Arch::X86_64 => ARCH_X86_64,
@@ -80,18 +82,17 @@ pub fn platform_code(platform: Platform) -> (u8, u8) {
 }
 
 pub fn platform_of(os: u8, arch: u8) -> Option<Platform> {
-    if os != OS_LINUX {
-        return None;
-    }
+    let os = match os {
+        OS_LINUX => Os::Linux,
+        OS_WINDOWS => Os::Windows,
+        _ => return None,
+    };
     let arch = match arch {
         ARCH_X86_64 => Arch::X86_64,
         ARCH_AARCH64 => Arch::Aarch64,
         _ => return None,
     };
-    Some(Platform {
-        os: Os::Linux,
-        arch,
-    })
+    Some(Platform { os, arch })
 }
 
 /// `key` is the entry key, not the rendered key: it alone names the entry directory on both sides.

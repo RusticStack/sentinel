@@ -502,7 +502,7 @@ impl Shared {
         let new = podman::note_first_pod(&setting.store)?;
         let created = self.podman(
             |cmd| {
-                cmd.env("PATH", path)
+                cmd.env("PATH", &path)
                     .args(["pod", "create", "--name", &self.pod])
                     .args(["--infra-name", &podman::infra_name(setting.attempt)])
                     .args(podman::labels(setting.worker, setting.attempt))
@@ -525,7 +525,9 @@ impl Shared {
         let id = String::from_utf8_lossy(created.stdout.trim_ascii()).into_owned();
         self.podman(
             |cmd| {
-                cmd.args(["pod", "start", "--", &self.pod]);
+                // Podman 6 looks for the first process only now.
+                cmd.env("PATH", path)
+                    .args(["pod", "start", "--", &self.pod]);
             },
             "podman pod start",
         )
@@ -601,6 +603,7 @@ impl Shared {
                         "CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETPCAP,SETUID",
                     ])
                     .args(["--security-opt", "no-new-privileges"])
+                    .args(crate::selinux::container_arguments(&setting.tenant))
                     // Podman would run the image's own check outside the job's limits, as often as the image says, and give
                     // an image that starts an init the cgroups to write to.
                     .args(["--no-healthcheck", "--systemd=false"])

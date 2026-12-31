@@ -18,7 +18,8 @@ pub const BATCH: u32 = 256;
 pub fn sealed_rows_exist(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM secret_versions WHERE revoked=0) OR EXISTS(SELECT 1 FROM mfa_totp)
-             OR EXISTS(SELECT 1 FROM source_bindings WHERE credential!=x'') OR EXISTS(SELECT 1 FROM github_apps WHERE removed_ms IS NULL)",
+             OR EXISTS(SELECT 1 FROM source_bindings WHERE credential!=x'') OR EXISTS(SELECT 1 FROM github_apps WHERE removed_ms IS NULL)
+             OR EXISTS(SELECT 1 FROM windows_key)",
         [],
         |r| r.get(0),
     )?)
@@ -35,6 +36,7 @@ pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
         "SELECT sealed_webhook_secret FROM github_apps",
         "SELECT body FROM mail_outbox WHERE state = 0",
         "SELECT sealed FROM job_tokens",
+        "SELECT sealed FROM windows_key",
     ] {
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
@@ -93,6 +95,15 @@ pub fn verify_key(conn: &Connection, key: &Key) -> Result<()> {
     if let Some(row) = source {
         let context = source_context(row.0, row.1, row.2)?;
         opens(key, &context, &row.3, "source_bindings")?;
+        proven = true;
+    }
+    if let Some((edition, sealed)) = crate::windows_key::row(conn)? {
+        opens(
+            key,
+            &crate::windows_key::context(&edition),
+            &sealed,
+            "windows_key",
+        )?;
         proven = true;
     }
     let apps = github_app_rows(conn)?;
@@ -185,6 +196,22 @@ fn reseal_github_apps(tx: &rusqlite::Transaction<'_>, key: &Key) -> Result<Progr
     Ok(step)
 }
 
+fn reseal_windows_key(tx: &rusqlite::Transaction<'_>, key: &Key) -> Result<Progress> {
+    let Some((edition, sealed)) = crate::windows_key::row(tx)? else {
+        return Ok(Progress::default());
+    };
+    let fresh = key
+        .reseal(&crate::windows_key::context(&edition), &sealed)
+        .map_err(|_| Error::Corrupt("windows_key.sealed"))?;
+    if let Some(fresh) = &fresh {
+        tx.execute("UPDATE windows_key SET sealed = ?1", [fresh])?;
+    }
+    Ok(Progress {
+        examined: 1,
+        resealed: u64::from(fresh.is_some()),
+    })
+}
+
 fn opens(key: &Key, context: &[u8], sealed: &[u8], what: &'static str) -> Result<()> {
     let mut plain = key
         .open(context, sealed)
@@ -217,7 +244,8 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
     )? + count(
         "SELECT count(*) FROM mail_outbox
          WHERE state = 0 AND (substr(body,2,4)!=?1)",
-    )? + count("SELECT count(*) FROM job_tokens WHERE substr(sealed,2,4)!=?1")?)
+    )? + count("SELECT count(*) FROM job_tokens WHERE substr(sealed,2,4)!=?1")?
+        + count("SELECT count(*) FROM windows_key WHERE substr(sealed,2,4)!=?1")?)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -242,9 +270,14 @@ pub fn reseal_all(store: &Store, key: Arc<Key>) -> Result<Progress> {
     in_batches(store, &key, [0u8; 16], reseal_sources, &mut progress)?;
     in_batches(store, &key, [0u8; 16], reseal_mail, &mut progress)?;
     in_batches(store, &key, 0i64, reseal_job_tokens, &mut progress)?;
-    let step = store
-        .writer()
-        .write(move |tx| reseal_github_apps(tx, &key))?;
+    let step = store.writer().write(move |tx| {
+        let apps = reseal_github_apps(tx, &key)?;
+        let windows = reseal_windows_key(tx, &key)?;
+        Ok(Progress {
+            examined: apps.examined + windows.examined,
+            resealed: apps.resealed + windows.resealed,
+        })
+    })?;
     progress.examined += step.examined;
     progress.resealed += step.resealed;
     Ok(progress)

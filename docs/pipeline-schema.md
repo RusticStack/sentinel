@@ -65,7 +65,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
       - id: test                # required, unique in the job
         run: cargo test         # required; at most 4 KiB
         if: event.ref == 'refs/heads/main'
-        shell: sh               # or bash
+        shell: sh               # or bash; on Windows pwsh, powershell or bash
         env: {NAME: value}
         workdir: tests          # below the job's
         timeout: 5m             # at most the job's
@@ -100,7 +100,7 @@ pipelines: {}                   # more pipelines in the same file
 
 Only `true`, `false`, `null` and decimal integers have a type in YAML here; `yes`, `on` and `1.0` are text. Anchors, aliases, tags and duplicate keys are errors. A file has at most 256 KiB, 16 levels, 10,000 values and 1,024 steps in all.
 
-A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` with `isolation: microvm` or `native` is valid, but no worker offers it yet.
+A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` needs a worker that has [a Windows image](#windows-os-windows).
 
 In a microVM a 32-bit program that was built without large-file support cannot look at the files of the image: it says `Value too large for defined data type`. Run such a job with `isolation: container`.
 
@@ -175,6 +175,23 @@ The job reaches each service by its name, on the port the server listens on, als
 A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The workspace, `/tmp` and cache paths are writable; the rest is [only in a microVM](jobs.md#the-image).
 
 Before and after a step that uses secrets, every process that earlier steps left running is stopped. The job's [services](#services-services) keep running.
+
+## Windows (`os: windows`)
+
+A worker takes such a job when its operator has [built a Windows image](windows-jobs.md) there. Where none has, the job waits.
+
+```yaml
+desktop:
+  runs_on: {os: windows, labels: [egress]}
+  steps:
+    - {id: test, run: cargo test}
+```
+
+- **No `image`.** A job runs in a machine of its own, made from what the worker's operator built. `runs_on.labels` choose between workers.
+- **Shells.** `pwsh`, PowerShell 7, is the default. A command of its own or a program that fails ends the step there, as in `sh -e`, and the step has the program's exit code. That holds for `a || b` too: write `try { a } catch { b }`, and `exit 0` at the end if the last program's code should not count. For a program such as `robocopy`, whose other codes are no failures, set `$PSNativeCommandUseErrorActionPreference = $false` first and look at `$LASTEXITCODE` yourself. PowerShell **goes on after a script file that ends with `exit 3`**, after `Start-Process` and after `Start-ThreadJob`: write `./build.ps1; if ($LASTEXITCODE) { exit $LASTEXITCODE }`, or let the script end with `throw`. It also goes on when a program fails in the default value of a function's parameter, and a script that sets the preference to `$false` and then leaves with `return` ends green whatever failed: leave with `exit $LASTEXITCODE`. `powershell` is the Windows PowerShell 5.1 that every Windows has. It **does not notice a program that fails** before the last one: write one program to a step, or check `$LASTEXITCODE` after each. `bash` has to be in the image. In the `bash` of Git for Windows a program's 256, or a multiple of it, counts as a success: use PowerShell for a program that ends with a count.
+- **Paths** are written as everywhere here, with `/`. `/x/y` is `C:\x\y`, and the workspace is `C:\workspace`.
+- **Secrets** come as variables only: `secret_files` is refused, and so are `docker`, `services`, `registry_auth` and `reuse`.
+- [Values from the run](#variables) reach no variable that chooses what a shell starts either: besides the names listed there, `PATHEXT`, `COMSPEC`, `TEMP`, `TMP`, `PS*` and those of Windows' own directories, in any case.
 
 ## Docker (`docker:`)
 

@@ -5,11 +5,16 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs, io,
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
 use sentinel_protocol::archive::Packer;
+
+/// A time as the system counts it.
+type Time = cfg_select! {
+    windows => { i64 }
+    _ => { (i64, i64) }
+};
 
 /// A job can set a file's modification time, but its change time moves with every write and rename. The inode number is
 /// left out: an overlay may give a directory another one when it is looked up again.
@@ -17,27 +22,66 @@ use sentinel_protocol::archive::Packer;
 struct Stamp {
     dir: bool,
     size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
+    mtime: Time,
+    ctime: Time,
 }
 
 impl Stamp {
-    fn of(path: &Path) -> io::Result<Self> {
-        let meta = fs::symlink_metadata(path)?;
-        Ok(Self {
-            dir: meta.is_dir(),
-            size: meta.size(),
-            mtime: (meta.mtime(), meta.mtime_nsec()),
-            ctime: (meta.ctime(), meta.ctime_nsec()),
-        })
+    cfg_select! {
+        windows => {
+            fn of(path: &Path) -> io::Result<Self> {
+                use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                    FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
+                };
+                // The link itself, and a directory too.
+                let file = fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)?;
+                let meta = file.metadata()?;
+                let mut basic = FILE_BASIC_INFO::default();
+                // SAFETY: `file` is open and `basic` is a writable place of the size given for this class.
+                let ok = unsafe {
+                    GetFileInformationByHandleEx(
+                        file.as_raw_handle(),
+                        FileBasicInfo,
+                        (&raw mut basic).cast(),
+                        size_of::<FILE_BASIC_INFO>() as u32,
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self {
+                    dir: meta.is_dir(),
+                    size: meta.len(),
+                    mtime: basic.LastWriteTime,
+                    ctime: basic.ChangeTime,
+                })
+            }
+        }
+        _ => {
+            fn of(path: &Path) -> io::Result<Self> {
+                use std::os::unix::fs::MetadataExt;
+                let meta = fs::symlink_metadata(path)?;
+                Ok(Self {
+                    dir: meta.is_dir(),
+                    size: meta.size(),
+                    mtime: (meta.mtime(), meta.mtime_nsec()),
+                    ctime: (meta.ctime(), meta.ctime_nsec()),
+                })
+            }
+        }
     }
 }
 
 /// Everything below a directory as it was, the directory itself under the empty path.
-pub(super) struct Noted(HashMap<PathBuf, Stamp>);
+pub(crate) struct Noted(HashMap<PathBuf, Stamp>);
 
 impl Noted {
-    pub(super) fn take(root: &Path) -> io::Result<Self> {
+    pub(crate) fn take(root: &Path) -> io::Result<Self> {
         let mut noted = HashMap::new();
         walk(root, |path, stamp| {
             noted.insert(path, stamp);
@@ -45,11 +89,11 @@ impl Noted {
         Ok(Self(noted))
     }
 
-    pub(super) fn write_touched(&self, root: &Path, out: &mut impl Write) -> io::Result<()> {
+    pub(crate) fn write_touched(&self, root: &Path, out: &mut impl Write) -> io::Result<()> {
         for (path, then) in &self.0 {
             // What cannot be looked at any more is not known to be the same.
             if !Stamp::of(&root.join(path)).is_ok_and(|now| now == *then) {
-                out.write_all(path.as_os_str().as_bytes())?;
+                write_name(path, out)?;
                 out.write_all(b"\0")?;
             }
         }
@@ -58,7 +102,7 @@ impl Noted {
 
     /// Packs what an overlay's upper layer over the noted tree would hold: every file and directory that is new or was
     /// written, the directories above them, and what is gone.
-    pub(super) fn pack_changes<W: Write>(&self, root: &Path, out: W) -> io::Result<W> {
+    pub(crate) fn pack_changes<W: Write>(&self, root: &Path, out: W) -> io::Result<W> {
         let mut packer = Packer::new(out).keep_links();
         if !fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
             for path in self.0.keys().filter(|path| path.components().count() == 1) {
@@ -121,9 +165,18 @@ impl Noted {
     }
 }
 
+/// Writes a name as the worker knows it, with a slash between its parts.
+fn write_name(path: &Path, out: &mut impl Write) -> io::Result<()> {
+    cfg_select! {
+        windows => { out.write_all(path.to_string_lossy().replace('\\', "/").as_bytes()) }
+        _ => { out.write_all(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) }
+    }
+}
+
 /// Makes a change to the file at `path` that is not the job's, such as of its owner: what was as noted before, in any of
 /// `noted` with the directory each is of, stays so.
-pub(super) fn unnoticed(noted: &mut [(&Path, &mut Noted)], path: &Path, change: impl FnOnce()) {
+#[cfg(target_os = "linux")]
+pub(crate) fn unnoticed(noted: &mut [(&Path, &mut Noted)], path: &Path, change: impl FnOnce()) {
     let before = Stamp::of(path).ok();
     change();
     let (Some(before), Ok(now)) = (before, Stamp::of(path)) else {
@@ -167,9 +220,9 @@ fn walk(root: &Path, mut seen: impl FnMut(PathBuf, Stamp)) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     use sentinel_protocol::archive;
 

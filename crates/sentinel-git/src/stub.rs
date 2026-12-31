@@ -58,6 +58,10 @@ pub fn fetch_limit_scope<T>(_: u64, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+pub fn windows_scope<T>(_: bool, f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 /// The fetch depth of a checkout that asks for nothing but the pinned commit.
 pub const SHALLOW: Option<u32> = Some(1);
 
