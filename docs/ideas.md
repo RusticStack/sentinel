@@ -35,3 +35,7 @@ Neither is worth it before a measurement shows one controller at its limit, or s
 ## Jobs on Windows
 
 Jobs run in a Windows guest on a Linux machine with KVM ([Windows jobs](windows-jobs.md)). A worker on Windows itself would need an isolation of its own (a job object with an account per slot, an AppContainer or a Windows container), which nobody has measured.
+
+## Ending a job that holds up the disk
+
+Where a machine restarts when a process waits too long, a guard lifts the limit on writes for a minute, and after more than three times within an hour the worker names the control group that wrote most. It does not end that job: the numbers show who wrote most in that minute, not who meant harm, and a job that is ended for it needs a reason its owner can act on.

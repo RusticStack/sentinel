@@ -91,7 +91,7 @@ if [ -n "$own" ]; then
   tmp=$disk/tmp
   ready=$(cat <<'READY'
 set -euo pipefail
-disk=$1 size=$2 keep=$3 user=$4 slice=$5
+disk=$1 size=$2 keep=$3 user=$4 slice=$5 write=$6
 exec 3>/run/sentinel-verify.disk
 flock 3
 if ! mountpoint -q "$disk"; then
@@ -119,6 +119,11 @@ device=$(findmnt -nro SOURCE "$disk")
 case $device in /dev/loop*) ;; *) echo "$disk is on $device and not on a file of its own" >&2; exit 1 ;; esac
 # Without it the data waits in the machine's memory a second time and is written from there without a limit.
 [ "$(losetup -nO DIO "$device" | tr -d ' ')" = 1 ] || losetup --direct-io=on "$device"
+# What the limit holds back waits in memory, and every fsync on this disk behind it, for minutes without a bound: longer than
+# some kernels wait before they restart the machine. As the worker does it for its own disk (host/disk.rs).
+bytes=$((write * 50000000))
+(cd "/sys/class/bdi/$(mountpoint -d "$disk")" && echo 0 >min_ratio && echo 100 >max_ratio && most=$(($(cat max_bytes) / 2)) &&
+  { [ "$bytes" -le "$most" ] || bytes=$most; } && echo "$bytes" >max_bytes && echo "$bytes" >min_bytes && echo 1 >strict_limit) || { echo "nothing was started: what waits for $disk cannot be bounded" >&2; exit 1; }
 [ -d "$disk/tmp" ] || install -d -m 1777 "$disk/tmp"
 # align-toolchain.sh removes the mark when it has changed the tools.
 if [ ! -e "$disk/tools" ]; then
@@ -130,7 +135,7 @@ if [ ! -e "$disk/tools" ]; then
 fi
 READY
 )
-  ready="$as_root bash -c \"\$(echo $(packed "$ready") | base64 -d | gunzip)\" ready $disk $own $keep $user $slice"
+  ready="$as_root bash -c \"\$(echo $(packed "$ready") | base64 -d | gunzip)\" ready $disk $own $keep $user $slice $write"
   place="-p BindPaths=$tmp:/var/tmp -p BindPaths=$disk/home:\$(getent passwd $user | cut -d: -f6) -p ProtectSystem=strict"
   # Cleared first, because the number of the device can change.
   limit="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) ${write}M\""
@@ -499,12 +504,19 @@ WATCH
   watcher="$as_root systemd-run -q --pipe --wait --collect --unit=sentinel-verify.watch.$name --description=sentinel-verify.watch.$name \
     python3 -c \"\$(echo $(packed "$watcher") | base64 -d | gunzip)\" $unit \$(id -u $user) $watch ${own:-0} </dev/null >&2 4<&- & watched=\$!;"
 fi
+# Where the kernel restarts the machine when a process waits for too long, somebody has to end the wait before that: what tests write
+# with direct I/O queues at the limit without a bound.
+guard=:
+if [ -n "$own" ]; then
+  guard="[ \"\$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo 0)\" = 0 ] || { $as_root systemctl -q stop sentinel-verify.guard.$name 2>/dev/null; $as_root systemd-run -q --collect --unit=sentinel-verify.guard.$name --description=sentinel-verify.guard.$name -p TimeoutStopSec=90 -p OOMScoreAdjust=-900 \
+    python3 -c \"\$(echo $(packed "$(cat scripts/verify/guard-writes.py)") | base64 -d | gunzip)\" $disk $slice/$unit $slice user-\$(id -u $user).slice; } || exit 90"
+fi
 run_on_host() {
   git bundle create -q "$work/bundle" "$ref" "$@"
   # Two that start at once both find no unit, so the first also holds a lock.
   on_host "$ready || exit 90; one=$tmp/sentinel-verify.name.$name; [ -e \$one ] || (umask 0; : >\$one); exec 4<\$one || exit 92; \
     if ! flock -n 4 || systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-    $bounds; $before; $watcher \
+    $bounds; $before; $guard; $watcher \
     $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit --slice=$slice \
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp $place \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
