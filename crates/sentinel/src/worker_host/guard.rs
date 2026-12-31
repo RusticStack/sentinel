@@ -544,6 +544,37 @@ mod tests {
         assert!(host.did("systemd-run "));
     }
 
+    /// The unit of the disk can be inactive while the disk is mounted, as a oneshot is after its work: systemd refuses what is
+    /// bound to one. It may also not exist, where somebody else mounts the disk.
+    #[test]
+    fn the_guard_is_bound_to_the_mount_and_not_to_the_unit_that_made_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("proc/sys/kernel");
+        fs::create_dir_all(&kernel).unwrap();
+        fs::write(kernel.join("hung_task_panic"), "1\n").unwrap();
+        fs::write(kernel.join("hung_task_timeout_secs"), "120\n").unwrap();
+        let mut machine = Machine::new();
+        let waiting = disk::Waiting::of(dir.path(), 998, Box::new(|| Some("7:3".into())));
+        fs::create_dir_all(dir.path().join("sys/class/block/loop3")).unwrap();
+        fs::write(dir.path().join("sys/class/block/loop3/dev"), "7:3\n").unwrap();
+        let mount = "var-lib-sentinel\\x2dworker.mount";
+        machine.host = machine
+            .host
+            .answer("systemd-escape", true, &format!("{mount}\n"));
+        let layout = Layout::under(dir.path(), &crate::worker_host::PRODUCT);
+        start(&layout, &mut machine.host, &waiting).unwrap();
+        let line = machine
+            .host
+            .ran
+            .iter()
+            .find(|line| line.starts_with("systemd-run "));
+        let line = line.expect("the guard");
+        assert!(line.contains(&format!(
+            " --property=BindsTo={mount} --property=After={mount} "
+        )));
+        assert!(!line.contains("disk.service"), "{line}");
+    }
+
     #[test]
     fn a_wait_that_began_while_the_limit_was_off_counts_from_its_beginning() {
         let mut machine = Machine::new();
