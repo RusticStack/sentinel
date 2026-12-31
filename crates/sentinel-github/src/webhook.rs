@@ -36,6 +36,8 @@ pub struct About {
     pub sender_app: Option<String>,
     /// The repository's default branch, a bare name.
     pub default_branch: Option<String>,
+    /// When the refs of the repository last changed, which a push writes as a number of seconds and nothing else does.
+    pub pushed_ms: Option<i64>,
 }
 
 pub const MAX_SUBJECT_CHARS: usize = 256;
@@ -72,6 +74,11 @@ impl About {
             .and_then(Value::as_str)
             .filter(|b| (1..=512).contains(&b.len()) && !b.contains(char::is_control))
             .map(str::to_owned);
+        self.pushed_ms = payload
+            .get("repository")
+            .and_then(|v| v.get("pushed_at"))
+            .and_then(Value::as_i64)
+            .and_then(|seconds| seconds.checked_mul(1000));
         self
     }
 }

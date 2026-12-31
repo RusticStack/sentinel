@@ -56,10 +56,10 @@ test.describe("as an administrator", () => {
   test("events that GitHub could not deliver are told with what is in the way", async ({ page, fake }) => {
     await page.goto(settings("app"));
     await expect(page.getByRole("heading", { name: "Pushes and pull requests" })).toBeVisible();
-    await expect(page.getByText("GitHub could not deliver its last event")).toHaveCount(0);
+    await expect(page.getByText("GitHub could not deliver an event")).toHaveCount(0);
     await fake("office", { set: { sources: { ...sources(Date.now()), undelivered: { event: "push", at_ms: Date.now() - 60_000, status: "timed out", status_code: 504 } } } });
     await page.reload();
-    await expect(page.getByText(/GitHub could not deliver its last event.*firewall/)).toBeVisible();
+    await expect(page.getByText(/GitHub could not deliver an event.*firewall/)).toBeVisible();
     await expect(page.getByText(/It got: timed out, 504\./)).toBeVisible();
   });
 

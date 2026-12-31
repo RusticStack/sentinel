@@ -7,7 +7,7 @@ use std::{
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
-    RepoId, TenantId, UnixMillis, UserId,
+    RepoId, RunId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions, Principal},
 };
 use sentinel_intake::{
@@ -15,11 +15,13 @@ use sentinel_intake::{
     ingest::{self, Error as IngestError},
     lane::Config,
 };
+use sentinel_pipeline::{PinnedSource, RunSpec};
 use sentinel_protocol::source::{Binding, Credential};
 use sentinel_store::{
     Durability, Store,
     auth::{self, NamespaceKind, provisioning},
     intake::{self, State},
+    provenance::{self, Provenance},
     registration::{self, Authority},
     sources::{self, Update},
     sources_forge,
@@ -253,6 +255,97 @@ fn a_delivery_keeps_what_its_event_says_of_the_change() {
             "{event}"
         );
     }
+}
+
+/// A push event has `repository.pushed_at` as a number of seconds, as in the recorded one of octokit/webhooks.
+#[test]
+fn a_push_that_comes_late_does_not_run_what_was_started_by_hand_meanwhile() {
+    const MINUTE: i64 = 60_000;
+    let f = fixture();
+    let now = UnixMillis::now();
+    let outcome = |id: &str, commit: char, pushed: i64, by_hand: Option<(i64, bool)>| {
+        let (commit, repo) = (commit.to_string().repeat(40), f.github_repo);
+        if let Some((ago, of_the_commit)) = by_hand {
+            let sha = commit.clone();
+            f.store
+                .writer()
+                .write(move |tx| {
+                    let tenant = sentinel_store::lookup::repo_tenant(tx, repo)?;
+                    let pipeline = sentinel_pipeline::compile_str(
+                        "schema: 1\non: [push, manual]\njobs:\n  build:\n    image: IMAGE\n    steps: [{ id: s, run: 'true' }]\n"
+                            .replace("IMAGE", &format!("a@sha256:{}", "0".repeat(64)))
+                            .as_str(),
+                    )
+                    .unwrap();
+                    let remote = "https://github.com/account/widget.git";
+                    let source = PinnedSource::new(remote, &sha, Some(REF)).unwrap();
+                    let spec = RunSpec::new(source, pipeline).unwrap();
+                    let (run, at) = (RunId::new(), UnixMillis(now.0 - ago));
+                    sentinel_store::runs::create_run(tx, tenant, repo, run, &spec, at)?;
+                    let provenance = Provenance {
+                        tenant,
+                        repo,
+                        trigger: "manual".into(),
+                        delivery: None,
+                        provider: None,
+                        ref_name: Some(REF.into()),
+                        old_sha: None,
+                        new_sha: Some(sha.clone()),
+                        head_sha: None,
+                        base_sha: None,
+                        merge_sha: None,
+                        pipeline_sha: sha,
+                        pipeline_path: of_the_commit.then(|| ".sentinel.yml".into()),
+                        pipeline_digest: spec.pipeline.digest.to_le_bytes(),
+                        pr_number: None,
+                        group_ref: None,
+                    };
+                    provenance::insert(tx, &provenance, run, at)
+                })
+                .unwrap();
+        }
+        let (body, signature, _) = sign(
+            serde_json::json!({
+                "ref": REF,
+                "before": SHA_A,
+                "after": commit,
+                "installation": {"id": 42},
+                "repository": {"id": GITHUB_REPO_ID, "pushed_at": (now.0 - pushed) / 1000},
+            }),
+            None,
+        );
+        let accepted = ingest::github(
+            &f.store,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
+            "push",
+            Some(id),
+            Some(&signature),
+            &body,
+            now,
+        );
+        let Ok(Github::Ingested(accepted)) = accepted else {
+            panic!("{id}: {accepted:?}");
+        };
+        let delivery = f.store.read(move |c| intake::get(c, accepted.id)).unwrap();
+        (delivery.state, delivery.reason)
+    };
+    let started = (State::Ignored, Some("duplicate".into()));
+    let runs = (State::Pending, None);
+    let hour = 60 * MINUTE;
+    assert_eq!(
+        outcome("late", '1', hour, Some((30 * MINUTE, true))),
+        started
+    );
+    assert_eq!(outcome("nobody", '2', hour, None), runs);
+    // By a script that pushes and starts its run at once.
+    assert_eq!(outcome("in-time", '3', 3_000, Some((1_000, true))), runs);
+    // Pushed again after it was started: that is another push.
+    assert_eq!(outcome("again", '4', hour, Some((2 * hour, true))), runs);
+    // Another pipeline than the one the commit has.
+    assert_eq!(
+        outcome("sent-along", '5', hour, Some((30 * MINUTE, false))),
+        runs
+    );
 }
 
 fn sign(payload: serde_json::Value, delivery: Option<&str>) -> (Vec<u8>, String, Option<String>) {
