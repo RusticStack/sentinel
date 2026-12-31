@@ -47,6 +47,8 @@ This takes about 45 minutes on a disk that writes 25 MB a second, and downloads 
 
 The build has the network of a job: it reaches the internet, but neither this machine, nor the controller, nor a private network that `job_network` does not name.
 
+Steps run as a user who is no administrator. That user may make symbolic links, and paths may be longer than 260 characters, both for programs that ask Windows for it as Git, Node.js and Python do.
+
 Nothing of this is in Sentinel's packages. `--medium ISO` takes an installation medium of your own. What was downloaded is kept beside the images for the next build.
 
 Restart the worker when the image is there. `sentinel-worker --check` says whether Windows jobs are taken, and if not, why.
@@ -77,4 +79,4 @@ The first job of a size boots Windows. Beside it the worker makes a snapshot, an
 
 ## Keep it current
 
-The machine of a job has the updates its image was built with. Build a new image to get newer ones.
+The machine of a job has the updates its image was built with, and the update service is off in it. The build itself installs none beyond the medium: have your `--script` do it. Windows refuses that to a script that came over the network, as yours does, so let it allow the service (`wuauserv`) for that time, start a scheduled task as `SYSTEM` and wait for its end. The restart that updates want comes from the build. Build a new image to get newer ones.
