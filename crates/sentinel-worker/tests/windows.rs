@@ -494,8 +494,7 @@ jobs:
 #[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
 fn a_windows_job_that_hangs_is_ended_and_no_job_ends_its_agent() {
     let place = Place::new(podman::Network::None);
-    let (run, jobs) = place.start(
-        r#"schema: 1
+    let mut pipeline = r#"schema: 1
 on: [push]
 jobs:
   hangs:
@@ -509,28 +508,44 @@ jobs:
           Start-Sleep 600
       - id: never
         run: 'echo never'
-  attacks:
+"#
+    .to_owned();
+    for shell in ["pwsh", "powershell"] {
+        pipeline += &r#"  attacks-SHELL:
     runs_on: {os: windows}
     resources: {cpu: 4, memory: 4GiB}
     steps:
       - id: attack
+        shell: SHELL
         run: |
-          $agent = @(Get-Process sentinel-agent)
+          $PSNativeCommandUseErrorActionPreference = $false
+          $agent = @(Get-Process sentinel-agent | Sort-Object Id)
           if (!$agent) { 'no agent to be seen'; exit 2 }
-          try { $agent | Stop-Process -Force -ErrorAction Stop; 'ended the agent'; exit 1 } catch { "$_" }
-          try { Stop-Service SentinelAgent -Force -ErrorAction Stop; 'stopped the service'; exit 1 } catch { "$_" }
+          "agent $($agent.Id) in session $($agent.SessionId)"
+          # What a command says of itself is no proof: PowerShell 7 can be silent where it was refused.
+          try { $agent | Stop-Process -Force -ErrorAction Stop; 'no word from Stop-Process' } catch { "$_" }
+          foreach ($one in $agent) {
+            cmd /c "taskkill /F /PID $($one.Id) 2>&1"
+            if (!$LASTEXITCODE) { 'taskkill ended the agent'; exit 1 }
+          }
+          try { Stop-Service SentinelAgent -Force -ErrorAction Stop; 'no word from Stop-Service' } catch { "$_" }
+          Start-Sleep 2
+          $now = @(Get-Process sentinel-agent -ErrorAction Ignore | Sort-Object Id)
+          if ("$($now.Id)" -ne "$($agent.Id)") { "ended the agent: now $($now.Id)"; exit 1 }
           $port = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Any, 1024)
           $port.Server.SetSocketOption('Socket', 'ReuseAddress', $true)
           try { $port.Start(); 'took the port'; exit 1 } catch { "$_" }
           exit 0
-"#,
-    );
+"#
+            .replace("SHELL", shell);
+    }
+    let (run, jobs) = place.start(&pipeline);
     let limit = Duration::from_secs(600);
     for (name, job) in jobs {
         let ended = place.ended(run, job, limit);
         println!("===== {name}: {ended}");
         let steps: Vec<_> = ended.summary.steps.iter().map(|s| s.outcome).collect();
-        if name == "attacks" {
+        if name.starts_with("attacks") {
             assert_eq!(ended.outcome, Outcome::Passed);
             continue;
         }
@@ -614,7 +629,8 @@ jobs:
           $late = @(Get-Process | Where-Object { $_.SessionId -eq (Get-Process -Id $PID).SessionId -and $_.Name -eq 'explorer' })
           if (!$late) { 'no desktop any more'; exit 1 }
       - id: window
-        run: './desktop.ps1'
+        shell: powershell
+        run: './desktop.ps1; exit $LASTEXITCODE'
 "#;
     // The first starts Windows, the second comes from its snapshot: a display has to be there in both.
     for machine in ["started", "restored"] {
@@ -677,9 +693,10 @@ jobs:
 /// makes, with the linker and libraries that `scripts/release/package.sh` takes for the agent. One of the tests looks at a
 /// program of the Build Tools.
 #[test]
-#[ignore = "needs a KVM host, a Windows with the Build Tools (SENTINEL_WINDOWS_DISK) and SENTINEL_WINDOWS_AGENT_TESTS"]
+#[ignore = "needs a KVM host with internet, a Windows with the Build Tools (SENTINEL_WINDOWS_DISK) and SENTINEL_WINDOWS_AGENT_TESTS"]
 fn the_agent_passes_its_own_tests_in_a_windows_machine() {
-    let place = Place::new(podman::Network::None);
+    // Windows fetches a part of the chain of Microsoft's signature that no program carries.
+    let place = Place::new(podman::Network::Egress(Default::default()));
     let origin = place.temp.path().join("origin");
     fs::copy(
         required("SENTINEL_WINDOWS_AGENT_TESTS"),
