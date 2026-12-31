@@ -251,6 +251,10 @@ const WAITING: u64 = 50;
 /// A limit on writes holds back what was written, and an fsync of anybody on that disk waits behind it without a way to
 /// end it. Without a bound of its own the disk may take most of the machine's unwritten data, which is minutes at a
 /// usual limit, and a machine with `kernel.hung_task_panic` restarts after two.
+///
+/// Only such a machine gets the bound, for it has a price. The kernel divides it by how fast it believes each cgroup to
+/// write, and one that it takes for slow is left with a few pages. Whoever writes here and there in a mapped file, as a
+/// linker does, then has the same pages written thousands of times.
 pub struct Waiting {
     pub root: PathBuf,
     /// The control groups that may hold the limit.
@@ -373,12 +377,18 @@ impl Waiting {
         self.set("max_ratio", 100)
     }
 
-    /// Sets the bound that goes with the limit, or none where there is no limit. Gives the bytes.
+    /// Sets the bound that goes with the limit, or none where there is no limit or the kernel does not restart the
+    /// machine. Gives the bytes.
     pub fn bound(&self, host: &mut dyn Host) -> Result<Option<u64>> {
-        self.unbind()?;
-        let Some(limit) = self.limits(host)?.into_iter().flatten().min() else {
+        let limit = self.limits(host)?.into_iter().flatten().min();
+        let Some(limit) = limit.filter(|_| self.patience().is_some()) else {
+            // It may be there from another limit or another setting of the kernel. Linux before 6.2 has none.
+            if self.knob("strict_limit")?.exists() {
+                self.unbind()?;
+            }
             return Ok(None);
         };
+        self.unbind()?;
         let path = self.knob("max_bytes")?;
         let all = fs::read_to_string(&path).map_err(at("read", &path))?;
         let all: u64 = all.trim().parse().unwrap_or(0);
@@ -403,27 +413,24 @@ impl Waiting {
                 )];
             }
         }
+        let Some(seconds) = self.patience() else {
+            return Vec::new();
+        };
         let mut faults = Vec::new();
         let strict = self
             .knob("strict_limit")
             .ok()
             .and_then(|path| fs::read_to_string(path).ok());
-        let patience = self.patience();
         if strict.is_none_or(|text| text.trim() != "1") {
-            let mut fault = "writes are limited and what may wait for them is not, so an fsync can take minutes; `sudo sentinel-worker bound-writes` sets it".to_owned();
-            if let Some(seconds) = patience {
-                fault.push_str(&format!(
-                    ". This machine restarts when one takes {seconds} s (kernel.hung_task_panic)"
-                ));
-            }
-            faults.push(fault);
+            faults.push(format!(
+                "writes are limited and what may wait for them is not, so an fsync can take minutes, and this machine restarts when one takes {seconds} s (kernel.hung_task_panic); `sudo sentinel-worker bound-writes` sets it"
+            ));
         }
-        if let Some(seconds) = patience
-            && !self
-                .root
-                .join("sys/fs/cgroup/system.slice")
-                .join(GUARD)
-                .exists()
+        if !self
+            .root
+            .join("sys/fs/cgroup/system.slice")
+            .join(GUARD)
+            .exists()
         {
             faults.push(format!(
                 "writes are limited, this machine restarts when a process waits for {seconds} s (kernel.hung_task_panic), and {GUARD}, which lifts the limit before that, does not run: a job in a container can cause such a wait with direct I/O. `sudo sentinel-worker bound-writes` starts it"
@@ -469,7 +476,7 @@ mod tests {
     use crate::{host::testing::Fake, worker_host::PRODUCT};
 
     #[test]
-    fn what_waits_for_a_limited_disk_is_bounded_as_long_as_systemd_was_told_a_limit() {
+    fn what_waits_for_a_limited_disk_is_bounded_only_where_a_long_wait_restarts_the_machine() {
         let dir = tempfile::tempdir().unwrap();
         let write = |path: &str, text: &str| {
             let path = dir.path().join(path);
@@ -501,11 +508,21 @@ mod tests {
             Ok(None)
         );
         assert!(knob("strict_limit") == "0" && waiting.faults(&mut told(OTHER)).is_empty());
-        assert_matches!(&waiting.faults(&mut told(OURS))[..], [one] if one.contains("bound-writes"));
+
+        for name in ["strict_limit", "min_ratio"] {
+            write(&format!("sys/class/bdi/7:3/{name}"), "1\n");
+        }
+        let bound = waiting.bound(&mut told(OURS)).map_err(|f| f.message);
+        assert_eq!(bound, Ok(None));
+        assert_eq!(
+            ["strict_limit", "min_ratio", "max_ratio", "max_bytes"].map(knob),
+            ["0", "0", "100", "24000000000\n"]
+        );
+        assert_eq!(waiting.faults(&mut told(OURS)), [""; 0]);
 
         write("proc/sys/kernel/hung_task_panic", "1\n");
         let faults = waiting.faults(&mut told(OURS));
-        assert_matches!(&faults[..], [bound, guard] if bound.contains("one takes 120 s") && guard.contains(GUARD));
+        assert_matches!(&faults[..], [bound, guard] if bound.contains("one takes 120 s") && bound.contains("bound-writes") && guard.contains(GUARD));
 
         let bound = waiting.bound(&mut told(OURS)).map_err(|f| f.message);
         assert_eq!(bound, Ok(Some(5_000_000_000)));

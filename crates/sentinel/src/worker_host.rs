@@ -126,10 +126,7 @@ fn bound_writes(layout: &Layout, host: &mut dyn host::Host) -> Result<()> {
             "writes",
             format_args!("at most {} MB wait for the limited disk", bytes / 1_000_000),
         ),
-        None => host::say(
-            "writes",
-            "not limited, so nothing bounds what waits for them",
-        ),
+        None => host::say("writes", "the kernel alone bounds what waits for the disk"),
     }
     Ok(())
 }

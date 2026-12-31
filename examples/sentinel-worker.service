@@ -40,8 +40,8 @@ ExecStartPre=/bin/sh -c 'test -n "$$XDG_RUNTIME_DIR" && test -S "$$XDG_RUNTIME_D
 # the machine what the weekly fstrim finds unused, and then others can fill the disk below it. As root, because it is a
 # setting of the device. findmnt would name the directory twice, because systemd mounts it a second time for the service.
 ExecStartPre=-+/bin/sh -c 'd=/sys/dev/block/$$(mountpoint -d /var/lib/sentinel-worker); test ! -e "$$d/loop" || echo 0 >"$$d/queue/discard_max_bytes"'
-# Where jobs may write only so much a second, what waits for that has to have a bound, or an fsync takes minutes. As root,
-# at every start, because the limit and the number of the device can have changed.
+# Where jobs may write only so much a second and the kernel restarts a machine on which somebody waits for too long, what
+# waits for the disk has to have a bound. As root, at every start, because each of these can have changed.
 ExecStartPre=-+/opt/sentinel-worker/current/sentinel worker bound-writes
 ExecStart=/opt/sentinel-worker/current/sentinel worker --config /etc/sentinel-worker/worker.toml
 Restart=on-failure

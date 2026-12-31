@@ -123,10 +123,15 @@ case $device in /dev/loop*) ;; *) echo "$disk is on $device and not on a file of
 # Without it the data waits in the machine's memory a second time and is written from there without a limit.
 [ "$(losetup -nO DIO "$device" | tr -d ' ')" = 1 ] || losetup --direct-io=on "$device"
 # What the limit holds back waits in memory, and every fsync on this disk behind it, for minutes without a bound: longer than
-# some kernels wait before they restart the machine. As the worker does it for its own disk (host/disk.rs).
-bytes=$((write * 50000000))
+# some kernels wait before they restart the machine. As the worker does it for its own disk (host/disk.rs), and like there
+# only for such a kernel: a linker under the bound can write the same pages for an hour.
+bytes=$((write * 50000000)) strict=$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo 0)
 (cd "/sys/class/bdi/$(mountpoint -d "$disk")" && echo 0 >min_ratio && echo 100 >max_ratio && most=$(($(cat max_bytes) / 2)) &&
-  { [ "$bytes" -le "$most" ] || bytes=$most; } && echo "$bytes" >max_bytes && echo "$bytes" >min_bytes && echo 1 >strict_limit) || { echo "nothing was started: what waits for $disk cannot be bounded" >&2; exit 1; }
+  if [ "$strict" = 0 ]; then
+    echo 0 >strict_limit
+  else
+    { [ "$bytes" -le "$most" ] || bytes=$most; } && echo "$bytes" >max_bytes && echo "$bytes" >min_bytes && echo 1 >strict_limit
+  fi) || { echo "nothing was started: what waits for $disk cannot be bounded" >&2; exit 1; }
 [ -d "$disk/tmp" ] || install -d -m 1777 "$disk/tmp"
 # align-toolchain.sh removes the mark when it has changed the tools.
 if [ ! -e "$disk/tools" ]; then
