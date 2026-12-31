@@ -484,8 +484,12 @@ fn a_job_and_its_services_share_the_jobs_memory_and_the_failed_step_shows_their_
         panic!("the job had its limit for itself: {}", ran.log);
     };
     assert_eq!(*class, FailureClass::OutOfMemory, "{why}");
+    // The kernel may take the service too, while what the step held is still being freed.
     assert!(
-        ran.log.contains("--- service cache: running"),
+        ran.log.contains("--- service cache: running")
+            || ran
+                .log
+                .contains("--- service cache: ended for want of memory"),
         "{}",
         ran.log
     );
