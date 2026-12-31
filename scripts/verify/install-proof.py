@@ -1578,8 +1578,12 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
                     caches = self.api.call("GET", f"/api/v1/attempts/{run['jobs'][0]['attempt']}/summary").get("caches") or []
                     kept.append(caches[0].get("outcome") if caches else None)
                 self.retry(lambda: w.ok("! sudo find /var/lib/sentinel-worker/tenants -name workspaces -o -name cache | grep ."), 60)
-                names = w.ok("sudo find /var/lib/sentinel-worker/tenants -mindepth 1 | head -n 12; sudo find /var/lib/sentinel-worker/tenants -type f | wc -l; sudo find /var/lib/sentinel-worker/tenants -type f | head -n 1 | sudo xargs cat 2>&1 | head -c 200")
-                self.show("where others have root nothing can be read between jobs, and the caches come back", "not available" in names and all(o in ("hit", "exact", "restored") for o in kept[len(kept) // 2:]), f"outcomes: {kept}; what root sees: {names}")
+                names = w.ok("sudo find /var/lib/sentinel-worker/tenants -mindepth 1 | head -n 12; sudo find /var/lib/sentinel-worker/tenants -type f | wc -l")
+                files = int(names.split()[-1])
+                # Of all of them, and without the paths, which are longer than what is shown.
+                read = int(w.ok("sudo find /var/lib/sentinel-worker/tenants -type f -exec cat {} + 2>/dev/null | wc -c"))
+                refused = int(w.ok("sudo find /var/lib/sentinel-worker/tenants -type f -exec cat {} + 2>&1 >/dev/null | grep -c 'Required key not available' || true"))
+                self.show("where others have root nothing can be read between jobs, and the caches come back", files > 0 and read == 0 and refused == files and all(o in ("hit", "exact", "restored") for o in kept[len(kept) // 2:]), f"outcomes: {kept}; root reads {read} bytes of {files} files, {refused} without a key; what root sees: {names}")
         try:
             ran = self.wait(self.push(self.pipeline("container", "", "echo it ran"), "after the mark"), limit=90)
             self.show("a machine that is no longer marked takes jobs", ran["state"] == "passed", self.ended(ran))
