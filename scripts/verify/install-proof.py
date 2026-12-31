@@ -1007,7 +1007,7 @@ services:
             run = self.push(job, "its machine is killed")
             self.wait(run, ("running",))
             time.sleep(3)
-            self.worker.ok("sudo pkill -KILL -x firecracker")
+            self.worker.ok("sudo pkill -KILL -x vmm")
             ended = self.wait(run)
             told = self.ended(ended)
             self.show(f"a microVM that is killed{', of a job that may run twice' if again else ''}", ended["state"] == "passed" if again else ended["state"] == "infra_failed" and "killed from outside" in told, told)
@@ -1449,7 +1449,9 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
             began = time.monotonic()
             run = self.wait(self.push(job(kind, mib, "for n in 1 2 3 4 5 6 7 8; do tail /dev/zero & done; wait; exit 1", more), "needs too much"))
             took, why = time.monotonic() - began, self.ended(run)
-            self.show(f"a job that needs more than {mib} MiB fails for that soon, {kind}{' with services' if more else ''}", run["state"] == "failed" and "out_of_memory" in why and took < 30, f"after {took:.0f} s: {why[-300:]}")
+            # Memory is short only once the disk has what the service wrote: at most 1 GiB, at 25 MB/s.
+            soon = 60 if more else 30
+            self.show(f"a job that needs more than {mib} MiB fails for that soon, {kind}{' with services' if more else ''}", run["state"] == "failed" and "out_of_memory" in why and took < soon, f"after {took:.0f} s: {why[-300:]}")
 
     # Follows the control groups of the VMs and says of each, once it is gone, the most it held.
     FULL = r"""import glob, os, time
@@ -1532,7 +1534,7 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         pipeline = self.pipeline("microvm", "", json.dumps(cached)).replace("    steps:", brings)
         run = self.wait(self.push(pipeline, "fills a cache"), limit=900)
         self.show("a job fills a cache of 7 GiB", run["state"] == "passed", self.ended(run))
-        self.retry(lambda: w.ok("! pgrep firecracker"), 900)
+        self.retry(lambda: w.ok("! pgrep -x vmm"), 900)
         w.ok(limit.format(50))
         w.ok("sudo rm -f /tmp/full.stop; sudo sh -c 'python3 full.py >/tmp/full.out 2>&1 </dev/null &'")
         began = time.monotonic()
