@@ -5,9 +5,14 @@
 //! Windows names the new one after a restart and the key is found nowhere is there a machine with a way to Microsoft, the
 //! only one: what goes wrong before costs no activation. The evaluation is replaced only by a Windows that says it is activated.
 //!
-//! Windows keeps the key for itself in its licence store and does not need the other copies to activate. The disks the
-//! machines wrote into are overwritten before they are deleted, whoever deletes them (`SCRUB`). The copy and the evaluation it
-//! was made from are not: the key never was on the evaluation's disk, and what is put into the copy has gone through `wipe`.
+//! What a machine wrote is put into the copy only after `wipe`, so the copy has the key nowhere but in Windows' licence
+//! store. An activation may need it where Windows leaves it, too. So the machine that asks is given the key, has Windows put
+//! it there again, and removes it once Microsoft has answered. It runs nothing but that script: no job and no program of a user.
+//!
+//! The disks the machines without a network wrote into are overwritten before they are deleted, whoever deletes them
+//! (`SCRUB`). That of the machine that asks may hold an activation and stays until it is in the copy, without the key
+//! ([`Paid::finish`]), or is overwritten with the copy's end. The copy and the evaluation it was made from are not
+//! overwritten: neither ever had the key outside the licence store.
 
 use std::{
     fs, io,
@@ -34,8 +39,14 @@ const CPU_MILLIS: u32 = 4000;
 /// Turning one edition into another installs packages.
 const CONVERT: Duration = Duration::from_secs(1800);
 const ACTIVATE: Duration = Duration::from_secs(600);
+/// The checks, and questions to Microsoft until 30 minutes after the first, with time for the last. `activate.ps1` counts them.
+const ASK: Duration = Duration::from_secs(3600);
 const STOP: Duration = Duration::from_secs(600);
-const MAX_REASON: usize = 400;
+/// With the words around it, it has to fit the 1024 bytes of a text that a controller takes of an image
+/// (`sentinel_protocol::windows::Image::is_sound`), or the worker loses its connection over it.
+const MAX_REASON: usize = 800;
+/// What one message of Windows' logs may take of that.
+const MAX_LOGGED: usize = 150;
 /// What the machines write beside the copy, and what the copy grows by.
 const WRITTEN: u64 = 20 << 30;
 
@@ -106,20 +117,40 @@ fn not_converted(said: &str, edition: &str) -> Option<String> {
     }
 }
 
-/// Microsoft's words in what DISM or slmgr said, without the key.
+/// What the machine that was to ask says became of the question.
+const REFUSED: &str = "refused";
+/// Only before it asked anything.
+const NOT_ASKED: &str = "not asked";
+/// Begins a message of Windows' logs.
+const LOG: &str = "log: ";
+
+/// Microsoft's words in what DISM or slmgr said, and what Windows wrote down about it, without the key and its last group.
 fn reason(said: &str, key: &[u8]) -> String {
     let lines: Vec<&str> = said
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && *line != "refused" && !line.starts_with("state "))
+        .filter(|line| !line.is_empty() && ![REFUSED, NOT_ASKED].contains(line))
+        .filter(|line| !line.starts_with("state "))
         .collect();
     let from = lines
         .iter()
         .position(|line| line.to_ascii_lowercase().starts_with("error"))
         .unwrap_or(0);
-    let mut text = lines[from.min(lines.len())..].join(" ");
-    text.retain(|c| !c.is_control());
-    text = without(&text, key);
+    let last = key.rsplit(|byte| *byte == b'-').next().unwrap_or(key);
+    let clean = |mut text: String| {
+        text.retain(|c| !c.is_control());
+        without(&without(&text, key), last)
+    };
+    let (logged, said): (Vec<&str>, Vec<&str>) = lines[from.min(lines.len())..]
+        .iter()
+        .partition(|line| line.starts_with(LOG));
+    let mut text = clean(said.join(" "));
+    for line in logged {
+        // Cut before the key is taken out, half of it could stay.
+        let line = clean(line[LOG.len()..].to_owned());
+        text.push(' ');
+        text.push_str(&line[..line.floor_char_boundary(MAX_LOGGED)]);
+    }
     text.truncate(text.floor_char_boundary(MAX_REASON));
     if text.is_empty() {
         text = "Windows gave no reason".into();
@@ -277,9 +308,33 @@ fn nothing(why: &str, key: &Key) -> Error {
     ))
 }
 
+/// Notes what the machine that was to ask `said` of the question, and has it shut down. That Microsoft was not asked counts
+/// only when it did shut down: of one that was ended by force the disk may lack its last minute. Whether it shut down.
+fn heard(
+    paid: &Paid,
+    said: Option<&str>,
+    key: &[u8],
+    stop: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    let says = |word| said.filter(|said| said.lines().any(|line| line.trim() == word));
+    let refused = says(REFUSED);
+    if let Some(said) = refused {
+        paid.refused(&reason(said, key))?;
+    }
+    let down = stop().is_ok();
+    if down
+        && refused.is_none()
+        && let Some(said) = says(NOT_ASKED)
+    {
+        paid.not_asked(&reason(said, key))?;
+    }
+    Ok(down)
+}
+
 /// Asks Microsoft, unless somebody did, and looks after another start, without a network, at what Windows says. Looking again
 /// costs nothing and giving an activated copy up costs the activation, so without a clear answer the copy is kept: that is an
-/// error, and the next activation of the image goes on here.
+/// error, and the next activation of the image goes on here. Also a machine that says it asked nothing is believed only
+/// when Windows says that it is not activated. Then the image is what it was.
 fn licensed(
     root: &Path,
     paid: Paid,
@@ -314,6 +369,12 @@ fn licensed(
             edition,
             channel,
         }) => paid.activated(root, Licence::Activated { edition, channel }),
+        Some(State {
+            licensed: false, ..
+        }) if let Some(why) = paid.spared() => {
+            paid.undo(root)?;
+            Err(nothing(&why, key))
+        }
         Some(_) if let Some(why) = paid.refusal() => paid.reject(root, why),
         seen => {
             let why = if seen.is_some() {
@@ -340,7 +401,8 @@ enum Over<'a> {
 impl Windows {
     /// Turns the evaluation in the image into the edition of `key` and activates it, over the `network` jobs have. The image
     /// says afterwards how that ended, and one that Microsoft did not activate takes no jobs. An error means that the image
-    /// is what it was, or that a copy is kept with which the next call goes on. Nothing here tries again.
+    /// is what it was, or that a copy is kept with which the next call goes on. Nothing here tries again but `activate.ps1`,
+    /// a few times, when Microsoft's service has an error.
     pub fn activate(&self, root: &Path, id: &str, key: &Key, network: Network) -> Result<Image> {
         self.setup().check().map_err(Error::Preparation)?;
         let mut image = Image::open(root, &self.image).map_err(Error::Preparation)?;
@@ -413,7 +475,7 @@ impl Windows {
             key,
             |paid| {
                 let over = Over::Asking(paid, &network);
-                run(over, &paid.image, ACTIVATE_SCRIPT, &[], ACTIVATE)
+                run(over, &paid.image, ACTIVATE_SCRIPT, &given(key)?[..1], ASK)
             },
             |paid, script, env| run(Over::Kept(paid), &paid.image, script, env, ACTIVATE),
         )
@@ -473,8 +535,8 @@ impl Windows {
         vm.user = SYSTEM.to_owned();
         let scrub = vm.dir.join(SCRUB);
         if let Over::Asking(paid, _) = over {
-            // It is given no key, and its disk is wanted whatever becomes of it.
-            paid.ask(attempt, &vm.disk())?;
+            // Before the key can be on its disk, which is wanted whatever becomes of it.
+            paid.ask(attempt, &vm.disk(), key)?;
         } else {
             // Before the key can be on its disk.
             fs::File::create_new(&scrub)?.sync_all()?;
@@ -508,13 +570,9 @@ impl Windows {
             vm.ended(STOP)
         };
         if let Over::Asking(paid, _) = over {
-            if let Ok(exit) = &ran {
-                let said = String::from_utf8_lossy(&exit.stdout);
-                if said.lines().any(|line| line.trim() == "refused") {
-                    paid.refused(&reason(&said, key))?;
-                }
-            }
-            if stop().is_err() {
+            let said = ran.as_ref().ok();
+            let said = said.map(|exit| String::from_utf8_lossy(&exit.stdout));
+            if !heard(paid, said.as_deref(), key, stop)? {
                 vm.halt()?;
             }
             vm.destroy()?;
@@ -808,16 +866,16 @@ mod tests {
         let failed = || Error::Preparation("Windows did not shut down".into());
         let asks: [Ask; 3] = [
             |root, paid| {
-                paid.ask(AttemptId::new(), &overlay(root))?;
+                paid.ask(AttemptId::new(), &overlay(root), KEY)?;
                 Err(Error::Preparation("Windows did not finish in time".into()))
             },
             |root, paid| {
-                paid.ask(AttemptId::new(), &overlay(root))?;
+                paid.ask(AttemptId::new(), &overlay(root), KEY)?;
                 Ok(exit(0, "Product activated successfully."))
             },
             // Its disk cannot be put into the copy at first.
             |root, paid| {
-                paid.ask(AttemptId::new(), &overlay(root))?;
+                paid.ask(AttemptId::new(), &overlay(root), KEY)?;
                 fs::rename(paid.disk(), root.join("away")).unwrap();
                 paid.finish(root, KEY)?;
                 panic!("it was put into nothing")
@@ -873,7 +931,7 @@ mod tests {
             kept(root),
             &key(),
             |paid| {
-                paid.ask(AttemptId::new(), &overlay(root))?;
+                paid.ask(AttemptId::new(), &overlay(root), KEY)?;
                 Ok(exit(0, ""))
             },
             |_, _, _| look(UNLICENSED),
@@ -900,6 +958,198 @@ mod tests {
         assert!(!super::super::discard_activation(root).unwrap());
     }
 
+    /// Retail keys are in the registry of a Windows that activates itself, and `slmgr /cpky` is for afterwards
+    /// (learn.microsoft.com/windows-server/get-started/activation-slmgr-vbs-options, `/cpky`).
+    #[test]
+    fn windows_has_its_key_while_microsoft_is_asked_and_not_afterwards() {
+        let places = |what: &str| -> Vec<usize> {
+            let script = include_str!("image/activate.ps1");
+            script.match_indices(what).map(|(at, _)| at).collect()
+        };
+        let [ready] = places("\n  Assert-Ready\n")[..] else {
+            panic!("the checks")
+        };
+        let [put] = places("\n  Set-Key\n")[..] else {
+            panic!("the key")
+        };
+        let [asks] = places("slmgr.vbs /ato")[..] else {
+            panic!("the question")
+        };
+        // One for a machine that does not ask, one for the other.
+        let [spared, clears] = places("Clear-Key | Out-Null")[..] else {
+            panic!("the end of the key")
+        };
+        assert!(ready < put && put < spared && spared < asks && asks < clears);
+        let refused = places("'refused'")[0];
+        assert!(places("'not asked'\n")[0] < asks && asks < refused && refused < clears);
+    }
+
+    #[test]
+    fn what_is_asked_again_is_what_the_controller_takes_for_an_error_of_microsoft_s_service() {
+        let script = include_str!("image/activate.ps1");
+        let (_, list) = script.split_once("\n$ours = ").unwrap();
+        let (list, _) = list.split_once('\n').unwrap();
+        let list: Vec<_> = list
+            .split(", ")
+            .map(|code| code.trim_matches('\''))
+            .collect();
+        assert_eq!(list, sentinel_protocol::windows::SERVICE_ERRORS);
+    }
+
+    const SPARED: &str = "not asked\r\nError: the service ClipSVC is disabled\r\n";
+
+    /// A machine that says `said` and then goes down or not, and the Windows that is looked at afterwards.
+    fn told(
+        root: &Path,
+        said: &'static str,
+        down: bool,
+        licence: &str,
+    ) -> (Result<Image>, Licence) {
+        let ended = licensed(
+            root,
+            kept(root),
+            &key(),
+            |paid| {
+                paid.ask(AttemptId::new(), &overlay(root), KEY)?;
+                let went = heard(paid, Some(said), KEY, || {
+                    down.then_some(())
+                        .ok_or_else(|| Error::Preparation("Windows did not shut down".into()))
+                })?;
+                assert_eq!(went, down);
+                Ok(exit(0, said))
+            },
+            |paid, _, _| {
+                paid.finish(root, KEY)?;
+                look(licence)
+            },
+        );
+        fs::remove_file(root.join("overlay")).unwrap();
+        (ended, now(root))
+    }
+
+    #[test]
+    fn a_machine_that_did_not_ask_leaves_the_image_as_it_was_and_loses_no_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let before = Licence::Trial { ends_ms: 7 };
+        let (ended, licence) = told(root, SPARED, true, UNLICENSED);
+        assert_eq!(
+            ended.unwrap_err().to_string(),
+            nothing("Error: the service ClipSVC is disabled", &key()).to_string()
+        );
+        assert_eq!(licence, before);
+        assert!(!dir(root).join(".paid").exists());
+
+        // What Windows says counts for more.
+        let (ended, licence) = told(root, SPARED, true, LICENSED);
+        assert!(ended.is_ok() && matches!(licence, Licence::Activated { .. }));
+
+        // Of one that was ended by force, and where Windows says nothing, nobody knows.
+        for (down, says) in [(false, UNLICENSED), (true, "there are 0 licences")] {
+            let root = tempfile::tempdir().unwrap();
+            let (ended, licence) = told(root.path(), SPARED, down, says);
+            assert!(ended.unwrap_err().to_string().contains("is kept"));
+            assert!(licence.is_kept());
+        }
+    }
+
+    #[test]
+    fn a_refusal_counts_whether_or_not_the_machine_went_down() {
+        for down in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let said = "Error: 0xC004C003\r\nrefused\r\nnot asked\r\n";
+            let (ended, licence) = told(root.path(), said, down, UNLICENSED);
+            let reason = "Error: 0xC004C003".to_owned();
+            assert_eq!(ended.unwrap().licence, Licence::Refused { reason });
+            assert!(!licence.is_kept());
+        }
+    }
+
+    /// What the events say is from learn.microsoft.com/troubleshoot: 8198 from `activation-event-8198-error-0xc0020017-...`,
+    /// 8208 from `activation-failures-not-genuine-notifications-...`. Neither shows a key; the log here does.
+    #[test]
+    fn a_refusal_says_what_windows_logged_without_any_part_of_the_key() {
+        let whole = str::from_utf8(KEY).unwrap();
+        let said = format!(
+            "Activating Windows(R) ...\r\nError: 0x87E10BC6\r\nrefused\r\nAsked 4 times in 16 minutes with a key of the kind Retail.\r\n\
+             log: Security-SPP 8208: Acquisition of genuine ticket failed (hr=0xC004C4A2) {whole} ends in EEE12\r\n\
+             log: Security-SPP 8198: License Activation failed. {}{whole}\r\n",
+            "x".repeat(MAX_LOGGED - 60)
+        );
+        let why = reason(&said, KEY);
+        assert!(
+            why.starts_with("Error: 0x87E10BC6 Asked 4 times in 16 minutes with a key of the kind Retail. Security-SPP 8208: Acquisition of genuine ticket failed (hr=0xC004C4A2) (key) ends in (key) Security-SPP 8198: License Activation failed. x"),
+            "{why}"
+        );
+        assert!(!why.contains("EEE12") && !why.contains("AAAA"), "{why}");
+        let licence = Licence::Refused { reason: why };
+        assert!(licence.is_service_error());
+    }
+
+    /// A controller ends the connection of a worker that says more.
+    #[test]
+    fn the_longest_reason_fits_what_a_controller_takes() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let long = "Error: ".to_owned() + &"x".repeat(5000);
+        let refused = Licence::Refused {
+            reason: reason(&long, KEY),
+        };
+        let image = Image {
+            name: "n".repeat(64),
+            licence: refused.clone(),
+            ..trial(root)
+        };
+        let kept = licensed(
+            root,
+            kept(root),
+            &key(),
+            |paid| {
+                paid.ask(AttemptId::new(), &overlay(root), KEY)?;
+                Ok(exit(0, ""))
+            },
+            |_, _, _| Ok(exit(1, &long)),
+        );
+        for failed in [kept.unwrap_err(), nothing(&long, &key())] {
+            let said = sentinel_protocol::windows::Image {
+                name: image.name.clone(),
+                id: image.id.clone(),
+                licence: refused.clone(),
+                refusal: image.refusal(false, sentinel_core::UnixMillis(0)),
+                activating: false,
+                failed: Some(failed.to_string()),
+            };
+            assert!(said.is_sound(), "{}", failed.to_string().len());
+        }
+    }
+
+    #[test]
+    fn what_the_asking_machine_wrote_is_taken_only_with_its_own_key_and_overwritten_when_given_up()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let paid = kept(root);
+        let disk = overlay(root);
+        paid.ask(AttemptId::new(), &disk, KEY).unwrap();
+        let other = paid.finish(root, b"BBBBB-BBBBB-CCCCC-DDDDD-EEE12");
+        assert!(
+            other
+                .unwrap_err()
+                .to_string()
+                .contains("another product key")
+        );
+        assert!(fs::read(&disk).unwrap().contains(&3));
+        assert!(super::super::discard_activation(root).unwrap());
+        assert!(fs::read(&disk).unwrap().iter().all(|byte| *byte == 0));
+
+        fs::remove_file(&disk).unwrap();
+        let paid = kept(root);
+        paid.ask(AttemptId::new(), &overlay(root), KEY).unwrap();
+        paid.finish(root, KEY).unwrap();
+        // It is in the copy, and any key goes on.
+        paid.finish(root, b"other").unwrap();
+    }
+
     #[test]
     fn a_key_that_cannot_be_removed_is_not_published_and_the_copy_is_kept() {
         let root = tempfile::tempdir().unwrap();
@@ -910,7 +1160,7 @@ mod tests {
             kept(root),
             &key(),
             |paid| {
-                paid.ask(AttemptId::new(), &overlay(root))?;
+                paid.ask(AttemptId::new(), &overlay(root), KEY)?;
                 Ok(exit(0, ""))
             },
             |_, script, _| {

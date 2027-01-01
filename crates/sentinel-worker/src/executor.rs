@@ -43,6 +43,8 @@ pub enum Notice {
     SpecRefused(AttemptId),
     /// Whether this worker takes Windows jobs from now on, or why not.
     Windows(std::result::Result<(), String>),
+    /// An activation that was asked for ended without a verdict on the image: why.
+    WindowsNotActivated(String),
     HandedBack(AttemptId),
     Stopped(AttemptId),
     Canceled {
@@ -2921,10 +2923,14 @@ impl LinkExecutor for Executor {
             .spawn(move || {
                 let ended = windows.activate(&inner.root, &image, &key, network);
                 drop(key);
+                let failed = ended.err().map(|error| error.to_string());
+                if let Some(why) = &failed {
+                    (inner.notify)(Notice::WindowsNotActivated(why.clone()));
+                }
                 let mut activation = inner.activation.lock().unwrap_or_else(|p| p.into_inner());
                 *activation = Activation {
                     running: false,
-                    failed: ended.err().map(|error| error.to_string()),
+                    failed,
                 };
                 // Whether it takes jobs is looked at again now.
                 *inner.windows_seen.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -4247,6 +4253,28 @@ mod bookkeeping_tests {
         executor.windows_seen.lock().unwrap().as_mut().unwrap().0 = long_ago;
         assert_eq!(executor.unable(), Capabilities::OS_WINDOWS);
         assert_eq!(refusals(), 1, "the same reason is not told again");
+    }
+
+    #[test]
+    fn why_an_image_was_not_activated_is_told_to_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, notices) = executor(dir.path());
+        executor.state().runtime.windows = Some(Arc::new(crate::microvm::windows::Windows {
+            cloud_hypervisor: dir.path().join("cloud-hypervisor"),
+            firmware: dir.path().join("CLOUDHV.fd"),
+            agent: dir.path().join("sentinel-agent.exe"),
+            image: "server".into(),
+            trial: true,
+        }));
+        let key = sentinel_protocol::secrets::SecretBytes::new(b"AAAAA-BBBBB".to_vec());
+        executor.activate_windows("sha256:a".into(), "ServerDatacenter".into(), key);
+        super::live::eventually("the activation has ended", Duration::from_secs(10), || {
+            !executor.activation.lock().unwrap().running
+        });
+        let failed = executor.activation.lock().unwrap().failed.clone().unwrap();
+        let notices = notices.lock().unwrap();
+        let told = format!("WindowsNotActivated({failed:?})");
+        assert!(notices.contains(&told), "{notices:?}");
     }
 
     #[test]
