@@ -31,5 +31,4 @@ The four gates and their latest results are in [performance](docs/performance.md
 - Runner mode: start guests from a snapshot, and measure from GitHub's event to the job against GitHub's own runners.
 - Git fixtures for GitLab over HTTPS and Forgejo over SSH, and newer versions of all of them. The pinned ones are old (Gitea 1.27.3, Forgejo 17.0.2, GitLab 18.3.2). They need a machine where rootless Podman can make a bridge network: under `on-host.sh` pasta may not write its PID file there.
 - A power cut in the middle of a backup, tested the way the log is.
-- The Windows CLI and the agent tested on Windows by this repository's own pipeline.
 - Directory symlinks in the checkout of a Windows job.

@@ -325,6 +325,7 @@ fn resolve_checkout(
     let dir = std::env::temp_dir().join(format!("sentinel-resolve-{}-{}", attempt, checkout.index));
     let _ = std::fs::remove_dir_all(&dir);
     let created = {
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
