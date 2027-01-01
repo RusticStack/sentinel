@@ -20,7 +20,8 @@ test("names and values of secrets", () => {
 
 test("names for an import are read as GitHub keeps them", () => {
   assert.deepEqual(importedNames(" api_token, NPM_TOKEN\nAPI_TOKEN,"), { names: ["API_TOKEN", "NPM_TOKEN"], wrong: null });
-  assert.deepEqual(importedNames(" "), { names: null, wrong: null });
+  assert.match(importedNames(" ").wrong!, /^Enter the names/);
+  assert.match(importedNames("github_token").wrong!, /^GITHUB_TOKEN is GitHub's own/);
   assert.match(importedNames("A, B-C").wrong!, /^B-C /);
   assert.notEqual(importedNames(Array.from({ length: 201 }, (_, n) => `S${n}`).join()).wrong, null);
 });

@@ -337,7 +337,7 @@ export function office(now = Date.now()): Office {
       { id: "repo_infra", name: "infrastructure", pending: 0, oldest_pending_ms: null, refused: 0, last_refused_ms: null, last_published_ms: null, open_deliveries: 0, oldest_delivery_ms: null },
     ],
     refusals: [{ repository: { id: "repo_web", name: "storefront-web" }, run: FAILED, job: id("job", 22), check: "sentinel / test", reason: "Resource not accessible by integration", at_ms: now - 2 * HOUR }],
-    activity: Array.from({ length: 60 }, (_, i) => ({
+    activity: Array.from({ length: 60 }, (_, i): OrganizationAudit["events"][number] => i === 4 ? { seq: 56, at_ms: now - 28 * HOUR, action: "deliver_import", target: id("imp", 1), actor: "usr_1", via: "actions_run", client: null, details: { repository: "app", names: ["CARGO_TOKEN", "SENTRY_DSN"], run: "16123456789" } } : ({
       seq: 60 - i,
       at_ms: now - i * 7 * HOUR,
       action: i % 3 ? "rerun_job" : "cancel_run",
@@ -345,6 +345,7 @@ export function office(now = Date.now()): Office {
       actor: i % 4 === 3 ? null : i % 8 === 5 ? id("usr", 99) : i % 2 ? id("usr", 2) : "usr_1",
       via: i % 4 === 3 ? "host_local" : "session",
       client: null,
+      details: null,
     })),
     tenants: [
       tenant("acme", "organization", 5, 71),
@@ -711,6 +712,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         Object.assign(imports.find(({ id }) => id === d)!, { state: "ended", workflow: undefined });
         return ok(imports.find(({ id }) => id === d));
       }
+      if (method === "PUT") {
+        const pinned = imports.find(({ id }) => id === d)!;
+        pinned.commit = body.sha;
+        return ok(pinned);
+      }
       const made = importOf(now, body);
       it.imports[repo] = [made, ...imports.filter(({ state }) => state === "delivered")];
       return ok(made);
@@ -1035,7 +1041,8 @@ export const importOf = (now: number, asked: Partial<ActionsImport> = {}): Actio
   id: id("imp", 1),
   state: "open",
   branch: "sentinel-import-0123456789abcdef",
-  names: null,
+  commit: null,
+  names: ["API_TOKEN"],
   environment: null,
   runner: null,
   replace: false,

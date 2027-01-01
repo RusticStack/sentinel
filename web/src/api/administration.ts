@@ -106,8 +106,9 @@ export interface ActionsImport {
   state: "open" | "expired" | "ended" | "delivered";
   /** The only branch a run may be of. */
   branch: string;
-  /** Null for all that the run sees. */
-  names: string[] | null;
+  /** The only commit a run may be of. Until it is known, none is accepted. */
+  commit: string | null;
+  names: string[];
   environment: string | null;
   runner: string | null;
   replace: boolean;
@@ -285,7 +286,17 @@ export interface RunnerSwitched {
 }
 
 export interface OrganizationAudit {
-  events: { seq: number; at_ms: number; action: string; target: string | null; actor: string | null; via: string; client: string | null }[];
+  events: {
+    seq: number;
+    at_ms: number;
+    action: string;
+    target: string | null;
+    actor: string | null;
+    via: string;
+    client: string | null;
+    /** Of an import of secrets: the names asked for, or those that were stored, and the run on GitHub that brought them. */
+    details: { repository: string; names: string[] | null; run: string | null } | null;
+  }[];
   next: number | null;
 }
 

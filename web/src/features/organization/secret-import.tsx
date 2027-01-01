@@ -73,7 +73,7 @@ export default function SecretImport({ slug, repo, onClose }: SecretImportProps)
         {delivered ? (
           <Result brought={shown} repo={repo} onClose={onClose} />
         ) : shown?.state === "open" ? (
-          <Waiting slug={slug} repo={repo} open={shown} onEnded={() => void reread()} />
+          <Waiting slug={slug} repo={repo} open={shown} onChanged={() => void reread()} />
         ) : (
           <>
             <DialogHeader>
@@ -144,7 +144,7 @@ function ByHand({ slug, repo, own, onOpened }: { slug: string; repo: string; /**
   const [replace, setReplace] = useState(false);
   const { form, problems } = useForm(async (values): Promise<Problems | void> => {
     const { names, wrong } = importedNames(values.names ?? "");
-    if (wrong) return { names: wrong };
+    if (wrong !== null) return { names: wrong };
     const runner = values.runner?.trim() || null;
     if (own && !runner) return { runner: "Enter the label of a runner that reaches this Sentinel." };
     const result = await send("open", importsPath(slug, repo), { body: { names, environment: values.environment?.trim() || null, runner, replace } });
@@ -153,7 +153,7 @@ function ByHand({ slug, repo, own, onOpened }: { slug: string; repo: string; /**
   });
   return (
     <form {...form} aria-label="Import by hand" className="flex flex-col gap-4">
-      <Field label="Names" hint="With commas between them. Empty: all that a run of the repository sees." error={problems.names}>
+      <Field label="Names" hint="As on GitHub, with commas between them. At most 200." error={problems.names}>
         {(wiring) => <Input {...wiring} name="names" autoComplete="off" autoCapitalize="characters" spellCheck={false} className="font-mono" />}
       </Field>
       <div className="grid items-start gap-4 sm:grid-cols-2">
@@ -182,14 +182,21 @@ function ByHand({ slug, repo, own, onOpened }: { slug: string; repo: string; /**
 }
 
 /** An open import: the file for it, and what there is to do. */
-function Waiting({ slug, repo, open, onEnded }: { slug: string; repo: string; open: ActionsImport; onEnded: () => void }) {
+function Waiting({ slug, repo, open, onChanged }: { slug: string; repo: string; open: ActionsImport; onChanged: () => void }) {
   const { busy, send } = useChange();
   const [problem, setProblem] = useState<string | null>(null);
-  const { branch, workflow } = open;
+  const { branch, commit, workflow } = open;
+  const { form, problems } = useForm(async (values): Promise<Problems | void> => {
+    const sha = (values.commit ?? "").trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(sha)) return { commit: "Enter all 40 characters that git rev-parse HEAD printed." };
+    const result = await send("commit", importsPath(slug, repo, open.id, "commit"), { method: "PUT", body: { sha } });
+    if (!result.ok) return { commit: why(result.error) };
+    onChanged();
+  });
   async function end() {
     setProblem(null);
     const result = await send("end", importsPath(slug, repo, open.id), { method: "DELETE" });
-    if (result.ok) onEnded();
+    if (result.ok) onChanged();
     else setProblem(why(result.error));
   }
   return (
@@ -220,9 +227,26 @@ function Waiting({ slug, repo, open, onEnded }: { slug: string; repo: string; op
             </pre>
           </div>
           <div>
-            <p className="mb-1.5">3. Push it, which starts the run:</p>
-            <Command>{`git add ${workflow.path}\ngit commit -m "Bring secrets to Sentinel"\ngit push origin ${branch}`}</Command>
+            <p className="mb-1.5">3. Commit it, and do not push it yet:</p>
+            <Command>{`git add ${workflow.path}\ngit commit -m "Bring secrets to Sentinel"\ngit rev-parse HEAD`}</Command>
           </div>
+          {commit ? (
+            <div>
+              <p className="mb-1.5">
+                4. Only the run of commit <code className="font-mono text-xs">{commit.slice(0, 12)}</code> is accepted. Push it, which starts the run:
+              </p>
+              <Command>{`git push origin ${branch}`}</Command>
+            </div>
+          ) : (
+            <form {...form} aria-label="The commit" className="flex flex-col gap-3">
+              <Field label="4. The commit, as the last command printed it" hint="Sentinel then accepts the run of this commit only. Without that, anybody who may push to the repository could send values of their own from the branch." error={problems.commit}>
+                {(wiring) => <Input {...wiring} name="commit" autoComplete="off" spellCheck={false} maxLength={60} className="font-mono" />}
+              </Field>
+              <BusyButton type="submit" variant="primary" className="self-start" busy={busy === "commit"}>
+                {busy === "commit" ? "Saving…" : "Continue"}
+              </BusyButton>
+            </form>
+          )}
         </>
       ) : null}
       <FormProblem>{problem}</FormProblem>
@@ -236,7 +260,7 @@ function Waiting({ slug, repo, open, onEnded }: { slug: string; repo: string; op
 }
 
 const TAKEN = ["stored", "replaced"];
-const REFUSED = ["bad_name", "bad_value"];
+const REFUSED = ["bad_value"];
 
 function Result({ brought: { branch, delivered }, repo, onClose }: { brought: ActionsImport; repo: string; onClose: () => void }) {
   if (!delivered) return null;
@@ -250,21 +274,17 @@ function Result({ brought: { branch, delivered }, repo, onClose }: { brought: Ac
         </DialogTitle>
         <DialogDescription>Brought by run {run} of GitHub Actions.</DialogDescription>
       </DialogHeader>
-      {names.length ? (
-        <ul aria-label="What came" className="max-h-80 divide-y overflow-auto rounded-md border">
-          {names.map(({ name, result, message }) => (
-            <li key={name} className="flex items-start gap-2.5 px-3 py-2">
-              <StateGlyph state={TAKEN.includes(result) ? "passed" : REFUSED.includes(result) ? "failed" : "skipped"} size={16} label="" className="mt-0.5" />
-              <span className="min-w-0">
-                <span className="block font-mono text-xs leading-5 wrap-anywhere">{name}</span>
-                <span className="block text-xs text-muted-foreground">{sentence(message)}</span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="text-warn">The run saw no secret. Those of an environment come only to an import that names it.</p>
-      )}
+      <ul aria-label="What came" className="max-h-80 divide-y overflow-auto rounded-md border">
+        {names.map(({ name, result, message }) => (
+          <li key={name} className="flex items-start gap-2.5 px-3 py-2">
+            <StateGlyph state={TAKEN.includes(result) ? "passed" : REFUSED.includes(result) ? "failed" : "skipped"} size={16} label="" className="mt-0.5" />
+            <span className="min-w-0">
+              <span className="block font-mono text-xs leading-5 wrap-anywhere">{name}</span>
+              <span className="block text-xs text-muted-foreground">{sentence(message)}</span>
+            </span>
+          </li>
+        ))}
+      </ul>
       <div>
         <p className="mb-1.5 text-xs text-muted-foreground">If you put the file there by hand, remove the branch and the run now:</p>
         <Command>{`git push origin --delete ${branch}\ngh run delete ${run}`}</Command>

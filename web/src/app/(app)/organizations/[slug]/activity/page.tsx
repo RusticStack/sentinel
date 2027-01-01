@@ -19,13 +19,22 @@ export const metadata: Metadata = { title: "Activity" };
 
 type Event = OrganizationAudit["events"][number];
 
-const ACTIONS: Record<string, string> = { cancel_run: "Canceled a run", cancel_job: "Canceled a job", rerun_job: "Ran a job again", approve_job: "Approved a job", refuse_job: "Refused a job" };
-const VIA: Record<string, string> = { session: "Web interface", credential: "API token", oauth: "Connected app", host_local: "On the controller's machine" };
+const ACTIONS: Record<string, string> = {
+  cancel_run: "Canceled a run",
+  cancel_job: "Canceled a job",
+  rerun_job: "Ran a job again",
+  approve_job: "Approved a job",
+  refuse_job: "Refused a job",
+  open_import: "Opened an import of secrets",
+  end_import: "Ended an import of secrets",
+  deliver_import: "Secrets came from GitHub Actions",
+};
+const VIA: Record<string, string> = { session: "Web interface", credential: "API token", oauth: "Connected app", host_local: "On the controller's machine", actions_run: "Run of GitHub Actions" };
 
 export default async function ActivityPage({ params, searchParams }: PageProps<"/organizations/[slug]/activity">) {
   const [{ slug }, { before }] = await Promise.all([params, searchParams]);
   return (
-    <OrganizationPage slug={slug} section="activity" title="Activity" facts="Who stopped work, ran it again, or let a job go on that asked." skeleton={<TableSkeleton label="Reading the activity" rows={12} columns={4} />}>
+    <OrganizationPage slug={slug} section="activity" title="Activity" facts="Who stopped work, ran it again, let a job go on that asked, or imported secrets." skeleton={<TableSkeleton label="Reading the activity" rows={12} columns={4} />}>
       {() => Events({ slug, from: beforeOf(before) })}
     </OrganizationPage>
   );
@@ -38,12 +47,20 @@ async function Events({ slug, from }: { slug: string; from: string | null }) {
     {
       head: "What",
       width: "md:w-[34%]",
-      cell: ({ action, target }) => {
+      cell: ({ action, target, details }) => {
         const what = ACTIONS[action] ?? words(action);
         return target?.startsWith("run_") ? (
           <RowLink href={runHref(target)} className="underline decoration-line-strong underline-offset-3">{what}</RowLink>
         ) : (
-          <span title={target ?? undefined}>{what}</span>
+          <>
+            <span title={target ?? undefined}>{what}</span>
+            {details ? (
+              <span className="block text-xs text-muted-foreground wrap-anywhere">
+                {details.repository}
+                {details.names ? <>: {details.names.length ? <span className="font-mono">{details.names.join(", ")}</span> : "none was stored"}</> : null}
+              </span>
+            ) : null}
+          </>
         );
       },
     },
@@ -59,7 +76,7 @@ async function Events({ slug, from }: { slug: string; from: string | null }) {
         );
       },
     },
-    { head: "How", width: "md:w-[26%]", priority: 2, cell: ({ via, client }) => <span className="block truncate">{`${VIA[via] ?? words(via)}${client ? `, ${client}` : ""}`}</span> },
+    { head: "How", width: "md:w-[26%]", priority: 2, cell: ({ via, client, details }) => <span className="block truncate">{`${VIA[via] ?? words(via)}${details?.run ? ` ${details.run}` : client ? `, ${client}` : ""}`}</span> },
     { head: "When", phone: "side", cell: ({ at_ms }) => <span className="text-muted-foreground"><Ago ms={at_ms} /></span> },
   ];
   return (
@@ -71,8 +88,8 @@ async function Events({ slug, from }: { slug: string; from: string | null }) {
             <Pager newest={from ? organizationHref(slug, "activity") : null} older={next ? organizationHref(slug, "activity", { before: String(next) }) : null} />
           </>
         ) : (
-          <Empty title="Nobody has stopped or repeated a run yet" className="border-t">
-            When somebody cancels a run or runs a job again, it is written down here with their name.
+          <Empty title="Nothing has been done here yet" className="border-t">
+            When somebody cancels a run, runs a job again or imports secrets, it is written down here with their name.
           </Empty>
         )
       }
