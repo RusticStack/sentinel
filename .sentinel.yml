@@ -129,6 +129,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force C:/cache/cargo/bin | Out-Null
           curl.exe -fsSL --retry 5 --retry-all-errors -o nextest.zip https://get.nexte.st/0.9.154/windows
+          if ((Get-FileHash nextest.zip).Hash -ne '5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83') { throw 'nextest.zip is not the expected file' }
           C:/Windows/System32/tar.exe -xf nextest.zip -C C:/cache/cargo/bin
           Remove-Item nextest.zip
       - id: git
