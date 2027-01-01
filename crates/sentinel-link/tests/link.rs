@@ -458,12 +458,14 @@ fn an_enrolled_worker_heartbeats_reconnects_and_is_refused_after_revocation() {
     for _ in 0..3 {
         link.beat(&Idle).unwrap();
     }
-    let stored = d
-        .store
-        .read(|conn| workers::authenticate(conn, &load().fingerprint()))
-        .unwrap();
-    assert_eq!(stored.pool, d.pool);
-    assert!(stored.last_seen.is_some());
+    let stored = || {
+        d.store
+            .read(|conn| workers::authenticate(conn, &load().fingerprint()))
+            .unwrap()
+    };
+    assert_eq!(stored().pool, d.pool);
+    // A beat is answered before what it says is written.
+    eventually("the beat in the store", || stored().last_seen.is_some());
     assert_eq!(
         d.store
             .read(|c| dispatch::free_capacity(c, worker))

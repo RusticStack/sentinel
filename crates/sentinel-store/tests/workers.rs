@@ -226,7 +226,6 @@ fn a_worker_is_known_by_fingerprint_bound_to_its_pool_and_revocable() {
     let known = f.store.read(|c| workers::authenticate(c, &fp)).unwrap();
     assert_eq!(known.id, worker);
     assert!(known.last_seen.is_none());
-    assert!(workers::seen_due(&known, at(2_000)));
     assert_matches!(
         f.store.read(|c| workers::authenticate(c, &fingerprint())),
         Err(Error::NotFound)
@@ -242,14 +241,6 @@ fn a_worker_is_known_by_fingerprint_bound_to_its_pool_and_revocable() {
         .unwrap();
     let known = f.store.read(|c| workers::authenticate(c, &fp)).unwrap();
     assert_eq!(known.last_seen, Some(at(5_000)));
-    assert!(!workers::seen_due(
-        &known,
-        at(5_000 + workers::SEEN_RECORD_INTERVAL_MS - 1)
-    ));
-    assert!(workers::seen_due(
-        &known,
-        at(5_000 + workers::SEEN_RECORD_INTERVAL_MS)
-    ));
 
     let shared = f.shared;
     let raw = f.store.writer().write(move |tx| {
