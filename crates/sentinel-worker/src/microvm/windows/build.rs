@@ -11,7 +11,7 @@ use std::{
     process::Stdio,
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sentinel_core::{AttemptId, UnixMillis};
@@ -307,13 +307,30 @@ pub(super) fn note_machine(work: &Path, attempt: AttemptId) -> io::Result<()> {
     fs::write(work.join(MACHINE), attempt.to_string())
 }
 
+/// Whether there are `room` bytes, or will be within `patience`.
+fn has_room(mut free: impl FnMut() -> Option<u64>, room: u64, patience: Duration) -> bool {
+    let started = Instant::now();
+    while free().is_some_and(|free| free < room) {
+        if started.elapsed() >= patience {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
 /// The empty directory for a new disk, if nobody else makes one and there are `room` bytes.
 pub(super) fn claim(root: &Path, room: u64) -> Result<Work> {
     let lock = lock(root)?;
     fs::create_dir_all(dir(root).join(KEPT))?;
     let path = dir(root).join(WORK);
+    // The kernel gives back the disk of a machine that was ended some time after its last process is gone.
+    let patience = match path.exists() {
+        true => Duration::from_secs(60),
+        false => Duration::ZERO,
+    };
     tidy(root)?;
-    if crate::spool::free_bytes(root).is_some_and(|free| free < room) {
+    if !has_room(|| crate::spool::free_bytes(root), room, patience) {
         return Err(unprepared(format!(
             "this needs {} GiB of free space while it runs",
             room.div_ceil(1 << 30)
@@ -413,6 +430,16 @@ fn clear(root: &Path, work: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_that_comes_back_late_is_waited_for_and_no_other() {
+        let long = Duration::from_secs(60);
+        let mut seen = [1, 1, 5].into_iter();
+        assert!(has_room(|| seen.next(), 5, long));
+        assert_eq!(seen.next(), None);
+        assert!(!has_room(|| Some(4), 5, Duration::ZERO));
+        assert!(has_room(|| None, 5, Duration::ZERO));
+    }
 
     #[test]
     fn an_order_names_an_image_and_a_version_and_nothing_a_shell_would_read() {

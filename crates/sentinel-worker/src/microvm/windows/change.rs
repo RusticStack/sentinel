@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     Result,
-    microvm::{Network, net, snapshot::clone_file, templates},
+    microvm::{Network, net, snapshot::clone_file_unless, templates},
     podman::Exit,
 };
 
@@ -501,12 +501,14 @@ fn beside(
     let image = open()?;
     // An error when a copy is kept.
     Paid::of(root, &image)?;
-    say("copying the image");
-    clone_file(&image.disk, &work.join(DISK))?;
     let going = || match cancel.load(Ordering::Acquire) {
         true => Err(unprepared("it was interrupted")),
         false => Ok(()),
     };
+    say("copying the image");
+    let copied = clone_file_unless(&image.disk, &work.join(DISK), cancel);
+    going()?;
+    copied?;
     let (before, after, updates) = changed(
         &image.licence,
         order,
