@@ -135,8 +135,16 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_keys_are_keys() {
-        assert!(sentinel_auth::release::is_key_list(KEYS));
+    fn the_built_in_keys_are_keys_and_there_is_one() {
+        use sentinel_auth::release::{Unsigned, encoded, is_key_list, verify};
+
+        assert!(is_key_list(KEYS));
+        // Without a key it would be refused for that.
+        let forged = encoded(&[0; 64]);
+        assert_eq!(
+            verify(KEYS, b"", forged.as_bytes()),
+            Err(Unsigned::Mismatch)
+        );
     }
 
     #[test]

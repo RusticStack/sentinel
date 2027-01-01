@@ -1,3 +1,4 @@
 # The public halves of the keys that sign releases, each in base64 on a line of its own (docs/releasing.md).
 # A release is installed only if one of the keys in the program that runs has signed it. So a new key goes in with a release
 # that the old one signs, and the old one goes out with a release after that.
+bW9J/HYjBbQQ0EOb5XHPMYEZSVGdQ0oQiBnKfAXSHJw=
