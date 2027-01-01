@@ -144,6 +144,7 @@ jobs:
           scripts/release/package.sh assemble --out dist
           scripts/release/package.sh verify --out dist
           scripts/release/set-version.sh --notes >dist/NOTES.md
+          cp crates/sentinel/src/update/keys.txt dist/release-keys.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
@@ -198,9 +199,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The only job that can write to the repository. It has no checkout and runs nothing that was built.
+  # The only job that can write to the repository, and the only one that has the key releases are signed with. It has no
+  # checkout and runs nothing that was built.
   draft:
     name: draft
+    environment: release
     needs: [check, assemble, images]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -221,6 +224,27 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
+      # Installations take a release for the signature alone. So a key that the program in it does not list is an error now,
+      # and not when the next release finds nobody who believes it.
+      - name: sign the manifest
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key" "$key".*' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" >"$key"
+          unset RELEASE_SIGNING_KEY
+          openssl pkey -in "$key" -pubout -out "$key.pem" 2>/dev/null \
+            || { echo "::error::the secret RELEASE_SIGNING_KEY of the environment release is missing or holds no key"; exit 1; }
+          # The last 32 bytes of the DER form are the key itself (RFC 8410).
+          public=$(openssl pkey -pubin -in "$key.pem" -outform DER | tail -c 32 | base64 -w0)
+          sed 's/[[:space:]]*#.*//' dist/release-keys.txt | grep -Fxq -- "$public" \
+            || { echo "::error::the key that signs is not in crates/sentinel/src/update/keys.txt"; exit 1; }
+          openssl pkeyutl -sign -rawin -inkey "$key" -in dist/release-manifest.json -out "$key.sig"
+          openssl pkeyutl -verify -rawin -pubin -inkey "$key.pem" -in dist/release-manifest.json -sigfile "$key.sig"
+          { base64 -w0 "$key.sig"; echo; } >dist/release-manifest.json.sig
+          chmod 0644 dist/release-manifest.json.sig
       - name: draft the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -239,4 +263,4 @@ jobs:
           kind=
           case $GITHUB_REF_NAME in *-*) kind=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag $kind --title "Sentinel ${GITHUB_REF_NAME#v}" \
-            --notes-file NOTES.md SHA256SUMS release-manifest.json sentinel-*
+            --notes-file NOTES.md SHA256SUMS release-manifest.json release-manifest.json.sig sentinel-*
