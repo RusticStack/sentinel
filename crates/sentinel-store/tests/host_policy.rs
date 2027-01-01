@@ -200,6 +200,11 @@ fn approved_ceilings_and_priority_survive_a_controller_restart() {
     assert_eq!(after.reported_cpu_millis, 16_000);
     let approved = f.store.read(dispatch::approved_by_worker).unwrap();
     assert_eq!(approved[&worker].priority, -7);
+    assert!(
+        !approved[&worker]
+            .abilities()
+            .outdo(approved[&worker].abilities())
+    );
     assert_eq!(
         offered(&f, worker),
         Capacity {

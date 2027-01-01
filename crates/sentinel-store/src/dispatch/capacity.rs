@@ -538,12 +538,68 @@ pub fn held_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, i64>> {
     Ok(out)
 }
 
-/// What the controller offers one live worker (its effective size, the report under the approved
-/// ceilings) and the operator priority approved for it: what a placement pass ranks by.
+/// What a job can ask of a worker beside room and architecture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Abilities<'a> {
+    /// Its systems, its isolations and a Docker engine, as `Capabilities` has them.
+    runtime: u64,
+    /// As [`encode_labels`] writes them.
+    labels: &'a [u8],
+}
+
+impl<'a> Abilities<'a> {
+    pub fn new(capabilities: i64, labels: &'a [u8]) -> Abilities<'a> {
+        use sentinel_protocol::negotiate::Capabilities as C;
+        const ASKED: C = C::ISOLATION_CONTAINER
+            .union(C::ISOLATION_MICROVM)
+            .union(C::ISOLATION_NATIVE)
+            .union(C::OS_LINUX)
+            .union(C::OS_WINDOWS)
+            .union(C::DOCKER);
+        Abilities {
+            runtime: C(capabilities as u64).intersection(ASKED).0,
+            labels,
+        }
+    }
+
+    /// Whether this worker can do everything the other can, and more. Labels count only between workers that are equal
+    /// otherwise: a name that somebody gave the other one does not make up for a system it lacks. Nothing outdoes itself,
+    /// and what outdoes another also outdoes what that one does.
+    pub fn outdo(self, other: Abilities<'_>) -> bool {
+        if self.runtime == other.runtime {
+            self.labels != other.labels && labels_subset(other.labels, self.labels)
+        } else {
+            self.runtime & other.runtime == other.runtime
+        }
+    }
+
+    /// Smaller than that of every worker that outdoes this one.
+    pub fn count(self) -> (u32, usize) {
+        (self.runtime.count_ones(), self.labels.len())
+    }
+
+    pub fn without_labels(self) -> Abilities<'static> {
+        Abilities {
+            runtime: self.runtime,
+            labels: &[],
+        }
+    }
+}
+
+/// What the controller offers one live worker (its effective size, the report under the approved
+/// ceilings), the operator priority approved for it and what it can do: what a placement pass ranks by.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Approved {
     pub size: Capacity,
     pub priority: i32,
+    capabilities: i64,
+    labels: Vec<u8>,
+}
+
+impl Approved {
+    pub fn abilities(&self) -> Abilities<'_> {
+        Abilities::new(self.capabilities, &self.labels)
+    }
 }
 
 /// The effective size and approved priority of every live worker, one read of a small table. The
@@ -551,7 +607,7 @@ pub struct Approved {
 /// ceiling or a priority changed after the worker connected is used by the next pass.
 pub fn approved_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, Approved>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, cpu_millis, memory_bytes, disk_bytes, priority
+        "SELECT id, cpu_millis, memory_bytes, disk_bytes, priority, capabilities, labels
          FROM workers WHERE revoked_ms IS NULL",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -564,6 +620,8 @@ pub fn approved_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, Approve
                     disk_bytes: r.get(3)?,
                 },
                 priority: r.get(4)?,
+                capabilities: r.get(5)?,
+                labels: r.get(6)?,
             },
         ))
     })?;

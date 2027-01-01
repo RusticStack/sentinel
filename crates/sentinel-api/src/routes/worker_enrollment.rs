@@ -828,11 +828,12 @@ mod tests {
             ranked(0, 10, Some(OrderFactor::ExpectedFinish)),
             ranked(0, 20, Some(OrderFactor::BestFit)),
             ranked(0, 20, Some(OrderFactor::Identity)),
-            ranked(-5, 20, None),
+            ranked(0, 20, Some(OrderFactor::Abilities)),
+            ranked(0, 5, None),
         ];
         let body = placement_json("priority", &fleet);
         assert_eq!(body["order"], "priority");
-        assert_eq!(body["total"], 5);
+        assert_eq!(body["total"], 6);
         assert_eq!(body["truncated"], false);
         let listed = body["workers"].as_array().unwrap();
         for (at, row) in listed.iter().enumerate() {
@@ -852,6 +853,7 @@ mod tests {
                 json!("expected_finish"),
                 json!("best_fit"),
                 json!("identity"),
+                json!("abilities"),
                 Value::Null
             ]
         );

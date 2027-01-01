@@ -26,7 +26,7 @@ pub use attempts::{
 };
 pub(crate) use bound::{Verdict, judge_runner};
 pub use capacity::{
-    Approved, Capacity, IMAGE_KEY_BYTES, MAX_LABEL_BYTES, MAX_LABELS, ReportedProfile,
+    Abilities, Approved, Capacity, IMAGE_KEY_BYTES, MAX_LABEL_BYTES, MAX_LABELS, ReportedProfile,
     approved_by_worker, encode_labels, free_capacity, held_by_tenant, held_by_worker, job_runtime,
     labels_subset, report_capacity, report_profile, reserved_on_host, scope_host,
 };
