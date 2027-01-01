@@ -17,7 +17,7 @@ It needs no database server, message broker or hosted account. It works with Git
 | **Interfaces** | Web, CLI, HTTP API with live event streams, an MCP server for coding agents, GitHub checks |
 | **Accounts** | Organizations, invitations, second factors, GitHub sign-in, scoped tokens |
 
-Built, but not proven outside its tests: the installers anywhere but in x86_64 virtual machines, and [running GitHub Actions jobs](docs/runner-mode.md) of private repositories on Sentinel workers.
+Built, but not proven outside its tests: [running GitHub Actions jobs](docs/runner-mode.md) of private repositories on Sentinel workers.
 
 Not available: jobs on macOS, runs for pull requests from forks, more than one active controller. [Ideas](docs/ideas.md) says what most of them would take, and [Security](SECURITY.md) what is protected and what is not.
 
