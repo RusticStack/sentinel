@@ -81,6 +81,7 @@ identifier!(UserId, "usr");
 identifier!(TenantId, "tnt");
 identifier!(RepoId, "rep");
 identifier!(SecretId, "sec");
+identifier!(ActionsImportId, "imp");
 identifier!(RunId, "run");
 identifier!(JobId, "job");
 identifier!(AttemptId, "att");

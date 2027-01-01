@@ -3,7 +3,8 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::sealed::{Key, secret_context};
 use sentinel_core::{
-    AttemptId, FailureClass, Fence, RepoId, SecretId, TenantId, UnixMillis, UserId, WorkerId,
+    ActionsImportId, AttemptId, FailureClass, Fence, RepoId, SecretId, TenantId, UnixMillis,
+    UserId, WorkerId,
     auth::{Permissions, Principal},
 };
 use sentinel_protocol::idempotency::{Fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey};
@@ -203,7 +204,7 @@ pub struct PreparedDelivery {
     pub encoded: sentinel_protocol::secrets::SecretBytes,
 }
 
-fn name_valid(name: &str) -> bool {
+pub(crate) fn name_valid(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=64).contains(&bytes.len())
         && !bytes[0].is_ascii_digit()
@@ -349,7 +350,7 @@ pub fn put(
     now: UnixMillis,
 ) -> Result<Metadata> {
     let owner = scope_owner(tx, principal, update.scope, true)?;
-    put_owned(tx, principal.user, owner, &update, key, now)
+    put_owned(tx, principal.user, owner, &update, None, key, now)
 }
 
 pub fn put_all<'a>(
@@ -374,6 +375,7 @@ pub fn put_all<'a>(
                 expected,
                 value,
             },
+            None,
             key,
             now,
         )?);
@@ -408,11 +410,13 @@ fn destroy(tx: &Transaction<'_>, secret: SecretId, version: Option<u64>) -> Resu
     Ok(destroyed?)
 }
 
-fn put_owned(
+/// `import`: the import from GitHub Actions that brought the value.
+pub(crate) fn put_owned(
     tx: &Transaction<'_>,
     actor: UserId,
     (tenant, repo): (TenantId, Option<RepoId>),
     update: &Update<'_>,
+    import: Option<ActionsImportId>,
     key: &Key,
     now: UnixMillis,
 ) -> Result<Metadata> {
@@ -483,9 +487,15 @@ fn put_owned(
         }
     }
     tx.prepare_cached(
-        "INSERT INTO secret_versions(secret_id,version,sealed,created_ms) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO secret_versions(secret_id,version,sealed,created_ms,import_id) VALUES(?1,?2,?3,?4,?5)",
     )?
-    .execute(params![id.as_bytes(), version as i64, sealed, now.0])?;
+    .execute(params![
+        id.as_bytes(),
+        version as i64,
+        sealed,
+        now.0,
+        import.as_ref().map(ActionsImportId::as_bytes)
+    ])?;
     let meta = Metadata {
         id,
         tenant,
@@ -538,10 +548,14 @@ pub struct Recorded {
     pub updated_by: Option<String>,
     /// When a job was last given any version of it.
     pub last_used_ms: Option<i64>,
+    /// GitHub's number of the run that brought the current version, for an imported one.
+    pub actions_run: Option<u64>,
 }
 
 const SET_BY_SQL: &str = "SELECT u.display_name FROM secret_audit a JOIN users u ON u.id = a.actor
      WHERE a.secret_id = ?1 AND a.version = ?2 AND a.action IN ('create', 'rotate')";
+const BROUGHT_BY_SQL: &str = "SELECT i.forge_run_id FROM secret_versions v
+     JOIN actions_imports i ON i.id = v.import_id WHERE v.secret_id = ?1 AND v.version = ?2";
 const LAST_USED_SQL: &str = "SELECT MAX(at_ms) FROM secret_audit
      WHERE secret_id = ?1 AND action = 'use' AND result = 'ok'";
 
@@ -557,10 +571,16 @@ pub fn recorded(conn: &Connection, meta: &Metadata) -> Result<Recorded> {
         last_used_ms: conn
             .prepare_cached(LAST_USED_SQL)?
             .query_row([meta.id.as_bytes()], |r| r.get(0))?,
+        actions_run: conn
+            .prepare_cached(BROUGHT_BY_SQL)?
+            .query_row(params![meta.id.as_bytes(), meta.version as i64], |r| {
+                Ok(r.get::<_, i64>(0)?.cast_unsigned())
+            })
+            .optional()?,
     })
 }
 
-fn lookup(
+pub(crate) fn lookup(
     conn: &Connection,
     tenant: TenantId,
     repo: Option<RepoId>,
@@ -939,7 +959,7 @@ pub fn bind_named(
     Ok(binding)
 }
 
-fn bind_owned(
+pub(crate) fn bind_owned(
     tx: &Transaction<'_>,
     actor: UserId,
     tenant: TenantId,
@@ -1133,7 +1153,26 @@ fn allowed_in(conn: &Connection, secret: SecretId, repo: RepoId) -> Result<bool>
         .query_row(params![secret.as_bytes(), repo.as_bytes()], |r| r.get(0))?)
 }
 
-fn tenant_name_exists(
+/// Whether the organization gives this repository a secret of that name, by its list or as one for all.
+pub(crate) fn given_by_tenant(
+    conn: &Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    name: &str,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM secrets s WHERE s.tenant_id=?1 AND s.scope_repo_id IS NULL AND s.name=?3
+                 AND s.active=1 AND (s.all_repos=1 OR EXISTS(
+                     SELECT 1 FROM secret_repo_allow a WHERE a.secret_id=s.id AND a.repo_id=?2)))",
+        )?
+        .query_row(
+            params![tenant.as_bytes(), repo.as_bytes(), name],
+            |r| r.get(0),
+        )?)
+}
+
+pub(crate) fn tenant_name_exists(
     conn: &Connection,
     tenant: TenantId,
     repo: RepoId,
@@ -2042,6 +2081,7 @@ mod tests {
         for (sql, index) in [
             (SET_BY_SQL, "secret_audit_set"),
             (LAST_USED_SQL, "secret_audit_used"),
+            (BROUGHT_BY_SQL, "PRIMARY KEY (secret_id=? AND version=?)"),
         ] {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];

@@ -36,6 +36,7 @@ A deleted branch or tag starts the pipelines that declare `delete` in `on:`. Sen
 It ends as `ref_deleted`, without a run, when no pipeline there wants it or when the source does not allow the deleted ref or the default branch. Finding that out costs one read of the default branch for each deletion.
 
 - What a job deletes with its token starts nothing (`own_token`).
+- The branch of an [import of secrets](secrets.md#bring-them-over-from-github-actions), `sentinel-import-` and 16 digits, starts nothing when it goes.
 - When polling finds the deletion, nobody can say who did it, so a pipeline with `contents: write` is refused (`pusher_unknown`).
 - GitHub sends no event when more than three tags are deleted at once.
 - Branches of a fork are never seen: the App hears of its own repositories only.

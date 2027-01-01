@@ -905,6 +905,62 @@ fn a_spent_job_deadline_never_networks() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_copy_of_another_worker_has_its_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root_a, root_b) = (temp.path().join("a"), temp.path().join("b"));
+    let scope = test_scope(Trust::Protected);
+    let fake = Fake::default();
+    let first = hydrate(&root_a, &temp.path().join("ws1"), &scope, &fake);
+    let tree = &first.targets[0].dir;
+    fs::create_dir_all(tree.join("shared")).unwrap();
+    fs::create_dir(tree.join("tool")).unwrap();
+    fs::write(tree.join("shared/en"), "text").unwrap();
+    std::os::unix::fs::symlink("../shared", tree.join("tool/messages")).unwrap();
+    let (trust, now) = (Trust::Protected, UnixMillis::now());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let stored =
+        sentinel_cache::publish::commit(&root_a, &first, trust, now, deadline, &|| false).unwrap();
+    let sentinel_cache::publish::Published::Sealed { generation, .. } = stored else {
+        panic!("{stored:?}")
+    };
+    offer(&fake, &root_a, &scope, &generation);
+
+    // From the other worker, and then from what was kept of that.
+    for (ws, source) in [("ws2", &fake as &dyn Remote), ("ws3", &NeverCalled)] {
+        let got = hydrate(&root_b, &temp.path().join(ws), &scope, source);
+        assert!(got.outcome.is_hit(), "{:?}", got.outcome);
+        let messages = got.targets[0].dir.join("tool/messages");
+        assert_eq!(fs::read_link(&messages).unwrap(), Path::new("../shared"));
+        assert_eq!(fs::read_to_string(messages.join("en")).unwrap(), "text");
+    }
+}
+
+/// Workers refuse it, and would be given nothing else as long as the controller took it for a copy they can use.
+#[test]
+fn a_bundle_in_a_form_that_is_no_longer_read_counts_as_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = (temp.path().join("a"), temp.path().join("store"));
+    let scope = test_scope(Trust::Protected);
+    let generation = seal_generation(&root, &scope, &[("lib", b"x")], "gen-1500000-0000abcd");
+    let fake = Fake::default();
+    offer(&fake, &root, &scope, &generation);
+    let mut stream = fake.stored(&scope).unwrap();
+    let need = Need::of([9; 16], &scope, KEY, 0, [0; 32]);
+    receive(&store, &scope, &stream);
+    assert!(need.stored(&store).is_some() && remote::Serving::open(&store, &need).is_ok());
+
+    // The version follows twelve bytes that name the stream.
+    stream[12] = 1;
+    receive(&store, &scope, &stream);
+    assert!(need.stored(&store).is_none() && upload_for(&scope, &stream).stored(&store).is_none());
+    assert_eq!(
+        remote::Serving::open(&store, &need).err(),
+        Some(Refusal::NoBundle)
+    );
+}
+
 #[test]
 fn a_job_waits_for_copies_as_long_as_its_usual_time_is_worth() {
     let secs = Duration::from_secs;

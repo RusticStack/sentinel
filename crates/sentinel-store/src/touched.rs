@@ -5,7 +5,7 @@
 //! the schema. The notes of a transaction are kept for whoever listens once it has committed.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{BuildHasher, Hash, RandomState},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -164,6 +164,12 @@ const RULES: &[Rule] = &[
         On::Update(&["median_ms", "passed", "failed"]),
         DAY,
     ),
+    // Whoever opened the import waits for it on a page of the repository.
+    rule(
+        "actions_imports",
+        On::Update(&["delivered_ms", "closed_ms"]),
+        DAY,
+    ),
     rule(
         "repos",
         On::Update(&["name", "default_branch", "pushed_ref", "pushed_pipelines"]),
@@ -291,9 +297,15 @@ impl Noted {
                 Ok(None::<i64>)
             },
         )?;
+        // The tests of upgrades open databases of every earlier schema.
+        let tables: HashSet<String> = conn
+            .prepare("SELECT name FROM main.sqlite_schema WHERE type = 'table'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         let triggers: String = RULES
             .iter()
             .enumerate()
+            .filter(|(_, rule)| tables.contains(rule.table))
             .map(|(index, rule)| trigger(index, rule))
             .collect();
         conn.execute_batch(&triggers)?;

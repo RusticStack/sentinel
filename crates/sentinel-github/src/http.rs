@@ -80,6 +80,16 @@ impl Client {
         json(response)
     }
 
+    pub fn get_anonymous(&self, url: &str) -> Result<serde_json::Value> {
+        let response = self
+            .agent
+            .get(url)
+            .header("accept", "application/json")
+            .call()
+            .map_err(transport)?;
+        json(response)
+    }
+
     /// An unauthenticated empty `POST` whose answer may carry credentials: the response text is
     /// wiped once parsed, and the caller moves the secrets out of the returned value.
     pub fn post_anonymous(&self, url: &str) -> Result<Reply> {

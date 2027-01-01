@@ -461,7 +461,7 @@ jobs:
 
 #[test]
 #[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
-fn what_a_windows_step_adds_to_path_declares_and_sums_up_reaches_who_comes_after_it() {
+fn what_a_windows_step_adds_to_path_and_declares_reaches_the_steps_after_it() {
     let place = Place::new(podman::Network::None);
     let (run, jobs) = place.start(
         r#"schema: 1
@@ -478,7 +478,6 @@ jobs:
           Set-Content one/first-tool.cmd '@echo first'
           "$PWD\one" >> $env:SENTINEL_PATH
           "one=1" >> $env:SENTINEL_OUTPUT
-          "done" >> $env:SENTINEL_SUMMARY
       - id: old
         shell: powershell
         outputs: [two]
@@ -497,6 +496,56 @@ jobs:
     assert_eq!(ended.outcome, Outcome::Passed);
     for said in ["first", "second", "12"] {
         assert!(ended.stdout.lines().any(|l| l == said), "{said}");
+    }
+}
+
+/// The first job fills the cache, the second builds from it as it was left.
+#[test]
+#[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn a_cache_of_a_windows_job_comes_back_with_its_links_and_every_step_has_a_place_for_its_summary() {
+    let place = Place::new(podman::Network::None);
+    for said in ["filled", "there"] {
+        let (run, jobs) = place.start(
+            r#"schema: 1
+on: [push]
+jobs:
+  build:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    cache: [{name: tree, class: compiler, key: tree, paths: [/cache/tree]}]
+    steps:
+      - id: fill
+        run: |
+          cd C:\cache\tree
+          if (Test-Path tool) { 'there'; exit 0 }
+          New-Item -ItemType Directory shared, tool | Out-Null
+          Set-Content shared\en text
+          cmd /c 'mklink /D tool\messages ..\shared && mklink tool\en ..\shared\en && mklink /J junction shared'
+          if ($LASTEXITCODE) { exit 1 }
+          'filled'
+      - id: read
+        run: |
+          cd C:\cache\tree
+          foreach ($path in 'tool\messages\en', 'tool\en', 'junction\en') { "$path $(Get-Content $path)" }
+          foreach ($path in 'tool\messages', 'tool\en') { "$path leads to $((Get-Item $path).Target)" }
+          Set-Content $env:SENTINEL_SUMMARY '# read'
+"#,
+        );
+        let ended = place.ended(run, jobs[0].1, Duration::from_secs(600));
+        println!("{ended}");
+        assert_eq!(ended.outcome, Outcome::Passed);
+        for line in [
+            said,
+            r"tool\messages\en text",
+            r"tool\en text",
+            r"junction\en text",
+            r"tool\messages leads to ..\shared",
+            r"tool\en leads to ..\shared\en",
+        ] {
+            assert!(ended.stdout.lines().any(|l| l == line), "{line}: {ended}");
+        }
+        // Its caches are stored by then.
+        place.no_machine_is_left();
     }
 }
 

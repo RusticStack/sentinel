@@ -19,6 +19,7 @@ const UNSTORED: Record<string, string> = {
   too_large: "larger than the worker takes",
   too_many_files: "too many files",
   no_space: "the worker's disk is full",
+  incomplete: "it holds something that cannot be kept",
   unreadable: "the microVM could not read all of it",
   not_copied: "the worker could not make one of its files",
   vm_lost: "the microVM stopped answering while it was copied",

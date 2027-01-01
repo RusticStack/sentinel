@@ -21,10 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_protocol::{
-    agent::{Exec, Reply, SYSTEM, Stream},
-    step_summary,
-};
+use sentinel_protocol::agent::{Exec, Reply, SYSTEM, Stream};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -360,14 +357,7 @@ impl Steps {
         if let Some(path) = exec.tools.onto(environment.get("PATH")) {
             environment.set("PATH".into(), path);
         }
-        // Every step writes files of its own here.
-        let own = place(root, &format!("{}{}", exec.root, step_summary::MOUNT))?;
-        let program = self.as_user(|| {
-            if exec.user != SYSTEM {
-                std::fs::create_dir_all(&own)?;
-            }
-            find(program, &workdir, environment.get("PATH"))
-        })?;
+        let program = self.as_user(|| find(program, &workdir, environment.get("PATH")))?;
         let (out, out_end) = output_pipe()?;
         let (err, err_end) = output_pipe()?;
         let process = spawn(

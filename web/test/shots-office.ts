@@ -2,7 +2,7 @@
 import type { Page } from "@playwright/test";
 import { confirmed } from "./browser/final.ts";
 import { FAILED_ATTEMPT, attemptId } from "./fake/data.ts";
-import { BOT, DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "./fake/office.ts";
+import { BOT, importOf, DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "./fake/office.ts";
 
 interface Shot {
   path: string;
@@ -19,6 +19,10 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
   const command = async (page: Page) => {
     await page.getByRole("radio", { name: /^Yes/ }).first().check();
     await press("Create command")(page);
+  };
+  const byHand = async (page: Page) => {
+    await press("Import from GitHub Actions")(page);
+    await press("Do it by hand instead")(page);
   };
   const whole = true;
   const shorter = async (page: Page) => {
@@ -99,6 +103,35 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-secrets": org("/secrets"),
     "org-secrets-repository": org("/secrets?repo=app"),
     "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("More about NPM_TOKEN") },
+    "org-secrets-import": { path: "/organizations/acme/secrets?repo=app", before: admin, then: byHand },
+    "org-secrets-import-open": {
+      path: "/organizations/acme/secrets?repo=app",
+      before: admin,
+      then: async (page) => {
+        await byHand(page);
+        await page.getByLabel("Names", { exact: true }).fill("API_TOKEN, SENTRY_DSN");
+        await press("Make the workflow")(page);
+        await page.getByLabel("The workflow").waitFor();
+      },
+    },
+    "org-secrets-import-came": {
+      path: "/organizations/acme/secrets?repo=app",
+      before: async () => {
+        await admin();
+        await fake("office", { set: { imports: { app: [importOf(Date.now())] } } });
+      },
+      then: async (page) => {
+        await press("Import from GitHub Actions")(page);
+        await page.getByLabel("The workflow").waitFor();
+        const names = [
+          { name: "API_TOKEN", result: "stored", message: "stored" },
+          { name: "DEPLOY_KEY", result: "kept", message: "kept: the repository has one of this name" },
+          { name: "SENTRY_DSN", result: "bad_value", message: "not stored: GitHub gave no value, or one that does not have 4 to 65,536 bytes" },
+        ];
+        await fake("office", { set: { imports: { app: [importOf(Date.now(), { state: "delivered", workflow: undefined, delivered: { at_ms: Date.now(), run: "16123456789", attempt: 1, names } })] } } });
+        await page.getByText("1 of 3 secrets").waitFor();
+      },
+    },
     "org-secrets-delete-last": {
       path: "/organizations/acme/secrets",
       before: admin,

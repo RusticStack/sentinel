@@ -20,8 +20,8 @@ pub use attach::{Attached, Committed, Costly, Stats, Target};
 pub use clone::Backend;
 pub use cost::{ClassFigures, CostBook, Estimate};
 pub use manifest::{
-    Basis, Beside, Boundary, Compat, DirEntry, FileEntry, FilesBlob, Manifest, Request, Source,
-    Sources,
+    Basis, Beside, Boundary, Compat, DirEntry, FileEntry, FilesBlob, LinkEntry, Manifest, Request,
+    Source, Sources,
 };
 pub use outcome::{Hit, Miss, Outcome};
 pub use scope::{Os, Platform, Scope};

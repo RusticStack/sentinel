@@ -326,6 +326,8 @@ fn start(
             trusted_proxies: config.trusted_proxies.clone(),
         },
         sentinel_api::Options {
+            // GitHub's own. Only a test supplies another.
+            actions_issuer: None,
             worker_setup: Some(Arc::new(workers)),
             mail,
             // GitHub's real origins. Only a test supplies others.
