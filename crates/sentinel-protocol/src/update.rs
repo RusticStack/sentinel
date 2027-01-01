@@ -139,15 +139,18 @@ impl<'de> Deserialize<'de> for Version {
 
 /// What a service without rights asks of root: a version, and a number by which it knows the answer. There is no more to
 /// say, so a service that somebody took over cannot say more either.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub number: u64,
     pub version: Version,
+    /// A person wants it, so a version that this machine went back from before is tried again.
+    pub again: bool,
 }
 
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "{} {}", self.number, self.version)
+        let again = if self.again { " again" } else { "" };
+        writeln!(f, "{} {}{again}", self.number, self.version)
     }
 }
 
@@ -155,9 +158,14 @@ impl Request {
     pub fn parse(bytes: &[u8]) -> Option<Request> {
         let text = str::from_utf8(bytes).ok()?;
         let (number, version) = text.strip_suffix('\n').unwrap_or(text).split_once(' ')?;
+        let (version, again) = match version.strip_suffix(" again") {
+            Some(version) => (version, true),
+            None => (version, false),
+        };
         Some(Request {
             number: number.parse().ok()?,
             version: version.parse().ok()?,
+            again,
         })
     }
 }
@@ -300,20 +308,22 @@ mod tests {
 
     #[test]
     fn a_request_is_a_number_and_a_version_and_nothing_else() {
-        let request = Request {
-            number: 7,
-            version: version("1.2.3"),
-        };
-        assert_eq!(request.to_string(), "7 1.2.3\n");
-        assert_eq!(
-            Request::parse(request.to_string().as_bytes()),
-            Some(request)
-        );
+        for (again, text) in [(false, "7 1.2.3\n"), (true, "7 1.2.3 again\n")] {
+            let request = Request {
+                number: 7,
+                version: version("1.2.3"),
+                again,
+            };
+            assert_eq!(request.to_string(), text);
+            assert_eq!(Request::parse(text.as_bytes()), Some(request));
+        }
         for bytes in [
             &b""[..],
             b"7",
             b"7 ",
             b"7 1.2.3 x",
+            b"7 1.2.3 again again",
+            b"7 again",
             b"7 1.2.3\n\n",
             b"-1 1.2.3",
             b"7 https://example.com",

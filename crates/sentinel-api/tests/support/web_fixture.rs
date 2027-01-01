@@ -603,6 +603,7 @@ impl Fixture {
                 worker_setup: Some(worker_setup),
                 updater: Some(sentinel_api::Updater {
                     able: true,
+                    command: Some("sudo sentinel server update"),
                     signed: true,
                     clock: || "14:05".into(),
                 }),

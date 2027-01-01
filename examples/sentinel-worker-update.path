@@ -6,6 +6,9 @@ Documentation=https://github.com/RusticStack/sentinel/blob/main/docs/upgrades.md
 
 [Path]
 PathExists=/run/sentinel-worker/update-request
+# An upgrade that was cut off, for example by a power cut: the update ends it, one way or the other, at the next start of
+# the machine. An installer stops this unit while it is at work itself.
+PathExists=/opt/sentinel-worker/switch.json
 
 [Install]
 WantedBy=paths.target

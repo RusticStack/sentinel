@@ -201,7 +201,7 @@ pub fn connect(
         | ServerMessage::Cancel { .. }
         | ServerMessage::ContextOutputs { .. }
         | ServerMessage::ActivateWindows { .. }
-        | ServerMessage::Update { .. }
+        | ServerMessage::Update(_)
         | ServerMessage::ContextUsual { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
@@ -549,7 +549,7 @@ pub trait Executor: Send + Sync {
     ) {
     }
     /// The controller wants this worker to run that version. Nothing runs here any more.
-    fn update(&self, _number: u64, _version: sentinel_protocol::update::Version) {}
+    fn update(&self, _request: sentinel_protocol::update::Request) {}
     /// How the last update ended, if not with the new release.
     fn update_ended(&self) -> Option<sentinel_protocol::update::Ended> {
         None
@@ -805,8 +805,8 @@ impl Link {
                 executor.activate_windows(image, edition, key);
                 Ok(false)
             }
-            ServerMessage::Update { number, version } => {
-                executor.update(number, version);
+            ServerMessage::Update(request) => {
+                executor.update(request);
                 Ok(false)
             }
             ServerMessage::Cancel { attempts } => {
@@ -1188,7 +1188,7 @@ fn handle_bulk_message(
         | ServerMessage::Prefetch { .. }
         | ServerMessage::Exposed(_)
         | ServerMessage::ActivateWindows { .. }
-        | ServerMessage::Update { .. }
+        | ServerMessage::Update(_)
         | ServerMessage::Cancel { .. } => return Err(Error::Protocol("control message on bulk")),
     }
     Ok(())

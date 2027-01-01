@@ -797,6 +797,7 @@ fn an_update_is_asked_for_by_the_version_somebody_read_about_and_names_nothing_e
         .write(|tx| {
             let found = updates::Found {
                 version: "99.0.0".parse().unwrap(),
+                date: "2027-01-31".into(),
                 notes: String::new(),
                 published_ms: None,
                 page: None,

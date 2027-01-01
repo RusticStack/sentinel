@@ -22,13 +22,13 @@ CREATE TABLE updates(
     CHECK((version IS NULL) = (asked_ms IS NULL)),
     CHECK(version IS NOT NULL OR asked_by IS NULL)
 );
--- The workers that do not run the release their controller wants of them yet. A row goes when its worker does.
+-- The workers that were to run another release, and how far they are. A row goes when its worker does.
 CREATE TABLE worker_updates(
     worker_id BLOB PRIMARY KEY NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
     version TEXT NOT NULL,
-    -- 0 finishes its jobs, 1 was told, 2 failed, 3 another time.
-    state INTEGER NOT NULL CHECK(state BETWEEN 0 AND 3),
-    -- Since when, by the steady clock. It is the number of the request while the worker is told.
+    -- 0 finishes its jobs, 1 was told, 2 failed, 3 another time, 4 came back with it.
+    state INTEGER NOT NULL CHECK(state BETWEEN 0 AND 4),
+    -- Since when, by the steady clock. It is the number of the request from when the worker was told.
     since_ms INTEGER NOT NULL,
     -- It was the update that drained the worker, and not a person.
     drained INTEGER NOT NULL CHECK(drained IN (0, 1)),

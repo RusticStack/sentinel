@@ -2989,14 +2989,14 @@
     "answer": {
       "able": false,
       "check_error": null,
-      "checked_ms": 1798821138633,
+      "checked_ms": 1798828102501,
       "checking": false,
       "clock": null,
-      "command": "sudo sentinel server update",
+      "command": null,
       "from_hour": 0,
       "installed": "0.1.0-dev",
       "last": {
-        "ended_ms": 1798821138633,
+        "ended_ms": 1798828102501,
         "message": "the service did not start",
         "phase": "failed",
         "version": "98.0.0"
@@ -3004,16 +3004,17 @@
       "mode": "tell",
       "newest": {
         "avoided": false,
+        "date": "2027-01-31",
         "is_newer": true,
         "notes": "Faster.",
         "page": "https://github.com/account/widget/releases/tag/v99.0.0",
-        "published_ms": 1798821138633,
+        "published_ms": 1798828102501,
         "version": "99.0.0"
       },
       "running": {
         "by": null,
         "phase": "waiting",
-        "since_ms": 1798821138633,
+        "since_ms": 1798828102501,
         "version": "99.0.0"
       },
       "to_hour": 0,
@@ -3021,7 +3022,7 @@
         {
           "connected": false,
           "detail": null,
-          "id": "wrk_fd72040c-74d1-4ec2-8996-28c5aeea179d",
+          "id": "wrk_2af774c9-f070-44e2-b47d-dbed1631056a",
           "name": "builder-1",
           "state": "unknown",
           "version": null

@@ -13,6 +13,7 @@ Each has one module with one encoder and one decoder, and states its version fir
 | Guest agent | `sentinel-protocol/src/agent.rs` | Refuses the microVM |
 | Release manifest, its signature | `sentinel/src/update/manifest.rs`, `sentinel-auth/src/release.rs` | Installs nothing |
 | Request for an update, and its status | `sentinel-protocol/src/update.rs` | Does not take the request; shows no status |
+| Marker of a switch between releases (`switch.json`) | `sentinel/src/host/release.rs` | Removes it and leaves what is installed |
 | Run spec | `sentinel-pipeline/src/run.rs` | The worker fails the job in preparation, without running it |
 | Attempt summary | `sentinel-protocol/src/summary.rs` | Records the job's result without its details |
 | Object manifest | `sentinel-store/src/objects.rs` | Reports the manifest as corrupt |

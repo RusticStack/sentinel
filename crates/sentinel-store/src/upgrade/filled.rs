@@ -175,6 +175,7 @@ fn fill(store: &Store, dir: &std::path::Path) {
             let level = Level::Repo(tenant, repo);
             shorter::wait(tx, &local, level, Kind::Logs, Some(86_400_000), NOW)?;
             let release = crate::updates::Found {
+                date: "2027-01-31".into(),
                 version: "1.1.0".parse().unwrap(),
                 notes: "Faster.".into(),
                 published_ms: Some(NOW.0),

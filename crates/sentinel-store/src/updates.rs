@@ -14,6 +14,7 @@ use crate::{
     local_auth::{Event, audit},
     registration::Authority,
     settings::{self, UpdateMode},
+    skipped,
 };
 
 /// How long a worker may take to finish its jobs, and how long it then has its peace.
@@ -28,11 +29,14 @@ const DRAINS: i64 = 0;
 const TOLD: i64 = 1;
 const FAILED: i64 = 2;
 const LATER: i64 = 3;
+const DONE: i64 = 4;
 
 /// A release that is offered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Found {
     pub version: Version,
+    /// The day it was made on, which its signature covers, as `2027-01-31`.
+    pub date: String,
     pub notes: String,
     pub published_ms: Option<i64>,
     pub page: Option<String>,
@@ -202,7 +206,11 @@ pub fn ask(
             "version: an update is not finished yet",
         ));
     }
-    if state.found.is_none_or(|found| found.version != *version) {
+    if state
+        .found
+        .as_ref()
+        .is_none_or(|found| found.version != *version)
+    {
         return Err(Error::InvalidInput(
             "version: this is not the newest release any more",
         ));
@@ -210,10 +218,13 @@ pub fn ask(
     if version <= installed {
         return Err(Error::InvalidInput("version: it is installed already"));
     }
+    // What root wrote is no part of a backup, so it can be the answer to a later request than a restored database knows.
+    let answered = state.status.and_then(|status| status.request).unwrap_or(0);
     set(
         tx,
-        "number = number + 1, version = ?1, asked_ms = ?2, asked_by = ?3",
+        "number = MAX(number, ?1) + 1, version = ?2, asked_ms = ?3, asked_by = ?4",
         params![
+            answered.cast_signed(),
             version.to_string(),
             now.0,
             actor.as_ref().map(UserId::as_bytes)
@@ -272,7 +283,33 @@ pub fn ask_workers(tx: &Transaction<'_>, authority: Authority) -> Result<()> {
         "DELETE FROM worker_updates WHERE state IN (?1, ?2)",
         [FAILED, LATER],
     )?;
+    audit(
+        tx,
+        Event::WorkersUpdateAsked,
+        authority.actor(),
+        None,
+        authority.host_local(),
+        None,
+    )
+}
+
+/// Refuses what would put work on a worker whose machine may be exchanging its program right now, or that nothing may stop
+/// half way. It ends with the worker's answer, or when its time to come back is over.
+pub(crate) fn not_told_yet(conn: &Connection, worker: WorkerId) -> Result<()> {
+    if is_told(conn, worker)? {
+        return Err(Error::InvalidInput(
+            "worker: its update is being installed. Try again once it is back",
+        ));
+    }
     Ok(())
+}
+
+pub(crate) fn is_told(conn: &Connection, worker: WorkerId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM worker_updates WHERE worker_id = ?1 AND state = ?2)",
+        )?
+        .query_row(params![worker.as_bytes(), TOLD], |r| r.get(0))?)
 }
 
 /// A person drains the worker, so it stays drained after its update.
@@ -306,7 +343,10 @@ pub struct Follower {
 
 struct Row {
     follower: Follower,
+    /// The worker came back with the release it was told of. The row stays, because its machine may still go back.
+    came: bool,
     wants: Option<String>,
+    /// Of one that was told, this is also the number of its request, and it stays that afterwards.
     since: i64,
     drained: bool,
     drains: bool,
@@ -324,7 +364,7 @@ fn rows(conn: &Connection) -> Result<Vec<Row>> {
          FROM workers w LEFT JOIN worker_updates u ON u.worker_id = w.id
          WHERE w.revoked_ms IS NULL AND w.uninstall_ms IS NULL ORDER BY w.name, w.id",
     )?;
-    let rows = stmt.query_map([], |r| {
+    let read = |r: &rusqlite::Row<'_>| {
         let software = r.get::<_, Option<String>>(2)?;
         let protocol = r.get::<_, Option<u16>>(3)?;
         let capabilities = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
@@ -333,12 +373,11 @@ fn rows(conn: &Connection) -> Result<Vec<Row>> {
             Some(DRAINS) => Some(Progress::Drains),
             Some(TOLD) => Some(Progress::Told),
             Some(FAILED) => Some(Progress::Failed),
+            Some(DONE) => None,
             Some(_) => Some(Progress::Later),
         };
-        let Ok(worker) = WorkerId::from_bytes(r.get(0)?) else {
-            return Ok(Err(Error::Corrupt("worker id")));
-        };
-        Ok(Ok(Row {
+        let worker = WorkerId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("worker id"))?;
+        Ok::<_, Error>(Row {
             follower: Follower {
                 worker,
                 name: r.get(1)?,
@@ -347,14 +386,23 @@ fn rows(conn: &Connection) -> Result<Vec<Row>> {
                     && Capabilities(capabilities.cast_unsigned()).contains(Capabilities::UPDATES),
                 progress: progress.zip(Some(r.get(10)?)),
             },
+            came: r.get::<_, Option<i64>>(7)? == Some(DONE),
             wants: r.get(6)?,
             since: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
             drained: r.get::<_, Option<bool>>(9)?.unwrap_or(false),
             drains: r.get(5)?,
             idle: r.get(11)?,
-        }))
-    })?;
-    rows.map(|row| row?).collect()
+        })
+    };
+    let (mut found, mut rows) = (Vec::new(), stmt.query([])?);
+    while let Some(row) = rows.next()? {
+        match read(row) {
+            Ok(row) => found.push(row),
+            // It is no worker that could follow, and keeps nobody else from it.
+            Err(_) => skipped::note_blob("workers", row.get_ref(0)?.as_bytes().unwrap_or(&[])),
+        }
+    }
+    Ok(found)
 }
 
 pub fn followers(conn: &Connection) -> Result<Vec<Follower>> {
@@ -380,11 +428,16 @@ fn over(tx: &Transaction<'_>, row: &Row) -> Result<()> {
     Ok(())
 }
 
-fn park(tx: &Transaction<'_>, row: &Row, state: i64, why: &str, steady: UnixMillis) -> Result<()> {
+/// What it was told stays known by its number, for the answer may come later and say why.
+fn fail(tx: &Transaction<'_>, row: &Row, why: &str) -> Result<()> {
+    park(tx, row, FAILED, why, row.since)
+}
+
+fn park(tx: &Transaction<'_>, row: &Row, state: i64, why: &str, since: i64) -> Result<()> {
     undrain(tx, row)?;
     tx.execute(
         "UPDATE worker_updates SET state = ?2, since_ms = ?3, drained = 0, detail = ?4 WHERE worker_id = ?1",
-        params![row.follower.worker.as_bytes(), state, steady.0, shortened(why)],
+        params![row.follower.worker.as_bytes(), state, since, shortened(why)],
     )?;
     Ok(())
 }
@@ -392,9 +445,19 @@ fn park(tx: &Transaction<'_>, row: &Row, state: i64, why: &str, steady: UnixMill
 enum Step {
     /// The worker has what it was to get, or something else is wanted of it now.
     Over,
+    /// The worker has come back with the release, and can run jobs.
+    Came,
     Park(i64, &'static str),
     Tell,
     Drain,
+}
+
+/// A worker that is connected, and can be told something.
+#[derive(Clone, Copy, Debug)]
+pub struct Online {
+    pub worker: WorkerId,
+    /// Since when, by the steady clock, if it says that it can run jobs.
+    pub able: Option<UnixMillis>,
 }
 
 /// What the workers follow: the release that their controller runs itself.
@@ -403,8 +466,7 @@ pub struct Target<'a> {
     pub version: &'a Version,
     /// Whether they follow unasked.
     pub follow: bool,
-    /// Which of them can be told something.
-    pub online: &'a [WorkerId],
+    pub online: &'a [Online],
 }
 
 /// What is to be done now, which at rest is nothing. And whether all have followed that can.
@@ -421,14 +483,38 @@ fn plan(
     let wanted = target.version.to_string();
     let (mut steps, mut waits) = (Vec::new(), Vec::new());
     let (mut next, mut done) = (true, true);
-    for row in rows(conn)? {
-        let online = target.online.contains(&row.follower.worker);
+    let rows = rows(conn)?;
+    // One can also fail after it was done, when the next one drains already.
+    let failed = rows.iter().any(|row| {
+        let runs = row.follower.version.as_ref();
+        row.wants.as_ref() == Some(&wanted)
+            && !runs.is_some_and(|runs| runs >= target.version)
+            && (row.came || matches!(row.follower.progress, Some((Progress::Failed, _))))
+    });
+    for row in rows {
+        let online = target
+            .online
+            .iter()
+            .find(|online| online.worker == row.follower.worker);
         let has = |runs: &Version| runs >= target.version;
         let has = row.follower.version.as_ref().is_some_and(has);
+        let another = row.wants.as_ref().is_some_and(|wants| *wants != wanted);
+        if row.came && !another {
+            if !has {
+                steps.push((row, Step::Park(FAILED, "it runs the version before again")));
+                (next, done) = (false, false);
+            }
+            continue;
+        }
+        if row.came {
+            steps.push((row, Step::Over));
+            done = false;
+            continue;
+        }
         let Some((progress, _)) = &row.follower.progress else {
             if row.follower.able && row.follower.version.is_some() && !has {
                 done = false;
-                if online {
+                if online.is_some() {
                     waits.push(row);
                 }
             }
@@ -437,12 +523,32 @@ fn plan(
         done = false;
         let age = steady.0 - row.since;
         let step = match progress {
-            _ if has || row.wants.as_ref() != Some(&wanted) => Step::Over,
+            _ if another => Step::Over,
+            // It connects before it knows whether it can run jobs, and its installer takes it back when it cannot.
+            Progress::Told if has => match online.and_then(|online| online.able) {
+                Some(since) if since.0 >= row.since => Step::Came,
+                _ if age >= RETURNS_MS => {
+                    Step::Park(FAILED, "it runs no jobs with the new version")
+                }
+                _ => {
+                    next = false;
+                    continue;
+                }
+            },
+            _ if has => Step::Over,
             Progress::Drains if !row.drains => {
                 Step::Park(LATER, "somebody lets it take jobs again")
             }
-            Progress::Drains if age >= FINISHES_MS => Step::Park(LATER, "its jobs took too long"),
-            Progress::Drains if row.idle && online => Step::Tell,
+            Progress::Drains if failed => Step::Over,
+            Progress::Drains if row.idle && online.is_some() => Step::Tell,
+            Progress::Drains if age >= FINISHES_MS => Step::Park(
+                LATER,
+                if online.is_some() {
+                    "its jobs took too long"
+                } else {
+                    "it was not connected"
+                },
+            ),
             Progress::Told if age >= RETURNS_MS => {
                 Step::Park(FAILED, "it did not come back with the new version")
             }
@@ -453,7 +559,7 @@ fn plan(
                 continue;
             }
         };
-        next &= matches!(step, Step::Over | Step::Park(LATER, _));
+        next &= matches!(step, Step::Over | Step::Came | Step::Park(LATER, _));
         steps.push((row, step));
     }
     if next && (target.follow || state.workers_asked) {
@@ -471,18 +577,28 @@ pub fn is_due(conn: &Connection, target: Target<'_>, steady: UnixMillis) -> Resu
     Ok(!steps.is_empty() || (done && state.workers_asked))
 }
 
-/// Takes the workers one step further. Returns the one to tell now, and the number of that request. It counts as told from
-/// here on, so call [`not_told`] when it could not be.
+/// What a worker is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tell {
+    pub worker: WorkerId,
+    pub number: u64,
+    /// A person wants it, so its machine may also try what it went back from before.
+    pub again: bool,
+}
+
+/// Takes the workers one step further. Returns whom to tell now. That one counts as told from here on, so call
+/// [`not_told`] when it could not be.
 ///
 /// One worker at a time, and none after one that failed: what broke it would break the next one too.
 pub fn advance(
     tx: &Transaction<'_>,
     target: Target<'_>,
     steady: UnixMillis,
-) -> Result<Option<(WorkerId, u64)>> {
+) -> Result<Option<Tell>> {
     let state = state(tx)?;
     let (steps, done) = plan(tx, &state, target, steady)?;
-    if done && state.workers_asked {
+    let asked = state.workers_asked;
+    if done && asked {
         set(tx, "workers_asked = 0", [])?;
     }
     let mut tell = None;
@@ -490,13 +606,25 @@ pub fn advance(
         let worker = row.follower.worker;
         match step {
             Step::Over => over(tx, &row)?,
-            Step::Park(state, why) => park(tx, &row, state, why, steady)?,
+            Step::Came => {
+                undrain(tx, &row)?;
+                tx.execute(
+                    "UPDATE worker_updates SET state = ?2, drained = 0 WHERE worker_id = ?1",
+                    params![worker.as_bytes(), DONE],
+                )?;
+            }
+            Step::Park(FAILED, why) => fail(tx, &row, why)?,
+            Step::Park(state, why) => park(tx, &row, state, why, steady.0)?,
             Step::Tell => {
                 tx.execute(
                     "UPDATE worker_updates SET state = ?2, since_ms = ?3 WHERE worker_id = ?1",
                     params![worker.as_bytes(), TOLD, steady.0],
                 )?;
-                tell = Some((worker, steady.0.cast_unsigned()));
+                tell = Some(Tell {
+                    worker,
+                    number: steady.0.cast_unsigned(),
+                    again: asked,
+                });
             }
             Step::Drain => {
                 tx.execute(
@@ -528,21 +656,21 @@ pub fn not_told(tx: &Transaction<'_>, worker: WorkerId) -> Result<()> {
     Ok(())
 }
 
-/// The worker says that its update ended without the new release. It may say so more than once, and long after.
-pub fn worker_failed(
-    tx: &Transaction<'_>,
-    worker: WorkerId,
-    number: u64,
-    why: &str,
-    steady: UnixMillis,
-) -> Result<()> {
+/// The worker says that its update ended without the new release. It may say so more than once, long after, and when it has
+/// already been back with the new one for a moment.
+pub fn worker_failed(tx: &Transaction<'_>, worker: WorkerId, number: u64, why: &str) -> Result<()> {
     let row = rows(tx)?.into_iter().find(|row| {
         row.follower.worker == worker
             && row.since.cast_unsigned() == number
-            && matches!(row.follower.progress, Some((Progress::Told, _)))
+            && (row.came
+                || match &row.follower.progress {
+                    Some((Progress::Told, _)) => true,
+                    Some((Progress::Failed, before)) => before.as_deref() != Some(&*shortened(why)),
+                    _ => false,
+                })
     });
     match row {
-        Some(row) => park(tx, &row, FAILED, why, steady),
+        Some(row) => fail(tx, &row, why),
         None => Ok(()),
     }
 }
@@ -557,6 +685,9 @@ mod tests {
     struct Fx {
         _dir: tempfile::TempDir,
         store: Store,
+        /// Since when the workers can run jobs, and whether none is connected.
+        able: std::cell::Cell<Option<UnixMillis>>,
+        away: std::cell::Cell<bool>,
     }
 
     fn version(text: &str) -> Version {
@@ -567,7 +698,12 @@ mod tests {
         fn new() -> Fx {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(dir.path().join(METADATA_FILE), Durability::Normal).unwrap();
-            let fx = Fx { _dir: dir, store };
+            let fx = Fx {
+                _dir: dir,
+                store,
+                able: std::cell::Cell::new(Some(UnixMillis(i64::MAX))),
+                away: std::cell::Cell::default(),
+            };
             fx.write(|tx| {
                 tx.execute(
                     "INSERT INTO pools(id, name, kind, created_ms) VALUES (?1, 'shared', 1, 1)",
@@ -611,6 +747,10 @@ mod tests {
 
         /// As the dispatcher does it, with every worker connected.
         fn step(&self, minutes: i64) -> Option<(WorkerId, u64)> {
+            self.advance(minutes).map(|tell| (tell.worker, tell.number))
+        }
+
+        fn advance(&self, minutes: i64) -> Option<Tell> {
             let online = self.all();
             let steady = UnixMillis(minutes * 60_000);
             if !self.due(minutes) {
@@ -626,9 +766,14 @@ mod tests {
             })
         }
 
-        fn all(&self) -> Vec<WorkerId> {
+        fn all(&self) -> Vec<Online> {
             let all = self.store.read(followers).unwrap();
-            all.iter().map(|f| f.worker).collect()
+            let online = |worker| Online {
+                worker,
+                able: self.able.get(),
+            };
+            let all = all.iter().map(|f| online(f.worker)).collect();
+            if self.away.get() { Vec::new() } else { all }
         }
 
         fn due(&self, minutes: i64) -> bool {
@@ -722,9 +867,9 @@ mod tests {
         );
         fx.step(0);
         let (_, number) = fx.step(1).unwrap();
-        fx.write(move |tx| worker_failed(tx, a, number + 1, "from before", UnixMillis(2)));
+        fx.write(move |tx| worker_failed(tx, a, number + 1, "from before"));
         assert_eq!(fx.progress(a), Some(Progress::Told));
-        fx.write(move |tx| worker_failed(tx, a, number, "it does not start", UnixMillis(2)));
+        fx.write(move |tx| worker_failed(tx, a, number, "it does not start"));
         assert!(!fx.drained(a), "it takes jobs again");
         for minutes in [3, 10_000] {
             assert_eq!(fx.step(minutes), None);
@@ -775,9 +920,172 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_worker_that_connected_and_was_taken_back_then_ends_the_series() {
+        let fx = Fx::new();
+        let (a, b) = (
+            fx.worker("a", "sentinel 1.0.0", true),
+            fx.worker("b", "sentinel 1.0.0", true),
+        );
+        fx.step(0);
+        let (_, number) = fx.step(1).unwrap();
+        // The link connects before the container runtime has answered. The installer waits for both, and goes back.
+        fx.runs(a, "sentinel 1.1.0");
+        fx.step(2);
+        fx.runs(a, "sentinel 1.0.0");
+        fx.write(move |tx| worker_failed(tx, a, number, "no Podman"));
+        let told: Vec<_> = (4..8).filter_map(|minute| fx.step(minute)).collect();
+        assert_eq!(
+            (fx.progress(a), told),
+            (Some(Progress::Failed), vec![]),
+            "nobody is told after it, {b} neither"
+        );
+    }
+
+    #[test]
+    fn a_worker_is_done_only_when_it_runs_the_version_and_can_run_jobs() {
+        let fx = Fx::new();
+        let (a, b) = (
+            fx.worker("a", "sentinel 1.0.0", true),
+            fx.worker("b", "sentinel 1.0.0", true),
+        );
+        fx.step(0);
+        let (_, number) = fx.step(1).unwrap();
+        fx.runs(a, "sentinel 1.1.0");
+        // None that is able, and one that was so in the session before.
+        for able in [None, Some(UnixMillis(0))] {
+            fx.able.set(able);
+            assert!(!fx.due(2));
+            assert_eq!(
+                (fx.progress(a), fx.progress(b)),
+                (Some(Progress::Told), None)
+            );
+        }
+        fx.able.set(Some(UnixMillis(120_000)));
+        fx.step(3);
+        assert_eq!((fx.progress(a), fx.drained(a)), (None, false));
+        assert_eq!(fx.progress(b), Some(Progress::Drains), "the next one");
+        // Its installer went back all the same. That counts before the worker says why, and then it says why.
+        fx.runs(a, "sentinel 1.0.0");
+        fx.step(4);
+        assert_eq!(fx.progress(a), Some(Progress::Failed));
+        fx.write(move |tx| worker_failed(tx, a, number, "no Podman"));
+        let all = fx.store.read(followers).unwrap();
+        let why = all.into_iter().find(|f| f.worker == a).unwrap().progress;
+        assert_eq!(why, Some((Progress::Failed, Some("no Podman".into()))));
+
+        let fx = Fx::new();
+        let a = fx.worker("a", "sentinel 1.0.0", true);
+        fx.step(0);
+        fx.step(1);
+        fx.runs(a, "sentinel 1.1.0");
+        fx.able.set(None);
+        fx.step(46);
+        assert_eq!(fx.progress(a), Some(Progress::Failed), "it has to, in time");
+    }
+
+    #[test]
+    fn a_worker_is_told_to_try_again_only_because_of_a_person() {
+        let fx = Fx::new();
+        let a = fx.worker("a", "sentinel 1.0.0", true);
+        fx.step(0);
+        let told = fx.advance(1).unwrap();
+        assert!(!told.again);
+        fx.write(move |tx| worker_failed(tx, a, told.number, "no"));
+        fx.write(|tx| ask_workers(tx, Authority::HostLocal));
+        fx.step(2);
+        assert!(fx.advance(3).unwrap().again);
+        let asked: i64 = fx
+            .store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM auth_audit WHERE event = ?1",
+                    [Event::WorkersUpdateAsked as i64],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(asked, 1, "the log of the platform has it");
+    }
+
+    #[test]
+    fn a_worker_that_was_away_is_not_said_to_be_busy() {
+        let fx = Fx::new();
+        let a = fx.worker("a", "sentinel 1.0.0", true);
+        fx.step(0);
+        fx.away.set(true);
+        fx.step(120);
+        let all = fx.store.read(followers).unwrap();
+        let why = all.into_iter().find(|f| f.worker == a).unwrap().progress;
+        assert_eq!(
+            why,
+            Some((Progress::Later, Some("it was not connected".into())))
+        );
+    }
+
+    #[test]
+    fn a_worker_that_is_being_updated_gets_no_work_and_no_key() {
+        let fx = Fx::new();
+        let a = fx.worker("a", "sentinel 1.0.0", true);
+        fx.step(0);
+        fx.step(1).unwrap();
+        let undrain = || {
+            let writer = fx.store.writer();
+            writer.write(move |tx| workers::undrain(tx, Authority::HostLocal, a))
+        };
+        assert_matches!(undrain(), Err(Error::InvalidInput(why)) if why.contains("update"));
+        assert!(fx.drained(a));
+        fx.busy(a, true);
+        let ask = || {
+            fx.store.writer().write(move |tx| {
+                let who = Authority::HostLocal;
+                crate::windows_images::ask(tx, who, None, a, false, UnixMillis(9))
+            })
+        };
+        assert_matches!(ask(), Err(Error::InvalidInput(why)) if why.contains("update"));
+        let give = || fx.write(move |tx| crate::windows_images::give(tx, a, UnixMillis(9)));
+        assert!(!give(), "the key waits");
+        fx.runs(a, "sentinel 1.1.0");
+        fx.step(2);
+        assert!(give());
+        undrain().unwrap();
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_read_keeps_no_other_worker_from_following() {
+        let fx = Fx::new();
+        let b = fx.worker("b", "sentinel 1.0.0", true);
+        fx.write(|tx| {
+            tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+            tx.execute(
+                "INSERT INTO workers(id, pool_id, fingerprint, name, arch, capabilities, protocol, enrolled_ms, software)
+                 SELECT x'00', pool_id, zeroblob(32), 'a', arch, capabilities, protocol, enrolled_ms, software FROM workers",
+                [],
+            )?;
+            Ok(())
+        });
+        fx.step(0);
+        assert_eq!(fx.step(1).unwrap().0, b);
+    }
+
+    #[test]
+    fn an_answer_from_before_a_backup_was_restored_answers_no_new_request() {
+        let fx = Fx::new();
+        fx.write(|tx| looked(tx, found("1.1.0"), UnixMillis(3)));
+        // What root wrote is no part of the database, so it can be of a request that the restored one has not seen.
+        fx.write(|tx| said(tx, &status(1, Phase::Done)));
+        fx.write(|tx| {
+            let who = Wants::Somebody(Authority::HostLocal);
+            ask(tx, who, &version("1.1.0"), &version("1.0.0"), UnixMillis(5))
+        });
+        let state = fx.store.read(state).unwrap();
+        assert!(state.asked.is_some() && state.answer().is_none());
+    }
+
     fn found(text: &str) -> Look {
         let found = Found {
             version: version(text),
+            date: "2027-01-31".into(),
             notes: "Faster.".into(),
             published_ms: Some(1),
             page: None,

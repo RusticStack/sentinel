@@ -25,12 +25,13 @@ pub fn stage(name: &str) -> Result<DropGuard<PathBuf, impl FnOnce(PathBuf) + use
     Ok(DropGuard::new(path, |path| drop(fs::remove_dir_all(path))))
 }
 
-/// An address that anybody on the way could change what comes from is taken only where the caller says so.
-pub fn agent(plain: bool) -> ureq::Agent {
+/// An address that anybody on the way could change what comes from is taken only where the caller says so, and so is being
+/// sent on to another one.
+pub fn agent(plain: bool, redirects: u32) -> ureq::Agent {
     ureq::Agent::new_with_config(
         sentinel::client::agent_config()
             .https_only(!plain)
-            .max_redirects(3)
+            .max_redirects(redirects)
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_global(Some(Duration::from_secs(1800)))
             .build(),
@@ -72,9 +73,8 @@ pub fn download(
     }
     let found = hex(digest.finish().as_ref());
     if found != sha256 {
-        return Err(failed(format!(
-            "it does not match the published digest (expected {sha256}, got {found})"
-        )));
+        // Without the digest of what came: whoever reads this may have no business knowing what is at an address.
+        return Err(failed("it does not match the published digest".to_owned()));
     }
     Ok(())
 }

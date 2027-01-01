@@ -333,6 +333,7 @@ fn capacity() -> Capacity {
 struct Requests {
     /// The directory that the unit gives the service. None without the unit.
     dir: Option<std::path::PathBuf>,
+    /// The directory where root says how updates went.
     said: std::path::PathBuf,
     unit: std::path::PathBuf,
     heard: std::sync::Mutex<Heard>,
@@ -349,7 +350,7 @@ impl Requests {
     fn new() -> Requests {
         Requests {
             dir: std::env::var_os("RUNTIME_DIRECTORY").map(Into::into),
-            said: "/var/lib/sentinel-worker-update/status.json".into(),
+            said: "/var/lib/sentinel-worker-update".into(),
             unit: std::path::Path::new("/etc/systemd/system")
                 .join(sentinel_protocol::update::WORKER_UNIT),
             heard: std::sync::Mutex::default(),
@@ -362,17 +363,16 @@ impl Requests {
 }
 
 impl sentinel_worker::executor::Updater for Requests {
-    fn ask(&self, number: u64, version: sentinel_protocol::update::Version) {
+    fn ask(&self, request: sentinel_protocol::update::Request) {
         let Some(dir) = &self.dir else { return };
-        tracing::info!(event = "update_asked", %version, "the controller wants this release here");
-        let request = sentinel_protocol::update::Request { number, version };
+        tracing::info!(event = "update_asked", version = %request.version, "the controller wants this release here");
         if let Err(error) =
             crate::update::ask::leave(&dir.join(crate::update::ask::REQUEST), &request)
         {
             tracing::warn!(event = "update_not_asked", %error);
             let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
             heard.ended = Some(sentinel_protocol::update::Ended {
-                number,
+                number: request.number,
                 reason: format!("the worker cannot ask its machine for it: {error}"),
             });
         }
@@ -381,13 +381,14 @@ impl sentinel_worker::executor::Updater for Requests {
     fn ended(&self) -> Option<sentinel_protocol::update::Ended> {
         use sentinel_protocol::update::{Ended, Phase};
         let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        // A file that is replaced there changes the directory.
         let at = fs::metadata(&self.said)
             .and_then(|found| found.modified())
             .ok();
         if at.is_some() && at != heard.at {
             heard.at = at;
-            let said = self.said.parent().and_then(crate::update::ask::read);
-            heard.ended = said.and_then(|status| {
+            let newest = crate::update::ask::answers(&self.said).max_by_key(|said| said.request);
+            heard.ended = newest.and_then(|status| {
                 let failed = matches!(status.phase, Phase::Refused | Phase::Failed);
                 let number = status.request.filter(|_| failed)?;
                 Some(Ended {

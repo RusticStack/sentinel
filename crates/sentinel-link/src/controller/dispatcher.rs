@@ -9,7 +9,11 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, UnixMillis, WorkerId};
-use sentinel_protocol::{negotiate::MAX_CANCEL_PUSH, update::SELF_UPDATE, windows::WINDOWS_IMAGES};
+use sentinel_protocol::{
+    negotiate::MAX_CANCEL_PUSH,
+    update::{Request, SELF_UPDATE},
+    windows::WINDOWS_IMAGES,
+};
 use sentinel_store::{
     Wake, approvals, dispatch, locks, settings::UpdateMode, sweep::Swept, updates, windows_images,
     windows_key, workers,
@@ -319,13 +323,17 @@ impl Inner {
         }
         *at = Instant::now() + FOLLOW_INTERVAL;
         drop(at);
-        let online: Vec<WorkerId> = self
+        let online: Vec<updates::Online> = self
             .fleet
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .filter(|(_, peer)| peer.protocol >= SELF_UPDATE)
-            .map(|(worker, _)| *worker)
+            .map(|(worker, peer)| updates::Online {
+                worker: *worker,
+                // One that cannot run jobs states no cores.
+                able: (peer.ranked() && peer.cpu_millis > 0).then_some(peer.since),
+            })
             .collect();
         let follow = self.store.settings().updates.mode != UpdateMode::Off;
         let now = UnixMillis::steady();
@@ -348,15 +356,20 @@ impl Inner {
             };
             updates::advance(tx, target, now)
         });
-        let (worker, number) = match told {
+        let updates::Tell {
+            worker,
+            number,
+            again,
+        } = match told {
             Ok(Some(told)) => told,
             Ok(None) => return,
             Err(e) => return self.failed(false, "worker updates", &e),
         };
-        let message = session::ServerMessage::Update {
+        let message = session::ServerMessage::Update(Request {
             number,
             version: version.clone(),
-        };
+            again,
+        });
         // Any other failure may have come after the worker had it. Then it comes back with the version, or says why not.
         let sent = self
             .peer(worker)

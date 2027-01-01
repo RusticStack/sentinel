@@ -45,6 +45,7 @@ pub fn shown(c: &Connection, installed: &Version) -> Stored<Value> {
     let newest = state.found.as_ref().map(|found| {
         json!({
             "version": found.version,
+            "date": found.date,
             "notes": found.notes,
             "published_ms": found.published_ms,
             "page": found.page,
@@ -144,7 +145,7 @@ fn answer(state: &State) -> Route {
     // Without the unit of the updater, or without a signed manifest to hand to the workers, somebody does it by hand.
     shown["able"] = json!(machine.is_some_and(|machine| machine.able));
     shown["workers_follow"] = json!(machine.is_some_and(|machine| machine.signed));
-    shown["command"] = json!("sudo sentinel server update");
+    shown["command"] = json!(machine.and_then(|machine| machine.command));
     shown["workers_command"] = json!(UPGRADE_COMMAND);
     ok(shown)
 }
@@ -154,6 +155,8 @@ fn answer(state: &State) -> Route {
 pub struct Updater {
     /// Its systemd takes requests.
     pub able: bool,
+    /// What updates it by hand, where the installer put it. A container, for example, is replaced and not updated.
+    pub command: Option<&'static str>,
     /// The running release came with its signed manifest, so the workers can check what they are given.
     pub signed: bool,
     /// The time there, as `14:05`.
@@ -176,9 +179,15 @@ fn now(state: &State, request: &mut Request) -> Route {
     let who = admin::platform(state, request, true)?;
     let given = Final::read(request)?;
     if !state.updater.as_ref().is_some_and(|machine| machine.able) {
+        let command = state.updater.as_ref().and_then(|machine| machine.command);
         return Err(err(
             ErrorCode::Conflict,
-            "this installation cannot update itself yet: run `sudo sentinel server update` on the controller's machine once",
+            match command {
+                Some(command) => format!(
+                    "this installation cannot update itself yet: run `{command}` on the controller's machine once"
+                ),
+                None => "this installation was not made by the installer, so it is updated where it was set up (docs/upgrades.md)".to_owned(),
+            },
         ));
     }
     let found = state

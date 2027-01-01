@@ -3101,11 +3101,12 @@ impl Executor for Follows {
     fn no_spec(&self, _: AttemptId) {}
     fn log_acked(&self, _: AttemptId, _: u64) {}
     fn log_refused(&self, _: AttemptId) {}
-    fn update(&self, number: u64, version: sentinel_protocol::update::Version) {
+    fn update(&self, request: sentinel_protocol::update::Request) {
+        assert!(!request.again, "nobody pressed a button");
         self.told
             .lock()
             .unwrap()
-            .push((number, version.to_string()));
+            .push((request.number, request.version.to_string()));
     }
     fn update_ended(&self) -> Option<sentinel_protocol::update::Ended> {
         self.ended.lock().unwrap().clone()

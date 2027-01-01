@@ -288,15 +288,8 @@ impl SessionHandler for Inner {
     }
 
     fn update_ended(&self, worker: WorkerId, ended: sentinel_protocol::update::Ended) {
-        let _ = self.write(move |tx| {
-            updates::worker_failed(
-                tx,
-                worker,
-                ended.number,
-                &ended.reason,
-                UnixMillis::steady(),
-            )
-        });
+        let _ =
+            self.write(move |tx| updates::worker_failed(tx, worker, ended.number, &ended.reason));
     }
 
     fn abandoned(&self, worker: WorkerId, attempt: AttemptId, fence: Fence) {

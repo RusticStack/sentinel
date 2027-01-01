@@ -1036,6 +1036,7 @@ pub fn drain(
 /// Also ends what held the worker off: somebody has looked at it.
 pub fn undrain(tx: &Transaction<'_>, authority: Authority, worker: WorkerId) -> Result<()> {
     authority.require_platform(tx)?;
+    crate::updates::not_told_yet(tx, worker)?;
     let changed = tx.prepare_cached(
         "UPDATE workers SET drain_ms = NULL, faults = 0, fault_ms = NULL, fault_tenant = NULL, held_off_until_ms = NULL
          WHERE id = ?1 AND revoked_ms IS NULL AND (drain_ms IS NOT NULL OR faults > 0)")?.execute(

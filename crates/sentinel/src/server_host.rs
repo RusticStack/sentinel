@@ -69,7 +69,7 @@ pub fn run(command: ServerHostCommand) -> Result<()> {
     let updates = matches!(command, ServerHostCommand::Update(_));
     let _lock = host::claim(&layout, &host, !updates)?;
     match command {
-        ServerHostCommand::Update(args) => update::update(&layout, &host, &args),
+        ServerHostCommand::Update(args) => update::update(&layout, &mut host, &args),
         ServerHostCommand::Install(args) => install(&layout, &mut host, &source(&layout)?, &args),
         ServerHostCommand::Upgrade => {
             release::installed(&layout)?;
@@ -294,7 +294,9 @@ fn install(
             host,
             &["systemctl", "enable", "--quiet", SERVICE, WEB_SERVICE],
         )?;
-        Controller.start(layout, host)?;
+        Controller
+            .start(layout, host)
+            .map_err(|failure| Failure::failed(failure.message))?;
         release::await_requests(layout, host)?;
         if args.caddy {
             state.set(layout, State::PROXY, "caddy")?;
@@ -443,6 +445,11 @@ fn reads(
     })
 }
 
+/// The copy of the database on its way back. While it is there, the database itself may lack its log.
+fn restoring(layout: &Layout) -> PathBuf {
+    layout.data.join(format!("{METADATA_FILE}.restoring"))
+}
+
 /// Puts back the copy of the database that the last migration made before it ran. The database it replaces stays beside
 /// it. The controller must not run.
 fn unmigrate(layout: &Layout) -> Result<()> {
@@ -453,27 +460,45 @@ fn unmigrate(layout: &Layout) -> Result<()> {
             database.display()
         )));
     };
+    host::rename(&copy, &restoring(layout)).map_err(at("put back", &copy))?;
+    put_back(layout)?;
+    say(
+        "database",
+        format_args!("as it was before the upgrade (schema {version})"),
+    );
+    Ok(())
+}
+
+/// Every step of it can be the last before the machine goes off, and the first after that.
+fn put_back(layout: &Layout) -> Result<()> {
+    let database = layout.data.join(METADATA_FILE);
     let beside = |suffix: &str| {
         let mut path = database.clone().into_os_string();
         path.push(suffix);
         PathBuf::from(path)
     };
     // The log belongs to the database it was written for: applied to the copy, it would corrupt it.
-    for suffix in ["-wal", "-shm", ""] {
-        match fs::rename(beside(suffix), beside(&format!(".discarded{suffix}"))) {
+    for suffix in ["-wal", "-shm"] {
+        match host::rename(&beside(suffix), &beside(&format!(".discarded{suffix}"))) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 return Err(at("set aside", &beside(suffix))(error));
             }
             _ => {}
         }
     }
-    fs::rename(&copy, &database).map_err(at("put back", &copy))?;
+    // A link and not a move: a controller that starts in between would make a new database where there is none.
+    let discarded = beside(".discarded");
+    let _ = fs::remove_file(&discarded);
+    match fs::hard_link(&database, &discarded) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(at("set aside", &database)(error));
+        }
+        _ => {}
+    }
+    host::rename(&restoring(layout), &database).map_err(at("put back", &database))?;
     say(
         "database",
-        format_args!(
-            "as it was before the upgrade (schema {version}); the other one is {}",
-            beside(".discarded").display()
-        ),
+        format_args!("the one of the newer release is {}", discarded.display()),
     );
     Ok(())
 }
@@ -502,7 +527,10 @@ impl Service for Controller {
     }
 
     fn start(&self, _: &Layout, host: &mut dyn Host) -> Result<()> {
-        must(host, &["systemctl", "start", "--no-block", SERVICE])?;
+        // Both before waiting for either: whoever stops the waiting wants the web interface to run too.
+        for service in PRODUCT.services {
+            must(host, &["systemctl", "start", "--no-block", service])?;
+        }
         let mut told = String::new();
         let started = release::wait(host, START_LIMIT, |host| {
             let shown = release::show(host, SERVICE);
@@ -518,8 +546,14 @@ impl Service for Controller {
             }
             None
         });
-        up(SERVICE, started, host)?;
-        must(host, &["systemctl", "start", "--no-block", WEB_SERVICE])?;
+        if let Err(failure) = up(SERVICE, started, host) {
+            let serves = release::show(host, SERVICE).state == "active";
+            return Err(if serves {
+                Failure::not_ready(failure.message)
+            } else {
+                failure
+            });
+        }
         let health = format!("http://{WEB}/healthz");
         let started = release::wait(host, WEB_LIMIT, |host| {
             let shown = release::show(host, WEB_SERVICE);
@@ -528,11 +562,25 @@ impl Service for Controller {
             }
             (shown.state == "active" && host.answers(&health)).then_some(Ok(()))
         });
-        up(WEB_SERVICE, started, host)
+        // The controller has taken webhooks and the results of jobs by now.
+        up(WEB_SERVICE, started, host).map_err(|failure| Failure::not_ready(failure.message))
     }
 
-    /// A release that failed after it migrated the database never served, so nothing is lost with the copy.
-    fn take_back(&self, layout: &Layout, host: &mut dyn Host, old: &str) -> Result<()> {
+    /// The release before can read the database only as it was before the migration, without what was written since.
+    fn loses(&self, layout: &Layout, host: &mut dyn Host, old: &str) -> bool {
+        matches!(reads(layout, host, old), Err(bad) if bad.migrated)
+    }
+
+    fn take_back(
+        &self,
+        layout: &Layout,
+        host: &mut dyn Host,
+        old: &str,
+        again: bool,
+    ) -> Result<()> {
+        if again && restoring(layout).exists() {
+            return put_back(layout);
+        }
         match reads(layout, host, old) {
             Err(bad) if bad.migrated => unmigrate(layout),
             // Its start says what is wrong, if anything is.
@@ -562,12 +610,14 @@ fn up(
 }
 
 fn upgrade_to(layout: &Layout, host: &mut dyn Host, source: &Path) -> Result<()> {
+    release::settle(layout, host, &Controller)?;
     let new = release::place(layout, source, PACKAGE)?;
     release::upgrade(layout, host, &Controller, &new)
 }
 
 fn rollback(layout: &Layout, host: &mut dyn Host, args: &RollbackArgs) -> Result<()> {
     release::installed(layout)?;
+    release::settle(layout, host, &Controller)?;
     if let Some(previous) = layout.linked("previous")
         && let Err(Unreadable { why, migrated }) = reads(layout, host, &previous)
     {

@@ -7,6 +7,7 @@ use sentinel_protocol::update::{Phase, Request, Version};
 use crate::{
     cli::UpdateArgs,
     host::{Failure, Host, Layout, Result, at, go_on, release, say},
+    server_host::Controller,
     update::{
         Origin,
         ask::{self, Journal},
@@ -16,31 +17,18 @@ use crate::{
     },
 };
 
-pub fn update(layout: &Layout, host: &dyn Host, args: &UpdateArgs) -> Result<()> {
+pub fn update(layout: &Layout, host: &mut dyn Host, args: &UpdateArgs) -> Result<()> {
+    // Before anything can go wrong: while the request lies there, the unit that waits for it starts this again and again.
+    let request = if args.asked {
+        ask::take(&layout.data.join(ask::REQUEST))?
+    } else {
+        None
+    };
     release::installed(layout)?;
-    let installed = layout
-        .linked("current")
-        .and_then(|release| version_of(&release))
-        .ok_or_else(|| {
-            Failure::failed("the installed release is missing; uninstall and install again")
-        })?;
     if args.check {
-        let origin = origin(layout)?;
-        let github = Github::new(&origin);
-        let found = find(&github, &installed, args.version.as_ref())?;
-        let (manifest, ..) = github.manifest(&found)?;
-        let package = manifest.package("server", std::env::consts::ARCH)?;
-        say(
-            "newer",
-            format_args!(
-                "{} can be installed over {installed}: signed, {} MB. `sudo sentinel server update` does it",
-                found.version,
-                package.bytes.div_ceil(1_000_000)
-            ),
-        );
-        return Ok(());
+        return check(layout, args);
     }
-    let alone = ask::alone(&layout.updates())?;
+    let (alone, installed) = ask::prepare(layout, host, &Controller, request.as_ref())?;
     if !args.asked {
         // There is somebody to read what is wrong, so it is written down only from here on.
         let origin = origin(layout)?;
@@ -51,18 +39,48 @@ pub fn update(layout: &Layout, host: &dyn Host, args: &UpdateArgs) -> Result<()>
             install(host, &origin, &github, &found, journal)
         });
     }
-    let Some(Request { number, version }) = ask::take(&layout.data.join(ask::REQUEST))? else {
+    let Some(request) = request else {
         say("update", "nobody has asked for one");
         return Ok(());
     };
+    let Request {
+        number,
+        version,
+        again,
+    } = request;
     let journal = Journal::begin(&layout.updates(), alone, Some(number), version.clone())?;
     journal.keep(host, |journal| {
         forward(&installed, &version, true)?;
+        journal.may(again)?;
         let origin = origin(layout)?;
         let github = Github::new(&origin);
         let found = github.release(&version)?;
         install(host, &origin, &github, &found, journal)
     })
+}
+
+fn check(layout: &Layout, args: &UpdateArgs) -> Result<()> {
+    let installed = layout
+        .linked("current")
+        .and_then(|release| version_of(&release))
+        .ok_or_else(|| {
+            Failure::refused("the installed release is missing; uninstall and install again")
+        })?;
+    let origin = origin(layout)?;
+    let github = Github::new(&origin);
+    let found = find(&github, &installed, args.version.as_ref())?;
+    let (manifest, ..) = github.manifest(&found)?;
+    let package = manifest.package("server", std::env::consts::ARCH)?;
+    say(
+        "newer",
+        format_args!(
+            "{} of {} can be installed over {installed}: signed, {} MB. `sudo sentinel server update` does it",
+            found.version,
+            manifest.date,
+            package.bytes.div_ceil(1_000_000)
+        ),
+    );
+    Ok(())
 }
 
 fn origin(layout: &Layout) -> Result<Origin> {
@@ -101,7 +119,7 @@ fn install(
     let stage = package::stage("sentinel")?;
     let file = stage.join("server.tar.gz");
     package::download(
-        &package::agent(plain(origin)),
+        &package::agent(plain(origin), 3),
         found.asset(&package.file)?,
         &package.sha256,
         Some(package.bytes),
@@ -220,13 +238,14 @@ mod tests {
                 check: false,
                 asked,
             };
-            update(&self.layout, &Fake::default(), &args).map_err(|f| f.message)
+            update(&self.layout, &mut Fake::default(), &args).map_err(|f| f.message)
         }
 
         fn ask(&self, number: u64, version: &str) -> std::result::Result<(), String> {
             let request = Request {
                 number,
                 version: version.parse().unwrap(),
+                again: false,
             };
             ask::leave(&self.layout.data.join(ask::REQUEST), &request).unwrap();
             self.run(None, true)
@@ -337,6 +356,26 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_meets_another_update_does_not_stay() {
+        let fx = fx(INSTALLS);
+        let _other = ask::alone(&fx.layout.updates())
+            .map_err(|f| f.message)
+            .unwrap();
+        fx.ask(1, "1.1.0").unwrap_err();
+        assert!(
+            !fx.layout.data.join(ask::REQUEST).exists(),
+            "the path unit starts the service again and again, until systemd gives both up"
+        );
+        let answer = ask::answers(&fx.layout.updates()).next().unwrap();
+        assert_eq!((answer.request, answer.phase), (Some(1), Phase::Refused));
+        assert!(
+            answer.message.contains("another update"),
+            "{}",
+            answer.message
+        );
+    }
+
+    #[test]
     fn a_release_that_did_not_come_up_is_remembered() {
         let fx = fx("echo 'the service did not start' >&2; exit 1");
         assert!(fx.ask(3, "1.1.0").is_err());
@@ -346,5 +385,18 @@ mod tests {
             (Phase::Failed, "the service did not start")
         );
         assert_eq!(status.avoid, Some("1.1.0".parse().unwrap()));
+        let told = fx.ask(4, "1.1.0").unwrap_err();
+        assert!(told.contains("only when a person asks"), "{told}");
+    }
+
+    #[test]
+    fn a_release_that_stays_without_its_web_interface_says_what_is_missing() {
+        let fx = fx("echo 'the web interface does not start' >&2; exit 4");
+        assert!(fx.ask(3, "1.1.0").is_err());
+        let status = fx.status();
+        assert_eq!(
+            (status.phase, &*status.message, status.avoid),
+            (Phase::Done, "the web interface does not start", None)
+        );
     }
 }

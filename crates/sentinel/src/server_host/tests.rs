@@ -391,6 +391,199 @@ fn a_check_that_fails_for_another_reason_never_brings_an_old_copy_back() {
 }
 
 #[test]
+fn an_upgrade_that_is_interrupted_starts_the_web_interface_again_too() {
+    let (dir, layout, source) = machine();
+    ok(install(&layout, &mut up(), &source, &args(false)));
+    let mut host = up();
+    // No service is up at the first look.
+    host.answers.insert(
+        0,
+        ("systemctl show", true, "ActiveState=activating\n".into()),
+    );
+    host.interrupt_after = Some(40);
+    upgrade_to(&layout, &mut host, &package(dir.path(), "two")).unwrap_err();
+    let last = |what: &str| {
+        host.ran
+            .iter()
+            .rposition(|ran| ran.starts_with(what) && ran.contains(WEB_SERVICE))
+    };
+    assert!(last("systemctl stop").is_some());
+    assert!(
+        last("systemctl start") > last("systemctl stop"),
+        "{:?}",
+        host.ran
+    );
+}
+
+/// The release before, started to look at the database.
+fn checks(layout: &Layout, release: &str) -> &'static str {
+    format!(
+        "runuser -u sentinel-server -- {} admin upgrade check",
+        program(layout, release)
+    )
+    .leak()
+}
+
+#[test]
+fn a_controller_that_has_served_keeps_its_database_when_the_web_interface_does_not_come_up() {
+    for migrated in [true, false] {
+        let (dir, layout, source) = machine();
+        ok(install(&layout, &mut up(), &source, &args(false)));
+        let old = layout.linked("current").unwrap();
+        migrate(&layout);
+        let mut host = up().answer("journalctl", true, "its last words\n");
+        let web = (
+            "systemctl show sentinel-web",
+            true,
+            "ActiveState=failed\n".into(),
+        );
+        host.answers.insert(0, web);
+        if migrated {
+            let check = checks(&layout, &old);
+            host.answers.insert(0, (check, false, UNREADABLE.into()));
+        }
+        let failed = upgrade_to(&layout, &mut host, &package(dir.path(), "two")).unwrap_err();
+        assert!(
+            failed.message.contains("its last words"),
+            "{}",
+            failed.message
+        );
+        let database = fs::read_to_string(layout.data.join("metadata.sqlite")).unwrap();
+        assert_eq!(database, "new schema", "what it took is not thrown away");
+        let stays = layout.linked("current") != Some(old);
+        assert_eq!(
+            (stays, failed.code == 4),
+            (migrated, migrated),
+            "{}",
+            failed.message
+        );
+        assert!(!layout.prefix.join("switch.json").exists());
+    }
+}
+
+#[test]
+fn a_machine_that_goes_off_during_an_upgrade_has_one_release_or_the_other_afterwards() {
+    let marked = |layout: &Layout| {
+        fs::read_to_string(layout.unit(SERVICE))
+            .unwrap()
+            .contains("# of one")
+    };
+    for works in [true, false] {
+        let (mut kept, mut returned, mut step) = (0, 0, 0);
+        loop {
+            let (dir, layout, source) = machine();
+            ok(install(&layout, &mut up(), &source, &args(false)));
+            let old = layout.linked("current").unwrap();
+            let unit = fs::read_to_string(layout.unit(SERVICE)).unwrap();
+            fs::write(layout.unit(SERVICE), unit + "# of one\n").unwrap();
+            let two = package(dir.path(), "two");
+            let mut host = up();
+            host.dies_at = Some(step);
+            let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(upgrade_to(&layout, &mut host, &two));
+            }));
+            if died.is_ok() {
+                break;
+            }
+            let was_switched = layout.prefix.join("switch.json").exists();
+            let mut host = if works {
+                up()
+            } else {
+                Fake::default().answer("systemctl show", true, "ActiveState=failed\n")
+            };
+            ok(release::settle(&layout, &mut host, &Controller));
+            let now = layout.linked("current").unwrap();
+            assert_eq!(
+                marked(&layout),
+                now == old,
+                "the units of the other, at {step}"
+            );
+            assert!(layout.release(&now).join("bin/sentinel").exists());
+            assert!(!layout.prefix.join("switch.json").exists());
+            let status = crate::update::ask::read(&layout.updates());
+            if now == old {
+                returned += usize::from(was_switched);
+                let avoid = status.and_then(|status| status.avoid);
+                assert_eq!(avoid.is_some(), was_switched, "at {step}");
+            } else {
+                kept += 1;
+                // Without the marker it had come up before the machine went off.
+                assert!(works || !was_switched, "at {step}");
+                assert_eq!(status.is_some(), was_switched, "at {step}");
+                assert_eq!(status.and_then(|status| status.avoid), None);
+            }
+            // It is settled for good.
+            let mut host = Fake::default();
+            ok(release::settle(&layout, &mut host, &Controller));
+            assert!(host.ran.is_empty(), "{:?}", host.ran);
+            step += 1;
+        }
+        assert!(returned > 3 && (kept > 3) == works, "{returned} {kept}");
+    }
+}
+
+#[test]
+fn a_database_is_put_back_from_wherever_the_machine_went_off() {
+    for done in 0..4 {
+        let (_dir, layout, _) = machine();
+        migrate(&layout);
+        let at = |suffix: &str| layout.data.join(format!("metadata.sqlite{suffix}"));
+        fs::write(at(".v000"), "older still").unwrap();
+        fs::write(at(".discarded"), "of an upgrade long ago").unwrap();
+        fs::rename(at(".v001"), at(".restoring")).unwrap();
+        if done > 0 {
+            fs::rename(at("-wal"), at(".discarded-wal")).unwrap();
+        }
+        if done > 1 {
+            fs::remove_file(at(".discarded")).unwrap();
+            fs::hard_link(at(""), at(".discarded")).unwrap();
+        }
+        if done > 2 {
+            fs::rename(at(".restoring"), at("")).unwrap();
+        }
+        ok(Controller.take_back(&layout, &mut up(), "one", true));
+        let text = |suffix: &str| fs::read_to_string(at(suffix)).unwrap();
+        assert_eq!(
+            (&*text(""), &*text(".discarded")),
+            ("old schema", "new schema")
+        );
+        assert!(!at("-wal").exists() && !at(".restoring").exists());
+        assert!(at(".v000").exists());
+    }
+}
+
+#[test]
+fn a_package_that_cannot_be_put_in_place_is_refused_and_leaves_nothing() {
+    let (dir, layout, source) = machine();
+    ok(install(&layout, &mut up(), &source, &args(false)));
+    let two = package(dir.path(), "two");
+    let before = state(&layout.root);
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let unreadable = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+    fs::set_permissions(two.join("web/bin/node"), unreadable).unwrap();
+    let refused = upgrade_to(&layout, &mut up(), &two).unwrap_err();
+    assert_eq!(refused.code, 2, "{}", refused.message);
+    assert_eq!(state(&layout.root), before);
+}
+
+#[test]
+fn a_release_that_is_there_already_gets_its_signature() {
+    let (_dir, layout, source) = machine();
+    ok(install(&layout, &mut up(), &source, &args(false)));
+    for name in [manifest::FILE, manifest::SIGNATURE] {
+        fs::write(source.join(name), name).unwrap();
+    }
+    ok(upgrade_to(&layout, &mut up(), &source));
+    for name in [manifest::FILE, manifest::SIGNATURE] {
+        let path = layout.prefix.join("current").join(name);
+        assert_eq!(fs::read_to_string(path).unwrap(), name);
+    }
+}
+
+#[test]
 fn an_upgrade_that_migrates_and_then_fails_is_taken_back_with_the_database() {
     let (dir, layout, source) = machine();
     ok(install(&layout, &mut up(), &source, &args(false)));
@@ -403,8 +596,8 @@ fn an_upgrade_that_migrates_and_then_fails_is_taken_back_with_the_database() {
     host.answers
         .insert(0, ("runuser", false, UNREADABLE.into()));
     let refused = upgrade_to(&layout, &mut host, &two).unwrap_err();
-    assert_eq!(refused.code, 1, "{}", refused.message);
-    assert!(!host.did("systemctl stop"));
+    assert_eq!(refused.code, 2, "{}", refused.message);
+    assert!(!host.did("systemctl stop sentinel-server"));
     assert_eq!(layout.linked("current"), Some(old.clone()));
 
     // It starts, migrates and dies; the old release cannot read what it left.

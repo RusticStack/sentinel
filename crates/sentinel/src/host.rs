@@ -60,10 +60,12 @@ impl Failure {
         }
     }
 
-    /// The worker is installed and stays, but cannot take jobs yet.
+    pub const NOT_READY: u8 = 4;
+
+    /// It is installed and stays, but cannot do all of its work yet.
     pub fn not_ready(message: impl Into<String>) -> Self {
         Self {
-            code: 4,
+            code: Self::NOT_READY,
             message: message.into(),
         }
     }
@@ -85,14 +87,20 @@ pub fn claim(layout: &Layout, host: &dyn Host, alone: bool) -> Result<Option<fs:
     // What is installed is for every account to read and run; the few private files are given their mode explicitly.
     // SAFETY: `umask` has no preconditions and cannot fail.
     unsafe { libc::umask(0o022) };
+    let lock = if alone { lock(layout)? } else { None };
+    let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Release));
+    Ok(lock)
+}
+
+/// Nobody else installs, upgrades or removes this product until the file is closed.
+pub fn lock(layout: &Layout) -> Result<Option<fs::File>> {
     // The directory exists on every machine this can work on, so nothing is left behind.
-    let lock = alone.then(|| fs::File::open(&layout.units).ok()).flatten();
+    let lock = fs::File::open(&layout.units).ok();
     if let Some(Err(fs::TryLockError::WouldBlock)) = lock.as_ref().map(fs::File::try_lock) {
         return Err(Failure::refused(
             "another run of the installer is not finished",
         ));
     }
-    let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Release));
     Ok(lock)
 }
 
@@ -457,6 +465,8 @@ pub mod testing {
         pub taken: Vec<u16>,
         /// The command with this number fails.
         pub fail_at: Option<usize>,
+        /// At the command with this number the machine goes off: nothing of ours runs any more.
+        pub dies_at: Option<usize>,
     }
 
     impl Fake {
@@ -476,6 +486,9 @@ pub mod testing {
         }
         fn run(&mut self, command: &[&str]) -> Ran {
             let line = command.join(" ");
+            if self.dies_at == Some(self.ran.len()) {
+                std::panic::resume_unwind(Box::new("the machine went off"));
+            }
             if self.fail_at == Some(self.ran.len()) {
                 self.ran.push(line);
                 return Ran {

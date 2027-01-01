@@ -312,6 +312,7 @@ fn start(
     );
     let updater = sentinel_api::Updater {
         able: places.unit.exists(),
+        command: updates::command(),
         signed: signed.is_some(),
         clock: updates::clock,
     };

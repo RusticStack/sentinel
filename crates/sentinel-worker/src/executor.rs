@@ -783,7 +783,7 @@ impl Watch {
 
 /// What updates the program on this machine: not the worker, which has no right to.
 pub trait Updater: Send + Sync {
-    fn ask(&self, number: u64, version: sentinel_protocol::update::Version);
+    fn ask(&self, request: sentinel_protocol::update::Request);
     /// How the last update ended, if not with the new release. Asked with every heartbeat.
     fn ended(&self) -> Option<sentinel_protocol::update::Ended>;
 }
@@ -2900,9 +2900,9 @@ impl LinkExecutor for Executor {
         }
     }
 
-    fn update(&self, number: u64, version: sentinel_protocol::update::Version) {
+    fn update(&self, request: sentinel_protocol::update::Request) {
         if let Some(updater) = self.updater.get() {
-            updater.ask(number, version);
+            updater.ask(request);
         }
     }
 

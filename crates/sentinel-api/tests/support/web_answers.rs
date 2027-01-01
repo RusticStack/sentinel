@@ -350,6 +350,7 @@ impl World {
                 let version = |text: &str| text.parse::<sentinel_protocol::update::Version>().unwrap();
                 let found = sentinel_store::updates::Found {
                     version: version("99.0.0"),
+                    date: "2027-01-31".into(),
                     notes: "Faster.".into(),
                     published_ms: Some(now),
                     page: Some("https://github.com/account/widget/releases/tag/v99.0.0".into()),

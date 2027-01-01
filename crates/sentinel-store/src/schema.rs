@@ -89,7 +89,7 @@ pub(crate) mod tests {
         "14db240b0d700489e4a68bb27549de357d49dd616bd53a6904085a257577932b",
         "4151a3f9057ff6c3e254a060f8f0b018eb0c984d52bbf5216db16d61d184bef6",
         "77a0208c6dd3fc8b16c2735d6b713967d383cd570031421c18bc180d2fed7f11",
-        "d12450e36381f0ee5f6a1d3d833ece372641a9c455882b1177fe8cd6516bf34b",
+        "5e6c109ae42faa8567bcd61fbc48a4f13887638b02e6728e050fd17bb3437e31",
     ];
 
     fn hashes(migrations: &[&str]) -> Vec<String> {

@@ -21,6 +21,8 @@ struct Head {
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     pub version: Version,
+    /// The day it was made on, as `2027-01-31`.
+    pub date: String,
     artifacts: Vec<Artifact>,
 }
 
@@ -55,7 +57,13 @@ impl Manifest {
                 "{FILE} is of a format that this version does not know. Upgrade by hand, or through a release in between"
             )));
         }
-        serde_json::from_slice(bytes).map_err(|_| unreadable())
+        let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| unreadable())?;
+        let is_day = manifest.date.len() == 10
+            && manifest.date.bytes().enumerate().all(|(at, b)| match at {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            });
+        is_day.then_some(manifest).ok_or_else(unreadable)
     }
 
     /// The Linux package of `kind` for `arch`.
@@ -165,7 +173,7 @@ pub mod testing {
             })
             .collect();
         serde_json::json!({
-            "schema": "sentinel.release/1", "version": version, "commit": "0".repeat(40), "artifacts": artifacts, "helpers": [],
+            "schema": "sentinel.release/1", "version": version, "date": "2013-02-27", "commit": "0".repeat(40), "artifacts": artifacts, "helpers": [],
         })
         .to_string()
     }

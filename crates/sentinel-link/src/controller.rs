@@ -126,6 +126,8 @@ struct Peer {
     addr: SocketAddr,
     pool: PoolId,
     generation: u64,
+    /// When the session began, by the steady clock.
+    since: UnixMillis,
     cpu_millis: i64,
     memory_bytes: i64,
     disk_bytes: AtomicI64,

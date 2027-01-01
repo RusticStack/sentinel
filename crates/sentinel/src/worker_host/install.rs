@@ -3,7 +3,7 @@
 use std::{
     fs,
     os::unix::fs::{MetadataExt, chown},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -28,7 +28,7 @@ use crate::{
         ask::{self, Journal},
         forward,
         manifest::{self, Manifest},
-        package, version_of,
+        package,
     },
 };
 
@@ -472,10 +472,10 @@ impl Service for Worker {
 }
 
 pub fn upgrade(layout: &Layout, host: &mut dyn Host, args: &UpgradeArgs) -> Result<()> {
-    let state = release::installed(layout)?;
     if args.asked {
-        return asked(layout, host, &state, &layout.root.join(REQUEST));
+        return asked(layout, host);
     }
+    let state = release::installed(layout)?;
     let Some(source) = &args.source else {
         return fetch(&state);
     };
@@ -487,6 +487,7 @@ pub fn upgrade(layout: &Layout, host: &mut dyn Host, args: &UpgradeArgs) -> Resu
             return Err(Failure::refused(packages::lacking(layout, &lacks)));
         }
     }
+    release::settle(layout, host, &Worker)?;
     let new = release::place(layout, source, PACKAGE)?;
     release::upgrade(layout, host, &Worker, &new)?;
     // The unit that has just started the worker sees to it that this stays.
@@ -509,11 +510,18 @@ struct Release {
 struct Archive {
     arch: String,
     sha256: String,
+    /// Another server's where the controller has a mirror.
     url: String,
 }
 
-/// What the controller hands out.
-fn offered(state: &State) -> Result<(Release, Archive)> {
+/// Where the controller that this machine was enrolled at has the package of this digest. An update that only the
+/// controller wants does not go where its answer says: that could be anywhere this machine reaches.
+fn archive(controller: &Controller, sha256: &str) -> String {
+    format!("{}/api/v1/worker/releases/{sha256}", controller.url)
+}
+
+/// What the controller hands out, and who it is.
+fn offered(state: &State) -> Result<(Controller, Release, Archive)> {
     let controller = Controller::new(state.get(State::URL).unwrap_or(""))?;
     let answer = controller.call(|agent| {
         agent
@@ -534,17 +542,17 @@ fn offered(state: &State) -> Result<(Release, Archive)> {
             ))
         })?;
     let archive = release.archives.swap_remove(at);
-    Ok((release, archive))
+    Ok((controller, release, archive))
 }
 
 /// Downloads the controller's release and lets it upgrade this machine itself: the new release knows its own unit. That
 /// it is the controller's is enough here, because somebody with root wants it now.
 fn fetch(state: &State) -> Result<()> {
-    let (release, archive) = offered(state)?;
+    let (_, release, archive) = offered(state)?;
     let stage = package::stage("sentinel-worker")?;
     let file = stage.join("worker.tar.gz");
     package::download(
-        &package::agent(true),
+        &package::agent(true, 3),
         &archive.url,
         &archive.sha256,
         None,
@@ -569,23 +577,27 @@ fn fetch(state: &State) -> Result<()> {
 
 /// Does what the worker, and through it the controller, asked for. Neither is believed: the controller names a version and
 /// hands the package out, and the signed manifest decides.
-fn asked(layout: &Layout, host: &dyn Host, state: &State, request: &Path) -> Result<()> {
-    let alone = ask::alone(&layout.updates())?;
-    let Some(Request { number, version }) = ask::take(request)? else {
+fn asked(layout: &Layout, host: &mut dyn Host) -> Result<()> {
+    // Before anything can go wrong: while the request lies there, the unit that waits for it starts this again and again.
+    let request = ask::take(&layout.root.join(REQUEST))?;
+    let state = release::installed(layout)?;
+    let (alone, installed) = ask::prepare(layout, host, &Worker, request.as_ref())?;
+    let Some(request) = request else {
         say("update", "nobody has asked for one");
         return Ok(());
     };
+    let Request {
+        number,
+        version,
+        again,
+    } = request;
     let journal = Journal::begin(&layout.updates(), alone, Some(number), version.clone())?;
     journal.keep(host, |journal| {
-        let installed = layout
-            .linked("current")
-            .and_then(|release| version_of(&release))
-            .ok_or_else(|| {
-                Failure::failed("the installed release is missing; uninstall and install again")
-            })?;
-        forward(&installed, &version, true)?;
+        // A candidate too: the administrator who chose it for the controller chose it for its workers.
+        forward(&installed, &version, false)?;
+        journal.may(again)?;
         let origin = Origin::read(&layout.conf).map_err(Failure::refused)?;
-        let (release, archive) = offered(state)?;
+        let (controller, release, _) = offered(&state)?;
         let (Some(text), Some(signature)) = (release.manifest, release.signature) else {
             return Err(Failure::refused(
                 "the controller runs a build without a signed manifest. Run `sudo sentinel-worker upgrade` on this machine",
@@ -608,8 +620,8 @@ fn asked(layout: &Layout, host: &dyn Host, state: &State, request: &Path) -> Res
         // A controller on this machine itself may be reached without TLS, as at the enrollment.
         let plain = state.get(State::URL).is_some_and(|url| url.starts_with("http://"));
         package::download(
-            &package::agent(plain),
-            &archive.url,
+            &package::agent(plain, 0),
+            &archive(&controller, &signed.sha256),
             &signed.sha256,
             Some(signed.bytes),
             &file,
@@ -674,7 +686,7 @@ mod tests {
             )
     }
 
-    fn upgrade_to(layout: &Layout, host: &mut Fake, source: &Path) -> Result<()> {
+    fn upgrade_to(layout: &Layout, host: &mut Fake, source: &std::path::Path) -> Result<()> {
         upgrade(
             layout,
             host,
@@ -888,7 +900,7 @@ mod tests {
             );
             let release = serde_json::json!({
                 "version": version,
-                "archives": [{ "arch": ARCH, "sha256": digest, "url": format!("{address}/worker") }],
+                "archives": [{ "arch": ARCH, "sha256": digest, "url": format!("{address}/elsewhere") }],
                 "manifest": text,
                 "signature": text.map(|_| signature),
             });
@@ -897,13 +909,23 @@ mod tests {
                     "/api/v1/worker/release".into(),
                     release.to_string().into_bytes(),
                 ),
-                ("/worker".into(), package.to_vec()),
+                // Where the controller has it, whatever it says.
+                (
+                    format!(
+                        "/api/v1/worker/releases/{}",
+                        package::hex(
+                            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
+                        )
+                    ),
+                    package.to_vec(),
+                ),
             ];
         };
         let ask = |version: &str| {
             let asked = Request {
                 number: 1,
                 version: version.parse().unwrap(),
+                again: false,
             };
             ask::leave(&request, &asked).unwrap();
             let args = UpgradeArgs {
@@ -930,6 +952,14 @@ mod tests {
         let bad = package("exit 0");
         offer(Some(&text), &signature, "1.1.0", &bad);
         refused("1.1.0", "cannot download");
+        // As long as the signed one, and another: what came instead stays unsaid.
+        let mut changed = bytes.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        offer(Some(&text), &signature, "1.1.0", &changed);
+        refused("1.1.0", "does not match the published digest");
+        let said = ask::read(&layout.updates()).unwrap().message;
+        let found = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &changed);
+        assert!(!said.contains(&package::hex(found.as_ref())), "{said}");
         let own = manifest("1.1.0", &[("worker", ARCH, &bad)]);
         offer(Some(&own), &signature, "1.1.0", &bad);
         refused("1.1.0", "from no key");
@@ -945,13 +975,81 @@ mod tests {
         offer(Some(&older), &before, "1.1.0", &bytes);
         refused("1.1.0", "hands out 0.0.0");
         refused("0.0.0", "older");
-        refused("1.2.0-rc.1", "candidate");
+        refused("1.2.0-rc.1", "hands out 0.0.0");
 
-        offer(Some(&text), &signature, "1.1.0", &bytes);
-        ask("1.1.0").unwrap();
-        assert_eq!(
-            fs::read_to_string(&mark).unwrap(),
-            "worker upgrade --source\n"
-        );
+        // A candidate like any other: its controller runs it because its administrator chose it by name.
+        for version in ["1.1.0", "1.2.0-rc.1"] {
+            let (signature, text) = signed(version);
+            offer(Some(&text), &signature, version, &bytes);
+            ask(version).unwrap();
+            assert_eq!(
+                fs::read_to_string(&mark).unwrap(),
+                "worker upgrade --source\n"
+            );
+            fs::remove_file(&mark).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_release_that_somebody_went_back_from_is_not_installed_again_unasked() {
+        use crate::update::manifest::testing::{Signer, manifest, package, serve};
+        const ARCH: &str = std::env::consts::ARCH;
+        let (dir, layout, _) = machine();
+        let (signer, mark) = (Signer::new(), dir.path().join("mark"));
+        let key = format!("key = '{}'\n", signer.key());
+        fs::write(layout.conf.join("update.toml"), key).unwrap();
+        let bytes = package(&format!("echo ran >{}", mark.display()));
+        let text = manifest("1.1.0", &[("worker", ARCH, &bytes)]);
+        let (address, _files) = serve(|_| {
+            let release = serde_json::json!({
+                "version": "1.1.0",
+                "archives": [{ "arch": ARCH, "sha256": "", "url": "" }],
+                "manifest": text,
+                "signature": signer.sign(text.as_bytes()),
+            });
+            vec![
+                (
+                    "/api/v1/worker/release".into(),
+                    release.to_string().into_bytes(),
+                ),
+                (
+                    format!(
+                        "/api/v1/worker/releases/{}",
+                        package::hex(
+                            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref()
+                        )
+                    ),
+                    bytes.clone(),
+                ),
+            ]
+        });
+        let mut state = release::installed(&layout).map_err(|f| f.message).unwrap();
+        state
+            .set(&layout, State::URL, &address)
+            .map_err(|f| f.message)
+            .unwrap();
+        // What `sentinel-worker rollback` notes. The controller sees an older worker, and tells it to follow.
+        let version = |text: &str| Some(text.parse().unwrap());
+        ask::went_back(&layout.updates(), version("1.1.0"), version("0.0.1"));
+        let request = layout.root.join(REQUEST);
+        fs::create_dir_all(request.parent().unwrap()).unwrap();
+        let ask = |again| {
+            let asked = Request {
+                number: 1,
+                version: "1.1.0".parse().unwrap(),
+                again,
+            };
+            ask::leave(&request, &asked).unwrap();
+            let args = UpgradeArgs {
+                source: None,
+                asked: true,
+            };
+            upgrade(&layout, &mut Fake::default(), &args).map_err(|f| f.message)
+        };
+        let refused = ask(false).unwrap_err();
+        assert!(!mark.exists(), "the rollback lasted until the next look");
+        assert!(refused.contains("went back"), "{refused}");
+        ask(true).unwrap();
+        assert!(mark.exists(), "somebody pressed the button");
     }
 }

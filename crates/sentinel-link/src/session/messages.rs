@@ -462,10 +462,7 @@ pub enum ServerMessage {
         key: sentinel_protocol::secrets::SecretBytes,
     },
     /// Update yourself to this version, now that nothing runs. What it is made of, the worker's machine checks itself.
-    Update {
-        number: u64,
-        version: sentinel_protocol::update::Version,
-    },
+    Update(sentinel_protocol::update::Request),
 }
 
 /// A runner lease as the wire states it: what the worker needs to accept or refuse one, and nothing

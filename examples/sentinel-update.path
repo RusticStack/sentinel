@@ -7,6 +7,9 @@ Documentation=https://github.com/RusticStack/sentinel/blob/main/docs/upgrades.md
 [Path]
 # Exists, not changed: what was asked while this unit did not run is found too. The update takes the file away first.
 PathExists=/var/lib/sentinel/update-request
+# An upgrade that was cut off, for example by a power cut: the update ends it, one way or the other, at the next start of
+# the machine. An installer stops this unit while it is at work itself.
+PathExists=/opt/sentinel/switch.json
 
 [Install]
 WantedBy=paths.target

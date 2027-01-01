@@ -81,6 +81,13 @@ pub fn start(store: Arc<Store>, objects: Arc<Objects>, places: Places) -> Lane {
     })
 }
 
+/// What updates this controller by hand, if it is the one that the installer puts on a machine.
+pub fn command() -> Option<&'static str> {
+    std::env::current_exe()
+        .is_ok_and(|program| program.starts_with("/opt/sentinel/releases"))
+        .then_some("sudo sentinel server update")
+}
+
 pub fn installed() -> Version {
     env!("CARGO_PKG_VERSION")
         .parse()
@@ -199,12 +206,20 @@ impl Updates<'_> {
             Ok(origin) => origin,
             Err(why) => return Look::Failed(why),
         };
-        match Github::new(&origin).newest(self.installed.is_candidate(), etag) {
-            Ok(Newest::Unchanged) => Look::Unchanged,
-            Ok(Newest::None) => Look::Newest(None, None),
-            Ok(Newest::Found(found, etag)) => Look::Newest(
+        let github = Github::new(&origin);
+        let (found, etag) = match github.newest(self.installed.is_candidate(), etag) {
+            Ok(Newest::Unchanged) => return Look::Unchanged,
+            Ok(Newest::None) => return Look::Newest(None, None),
+            Ok(Newest::Found(found, etag)) => (found, etag),
+            Err(failure) => return Look::Failed(failure.message),
+        };
+        // What could not be installed is not offered, and the day is from under the signature: GitHub dates an old release
+        // that is put up again like a new one.
+        match github.manifest(&found) {
+            Ok((manifest, ..)) => Look::Newest(
                 Some(Found {
                     version: found.version,
+                    date: manifest.date,
                     notes: found.notes,
                     published_ms: found.published_ms,
                     page: found.page,
@@ -237,10 +252,27 @@ impl Updates<'_> {
 
     /// Takes over what root wrote. Returns whether that is news.
     fn listen(&self, store: &Store, state: &State, now: UnixMillis) -> Done<bool> {
+        // A request that met another update is answered beside that one.
+        if let Some(asked) = &state.asked
+            && state.answer().is_none()
+            && let Some(said) = ask::answers(&self.places.said).find(|said| {
+                said.request == Some(asked.number)
+                    && said.phase == Phase::Refused
+                    && said.at_ms >= asked.at.0
+            })
+        {
+            log(&said);
+            store.writer().write(move |tx| updates::said(tx, &said))?;
+            return Ok(true);
+        }
         let Some(mut said) = ask::read(&self.places.said) else {
             return Ok(false);
         };
         if !said.phase.is_over() && !(0..CUT_OFF_MS).contains(&(now.0 - said.at_ms)) {
+            // Somewhere between the two releases, and what it is now is what was installed before or what came up.
+            if said.phase == Phase::Installing && said.version != self.installed {
+                said.avoid = Some(said.version.clone());
+            }
             said.phase = Phase::Refused;
             said.message =
                 "the update was cut off. `journalctl -u sentinel-update` on the controller's machine has the rest"
@@ -295,6 +327,8 @@ impl Updates<'_> {
                 let request = Request {
                     number,
                     version: asked.version.clone(),
+                    // By itself the controller does not ask for such a one.
+                    again: state.avoid() == Some(&asked.version),
                 };
                 match ask::leave(&self.places.request, &request) {
                     Ok(()) => {
@@ -354,6 +388,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::update::manifest::testing::{Signer, manifest};
 
     const NOW: UnixMillis = UnixMillis(1_800_000_000_000);
 
@@ -369,9 +404,14 @@ mod tests {
 
     /// The fields are those of the example at docs.github.com/en/rest/releases/releases, "Get the latest release"; that
     /// an answer to `if-none-match` is a 304 without a body is from "Best practices for using the REST API".
-    fn serve(asked: Arc<Mutex<Vec<String>>>, answer: Arc<Mutex<(u16, &'static str)>>) -> String {
+    fn serve(
+        asked: Arc<Mutex<Vec<String>>>,
+        answer: Arc<Mutex<(u16, &'static str)>>,
+        signer: Signer,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let asset = move |name: &str| json!({ "name": name, "browser_download_url": format!("http://{address}/{name}") });
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -382,6 +422,14 @@ mod tests {
                     .collect();
                 asked.lock().unwrap().push(request.join("\n"));
                 let (status, version) = *answer.lock().unwrap();
+                let path = request[0].split(' ').nth(1).unwrap();
+                // `docs/releasing.md`, what a release consists of.
+                let text = manifest(version, &[]);
+                let file = match path {
+                    "/release-manifest.json" => Some(text),
+                    "/release-manifest.json.sig" => Some(signer.sign(text.as_bytes())),
+                    _ => None,
+                };
                 let body = json!({
                     "url": "https://api.github.com/repos/octocat/Hello-World/releases/1",
                     "html_url": format!("https://github.com/octocat/Hello-World/releases/v{version}"),
@@ -393,14 +441,11 @@ mod tests {
                     "prerelease": false,
                     "created_at": "2013-02-27T19:35:32Z",
                     "published_at": "2013-02-27T19:35:32Z",
-                    "assets": [{
-                        "browser_download_url": "https://github.com/octocat/Hello-World/releases/download/v1.0.0/example.zip",
-                        "name": "example.zip",
-                        "state": "uploaded",
-                        "size": 1024,
-                    }],
+                    "assets": [asset("release-manifest.json"), asset("release-manifest.json.sig")],
                 });
-                let body = if status == 200 {
+                let body = if let Some(file) = file {
+                    file
+                } else if status == 200 {
                     body.to_string()
                 } else {
                     String::new()
@@ -420,8 +465,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(dir.path().join(METADATA_FILE), Durability::Normal).unwrap();
             let (asked, answer) = (Arc::default(), Arc::new(Mutex::new((200, "99.0.0"))));
-            let api = serve(Arc::clone(&asked), Arc::clone(&answer));
-            let conf = format!("repository = 'octocat/Hello-World'\napi = '{api}'\n");
+            let signer = Signer::new();
+            let key = signer.key();
+            let api = serve(Arc::clone(&asked), Arc::clone(&answer), signer);
+            let conf =
+                format!("repository = 'octocat/Hello-World'\napi = '{api}'\nkey = '{key}'\n");
             std::fs::write(dir.path().join("update.toml"), conf).unwrap();
             std::fs::write(dir.path().join("unit"), "").unwrap();
             let patch = json!({ "updates": { "mode": mode, "from_hour": 2, "to_hour": 5 } });
@@ -480,8 +528,10 @@ mod tests {
             std::fs::write(self.dir.path().join("said/status.json"), text).unwrap();
         }
 
-        fn questions(&self) -> usize {
-            self.asked.lock().unwrap().len()
+        fn questions(&self) -> Vec<String> {
+            let mut asked = self.asked.lock().unwrap().clone();
+            asked.retain(|request| request.starts_with("GET /repos/"));
+            asked
         }
     }
 
@@ -495,16 +545,17 @@ mod tests {
             ("99.0.0".parse().unwrap(), "Description of the release")
         );
         assert_eq!(found.published_ms, Some(1_361_993_732_000));
+        assert_eq!(found.date, "2013-02-27");
         assert!(fx.requested().is_none(), "it only tells");
         fx.run(5 * HOUR_MS);
-        assert_eq!(fx.questions(), 1);
+        assert_eq!(fx.questions().len(), 1);
         fx.answer.lock().unwrap().0 = 304;
         assert!(fx.run(8 * HOUR_MS).found.is_some());
-        let asked = fx.asked.lock().unwrap().clone();
+        let asked = fx.questions();
         assert_eq!(asked.len(), 2);
         assert!(asked[0].starts_with("GET /repos/octocat/Hello-World/releases/latest HTTP/1.1"));
         assert!(asked[1].contains("if-none-match: \"644b5b0155e6404a9cc4bd9d8b1ae730\""));
-        for request in &asked {
+        for request in fx.asked.lock().unwrap().iter() {
             let names: Vec<&str> = request
                 .lines()
                 .skip(1)
@@ -547,7 +598,7 @@ mod tests {
             .write(|tx| updates::look(tx, Authority::HostLocal, NOW));
         assert!(asked.is_err());
         fx.run(100 * HOUR_MS);
-        assert_eq!((fx.questions(), fx.requested()), (0, None));
+        assert!(fx.asked.lock().unwrap().is_empty() && fx.requested().is_none());
     }
 
     #[test]
@@ -590,7 +641,49 @@ mod tests {
             })
             .unwrap();
         fx.run(1000 * HOUR_MS + 1);
-        assert_eq!(fx.requested().as_deref(), Some("2 99.0.0\n"));
+        assert_eq!(fx.requested().as_deref(), Some("2 99.0.0 again\n"));
+    }
+
+    #[test]
+    fn a_release_without_a_signature_of_a_known_key_is_not_offered() {
+        let fx = Fx::new("auto");
+        let conf = fx.dir.path().join("update.toml");
+        let text = std::fs::read_to_string(&conf).unwrap();
+        let key = text.find("key").unwrap();
+        let other = format!("{}key = '{}'\n", &text[..key], Signer::new().key());
+        std::fs::write(conf, other).unwrap();
+        let state = fx.run(0);
+        assert!(state.found.is_none() && state.check_error.unwrap().contains("from no key"));
+    }
+
+    #[test]
+    fn a_request_that_met_another_update_ends_with_that_answer() {
+        let fx = Fx::new("auto");
+        fx.run(0);
+        assert!(fx.requested().is_some());
+        let turned_away = |at_ms| {
+            let status = Status {
+                request: Some(1),
+                version: "99.0.0".parse().unwrap(),
+                phase: Phase::Refused,
+                started_ms: at_ms,
+                at_ms,
+                message: "another update is not finished".into(),
+                avoid: None,
+            };
+            let _ = std::fs::create_dir(fx.dir.path().join("said"));
+            let text = serde_json::to_vec(&status).unwrap();
+            std::fs::write(fx.dir.path().join("said/turned-away.json"), text).unwrap();
+        };
+        turned_away(NOW.0 - 1);
+        assert!(
+            fx.run(1).is_busy(),
+            "the answer to one from before a restored backup"
+        );
+        turned_away(NOW.0 + 2);
+        let state = fx.run(3);
+        assert!(!state.is_busy());
+        assert!(state.status.unwrap().message.contains("another update"));
     }
 
     #[test]
@@ -599,6 +692,7 @@ mod tests {
         let look = |found: Option<i64>| {
             let found = Found {
                 version: "99.0.0".parse().unwrap(),
+                date: "2013-02-27".into(),
                 notes: String::new(),
                 published_ms: found,
                 page: None,
@@ -631,6 +725,11 @@ mod tests {
         assert!(fx.run(1).is_busy());
         let state = fx.run(CUT_OFF_MS + 1);
         assert!(!state.is_busy());
+        assert_eq!(
+            state.avoid(),
+            Some(&"99.0.0".parse().unwrap()),
+            "not again by itself"
+        );
         assert!(state.status.unwrap().message.contains("cut off"));
     }
 }
