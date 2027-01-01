@@ -42,7 +42,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 url = "2.5"
-uuid = { version = "1.29", default-features = false, features = ["std", "v4"] }
+uuid = { version = "1.30", default-features = false, features = ["std", "v4"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 yaml-rust2 = { version = "0.13", default-features = false }
 zeroize = "1.9"
