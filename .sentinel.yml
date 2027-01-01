@@ -137,9 +137,9 @@ jobs:
           git config --global user.email "ci@sentinel.invalid"
           git config --global init.defaultBranch main
       - { id: clippy, run: cargo clippy --locked -p sentinel -p sentinel-agent --all-targets -- -D warnings }
-      - { id: agent, if: always(), run: cargo nextest run --locked -p sentinel-agent --profile ci }
-      - { id: cli, if: always(), run: cargo nextest run --locked -p sentinel --profile ci }
-      - { id: release, if: always(), run: cargo build --locked --release -p sentinel }
+      - { id: agent, run: cargo nextest run --locked -p sentinel-agent --profile ci }
+      - { id: cli, run: cargo nextest run --locked -p sentinel --profile ci }
+      - { id: release, run: cargo build --locked --release -p sentinel }
       - { id: starts, run: ./target/release/sentinel.exe --version }
   node:
     image: "node:26.15.1"
