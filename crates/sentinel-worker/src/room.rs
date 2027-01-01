@@ -1,5 +1,5 @@
 //! What memory there is for jobs, what was promised of it, and what is left for a machine that is no job's: the build of a
-//! snapshot, an activation, the build of a Windows image.
+//! snapshot, an activation, the build or the change of a Windows image.
 //!
 //! A machine's memory fills slowly, so what the kernel calls available was promised to jobs long before. What counts is
 //! what every accepted job may take, against the smallest limit of the cgroups the jobs are in.
@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use crate::memory;
+use crate::{memory, microvm::windows::change_takes};
 
 const CGROUPS: &str = "sys/fs/cgroup";
 /// The unit of a command that builds a Windows image: a process of its own, which promises nothing here.
@@ -28,12 +28,24 @@ pub struct Bound {
     pub by: Option<PathBuf>,
     jobs: PathBuf,
     own: Option<PathBuf>,
+    /// What the change of an image takes, which is a command of its own as well, but has machines like those of jobs.
+    change: u64,
 }
 
 impl Bound {
     /// Of this machine and account.
     pub fn here() -> Bound {
         Bound::read(Path::new("/"), rustix::process::geteuid().as_raw())
+    }
+
+    /// The same, with what a change of an image takes beside the worker whose data is in `data`.
+    pub(crate) fn beside(data: &Path) -> Bound {
+        Bound::here().with_change(data)
+    }
+
+    fn with_change(mut self, data: &Path) -> Bound {
+        self.change = change_takes(data, |scope| self.scope_limit(scope).is_some());
+        self
     }
 
     /// `root` is what has the kernel's `proc` and `sys`.
@@ -65,6 +77,7 @@ impl Bound {
             by,
             jobs,
             own,
+            change: 0,
         }
     }
 
@@ -74,15 +87,16 @@ impl Bound {
         self.bytes.saturating_sub(reserve).max(256 << 20)
     }
 
-    /// What the build of a Windows image may take that runs now.
-    fn image_build(&self) -> u64 {
+    fn scope_limit(&self, scope: &str) -> Option<u64> {
         ["app.slice", ""]
             .iter()
-            .find_map(|slice| {
-                let scope = self.jobs.join(slice).join(format!("{IMAGE_BUILD}.scope"));
-                number(&scope.join("memory.max"))
-            })
-            .unwrap_or(0)
+            .find_map(|slice| number(&self.jobs.join(slice).join(scope).join("memory.max")))
+    }
+
+    /// What the build or the change of a Windows image may take that runs now.
+    fn image_build(&self) -> u64 {
+        let build = self.scope_limit(&format!("{IMAGE_BUILD}.scope"));
+        build.unwrap_or(0).saturating_add(self.change)
     }
 
     /// What the jobs have and may have by their own limits.
@@ -392,9 +406,9 @@ fn short(
     }
 }
 
-/// Whether an image is being built beside the worker, and what that may take.
-pub(crate) fn image_build() -> u64 {
-    Bound::here().image_build()
+/// Whether an image is being built or changed beside the worker whose data is in `data`, and what that may take.
+pub(crate) fn image_build(data: &Path) -> u64 {
+    Bound::beside(data).image_build()
 }
 
 #[cfg(test)]
@@ -595,6 +609,44 @@ pub(crate) mod tests {
         let _another = room.promise(8 * GIB, 0, || kernel.bound()).unwrap();
         assert!(room.is_overdrawn(&kernel.bound()));
         drop(job);
+    }
+
+    #[test]
+    fn a_change_of_an_image_counts_until_its_command_and_its_machine_are_gone() {
+        let kernel = Kernel::new();
+        let data = tempfile::tempdir().unwrap();
+        let work = data.path().join("microvm/windows/.build");
+        fs::create_dir_all(&work).unwrap();
+        let bound = || kernel.bound().with_change(data.path());
+        assert_eq!(bound().image_build(), 0);
+
+        let command = fs::File::create(work.join("memory")).unwrap();
+        fs::write(work.join("memory"), (6 * GIB).to_string()).unwrap();
+        command.lock().unwrap();
+        assert_eq!(bound().image_build(), 6 * GIB, "before its first machine");
+        let room = room();
+        let job = room
+            .promise(40 * GIB, bound().image_build(), bound)
+            .unwrap();
+        assert!(room.promise(GIB, bound().image_build(), bound).is_none());
+        assert!(!room.is_overdrawn(&bound()));
+        // One that was accepted before the change began.
+        let _before = room.promise(GIB, 0, bound).unwrap();
+        assert!(room.is_overdrawn(&bound()));
+        drop(job);
+        assert!(!room.is_overdrawn(&bound()));
+        // Its machine is not counted a second time.
+        let attempt = sentinel_core::AttemptId::new();
+        let scope = crate::microvm::scope_name(data.path(), attempt);
+        fs::write(work.join("machine"), attempt.to_string()).unwrap();
+        kernel.job(scope.trim_suffix(".scope"), 6 * GIB, GIB);
+        assert_eq!(bound().image_build(), 6 * GIB);
+
+        drop(command);
+        assert_eq!(bound().image_build(), 6 * GIB, "its machine is left");
+        let cgroup = format!("{MANAGER}/app.slice/{scope}");
+        fs::remove_dir_all(kernel.0.path().join(cgroup)).unwrap();
+        assert_eq!(bound().image_build(), 0);
     }
 
     #[test]

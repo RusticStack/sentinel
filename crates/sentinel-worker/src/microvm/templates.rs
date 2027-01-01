@@ -152,7 +152,7 @@ fn work() {
 
 /// The first that there is memory for.
 fn next(waiting: &mut VecDeque<Waiting>) -> Option<(Waiting, Spare)> {
-    let bound = Bound::here();
+    let bound = Bound::beside(&waiting.front()?.template.root);
     let available = room::available();
     let (at, spare) = waiting.iter().enumerate().find_map(|(at, waiting)| {
         let bytes = taken(&waiting.template.shape, &waiting.template.limits);
@@ -191,7 +191,7 @@ fn build(template: &Template, vm: AttemptId, cancel: &AtomicBool) -> Result<()> 
         caches: None,
         dir: &dir,
         unit: &unit_name(root, vm),
-        boot_limit: boot_limit(template.shape.system, Disk::Disposable),
+        disk: Disk::Disposable,
         cancel,
     };
     plan.build_snapshot(&template.name, &template.basis, vm)
@@ -241,8 +241,8 @@ pub(super) fn settle(root: &Path) {
 }
 
 /// What to say of a start without a snapshot when there is no memory to make one now.
-pub(super) fn short_of_memory(bytes: u64) -> Option<String> {
-    let short = ROOM.short(bytes, &Bound::here(), room::available())?;
+pub(super) fn short_of_memory(root: &Path, bytes: u64) -> Option<String> {
+    let short = ROOM.short(bytes, &Bound::beside(root), room::available())?;
     Some(format!("no snapshot yet: {short}"))
 }
 
@@ -292,7 +292,7 @@ mod tests {
     fn a_start_without_a_snapshot_says_how_much_memory_jobs_leave() {
         let _all = promise(1 << 60);
         assert_eq!(
-            short_of_memory(4352 << 20).as_deref(),
+            short_of_memory("/nowhere".as_ref(), 4352 << 20).as_deref(),
             Some(
                 "no snapshot yet: it takes 4352 MiB of memory, and the jobs of this worker leave 0"
             )

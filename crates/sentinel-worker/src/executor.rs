@@ -2415,9 +2415,9 @@ impl Inner {
 
     /// The memory of a job that was given to this worker, unless a machine that has to come to its end needs it.
     fn promise(&self, state: &State, bytes: u64) -> Option<Promise> {
-        // The command that builds an image is a process of its own.
+        // The command that builds or changes an image is a process of its own.
         let build = match &state.runtime.windows {
-            Some(_) => room::image_build(),
+            Some(_) => room::image_build(&self.root),
             None => 0,
         };
         ROOM.promise(bytes, build, Bound::here)
@@ -2942,7 +2942,7 @@ impl LinkExecutor for Executor {
             }
             *seen = Some((Instant::now(), found));
             self.image_build
-                .store(room::image_build(), Ordering::Release);
+                .store(room::image_build(&self.root), Ordering::Release);
         }
         match &*seen {
             Some((_, Err(_))) => Capabilities::OS_WINDOWS,
