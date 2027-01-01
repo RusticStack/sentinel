@@ -52,6 +52,8 @@ struct Github {
     runner: Runner,
     scopes: &'static str,
     enabled: bool,
+    /// The repository is a person's.
+    personal: bool,
     protected: bool,
     /// Somebody has a branch of whatever name is asked for.
     taken: bool,
@@ -184,6 +186,7 @@ fn world(public_url: Option<&str>) -> World {
         runner: Runner::Delivers,
         scopes: "gist, repo, workflow",
         enabled: true,
+        personal: false,
         protected: false,
         taken: false,
         rules: json!([]),
@@ -339,7 +342,11 @@ impl Github {
             (200, json!({"total_count": rows.len(), "secrets": rows}))
         };
         if path == "/repositories/74" {
-            let body = json!({"id": 74, "full_name": "octo-org/octo-repo", "archived": false, "permissions": {"push": true}});
+            let owner = match self.personal {
+                true => "User",
+                false => "Organization",
+            };
+            let body = json!({"id": 74, "full_name": "octo-org/octo-repo", "owner": {"type": owner}, "archived": false, "permissions": {"push": true}});
             return (200, body);
         }
         if path == "/graphql" {
@@ -366,6 +373,10 @@ impl Github {
         match (method, path) {
             ("GET", "actions/permissions") => (200, json!({"enabled": self.enabled})),
             ("GET", "actions/secrets") => names(&["API_TOKEN", "DEPLOY_KEY"]),
+            // Recorded on 2027-01-01.
+            ("GET", "actions/organization-secrets") if self.personal => {
+                (422, json!({"message": "Validation Failed"}))
+            }
             ("GET", "actions/organization-secrets") => names(&["NPM_TOKEN"]),
             ("GET", "environments/production/secrets") => names(&["DEPLOY_KEY"]),
             ("GET", "environments/production") => {
@@ -628,6 +639,16 @@ fn it_brings_the_secrets_and_leaves_nothing_at_github() {
     let document: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(document["schema"], "sentinel.actions-import/1");
     assert_eq!(document["secrets"][0]["result"], "kept", "{out}");
+    w.clean();
+}
+
+#[test]
+fn a_repository_of_a_person_has_no_secrets_of_an_organization() {
+    let w = world(Some("https://ci.example.com"));
+    w.github.lock().unwrap().personal = true;
+    let (code, out, err) = w.import(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "API_TOKEN stored\nDEPLOY_KEY stored\n", "{err}");
     w.clean();
 }
 

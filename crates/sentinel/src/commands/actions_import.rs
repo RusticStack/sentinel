@@ -578,9 +578,12 @@ impl Github {
         for name in self.names("actions/secrets")? {
             at.insert(name, None);
         }
-        let organization = self.names("actions/organization-secrets")?;
-        for name in organization.into_iter().take(MAX_ORGANIZATION) {
-            at.insert(name, None);
+        // Of a repository of a person GitHub answers this question with 422.
+        if self.repository["owner"]["type"] != "User" {
+            let organization = self.names("actions/organization-secrets")?;
+            for name in organization.into_iter().take(MAX_ORGANIZATION) {
+                at.insert(name, None);
+            }
         }
         for environment in &args.environment {
             for name in self.names(&format!("{}/secrets", environment_path(environment)))? {
