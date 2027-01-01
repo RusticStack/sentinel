@@ -1,7 +1,7 @@
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use sentinel_core::{RepoId, TenantId, UnixMillis};
-use sentinel_pipeline::schema::{valid_id, valid_relative_path};
+use sentinel_pipeline::schema::valid_id;
 use sentinel_protocol::cache::{Class, Trust};
 use serde::{Deserialize, Serialize};
 
@@ -11,8 +11,9 @@ use crate::{
     scope::{Platform, Scope},
 };
 
-pub const FORMAT: u8 = 1;
-pub const FILES_FORMAT: u8 = 1;
+/// Generations of version 1 left links out and did not say so: one of them would pass for a whole tree.
+pub const FORMAT: u8 = 2;
+pub const FILES_FORMAT: u8 = 2;
 const MAGIC: &[u8; 14] = b"sentinel.cache";
 const FILES_MAGIC: &[u8; 14] = b"sentinel.files";
 pub const HEAD_BYTES: usize = 16;
@@ -20,6 +21,10 @@ pub const MAX_MANIFEST_BYTES: u64 = 64 << 10;
 pub const MAX_FILES_BLOB_BYTES: u64 = 64 << 20;
 pub const MAX_FILE_ENTRIES: u32 = 1 << 20;
 const MAX_FIELD_BYTES: usize = 256;
+/// Half of what Linux takes, for the directories above a payload.
+const MAX_PATH_BYTES: usize = 2048;
+/// What Linux takes, less the byte that ends it.
+const MAX_LINK_BYTES: usize = 4095;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Boundary {
@@ -81,6 +86,27 @@ pub struct DirEntry {
     pub mtime: i64,
 }
 
+/// A symbolic link of the payload. Nothing on a worker follows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkEntry {
+    pub path: String,
+    /// As the link says it.
+    pub target: String,
+    pub mtime: i64,
+}
+
+/// Whether a listing can name this path.
+pub(crate) fn listable(path: &str) -> bool {
+    path.len() <= MAX_PATH_BYTES
+        && !path.contains('\0')
+        && !(cfg!(windows) && path.contains(['\\', ':']))
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+pub(crate) fn linkable(target: &str) -> bool {
+    !target.is_empty() && target.len() <= MAX_LINK_BYTES && !target.contains('\0')
+}
+
 /// One tracked file of a checkout. The default matches no file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -128,6 +154,7 @@ pub struct FilesBlob {
     pub entries: Vec<FileEntry>,
     /// Parents before their children.
     pub dirs: Vec<DirEntry>,
+    pub links: Vec<LinkEntry>,
     pub basis: Basis,
 }
 
@@ -359,15 +386,43 @@ pub fn lookup(generation_dir: &Path, want: &Request<'_>) -> Outcome {
 }
 
 impl FilesBlob {
-    /// The same files and directories, all with one time.
+    /// The same tree, all with one time.
     pub(crate) fn at(&self, at: i64) -> FilesBlob {
         let entries = self.entries.iter().cloned();
         let dirs = self.dirs.iter().cloned();
+        let links = self.links.iter().cloned();
         FilesBlob {
             entries: entries.map(|e| FileEntry { mtime: at, ..e }).collect(),
             dirs: dirs.map(|d| DirEntry { mtime: at, ..d }).collect(),
+            links: links.map(|l| LinkEntry { mtime: at, ..l }).collect(),
             basis: Basis::default(),
         }
+    }
+
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        let entries = self.entries.iter().map(|e| e.path.as_str());
+        let dirs = self.dirs.iter().map(|d| d.path.as_str());
+        entries
+            .chain(dirs)
+            .chain(self.links.iter().map(|l| l.path.as_str()))
+    }
+
+    /// Whether each link is the only thing at its path and nothing lies below it, where it would be written to wherever
+    /// the link points.
+    fn nothing_at_a_link(&self) -> bool {
+        if self.links.is_empty() {
+            return true;
+        }
+        let links: HashSet<&str> = self.links.iter().map(|l| l.path.as_str()).collect();
+        let below = |path: &str| {
+            path.match_indices('/')
+                .any(|(end, _)| links.contains(&path[..end]))
+        };
+        let others = self.entries.iter().map(|e| e.path.as_str());
+        let mut others = others.chain(self.dirs.iter().map(|d| d.path.as_str()));
+        links.len() == self.links.len()
+            && others.all(|path| !links.contains(path))
+            && !self.paths().any(below)
     }
 
     /// Writers sort by path: the manifest pins the digest of this encoding, so it must be stable.
@@ -405,15 +460,14 @@ impl FilesBlob {
             .sources
             .as_ref()
             .map_or(0, |s| s.files.len().saturating_add(s.dirs.len()));
-        if blob.entries.len() + blob.dirs.len() > MAX_FILE_ENTRIES as usize
+        if blob.entries.len() + blob.dirs.len() + blob.links.len() > MAX_FILE_ENTRIES as usize
             || sources > MAX_FILE_ENTRIES as usize
         {
             return Err(Miss::Invalid);
         }
-        let paths = blob.entries.iter().map(|e| &e.path);
-        if !paths
-            .chain(blob.dirs.iter().map(|d| &d.path))
-            .all(|path| valid_relative_path(path))
+        if !blob.paths().all(listable)
+            || !blob.links.iter().all(|link| linkable(&link.target))
+            || !blob.nothing_at_a_link()
         {
             return Err(Miss::Invalid);
         }
@@ -787,6 +841,11 @@ mod tests {
                 path: "lib".to_string(),
                 mtime: 7,
             }],
+            links: vec![LinkEntry {
+                path: "lib/b.o".to_string(),
+                target: "../lib/a.o".to_string(),
+                mtime: 8,
+            }],
             basis: Basis {
                 sources: Some(Sources {
                     tree: [3; 32],
@@ -819,6 +878,32 @@ mod tests {
         let mut bad = blob.clone();
         bad.entries[0].path = "/abs".to_string();
         assert_eq!(FilesBlob::decode(&bad.encode()), Err(Miss::Invalid));
+        for path in ["lib", "lib/a.o", "/etc", "lib/../x"] {
+            let mut bad = blob.clone();
+            bad.links[0].path = path.to_string();
+            assert_eq!(
+                FilesBlob::decode(&bad.encode()),
+                Err(Miss::Invalid),
+                "{path}"
+            );
+        }
+        for path in ["lib/b.o/below", "lib/b.o"] {
+            let mut bad = blob.clone();
+            bad.links.push(LinkEntry {
+                path: path.to_string(),
+                ..blob.links[0].clone()
+            });
+            assert_eq!(
+                FilesBlob::decode(&bad.encode()),
+                Err(Miss::Invalid),
+                "{path}"
+            );
+        }
+        for target in ["", "a\0b", &"t".repeat(MAX_LINK_BYTES + 1)] {
+            let mut bad = blob.clone();
+            bad.links[0].target = target.to_string();
+            assert_eq!(FilesBlob::decode(&bad.encode()), Err(Miss::Invalid));
+        }
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_files(dir.path()), Err(Miss::Absent));
         std::fs::write(dir.path().join(crate::scope::FILES_NAME), &bytes).unwrap();

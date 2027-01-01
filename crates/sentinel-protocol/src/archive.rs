@@ -103,9 +103,38 @@ impl<W: Write> Packer<W> {
                 }
             }
         }
+        #[cfg(windows)]
+        if kind.is_symlink() {
+            self.link(name, path, &meta)?;
+            return Ok(false);
+        }
         self.time_record(&meta, &[])?;
         self.builder.append_path_with_name(path, name)?;
         Ok(kind.is_dir())
+    }
+
+    /// Adds a link of Windows. That one leads to a directory is part of the link there, and a slash at the end of its
+    /// target says so. A junction goes as such a link.
+    #[cfg(windows)]
+    fn link(&mut self, name: &Path, path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+        use std::os::windows::fs::FileTypeExt;
+        let target = fs::read_link(path)?;
+        let target = target.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        // A junction's target is always whole, in the form that Windows leaves as it is.
+        let plain = target
+            .strip_prefix(r"\\?\")
+            .filter(|rest| rest.as_bytes().get(1) == Some(&b':'));
+        let mut target = plain.unwrap_or(target).replace('\\', "/");
+        if meta.file_type().is_symlink_dir() && !target.ends_with('/') {
+            target.push('/');
+        }
+        // The crate takes a target with a drive apart.
+        self.time_record(meta, &[("linkpath", target.as_bytes())])?;
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(meta);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        self.builder.append_data(&mut header, name, io::empty())
     }
 
     /// Adds the directory `path` alone as `name`. In an [`unpack_layer`] it hides whatever the layer below has there.
@@ -238,6 +267,8 @@ fn unpack_as(stream: impl Read, root: &Path, layer: bool) -> io::Result<()> {
     archive.set_preserve_mtime(false);
     archive.set_overwrite(true);
     let mut directories = Vec::new();
+    #[cfg(windows)]
+    let mut links = Vec::new();
     let mut entries = archive.entries()?;
     loop {
         allowance.set(Some(MAX_ENTRY_METADATA));
@@ -262,6 +293,9 @@ fn unpack_as(stream: impl Read, root: &Path, layer: bool) -> io::Result<()> {
         ) {
             special(root, &path, layer && kind == tar::EntryType::Char)
                 .map_err(refused(entry_kind(kind)))?;
+        } else if cfg!(windows) && kind.is_symlink() {
+            #[cfg(windows)]
+            links.push(windows::Link::of(&entry, path, time)?);
         } else if !kind.is_dir() {
             // A link shares the time its file came with.
             entry
@@ -277,6 +311,8 @@ fn unpack_as(stream: impl Read, root: &Path, layer: bool) -> io::Result<()> {
             return Err(io::Error::other("the archive holds too many directories"));
         }
     }
+    #[cfg(windows)]
+    windows::make(root, links).map_err(refused(entry_kind(tar::EntryType::Symlink)))?;
     // Children first: writing into a directory renews its time, and its mode may forbid it.
     directories.sort_by(|a, b| b.0.cmp(&a.0));
     for (path, time, hides, mut entry) in directories {
@@ -295,6 +331,81 @@ fn unpack_as(stream: impl Read, root: &Path, layer: bool) -> io::Result<()> {
             .map_err(refused(entry_kind(tar::EntryType::Directory)))?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    /// The crate makes every link one to a file, with the slashes of the archive, and Windows follows neither a link of
+    /// the wrong kind nor such a target.
+    pub(super) struct Link {
+        path: PathBuf,
+        target: PathBuf,
+        /// Whether its target says that it is a directory.
+        directory: bool,
+        time: SystemTime,
+    }
+
+    impl Link {
+        pub(super) fn of(
+            entry: &tar::Entry<'_, impl Read>,
+            path: PathBuf,
+            time: SystemTime,
+        ) -> io::Result<Self> {
+            let target = entry.link_name()?.ok_or(io::ErrorKind::InvalidData)?;
+            Ok(Self {
+                path,
+                directory: target.as_os_str().as_encoded_bytes().ends_with(b"/"),
+                // Put together again with the separators of Windows.
+                target: target.components().collect(),
+                time,
+            })
+        }
+
+        /// Whether it leads to a directory, once that can be told.
+        fn leads_to_directory(&self) -> Option<bool> {
+            if self.directory {
+                return Some(true);
+            }
+            let target = self.path.parent()?.join(&self.target);
+            fs::metadata(target).ok().map(|meta| meta.is_dir())
+        }
+
+        fn make(&self, root: &Path, directory: bool) -> io::Result<()> {
+            fs::create_dir_all(parent_within(root, &self.path)?)?;
+            let gone = fs::remove_file(&self.path).or_else(|_| fs::remove_dir(&self.path));
+            match gone {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            match directory {
+                true => symlink_dir(&self.target, &self.path)?,
+                false => symlink_file(&self.target, &self.path)?,
+            }
+            set_times(&self.path, self.time)
+        }
+    }
+
+    /// Makes the links when everything they may lead to is there. A link can lead to another, so this goes on for as long
+    /// as one more can be told. What leads nowhere becomes a link to a file.
+    pub(super) fn make(root: &Path, mut links: Vec<Link>) -> io::Result<()> {
+        loop {
+            let before = links.len();
+            let mut left = Vec::new();
+            for link in links {
+                match link.leads_to_directory() {
+                    Some(directory) => link.make(root, directory)?,
+                    None => left.push(link),
+                }
+            }
+            if left.len() == before {
+                return left.iter().try_for_each(|link| link.make(root, false));
+            }
+            links = left;
+        }
+    }
 }
 
 /// What a stream that should carry one small file carried.
@@ -373,6 +484,17 @@ fn lies_in_directories(root: &Path, path: &Path) -> bool {
         .all(|above| fs::symlink_metadata(above).is_ok_and(|meta| meta.is_dir()))
 }
 
+/// The directory of `path`, which may not be there yet, unless a link on the way leads out of `root`.
+fn parent_within<'a>(root: &Path, path: &'a Path) -> io::Result<&'a Path> {
+    let there = |parent: &&Path| {
+        let there = parent.ancestors().find(|above| above.exists());
+        there.is_some_and(|there| there == root || lies_in_directories(root, &there.join("_")))
+    };
+    path.parent()
+        .filter(there)
+        .ok_or_else(|| io::Error::other("an entry of the archive lies behind a link"))
+}
+
 #[cfg(not(unix))]
 fn hide_below(_path: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
@@ -403,13 +525,7 @@ fn special(_root: &Path, _path: &Path, _whiteout: bool) -> io::Result<()> {
 #[cfg(unix)]
 fn special(root: &Path, path: &Path, whiteout: bool) -> io::Result<()> {
     use rustix::fs::{CWD, FileType, Mode, mknodat};
-    let behind = || io::Error::other("a special file of the archive lies behind a link");
-    let parent = path.parent().ok_or_else(behind)?;
-    let there = parent.ancestors().find(|above| above.exists());
-    if there.is_none_or(|there| there != root && !lies_in_directories(root, &there.join("_"))) {
-        return Err(behind());
-    }
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent_within(root, path)?)?;
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}

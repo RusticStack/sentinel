@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compared, overUsual } from "../../src/features/runs/compare.ts";
-import { cacheLines } from "../../src/features/runs/cache-lines.ts";
+import { cacheLines, unstoredText } from "../../src/features/runs/cache-lines.ts";
 
 test("only a difference that somebody would notice is one", () => {
   assert.equal(compared(204_000, 170_000), "34 s longer than usual");
@@ -22,4 +22,5 @@ test("a cache is one line over all jobs, the missed ones first", () => {
   assert.equal(cacheLines([used("cargo", "hit", null)])[0]!.bytes, null);
   const slow = { attempt: "c", present: true as const, image_present: true, caches: [{ name: "target", outcome: "hit", publish: "too_slow" }] };
   assert.deepEqual(cacheLines([used("cargo", "hit", 5), slow]).map(({ name, unstored }) => [name, unstored]), [["target", "too_slow"], ["cargo", null]], "what was not stored comes before what is well");
+  assert.equal(unstoredText("incomplete"), "it holds something that cannot be kept");
 });

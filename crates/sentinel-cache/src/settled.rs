@@ -4,7 +4,7 @@
 //! read against its digests once before it is served. The manifest holds the digest of the listing that has them, and one
 //! that is not whole does not decode.
 //!
-//! The payload carries the times its listing records, on files and directories, so that a job can be shown the sealed
+//! The payload carries the times its listing records, on files, links and directories, so that a job can be shown the sealed
 //! tree itself. Generations share a payload file by hard link only while its time is the same in both.
 
 use std::{
@@ -142,10 +142,13 @@ pub fn distrust(cache_root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Gives the payload the times `blob` records, and the directories in it that hold no file.
+/// Gives the payload the times `blob` records, and the directories in it that hold nothing.
 pub(crate) fn date(generation: &Path, blob: &FilesBlob) -> io::Result<()> {
     for entry in &blob.entries {
         clone::date(&generation.join(&entry.path), times::from_ns(entry.mtime))?;
+    }
+    for link in &blob.links {
+        clone::date_link(&generation.join(&link.path), times::from_ns(link.mtime))?;
     }
     date_dirs(generation, &blob.dirs)
 }
