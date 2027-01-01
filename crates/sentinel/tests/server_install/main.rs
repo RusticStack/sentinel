@@ -368,7 +368,11 @@ fn root_restores_and_changes_the_key_as_the_owner_of_the_data() {
     assert_eq!(machine.ok("cat /root/target"), "");
     assert_eq!(foreign(), "");
     machine.ok("cmp /var/lib/sentinel/master.key /root/keys/now");
-    machine.ok("systemctl start sentinel-server.service");
+    // The stand-in does not wait as systemd does, and a controller that is starting takes no commands.
+    machine.ok(
+        "systemctl start sentinel-server.service; for i in $(seq 300); do \
+         curl -fsS http://127.0.0.1:7080/api/v1/health >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1",
+    );
     assert!(
         machine
             .ok("sentinel admin status")
