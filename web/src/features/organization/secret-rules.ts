@@ -23,3 +23,12 @@ export function expectedVersion(name: string, existing: Secret[]): number {
   const known = existing.find((secret) => secret.name === name);
   return known?.active ? known.version : 0;
 }
+
+/** The names typed for an import, or null for all; GitHub keeps them in capitals. */
+export function importedNames(typed: string): { names: string[] | null; wrong: string | null } {
+  const names = [...new Set(typed.toUpperCase().split(/[\s,]+/).filter(Boolean))];
+  const wrong = names.find((name) => nameProblem(name));
+  if (wrong) return { names: null, wrong: `${wrong} cannot be a name here. Use capital letters, digits and underscores, at most 64.` };
+  if (names.length > 200) return { names: null, wrong: "One import takes at most 200 names." };
+  return { names: names.length ? names : null, wrong: null };
+}

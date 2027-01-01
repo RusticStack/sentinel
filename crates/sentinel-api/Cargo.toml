@@ -45,6 +45,7 @@ sentinel-mail = { path = "../sentinel-mail", features = ["test-endpoint"] }
 sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+yaml-rust2.workspace = true
 
 [lints]
 workspace = true

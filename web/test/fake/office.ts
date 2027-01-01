@@ -28,6 +28,8 @@ import type {
   RepositoryGrants,
   Role,
   RunnerMode,
+  ActionsImport,
+  ActionsImports,
   Secret,
   SecretBinding,
   Settings,
@@ -81,6 +83,8 @@ export interface Office {
   settings: Record<string, Omit<Organization, "role">>;
   sources: Sources;
   secrets: Record<string, Secret[]>;
+  /** What workflow runs of a repository bring from GitHub Actions. */
+  imports: Record<string, ActionsImport[]>;
   allowed: Record<string, string[]>;
   bindings: SecretBinding[];
   grants: Record<string, Grant[]>;
@@ -155,6 +159,7 @@ export function office(now = Date.now()): Office {
     updated_ms: now - n * 9 * DAY,
     updated_by: n % 2 ? "Dana Okafor" : "Rui Tavares",
     last_used_ms: active ? now - n * 5 * 3_600_000 : null,
+    actions_run: null,
   });
   const waits = (n: number, name: string, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: jobId(n), name, run, repo, age_ms: seconds * 1000, reason });
   // What a worker holds and has free is worked out from its jobs, when it is read.
@@ -288,8 +293,9 @@ export function office(now = Date.now()): Office {
     sources: sources(now),
     secrets: {
       "": [secret(1, "NPM_TOKEN", null, 4), secret(2, "REGISTRY_LOGIN", null)],
-      app: [secret(3, "DEPLOY_KEY", "repo_app", 2), secret(4, "OLD_TOKEN", "repo_app", 6, false)],
+      app: [{ ...secret(5, "CARGO_TOKEN", "repo_app"), actions_run: "16123456789" }, secret(3, "DEPLOY_KEY", "repo_app", 2), secret(4, "OLD_TOKEN", "repo_app", 6, false)],
     },
+    imports: {},
     allowed: { NPM_TOKEN: ["app"], REGISTRY_LOGIN: [] },
     bindings: [{ repo: "repo_app", job: "deploy-to-staging-environment", step: "", name: "DEPLOY_KEY", secret: id("sec", 3), override_tenant: false }],
     grants: {
@@ -693,6 +699,22 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       it.bindings.push({ repo: `repo_${repo}`, job, step, name: c, secret: source.id, override_tenant: Boolean(body?.override_tenant) });
       return ok({ tenant: "ten_1", binding: it.bindings.at(-1) });
     }
+    if (c === "actions-imports") {
+      const imports = (it.imports[repo] ??= []);
+      if (!repo) return missing();
+      if (method === "GET") {
+        // Of the repositories here, all but one are on GitHub.
+        const refused = repo === "infrastructure" ? { reason: "not_connected", message: "this repository is not connected through a GitHub App, so nothing proves that a workflow run is its own" } : null;
+        return ok({ github_id: refused ? null : 74, refused, imports } satisfies ActionsImports);
+      }
+      if (method === "DELETE") {
+        Object.assign(imports.find(({ id }) => id === d)!, { state: "ended", workflow: undefined });
+        return ok(imports.find(({ id }) => id === d));
+      }
+      const made = importOf(now, body);
+      it.imports[repo] = [made, ...imports.filter(({ state }) => state === "delivered")];
+      return ok(made);
+    }
     if (d === "approval") {
       const secret = list.find(({ name, active }) => name === c && active);
       if (!secret) return missing();
@@ -731,8 +753,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       const refused = wrong(c);
       if (refused) return refused;
       known!.active = false;
-    } else if (known) Object.assign(known, { repositories: repo ? null : known.active ? known.repositories : "chosen", approval: known.active ? known.approval : "none", active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
-    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, repositories: repo ? null : "chosen", approval: "none", created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null });
+    } else if (known) Object.assign(known, { repositories: repo ? null : known.active ? known.repositories : "chosen", approval: known.active ? known.approval : "none", active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor", actions_run: null });
+    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, repositories: repo ? null : "chosen", approval: "none", created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null, actions_run: null });
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 
@@ -1008,6 +1030,24 @@ interface Arrangement {
 }
 
 /** `POST /__fake/office`: changes what the office holds. */
+/** An import as it is opened. */
+export const importOf = (now: number, asked: Partial<ActionsImport> = {}): ActionsImport => ({
+  id: id("imp", 1),
+  state: "open",
+  branch: "sentinel-import-0123456789abcdef",
+  names: null,
+  environment: null,
+  runner: null,
+  replace: false,
+  bind: true,
+  opened_by: "Dana Okafor",
+  opened_ms: now,
+  expires_ms: now + 3_600_000,
+  delivered: null,
+  workflow: { path: ".github/workflows/sentinel-import.yml", text: 'name: "Sentinel import 89abcdef"\non:\n  push:\n    branches: [sentinel-import-0123456789abcdef]\npermissions:\n  id-token: write\n' },
+  ...asked,
+});
+
 export function arrange(state: World, it: Office, input: Arrangement) {
   if (input.platform !== undefined) state.me.super_admin = input.platform;
   if (input.admin) state.tenants.find(({ slug }) => slug === "acme")!.role = "admin";

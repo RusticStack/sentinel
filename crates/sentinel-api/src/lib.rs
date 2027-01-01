@@ -1,5 +1,6 @@
 //! TLS is the reverse proxy's job: the `__Host-` session cookie reaches a browser only over HTTPS or localhost.
 
+mod actions_imports;
 mod archive;
 pub mod auth;
 mod browser;
@@ -122,6 +123,8 @@ pub struct Options {
     pub mail: Option<Arc<sentinel_mail::Resend>>,
     /// The GitHub Apps in force and the one-click manifest flow ([`GithubAppSetup`]).
     pub github_app: GithubAppSetup,
+    /// Who signs the tokens of workflow runs; a test has a GitHub of its own.
+    pub actions_issuer: Option<String>,
     /// What a machine needs to become a worker of this controller.
     pub worker_setup: Option<Arc<WorkerSetup>>,
     /// How often the storage-notice pass looks for a threshold crossing (`notices::EVERY`); a test shortens it.
@@ -220,6 +223,7 @@ pub(crate) struct State {
     pub mcp_sessions: mcp::Sessions,
     pub github: github::Github,
     pub github_app: github_app::Runtime,
+    pub actions: actions_imports::Runtime,
     pub trusted_proxies: Vec<TrustedProxy>,
     pub fetches: Outbound,
     pub logins: login_guard::LoginGuard,
@@ -425,6 +429,7 @@ impl Server {
             mcp_sessions: mcp::Sessions::default(),
             github,
             github_app,
+            actions: actions_imports::Runtime::new(options.actions_issuer.as_deref()),
             trusted_proxies: config.trusted_proxies,
             fetches: Outbound::default(),
             logins: login_guard::LoginGuard::default(),

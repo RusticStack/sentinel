@@ -23,6 +23,36 @@ An env file is read literally: `A="x"` stores the quotes, and nothing is expande
 
 Writing needs the `secrets` access to the repository, which is granted apart from everything else ([accounts](accounts.md#roles)). Secrets of the whole organization need an administrator.
 
+## Bring them over from GitHub Actions
+
+GitHub shows the value of a secret to nobody, only to a workflow run. So a run brings them: Sentinel makes a workflow for it, and takes what it sends once. With [gh](https://cli.github.com), GitHub's own command:
+
+```sh
+gh auth refresh -h github.com -s workflow                                   # once: gh may then push a workflow file
+sentinel secret import-actions --tenant acme --repo app                     # those of the repository and its organization
+sentinel secret import-actions --tenant acme --repo app --environment production --only DEPLOY_KEY,API_TOKEN
+```
+
+The command puts one commit on a new branch `sentinel-import-…`. The commit has no parent and nothing but the workflow, so no other workflow runs and none of your branches is touched. It follows the run, says what became of each name, and removes the run and the branch again, also when the import fails or you press Ctrl-C. What it could not remove it names, with the command for it.
+
+Without the CLI, the repository's Secrets page has **Import from GitHub Actions**. It shows the same workflow, to be put on its branch by hand.
+
+| | |
+|---|---|
+| Which secrets | All that a run of the repository sees, or those of `--only`. Those of an environment need `--environment`, once for each; its rules apply, so a run may wait for a reviewer |
+| One that is here already | Stays, unless you give `--replace` |
+| Which jobs get them | Every job of the repository that names one, as on GitHub. `--no-bind` leaves that to you ([below](#give-it-to-a-job)) |
+| Names and values | As [above](#store-one). What does not fit is named with the reason and not stored |
+| Who may | Whoever may write the repository's secrets here, and may push to it and read the names of its secrets on GitHub |
+
+- **The repository has to be connected through a [GitHub App](github-app.md)**, so that Sentinel knows which one it is at GitHub. For any other, use `sentinel secret import --env-file`.
+- **GitHub's machines have to reach Sentinel** over https, at its `public_url`. If that is a private address, or if GitHub starts no jobs for the repository, for example because its budget is used up, name a runner of your own with `--runner LABEL`. One of [runner mode](runner-mode.md) will do.
+- **Values do not follow.** One that is changed on GitHub later stays as it was here until you import it again, with `--replace`.
+- **Large ones.** All values of one run together have to stay below about 2 MB. Bring more in parts, with `--only`.
+- **Workflows with `on: delete`** on the default branch would start when the import's branch is removed. The command finds them and stops before it pushes anything; `--allow-delete-workflows` goes on.
+
+An import is good for an hour and for one run. Sentinel takes the secrets only with a token that GitHub signed for that run: of this repository and its owner, started by a push to that one branch, for this import. Everybody else gets the same refusal. This gives nobody a new way to the values: whoever can push a workflow to a repository could always read its secrets. The activity of the organization has who opened an import, which run brought it and which names were stored, and the list of secrets says which ones came from GitHub.
+
 ## Change or delete one
 
 A script replaces a value by storing a new version. The old one is never readable, and a job that starts from then on gets the new one:

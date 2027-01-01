@@ -283,11 +283,15 @@ Needs `secrets:metadata` to read and `secrets:write` to change. A value is never
 
 | Route | |
 |---|---|
-| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates; `repositories`, `all` or `chosen`, null for a repository's own; `updated_by`, the display name of who set the current version; `last_used_ms`, when a job was last given the secret, or null for never; `approval`, `none`, `admins` or `not_author` |
+| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates; `repositories`, `all` or `chosen`, null for a repository's own; `updated_by`, the display name of who set the current version; `last_used_ms`, when a job was last given the secret, or null for never; `approval`, `none`, `admins` or `not_author`; `actions_run`, GitHub's number of the run that brought the current version, or null |
 | `GET /tenants/{slug}/secrets/{name}?repo` | One of them |
 | `PUT /tenants/{slug}/secrets/{name}?repo` | The value as the raw body. `If-Match` has the current version, `0` to create |
 | `DELETE /tenants/{slug}/secrets/{name}?repo` | `{proof}` with the secret's name ([last step](#the-last-step)), and `If-Match`. Destroys every version |
 | `POST /tenants/{slug}/secrets/import?repo` | An env file as the body, all or nothing. `If-Match: A=0,B=3` names every entry |
+| `GET /tenants/{slug}/secrets/actions-imports?repo` | Needs `secrets:write`. What a [workflow run brings from GitHub Actions](secrets.md#bring-them-over-from-github-actions): `{github_id, refused, imports}`, the open import and the ten newest that were delivered. `refused` is `{reason, message}` when none can be opened, `github_id` GitHub's number of the repository |
+| `POST /tenants/{slug}/secrets/actions-imports?repo` | Open one: `{names?, environment?, runner?, replace?, bind?}` → `201` and the import with its `branch` and `workflow: {path, text}`. Without `names` all that the run sees; `bind` is true unless you say otherwise. Good for one delivery within an hour, and one at a time for a repository: your own earlier one ends. `conflict` has a `reason`: `not_connected`, `other_server`, `open`, `no_public_url`, `not_https`, `private_address`, `tailnet_only` or `single_label_host` |
+| `GET /tenants/{slug}/secrets/actions-imports/{imp}?repo` | `state` is `open`, `expired`, `ended` or `delivered`; `delivered` has the `run` at GitHub, and for each name its `result` (`stored`, `replaced`, `kept`, `kept_organization`, `bad_name`, `bad_value`) and a `message` |
+| `DELETE /tenants/{slug}/secrets/actions-imports/{imp}?repo` | End an open one |
 | `POST /tenants/{slug}/secrets/{name}/versions/{version}/revoke?repo` | Destroy one version |
 | `GET /tenants/{slug}/secrets/{name}/allow?after&limit` | The repositories that may use the organization's secret |
 | `PUT\|DELETE /tenants/{slug}/secrets/{name}/allow?repo` | Allow one, or stop. Org admin |
@@ -464,6 +468,7 @@ Anybody.
 | `GET /ready` | [Ready or not](operate.md#is-it-healthy) |
 | `GET /version` | Signed in: version of the controller, its database and the worker protocol |
 | `POST /hooks/github/{gha}` | The webhooks of one GitHub App, checked by their signature |
+| `POST /hooks/actions-secrets` | What a workflow run [brings from GitHub Actions](secrets.md#bring-them-over-from-github-actions): `{NAME: value}`, at most 200 names and 12 MiB, with the run's OIDC token as the bearer. Every token that no open import waits for gets the same `401` |
 | `POST /intake/{repo}` | A push to any other repository, with its [hook secret](intake.md#hook-secrets) |
 | `GET /worker/install.sh` | The [installer](workers.md#add-a-machine) |
 | `GET /worker/release` | The worker packages this controller hands out |

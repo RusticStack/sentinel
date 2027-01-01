@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    State,
+    State, actions_imports as imports,
     auth::{self, Identity},
     http::Request,
     routes::{
@@ -36,6 +36,14 @@ pub(crate) fn route(
 ) -> Route {
     match (kind, method, rest) {
         ("secrets", "GET", []) => list(state, request, slug, query),
+        ("secrets", "GET", ["actions-imports"]) => imports::list(state, request, slug, query),
+        ("secrets", "POST", ["actions-imports"]) => imports::open(state, request, slug, query),
+        ("secrets", "GET", ["actions-imports", id]) => {
+            imports::get(state, request, slug, id, query)
+        }
+        ("secrets", "DELETE", ["actions-imports", id]) => {
+            imports::close(state, request, slug, id, query)
+        }
         ("secrets", "POST", ["import"]) => import(state, request, slug, query),
         ("secrets", "GET", [name]) => describe(state, request, slug, name, query),
         ("secrets", "PUT", [name]) => put(state, request, slug, name, query),
@@ -55,7 +63,7 @@ pub(crate) fn route(
     }
 }
 
-struct WipeBytes(Vec<u8>);
+pub(crate) struct WipeBytes(pub(crate) Vec<u8>);
 impl Drop for WipeBytes {
     fn drop(&mut self) {
         sentinel_auth::secret::wipe(&mut self.0);
@@ -72,7 +80,7 @@ impl Drop for WipeRecords {
 }
 
 /// Sized from Content-Length up front: a reallocation would free an unwiped partial copy.
-fn secret_body(request: &mut Request, limit: usize) -> Result<WipeBytes, ApiError> {
+pub(crate) fn secret_body(request: &mut Request, limit: usize) -> Result<WipeBytes, ApiError> {
     let declared = request.body_length();
     let mut bytes = WipeBytes(Vec::with_capacity(declared.unwrap_or(0).min(limit) + 1));
     request
@@ -82,15 +90,15 @@ fn secret_body(request: &mut Request, limit: usize) -> Result<WipeBytes, ApiErro
 }
 
 #[derive(Default)]
-struct Params {
-    repo: Option<String>,
+pub(crate) struct Params {
+    pub(crate) repo: Option<String>,
     after: Option<String>,
     limit: Option<String>,
     job: Option<String>,
     step: Option<String>,
 }
 
-fn params(query: &str) -> Result<Params, ApiError> {
+pub(crate) fn params(query: &str) -> Result<Params, ApiError> {
     let mut out = Params::default();
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
         let slot = match &*key {
@@ -138,20 +146,20 @@ fn selector_valid(value: &str) -> bool {
     value.is_empty() || sentinel_pipeline::schema::valid_id(value)
 }
 
-fn read_identity(state: &State, request: &Request) -> Result<Identity, ApiError> {
+pub(crate) fn read_identity(state: &State, request: &Request) -> Result<Identity, ApiError> {
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::SECRETS_METADATA)?;
     Ok(who)
 }
 
-fn write_identity(state: &State, request: &Request) -> Result<Identity, ApiError> {
+pub(crate) fn write_identity(state: &State, request: &Request) -> Result<Identity, ApiError> {
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::SECRETS_WRITE)?;
     Ok(who)
 }
 
 /// A foreign and a missing repository are the same NotFound, resolved in the caller transaction.
-fn resolve(
+pub(crate) fn resolve(
     conn: &sentinel_store::Connection,
     who: &Identity,
     slug: &str,
@@ -185,6 +193,8 @@ fn listed(value: &(secrets::Metadata, secrets::Recorded)) -> Value {
     let mut out = metadata(meta);
     out["updated_by"] = json!(recorded.updated_by);
     out["last_used_ms"] = json!(recorded.last_used_ms);
+    // As a string, like GitHub's other numbers here: it may be larger than a page can count.
+    out["actions_run"] = json!(recorded.actions_run.map(|run| run.to_string()));
     out
 }
 
@@ -260,7 +270,7 @@ fn describe(state: &State, request: &Request, slug: &str, name: &str, query: &st
     ok(json!({"tenant": tenant.to_string(), "secret": listed(&found)}))
 }
 
-fn write_key(state: &State) -> Result<Arc<Key>, ApiError> {
+pub(crate) fn write_key(state: &State) -> Result<Arc<Key>, ApiError> {
     state
         .secret_key
         .as_ref()

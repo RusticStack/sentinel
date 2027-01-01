@@ -203,7 +203,7 @@ fn failed(job: &Value) -> bool {
 }
 
 /// Names come from a repository and messages from a job, and a terminal obeys some characters.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
