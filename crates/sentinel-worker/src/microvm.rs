@@ -35,6 +35,7 @@ use std::{
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
+        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -2210,18 +2211,40 @@ fn lost_by(ended: &str) -> Option<&'static str> {
         ("137", "0") => Some(
             "the virtual machine around the job was killed from outside. This is not the job's fault: run it again if it may run twice",
         ),
-        ("137", _) => Some(
+        // Of 143 it was something beside the VMM that the kernel killed, and systemd then ended the scope.
+        ("137" | "143", _) if killed != "0" => Some(
             "Linux ended the virtual machine around the job because memory ran out on the worker. This is Sentinel's fault and not the job's, which can only fill the memory inside: run it again if it may run twice",
         ),
         _ => None,
     }
 }
 
+/// How long the launch script may take to say how the VMM ended, after the connection to the guest or the process that the
+/// worker started is gone.
+const END_PATIENCE: Duration = Duration::from_secs(10);
+
+/// What the launch script in `dir` says of the end of its VMM.
+fn ended(dir: &Path, patience: Duration) -> Option<String> {
+    let deadline = Instant::now() + patience;
+    loop {
+        match fs::read_to_string(dir.join("ended")) {
+            Ok(ended) => return Some(ended),
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
+}
+
 /// How the end of a VMM is told: from outside, or with the last it said.
-fn end_of(dir: &Path, console: &Console) -> String {
-    let lost = fs::read_to_string(dir.join("ended"))
-        .ok()
-        .and_then(|ended| lost_by(&ended));
+fn end_of(dir: &Path, console: &Console, status: std::process::ExitStatus) -> String {
+    // The scope was ended, and what waits for the VMM in it may still be at its end.
+    let terminated = status.signal() == Some(libc::SIGTERM) || status.code() == Some(143);
+    let patience = if terminated {
+        END_PATIENCE
+    } else {
+        Duration::ZERO
+    };
+    let lost = ended(dir, patience).and_then(|ended| lost_by(&ended));
     lost.map_or_else(
         || {
             format!(
@@ -2243,7 +2266,7 @@ fn blamed(error: Error, vmm: &Mutex<Child>, dir: &Path, console: &Console) -> Er
     let until = Instant::now() + Duration::from_secs(1);
     loop {
         match vmm.lock().map(|mut vmm| vmm.try_wait()) {
-            Ok(Ok(Some(_))) => return Error::Runtime(end_of(dir, console)),
+            Ok(Ok(Some(status))) => return Error::Runtime(end_of(dir, console, status)),
             Ok(Ok(None)) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
             _ => return error,
         }
@@ -2764,16 +2787,7 @@ impl Vm {
     /// Why the VM is gone when nobody here ended it: somebody or the kernel killed the VMM, which nothing inside the
     /// guest can do. `None` for a VM that runs or that ended by itself. For a step that could not be run.
     pub fn lost(&self) -> Option<&'static str> {
-        // The guest's connection ends before the scope has said how.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let ended = loop {
-            match fs::read_to_string(self.dir.join("ended")) {
-                Ok(ended) => break ended,
-                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                Err(_) => return None,
-            }
-        };
-        lost_by(&ended)
+        ended(&self.dir, END_PATIENCE).and_then(|ended| lost_by(&ended))
     }
 
     pub fn oom_kills(&self) -> Result<u64> {
@@ -4753,6 +4767,7 @@ mod tests {
     #[test]
     fn only_a_vmm_that_was_killed_is_one_that_was_lost() {
         assert!(lost_by("137 1\n").unwrap().contains("memory ran out"));
+        assert!(lost_by("143 1\n").unwrap().contains("memory ran out"));
         assert!(lost_by("137 0\n").unwrap().contains("from outside"));
         // Shut down by the guest, ended by an error of its own, and stopped.
         for own in ["0 0", "1 0", "148 0", "143 0", "0 2", ""] {
