@@ -381,7 +381,7 @@ test("a Windows image is activated once, with the password", async ({ page }) =>
 });
 
 test("a refused image asks for another activation by its name, and a kept copy goes on without one", async ({ page, fake }) => {
-  const refused = (kept: boolean) => ({ state: "refused", reason: "Error: 0xC004C020", kept });
+  const refused = (kept: boolean) => ({ state: "refused", reason: "Error: 0xC004C020", kept, service_error: false });
   const image = (n: number, kept: boolean) => ({ worker: `wrk_${n}`, worker_name: `build-${n}`, name: "server-2025", licence: refused(kept), refusal: "it is not activated", failed: null, said_ms: 1, activation: null });
   const key = { edition: "ServerDatacenter", ends_in: "EEE12", by: null, set_ms: 1 };
   await fake("office", { set: { windows: { editions: ["ServerDatacenter"], key, images: [image(1, false), image(2, true)] } } });
@@ -397,6 +397,21 @@ test("a refused image asks for another activation by its name, and a kept copy g
   await confirmed(page, "windows", "Go on");
   await expect(row(2)).toContainText("Waits for the worker to be activated");
   expect((await fake("changes")).at(-1).body).not.toHaveProperty("another_activation");
+});
+
+test("after an error of Microsoft's service nobody is told that an activation was used, and a yes is still asked for", async ({ page, fake }) => {
+  const licence = { state: "refused", reason: "Error: 0x87E10BC6", kept: false, service_error: true };
+  const image = { worker: "wrk_1", worker_name: "build-1", name: "server-2025", licence, refusal: "it is not activated", failed: null, said_ms: 1, activation: null };
+  const key = { edition: "ServerDatacenter", ends_in: "EEE12", by: null, set_ms: 1 };
+  await fake("office", { set: { windows: { editions: ["ServerDatacenter"], key, images: [image] } } });
+  await page.goto("/platform/windows");
+  const row = page.locator("#main").getByRole("listitem").filter({ hasText: "on build-1" });
+  await row.getByRole("button", { name: "Activate again" }).click();
+  await expect(page.getByRole("dialog")).toContainText("no activation was granted");
+  await expect(page.getByRole("dialog")).not.toContainText("another activation");
+  await confirmed(page, "windows", "Ask Microsoft again");
+  await expect(row).toContainText("Waits for the worker to be activated");
+  expect((await fake("changes")).at(-1).body).toMatchObject({ another_activation: true });
 });
 
 test("storage, backups and the audit", async ({ page, fake }) => {

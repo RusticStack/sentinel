@@ -84,7 +84,12 @@ fn licence(licence: &Licence) -> serde_json::Value {
             json!({ "state": "activated", "edition": edition, "channel": channel })
         }
         Licence::Refused { reason } => {
-            json!({ "state": "refused", "reason": reason, "kept": licence.is_kept() })
+            json!({
+                "state": "refused",
+                "reason": reason,
+                "kept": licence.is_kept(),
+                "service_error": licence.is_service_error(),
+            })
         }
     }
 }
