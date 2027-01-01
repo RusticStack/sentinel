@@ -272,6 +272,106 @@ fn files_go_in_and_out_and_what_a_step_wrote_is_told() {
     assert_eq!(left.count(), 0);
 }
 
+/// The tree a job leaves, by way of the worker, to the next one. Making a link needs Developer Mode, which an image has.
+#[test]
+fn links_come_back_as_they_were_and_lead_where_they_led() {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+    let mut worker = Worker::new();
+    let tree = worker.root.path().join("workspace/tree");
+    fs::create_dir_all(tree.join("shared/locales")).unwrap();
+    fs::create_dir_all(tree.join("tool")).unwrap();
+    fs::create_dir_all(tree.join("empty")).unwrap();
+    fs::write(tree.join("shared/locales/en"), "text").unwrap();
+    symlink_dir(r"..\shared\locales", tree.join("tool/locales")).unwrap();
+    symlink_file(r"..\shared\locales\en", tree.join("tool/en")).unwrap();
+    symlink_dir("empty", tree.join("a-to-nothing-yet")).unwrap();
+    symlink_file("absent", tree.join("dangling")).unwrap();
+    let whole = tree.join("shared");
+    symlink_dir(&whole, tree.join("whole")).unwrap();
+    let junction = tree.join("junction");
+    let made = Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([&junction, &whole])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let get = Request::Get {
+        root: "/job/workspace".into(),
+        paths: vec!["tree".into()],
+        links: true,
+    };
+    worker.send(&get);
+    let archive = worker.data();
+    let time = |path: &Path| fs::symlink_metadata(path).unwrap().modified().unwrap();
+    let link_time = time(&tree.join("tool/locales"));
+    let back = Request::Put {
+        root: "/job/workspace/back".into(),
+    };
+    worker.send(&back);
+    for part in archive.chunks(agent::CHUNK) {
+        worker.send(&Request::Data(part.to_vec()));
+    }
+    assert_eq!(worker.ask(&Request::End), Reply::Done);
+
+    let back = worker.root.path().join("workspace/back/tree");
+    assert_eq!(fs::read(back.join("tool/locales/en")).unwrap(), b"text");
+    assert_eq!(fs::read(back.join("tool/en")).unwrap(), b"text");
+    assert_eq!(time(&back.join("tool/locales")), link_time);
+    for name in ["whole", "junction"] {
+        assert_eq!(
+            fs::read(back.join(name).join("locales/en")).unwrap(),
+            b"text",
+            "{name}"
+        );
+        assert_eq!(fs::read_link(back.join(name)).unwrap(), whole, "{name}");
+    }
+    for (name, target, directory) in [
+        ("tool/locales", r"..\shared\locales", true),
+        ("tool/en", r"..\shared\locales\en", false),
+        ("a-to-nothing-yet", "empty", true),
+        ("dangling", "absent", false),
+    ] {
+        let link = back.join(name);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new(target), "{name}");
+        let kind = fs::symlink_metadata(&link).unwrap().file_type();
+        assert_eq!(kind.is_symlink_dir(), directory, "{name}");
+    }
+}
+
+/// What the worker's checkout says of a link is Git's, which does not tell what it leads to.
+#[test]
+fn a_link_packed_on_linux_leads_to_its_directory() {
+    let mut worker = Worker::new();
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, target) in [
+        ("a/second", "first"),
+        ("a/first", "../z/dir"),
+        ("a/file", "../z/dir/f"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder.append_link(&mut header, name, target).unwrap();
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_size(4);
+    header.set_mode(0o644);
+    builder
+        .append_data(&mut header, "z/dir/f", &b"text"[..])
+        .unwrap();
+    worker.send(&Request::Put {
+        root: "/job/workspace".into(),
+    });
+    worker.send(&Request::Data(builder.into_inner().unwrap()));
+    assert_eq!(worker.ask(&Request::End), Reply::Done);
+    let at = worker.root.path().join("workspace/a");
+    for path in ["first/f", "second/f", "file"] {
+        assert_eq!(fs::read(at.join(path)).unwrap(), b"text", "{path}");
+    }
+}
+
 /// A refused place must leave the next request readable.
 #[test]
 fn no_path_leaves_the_jobs_places() {
