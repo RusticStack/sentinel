@@ -118,6 +118,7 @@ A job gets a secret only if the secret exists **and** is bound to it ([secrets](
 | `secret rotate NAME --if-version N` | Replaces only that version |
 | `secret list`, `secret describe NAME`, `secret bindings --repo REPO` | Never the value: nothing can read it back |
 | `secret import --env-file FILE` | Up to 100 at once, all or none |
+| `secret import-actions --repo REPO` | Brings a repository's secrets [over from GitHub Actions](secrets.md#bring-them-over-from-github-actions), with your own gh. `--environment NAME`, `--only A,B`, `--replace`, `--no-bind`, `--runner LABEL`, `--allow-delete-workflows` |
 | `secret bind NAME --repo REPO`, `secret unbind …` | For all jobs that declare it, or `--job JOB`, or `--job JOB --step STEP` |
 | `secret allow NAME --repo REPO`, `secret deny …`, `secret allowed NAME` | Which repositories may use a secret of the organization. Bind it there with `--from-tenant`; with `--override-tenant` the repository's own secret of that name wins |
 | `secret approval NAME none\|admins\|not-author` | Only for jobs that an administrator [approved](secrets.md#only-for-jobs-that-somebody-approved). Less than now only works in the interface |
@@ -128,6 +129,7 @@ A job gets a secret only if the secret exists **and** is bound to it ([secrets](
 - **Values** are 4 to 65,536 bytes. A shorter one could not be hidden in logs. A file or standard input is taken as it is, with a newline at its end. The file must be readable to you alone. A value on the command line is refused.
 - **An import file** has one `NAME=value` per line, in UTF-8. Everything after the first `=` is the value: quotes, escapes and `#` have no meaning. Empty lines and lines that begin with `#` are skipped.
 - **`import --preview`** shows what would happen and prints an `--if-versions` option. With it, the import changes nothing if a secret was changed in between.
+- **`import-actions`** ends with status 1 if a name was not stored or something at GitHub could not be removed, and with 8 if the run failed. The output says what became of each name.
 - **When the outcome is unknown** (status 6) the message has the `--idempotency-key` to repeat the command with. It then returns the first result instead of replacing the secret twice. Agents should pass a key of their own from the start.
 
 ### Pipelines
