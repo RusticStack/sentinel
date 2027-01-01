@@ -100,6 +100,22 @@ fn a_panicking_write_rolls_back_and_the_writer_keeps_serving() {
 }
 
 #[test]
+fn a_start_waits_for_a_write_that_takes_long() {
+    let (_dir, store) = store();
+    let slow = |id: TenantId, name: &'static str| {
+        store.writer().write(move |tx| {
+            jobs::insert_tenant(tx, id, name, UnixMillis(1))?;
+            std::thread::sleep(WRITE_WAIT + Duration::from_secs(1));
+            Ok(())
+        })
+    };
+    store.starting(true);
+    slow(TenantId::new(), "start").unwrap();
+    store.starting(false);
+    assert_matches!(slow(TenantId::new(), "after"), Err(Error::WriteAmbiguous));
+}
+
+#[test]
 fn a_stalled_write_is_reported_as_ambiguous_not_as_failed() {
     let (_dir, store) = store();
     let tenant = TenantId::new();

@@ -94,9 +94,11 @@ pub fn ask(
         ));
     }
     if matches!(image.licence, Licence::Refused { .. }) && !image.licence.is_kept() && !another {
-        return Err(Error::InvalidInput(
-            "another_activation: this image was sent to Microsoft before, and this may use another activation of your key. Say so to go on",
-        ));
+        return Err(Error::InvalidInput(if image.licence.is_service_error() {
+            "another_activation: Microsoft's service had an error when it was asked for this image, and granted no activation. This asks it again, and it may grant one now. Say so to go on"
+        } else {
+            "another_activation: this image was sent to Microsoft before, and this may use another activation of your key. Say so to go on"
+        }));
     }
     if windows_key::row(tx)?.is_none() {
         return Err(Error::InvalidInput("key: there is none"));
@@ -354,6 +356,17 @@ mod tests {
         );
         let why = ask().unwrap_err().to_string();
         assert!(why.contains("another activation of your key"), "{why}");
+        assert_eq!(asked(), None);
+        // Microsoft granted nothing, so nothing is said of another one; the yes is asked for all the same.
+        say(image(
+            "a",
+            Licence::Refused {
+                reason: "Error: 0x87E10BC6".into(),
+            },
+        ));
+        let why = ask().unwrap_err().to_string();
+        assert!(why.contains("granted no activation"), "{why}");
+        assert!(!why.contains("another activation of your key"), "{why}");
         assert_eq!(asked(), None);
         ask_again(true).unwrap();
         assert!(give());

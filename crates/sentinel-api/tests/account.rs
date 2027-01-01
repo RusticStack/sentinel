@@ -774,6 +774,7 @@ fn an_image_is_activated_only_after_the_whole_proof_and_asked_for_once() {
     assert_eq!(status, 200, "{body}");
     let image = &body["images"][0];
     assert_eq!(image["licence"]["state"], "refused");
+    assert_eq!(image["licence"]["service_error"], false);
     assert_eq!(image["activation"]["given"], false);
     assert!(image["activation"]["by"].is_string(), "{image}");
     assert!(!body.to_string().contains("BBBBB"), "{body}");

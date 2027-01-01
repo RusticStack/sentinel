@@ -13,7 +13,7 @@ use sentinel_core::AttemptId;
 use super::{DISK, Image, Licence, build, dir, licence::wipe};
 use crate::{
     Error, Result,
-    microvm::{qcow2::Overlay, remove_named, vm_dir},
+    microvm::{qcow2::Overlay, remove_named, scrub, vm_dir},
     sync_dir,
 };
 
@@ -25,6 +25,10 @@ const FROM: &str = "from.json";
 const ASKED: &str = "asked";
 /// Why Microsoft refused. Missing when it did not, and when nobody heard the answer.
 const REFUSED: &str = "refused";
+/// Why the machine that was to ask did not. Missing when it may have.
+const SPARED: &str = "spared";
+/// Which key the asking machine had, so that no other is taken to remove it from what that machine wrote.
+const HELD: &str = "held";
 /// What a machine wrote over the disk and is not in it yet.
 const WROTE: &str = "wrote";
 
@@ -62,6 +66,8 @@ pub(super) fn discard(root: &Path) -> Result<bool> {
     let Some(paid) = open(root)? else {
         return Ok(false);
     };
+    // Before the image has its verdict: whoever finds one removes the copy as it is.
+    paid.overwrite(root)?;
     if let Ok(mut now) = Image::open(root, &paid.image.name)
         && now.id == paid.image.id
         && now.licence.is_kept()
@@ -71,7 +77,7 @@ pub(super) fn discard(root: &Path) -> Result<bool> {
         };
         now.publish(root)?;
     }
-    fs::remove_dir_all(&paid.path)?;
+    paid.remove(root)?;
     Ok(true)
 }
 
@@ -91,7 +97,7 @@ impl Paid {
             return Ok(Some(paid));
         }
         // The image got its verdict, and only the end of it was cut off.
-        fs::remove_dir_all(&paid.path)?;
+        paid.remove(root)?;
         Ok(None)
     }
 
@@ -117,10 +123,36 @@ impl Paid {
         Ok(paid)
     }
 
-    /// Makes the image what it was. Only while nobody was asked.
+    /// Makes the image what it was. Only when nobody was asked.
     pub(super) fn undo(self, root: &Path) -> Result<()> {
         self.image.publish(root)?;
+        self.remove(root)
+    }
+
+    fn remove(&self, root: &Path) -> Result<()> {
+        self.overwrite(root)?;
         Ok(fs::remove_dir_all(&self.path)?)
+    }
+
+    /// Overwrites what a machine wrote and nobody wants any more: the key may be in it.
+    fn overwrite(&self, root: &Path) -> Result<()> {
+        let path = self.path.join(WROTE);
+        if path.exists() {
+            self.end(root)?;
+            scrub(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the machine that asks, which still writes if it outlived its worker.
+    fn end(&self, root: &Path) -> Result<()> {
+        if let Ok(attempt) = fs::read_to_string(self.path.join(ASKED))
+            && let Ok(attempt) = attempt.parse()
+            && vm_dir(root, attempt).exists()
+        {
+            remove_named(root, attempt)?;
+        }
+        Ok(())
     }
 
     pub(super) fn disk(&self) -> PathBuf {
@@ -132,11 +164,22 @@ impl Paid {
         self.path.join(ASKED).exists()
     }
 
-    /// Before the machine `attempt` asks: what it writes to `disk` stays, whoever deletes the machine.
-    pub(super) fn ask(&self, attempt: AttemptId, disk: &Path) -> Result<()> {
+    /// Before the machine `attempt` is given `key` and asks: what it writes to `disk` stays, whoever deletes the machine.
+    pub(super) fn ask(&self, attempt: AttemptId, disk: &Path, key: &[u8]) -> Result<()> {
         let _ = fs::remove_file(self.path.join(WROTE));
         fs::hard_link(disk, self.path.join(WROTE))?;
-        Ok(note(&self.path, ASKED, &attempt.to_string())?)
+        let attempt = attempt.to_string();
+        note(&self.path, HELD, &known(&attempt, key))?;
+        Ok(note(&self.path, ASKED, &attempt)?)
+    }
+
+    /// Nobody was asked, for this reason.
+    pub(super) fn not_asked(&self, reason: &str) -> io::Result<()> {
+        note(&self.path, SPARED, reason)
+    }
+
+    pub(super) fn spared(&self) -> Option<String> {
+        fs::read_to_string(self.path.join(SPARED)).ok()
     }
 
     pub(super) fn refused(&self, reason: &str) -> io::Result<()> {
@@ -160,13 +203,15 @@ impl Paid {
         if !self.asked() || !path.exists() {
             return Ok(());
         }
-        let attempt = fs::read_to_string(self.path.join(ASKED))?;
-        // One that outlived its worker still writes.
-        if let Ok(attempt) = attempt.parse()
-            && vm_dir(root, attempt).exists()
+        // A copy of a former worker says nothing of its key, which its asking machine was not given.
+        if let Ok(held) = fs::read_to_string(self.path.join(HELD))
+            && held != known(&fs::read_to_string(self.path.join(ASKED))?, key)
         {
-            remove_named(root, attempt)?;
+            return Err(Error::Preparation(
+                "its activation began with another product key, which has to be entered again to go on".into(),
+            ));
         }
+        self.end(root)?;
         let wrote = Overlay::open_cut_off(&path)?;
         wipe(&wrote, key)?;
         let disk = fs::OpenOptions::new()
@@ -180,10 +225,10 @@ impl Paid {
 
     /// Microsoft refused, so there is nothing to keep.
     pub(super) fn reject(self, root: &Path, reason: String) -> Result<Image> {
-        let mut image = self.image;
+        let mut image = self.image.clone();
         image.licence = Licence::Refused { reason };
         image.publish(root)?;
-        fs::remove_dir_all(&self.path)?;
+        self.remove(root)?;
         Ok(image)
     }
 
@@ -196,6 +241,16 @@ impl Paid {
         let _ = tidy(root);
         Ok(image)
     }
+}
+
+/// Says whether a key is the same again, and of a key nobody has nothing: it is one of more than can be tried.
+fn known(attempt: &str, key: &[u8]) -> String {
+    blake3::Hasher::new()
+        .update(attempt.as_bytes())
+        .update(key)
+        .finalize()
+        .to_hex()
+        .to_string()
 }
 
 /// Returns once it is on the disk.

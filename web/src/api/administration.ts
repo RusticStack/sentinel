@@ -568,7 +568,7 @@ export interface Windows {
   images: WindowsImage[];
 }
 
-export type WindowsLicence = { state: "trial"; ends_ms: number } | { state: "activated"; edition: string; /** Which kind of key it was, in Windows' words. */ channel: string } | { state: "refused"; reason: string; /** The worker keeps a copy that may be activated: going on with it uses no other activation. */ kept: boolean };
+export type WindowsLicence = { state: "trial"; ends_ms: number } | { state: "activated"; edition: string; /** Which kind of key it was, in Windows' words. */ channel: string } | { state: "refused"; reason: string; /** The worker keeps a copy that may be activated: going on with it uses no other activation. */ kept: boolean; /** Microsoft's service had an error, which says nothing about the key. */ service_error: boolean };
 
 /** The image that a worker's Windows jobs start from. */
 export interface WindowsImage {

@@ -97,6 +97,8 @@ const JAIL_SNAPSHOT: &str = "/snap";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Until somebody is signed in, which a machine whose files are read for the first time takes long for.
 const WINDOWS_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
+/// The same after something was installed in it: Windows first finishes that.
+const WINDOWS_FINISH_TIMEOUT: Duration = Duration::from_secs(900);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longer than the agent waits for the engine, so that its own answer says what went wrong.
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(70);
@@ -134,6 +136,15 @@ enum Disk {
     /// It does not: nobody wants the disk once the VM has ended. For Windows only; Firecracker keeps from the host what a
     /// Linux guest asks of its disk.
     Disposable,
+}
+
+/// How long a guest may take until its agent answers.
+fn boot_limit(system: System, disk: Disk) -> Duration {
+    match (system, disk) {
+        (System::Linux, _) => BOOT_TIMEOUT,
+        (System::Windows, Disk::Disposable) => WINDOWS_BOOT_TIMEOUT,
+        (System::Windows, Disk::AsItIs) => WINDOWS_FINISH_TIMEOUT,
+    }
 }
 
 /// The operator's `[microvm]` setup: the program that runs the guests, the pinned guest kernel and the static agent binary.
@@ -174,11 +185,19 @@ impl Setup {
                 self.agent.display()
             ));
         }
+        if let Some(agent) = &self.guest_agent
+            && !fs::metadata(agent).is_ok_and(|m| m.is_file())
+        {
+            missing.push(format!(
+                "{}: no agent for the guest (docs/releasing.md#the-agent-for-windows-jobs)",
+                agent.display()
+            ));
+        }
         if missing.is_empty() {
             Ok(())
         } else {
             Err(format!(
-                "{} (the x86_64 worker package installs all three: docs/releasing.md#microvm-assets)",
+                "{} (the x86_64 worker package installs them: docs/releasing.md#microvm-assets)",
                 missing.join("; ")
             ))
         }
@@ -1734,6 +1753,7 @@ struct Plan<'a> {
     /// The attempt's VM directory and the scope its VMM runs in.
     dir: &'a Path,
     unit: &'a str,
+    boot_limit: Duration,
     cancel: &'a AtomicBool,
 }
 
@@ -1882,11 +1902,7 @@ impl Plan<'_> {
     /// Connects to the guest agent of a VMM just started in `dir`; a VMM that ends or a cancel stops the wait
     /// and the VM with it.
     fn await_agent(&self, vmm: &mut Vmm, dir: &Path, unit: &str) -> Result<Client> {
-        let deadline = Instant::now()
-            + match self.shape.system {
-                System::Linux => BOOT_TIMEOUT,
-                System::Windows => WINDOWS_BOOT_TIMEOUT,
-            };
+        let deadline = Instant::now() + self.boot_limit;
         let client = connect(&dir.join("vsock.sock"), deadline, &mut || {
             matches!(vmm.child.try_wait(), Ok(None)) && !self.cancel.load(Ordering::Acquire)
         });
@@ -2392,6 +2408,7 @@ impl Vm {
             caches: links.as_deref(),
             dir,
             unit: &unit,
+            boot_limit: boot_limit(shape.system, disk),
             cancel,
         };
         let began = Instant::now();
@@ -3756,6 +3773,15 @@ mod tests {
         assert!(error.contains("agent "), "{error}");
         put("sentinel-agent", 0o755);
         assert_eq!(setup.check(), Ok(()));
+        // Of Windows jobs, whose worker package can lack it.
+        let windows = Setup {
+            guest_agent: Some(dir.path().join("sentinel-agent.exe")),
+            ..setup
+        };
+        let error = windows.check().unwrap_err();
+        assert!(error.contains("sentinel-agent.exe: no agent"), "{error}");
+        put("sentinel-agent.exe", 0o644);
+        assert_eq!(windows.check(), Ok(()));
     }
 
     #[test]

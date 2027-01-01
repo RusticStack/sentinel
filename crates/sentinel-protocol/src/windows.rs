@@ -22,6 +22,17 @@ pub enum Licence {
 /// let an administrator go on from there without asking about another activation.
 const KEPT: &str = "Microsoft may have activated it, and this worker keeps that copy. Activate it again to go on from there: that asks Microsoft for nothing";
 
+/// The codes that Microsoft describes as an error of its own service (<https://support.microsoft.com/help/10738>). They say
+/// nothing about the key. A worker tries again after one of them, a few times.
+pub const SERVICE_ERRORS: [&str; 6] = [
+    "0x87E10BC6",
+    "0xC004C012",
+    "0xC004C013",
+    "0xC004C014",
+    "0xC0000272",
+    "0xD0000272",
+];
+
 impl Licence {
     pub fn kept() -> Self {
         Self::Refused {
@@ -31,6 +42,23 @@ impl Licence {
 
     pub fn is_kept(&self) -> bool {
         matches!(self, Self::Refused { reason } if reason == KEPT)
+    }
+
+    /// Whether Microsoft's service had an error when it was asked. The first code is its answer; others may follow from
+    /// Windows' logs.
+    pub fn is_service_error(&self) -> bool {
+        let Self::Refused { reason } = self else {
+            return false;
+        };
+        let code = reason
+            .match_indices("0x")
+            .filter_map(|(at, _)| reason.get(at..at + 10))
+            .find(|code| code[2..].bytes().all(|byte| byte.is_ascii_hexdigit()));
+        code.is_some_and(|code| {
+            SERVICE_ERRORS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(code))
+        })
     }
 }
 
@@ -62,5 +90,34 @@ impl Image {
             .chain(self.refusal.as_deref())
             .chain(self.failed.as_deref())
             .all(|text| text.len() <= MAX_TEXT && !text.contains(char::is_control))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Error: CODE ..." is what `slmgr.vbs` writes.
+    #[test]
+    fn only_microsoft_s_answer_says_whether_its_service_had_an_error() {
+        let service = |reason: &str| {
+            Licence::Refused {
+                reason: reason.into(),
+            }
+            .is_service_error()
+        };
+        assert!(service("Error: 0x87E10BC6"));
+        assert!(service(
+            "Error: 0x87e10bc6 run 'slui.exe 0x2a 0x87E10BC6' Security-SPP 8198: hr=0xC004C003"
+        ));
+        for other in [
+            "Error: 0xC004C003 The activation server determined the specified product key is blocked. Security-SPP 8198: hr=0x87E10BC6",
+            "its activation was cut off before Microsoft was asked",
+            "0x",
+            "0xé87E10BC6",
+        ] {
+            assert!(!service(other), "{other}");
+        }
+        assert!(!Licence::kept().is_service_error());
     }
 }

@@ -617,6 +617,9 @@ fn executor(
             Notice::Windows(Err(why)) => {
                 tracing::warn!(event = "windows_refused", reason = %why, "this worker takes no Windows jobs");
             }
+            Notice::WindowsNotActivated(why) => {
+                tracing::warn!(event = "windows_not_activated", reason = %why, "the activation of the Windows image did not get to its end");
+            }
             Notice::OfferRefused {
                 attempt,
                 free_bytes,
