@@ -340,10 +340,11 @@ fn put(state: &State, request: &mut Request, slug: &str, name: &str, query: &str
     let params = params(query)?;
     let key = write_key(state)?;
     let mut bytes = secret_body(request, secrets::MAX_VALUE)?;
-    if bytes.0.is_empty() {
+    // No job would get a shorter one: it could not be kept out of its log.
+    if bytes.0.len() < sentinel_protocol::redact::MIN_SECRET_BYTES {
         return Err(err(
             ErrorCode::InvalidRequest,
-            "secret value must not be empty",
+            "secret value must have at least 4 bytes",
         ));
     }
     let request_mac = request_mac(&key, "secret.put", name, &expected.to_be_bytes(), &bytes.0);

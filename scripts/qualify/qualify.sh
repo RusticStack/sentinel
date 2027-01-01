@@ -141,7 +141,7 @@ if [ -n "$server_pkg" ] && [ -n "$worker_pkg" ] && [ $podman_ok = 1 ] && command
 else skip local-mode "needs --server-pkg, --worker-pkg, rootless Podman (${podman_why:-available}) and unprivileged user namespaces (unshare -rn)"; fi
 
 # --- state and recovery ----------------------------------------------------------------------
-run_stage upgrade plain $NX -p sentinel-store --test upgrade --test authorization --test storage
+run_stage upgrade plain $NX -p sentinel-store --lib --test authorization --test storage -p sentinel --test upgrade_admin
 run_stage recovery plain $NX -p sentinel-store --test backup --test backup_drill -p sentinel-worker --test recovery --test crash_consistency
 
 # --- tenancy and loss ------------------------------------------------------------------------

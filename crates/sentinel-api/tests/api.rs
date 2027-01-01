@@ -4096,7 +4096,18 @@ fn secret_bindings_allowlists_and_revocation_are_served_over_http() {
     assert_eq!(
         put(
             "/api/v1/tenants/acme/secrets/OWN2?repo=widget",
-            b"x",
+            b"xyz",
+            "w0",
+            "0"
+        )
+        .0,
+        400,
+        "no job would get a value that cannot be hidden in logs"
+    );
+    assert_eq!(
+        put(
+            "/api/v1/tenants/acme/secrets/OWN2?repo=widget",
+            b"long",
             "w1",
             "0"
         )

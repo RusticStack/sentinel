@@ -341,7 +341,7 @@ fn artifact_name(name: &str) -> Result<(), Error> {
     const NAME_MAX: usize = 128;
     if name.is_empty() || name.len() > NAME_MAX || name.bytes().any(|b| b < 32 || b == 127) {
         return Err(Error::usage(format!(
-            "an artifact name is 1 to {NAME_MAX} printable ASCII bytes, not {name:?}"
+            "an artifact name is 1 to {NAME_MAX} bytes without control characters, not {name:?}"
         )));
     }
     Ok(())

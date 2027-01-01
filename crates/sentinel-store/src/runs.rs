@@ -318,9 +318,8 @@ fn render_group(
     let Ok(rendered) = concurrency.group.render(&context, MAX_GROUP_BYTES) else {
         return Ok(None);
     };
-    // Two pipelines of one repository never share a group, whatever their templates render to: the
-    // name is part of the scope, as it is part of the check identity. An unnamed pipeline's
-    // group is what its template renders to.
+    // The name is part of the scope, as it is part of the check identity, so two pipelines of a repository share a group
+    // only when the unnamed one's template renders to the name of the other, a colon and that one's group.
     Ok(match spec.pipeline.name.as_deref() {
         None => Some(rendered),
         Some(name) => {

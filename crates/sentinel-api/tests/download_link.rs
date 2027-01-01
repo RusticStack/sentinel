@@ -729,15 +729,13 @@ fn no_token_text_reaches_a_log_line_an_error_body_or_the_database() {
 
     // The database and its write-ahead log.
     for name in ["metadata.sqlite", "metadata.sqlite-wal"] {
-        let path = d.dir.path().join(name);
-        if let Ok(bytes) = std::fs::read(&path) {
-            assert!(
-                !bytes
-                    .windows(token.len())
-                    .any(|window| window == token.as_bytes()),
-                "the token reached {name}"
-            );
-        }
+        let bytes = std::fs::read(d.dir.path().join(name)).unwrap();
+        assert!(
+            !bytes
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()),
+            "the token reached {name}"
+        );
     }
 }
 

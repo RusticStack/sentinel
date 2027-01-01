@@ -125,7 +125,7 @@ A job gets a secret only if the secret exists **and** is bound to it ([secrets](
 
 `--repo REPO` makes it a secret of that repository instead of the organization.
 
-- **Values** are 4 to 65,536 bytes. A shorter one is stored, but a job that names it fails. A file or standard input is taken as it is, with a newline at its end. The file must be readable to you alone. A value on the command line is refused.
+- **Values** are 4 to 65,536 bytes. A shorter one could not be hidden in logs. A file or standard input is taken as it is, with a newline at its end. The file must be readable to you alone. A value on the command line is refused.
 - **An import file** has one `NAME=value` per line, in UTF-8. Everything after the first `=` is the value: quotes, escapes and `#` have no meaning. Empty lines and lines that begin with `#` are skipped.
 - **`import --preview`** shows what would happen and prints an `--if-versions` option. With it, the import changes nothing if a secret was changed in between.
 - **When the outcome is unknown** (status 6) the message has the `--idempotency-key` to repeat the command with. It then returns the first result instead of replacing the secret twice. Agents should pass a key of their own from the start.

@@ -648,7 +648,7 @@ pub struct TenantArgs {
 pub enum TenantCommand {
     /// Create an organization namespace and print its identifier
     Create {
-        /// 1-63 lower-case letters, digits and hyphens, alphanumeric at both ends
+        /// 2-63 lower-case letters, digits and hyphens, alphanumeric at both ends
         #[arg(long)]
         slug: String,
     },
@@ -964,7 +964,7 @@ pub enum TokenCommand {
         /// Operator-facing label, so the credential can be recognized later
         #[arg(long)]
         name: String,
-        /// Comma-separated scope: read, run, secrets, tenant-admin, platform-admin
+        /// Comma-separated scope: read, run, publish, secrets, tenant-admin, platform-admin
         #[arg(long, default_value = "read")]
         scope: String,
         /// Narrow to one tenant namespace, by slug
@@ -1247,7 +1247,7 @@ pub enum JobNetwork {
     /// Nothing
     #[default]
     None,
-    /// The internet and the networks of this machine, for code you trust
+    /// The internet, and the private networks that the worker's configuration names, for code you trust
     Egress,
 }
 
