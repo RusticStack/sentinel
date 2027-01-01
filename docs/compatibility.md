@@ -16,8 +16,8 @@ Each has one module with one encoder and one decoder, and states its version fir
 | Marker of a switch between releases (`switch.json`) | `sentinel/src/host/release.rs` | Removes it and leaves what is installed |
 | Run spec | `sentinel-pipeline/src/run.rs` | The worker fails the job in preparation, without running it |
 | Attempt summary | `sentinel-protocol/src/summary.rs` | Records the job's result without its details |
-| Object manifest | `sentinel-store/src/objects.rs` | Reports the manifest as corrupt |
-| Log segments and index | `sentinel-store/src/logs.rs` | Reports the log as corrupt |
+| Object manifest | `sentinel-store/src/objects/manifests.rs` | Reports the manifest as corrupt |
+| Log segments and index | `sentinel-store/src/logs/` | Reports the log as corrupt |
 | Sealed values, `master.key` | `sentinel-auth/src/sealed.rs` | Refuses to open them |
 | Backup | `sentinel-store/src/backup.rs` | Refuses to verify or restore it |
 | Cursors | `sentinel-protocol/src/cursor.rs` | Answers `invalid_cursor` |
