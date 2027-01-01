@@ -421,7 +421,7 @@ class Releases:
             kind = package.name.removesuffix(".tar.gz").rsplit("-", 1)[-1]
             artifacts.append({"file": package.name, "kind": kind, "os": "linux", "arch": ARCH, "sha256": digest, "bytes": package.stat().st_size})
         manifest, signature = self.work / "release-manifest.json", self.work / "release-manifest.sig"
-        manifest.write_text(json.dumps({"schema": "sentinel.release/1", "version": number, "commit": "0" * 40, "artifacts": artifacts, "helpers": []}))
+        manifest.write_text(json.dumps({"schema": "sentinel.release/1", "version": number, "date": time.strftime("%Y-%m-%d", time.gmtime()), "commit": "0" * 40, "artifacts": artifacts, "helpers": []}))
         sh("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key, "-in", manifest, "-out", signature)
         encoded = subprocess.run(["base64", "-w0", signature], check=True, capture_output=True).stdout + b"\n"
         self.files = {package.name: package for package in packages} | {manifest.name: manifest.read_bytes(), manifest.name + ".sig": encoded}

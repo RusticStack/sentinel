@@ -17,7 +17,7 @@ For whoever builds a release, and for whoever wants to check one. There has been
 
 ## Make a release
 
-A tag `v0.1.0` starts [`release.yml`](../.github/workflows/release.yml). It builds the packages of both architectures and the Windows command line, puts them together, attests where they were built, signs the manifest and leaves a **draft** on GitHub. Installations [update themselves](upgrades.md#updates-from-github) to what is published: the newest release that is no pre-release. The packages are not public until somebody publishes the draft. The [runner images](runner-images.md), the one with toolchains for both architectures and the one for microVMs for x86_64, are pushed to `ghcr.io` when everything else is built, and the draft names their digests; GitHub makes a new package private, so its owner has to make the first ones public.
+A tag `v0.1.0` starts [`release.yml`](../.github/workflows/release.yml). It builds the packages of both architectures and the Windows command line, puts them together, attests where they were built, waits for a person to let the manifest be [signed](#the-signature), and leaves a **draft** on GitHub. Installations [update themselves](upgrades.md#updates-from-github) to what is published: the newest release that is no pre-release. The packages are not public until somebody publishes the draft. The [runner images](runner-images.md), the one with toolchains for both architectures and the one for microVMs for x86_64, are pushed to `ghcr.io` when everything else is built, and the draft names their digests; GitHub makes a new package private, so its owner has to make the first ones public.
 
 1. Write `docs/releases/0.1.0.md`: the text of the release, the same for its candidates.
 2. See that every migration is [frozen](#install-a-build-of-your-own).
@@ -32,13 +32,16 @@ A version with a dash becomes a pre-release. To repeat a release that failed, ru
 
 `release-manifest.json.sig` is an Ed25519 signature over the bytes of `release-manifest.json`, in base64 on one line. The public keys stand in [`crates/sentinel/src/update/keys.txt`](../crates/sentinel/src/update/keys.txt) and are compiled into the program. An installation takes a release only if one of the keys in the program it runs has signed it.
 
-The private key is the secret `RELEASE_SIGNING_KEY` of the GitHub environment `release`. Only the last job of the release workflow has it, and that job runs nothing that was built. It stops when the secret is missing, or when its public half is not among the keys of the release.
+The private key is the secret `RELEASE_SIGNING_KEY` of the GitHub environment `release`. Only the job `sign` of the release workflow has it. That job takes the tagged commit and the finished packages, checks them against each other, and runs neither an action nor anything that was built. It stops when the secret is missing, or when its public half is not among the keys of the release.
+
+The manifest states the day of its commit as `date`, and the page of updates and `sentinel server update --check` show it. Who can only keep an installation from seeing newer releases cannot make the old one look new.
 
 ### Make the first key
 
-1. In the repository's settings make the environment `release`, and let only tags that match `v*` use it.
-2. `scripts/release/signing-key.sh new /dev/shm/release.pem` makes a key and prints its public half. Store the file as the secret, as it says, keep a copy where only you can read it, and delete the file.
-3. Add the public half as a line to `keys.txt`, and merge that before the tag.
+1. In the repository's settings make the environment `release`, let only tags that match `v*` use it, and name a required reviewer. GitHub runs the workflow as it stands in the tagged commit, so whoever may push such a tag could change `release.yml` there and read the key. The reviewer looks at that commit before the job gets it.
+2. Make a ruleset for tags that match `v*`, and let only those who release create, move and delete them. Both are needed: the ruleset keeps others from asking, and the review notices when the account of one who may is used by somebody else.
+3. `scripts/release/signing-key.sh new /dev/shm/release.pem` makes a key and prints its public half. Store the file as the secret, as it says, keep a copy where only you can read it, and delete the file.
+4. Add the public half as a line to `keys.txt`, and merge that before the tag.
 
 ### Replace it
 
@@ -182,7 +185,7 @@ The worker packages inside a server package are the ones that the release also l
 
 ### The release manifest
 
-`release-manifest.json` holds the same digests for programs. Its `schema` is `sentinel.release/1`; `artifacts` lists the archives and `helpers` the third-party programs inside them, each with version, licence, source and digest. A reader refuses a schema it does not know. To check a set of archives against it and against the pinned helpers:
+`release-manifest.json` holds the same digests for programs. Its `schema` is `sentinel.release/1`; `date` is the day of the commit in UTC; `artifacts` lists the archives and `helpers` the third-party programs inside them, each with version, licence, source and digest. A reader refuses a schema it does not know. To check a set of archives against it and against the pinned helpers:
 
 ```sh
 python3 -I scripts/release/verify-manifest.py dist/release-manifest.json --dir dist --pins scripts/release/pins.env

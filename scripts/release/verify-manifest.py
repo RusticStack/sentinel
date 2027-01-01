@@ -22,6 +22,7 @@ SCHEMA = "sentinel.release/1"
 KINDS = {"server", "worker", "cli"}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
+DAY = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
 def sha256_file(path):
@@ -61,6 +62,8 @@ def verify(manifest_path, directory, pins_path):
         return [f"unknown manifest version {schema!r}: this verifier reads only {SCHEMA!r}"]
     if not isinstance(manifest.get("version"), str) or not manifest["version"]:
         fail("version is missing")
+    if not isinstance(manifest.get("date"), str) or not DAY.match(manifest["date"]):
+        fail("date is not a day such as 2027-01-31")
     if not isinstance(manifest.get("commit"), str) or not HEX40.match(manifest["commit"]):
         fail("commit is not 40 hex digits")
     artifacts = manifest.get("artifacts")
