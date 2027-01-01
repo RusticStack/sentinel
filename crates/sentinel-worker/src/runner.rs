@@ -456,6 +456,7 @@ impl Plan {
                 argv: vec![START.to_owned()],
                 env: Vec::new(),
                 workdir: WORK_MOUNT.to_owned(),
+                tools: Default::default(),
                 input: Some(&input),
                 deadline: deadline(Duration::from_secs(self.lifetime_secs)),
                 cancel: Some(cancel),

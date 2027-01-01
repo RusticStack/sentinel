@@ -638,6 +638,7 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         .exec_streaming(
             &sh("cat source.txt; pwd; echo $STEP $EXTRA; test ! -e .sentinel-cache; cat /cache/c/restored; ls /sub 2>/dev/null || true", 60),
             &[("EXTRA".into(), "worker-env".into())],
+            &Default::default(),
             Some(sink),
         )
         .unwrap();

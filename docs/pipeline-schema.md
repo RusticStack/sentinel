@@ -383,6 +383,7 @@ Every step has these, and `CI=true`:
 | `SENTINEL_WORKSPACE` | The directory of the checkout |
 | `SENTINEL_OUTPUT` | The file for [declared outputs](#declared-outputs), in jobs that use them |
 | `SENTINEL_SUMMARY` | The file for the step's [summary](#summaries) |
+| `SENTINEL_PATH` | The file for [directories that later steps find programs in](#tools-for-later-steps) |
 
 Everything else about the event, and the inputs of a manual run, a job asks for by name in `env`:
 
@@ -552,6 +553,27 @@ publish:
 ```
 
 In variable names letters are upper case and `-` becomes `_`. A value has at most 1 KiB, a step at most 8 outputs, the steps of a job 16 together, and a job passes on at most 8. Everyone who may read the run sees them, so a step that writes one of its secrets fails.
+
+## Tools for later steps
+
+A step that installs a tool writes the tool's directory to the file `$SENTINEL_PATH`, one per line. The steps after it and the [finalizer](#bounded-finalizers) then have it on their `PATH`:
+
+```yaml
+steps:
+  - id: install
+    run: |
+      ./install-tool.sh --to "$HOME/tool"
+      echo "$HOME/tool/bin" >> "$SENTINEL_PATH"      # pwsh: "$HOME\tool\bin" >> $env:SENTINEL_PATH
+  - id: use
+    run: tool --version
+```
+
+- The step that writes it does not see it itself, and only a step that passed adds anything.
+- The directories go in front of `PATH`, the one written last first. **In a step with `secrets` or `secret_files` they go behind it**: the tool is found there, but it does not replace a program of the same name that the image has. To use such a one there, name it with its whole path. An earlier step can still [change the files that a later one runs](secrets.md#give-it-to-a-job).
+- Each line is the absolute path of one directory, without `:` on Linux and without `;` or `"` on Windows, where it starts with a drive: in `bash` write `cygpath -w`'s answer. Variables and `~` are not replaced. A step that leaves another line, or something that is not a file, fails.
+- A step may write 8 KiB, and the steps of a job may add 32 directories and 8 KiB together.
+
+For a value there are [declared outputs](#declared-outputs), whose variables have names of their own. No file sets any other variable for later steps: names such as `LD_PRELOAD`, `BASH_ENV` or `NODE_OPTIONS` decide what a program runs, and no list of them is complete. A variable that all steps need belongs in the job's `env`.
 
 ## Summaries
 

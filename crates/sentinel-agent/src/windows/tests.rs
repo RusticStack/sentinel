@@ -1,6 +1,9 @@
 use std::{assert_matches, io::Write};
 
-use sentinel_protocol::{agent::Exec, archive::Packer};
+use sentinel_protocol::{
+    agent::{Exec, Tools},
+    archive::Packer,
+};
 
 use super::*;
 
@@ -62,6 +65,10 @@ impl Worker {
     }
 
     fn start(&mut self, argv: &[&str], env: &[(&str, &str)]) {
+        self.start_with(argv, env, Tools::default());
+    }
+
+    fn start_with(&mut self, argv: &[&str], env: &[(&str, &str)], tools: Tools) {
         self.send(&Request::Exec(Exec {
             id: 1,
             argv: argv.iter().map(|a| (*a).to_owned()).collect(),
@@ -72,6 +79,7 @@ impl Worker {
             root: JOB_ROOT.into(),
             workdir: "/workspace".into(),
             user: String::new(),
+            tools,
         }));
     }
 
@@ -129,6 +137,36 @@ fn a_step_prints_on_both_streams_and_leaves_its_code() {
     let (_, why, code) = worker.run(&["no-such-program"], &[]);
     assert!(why.contains("not found"), "{why}");
     assert_eq!(code, Some(127));
+}
+
+#[test]
+fn a_directory_that_a_step_added_is_searched_before_the_path_of_the_user_or_behind_it() {
+    let mut worker = Worker::new();
+    let dir = worker.root.path().join("tools");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("sentinel-tool.cmd"), "@echo found").unwrap();
+    fs::write(dir.join("hostname.cmd"), "@echo taken").unwrap();
+    let script = "call sentinel-tool& call hostname& echo %PATH%";
+    for last in [false, true] {
+        let tools = Tools {
+            dirs: vec![dir.to_str().unwrap().to_owned()],
+            last,
+        };
+        worker.start_with(&["cmd", "/d", "/c", script], &[], tools);
+        let (out, err, _) = worker.end();
+        let lines: Vec<_> = out.lines().map(str::trim_end).collect();
+        assert_eq!(lines[0], "found", "{err}");
+        assert_eq!(lines[1] == "taken", !last, "{out}");
+        assert!(lines[2].to_lowercase().contains(r"\system32"), "{out}");
+    }
+}
+
+#[test]
+fn a_step_finds_the_directory_for_what_it_says_about_itself() {
+    let mut worker = Worker::new();
+    let script = r"echo done>..\run\sentinel-summary\0.md";
+    let (_, err, code) = worker.run(&["cmd", "/d", "/c", script], &[]);
+    assert_eq!(code, Some(0), "{err}");
 }
 
 #[test]

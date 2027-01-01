@@ -2071,6 +2071,7 @@ impl Plan<'_> {
             workdir: "/".into(),
             root: JOB_ROOT.to_owned(),
             user: String::new(),
+            tools: agent::Tools::default(),
         }))?;
         let deadline = Instant::now() + WARM_UP_TIMEOUT;
         let replies = client
@@ -2673,13 +2674,14 @@ impl Vm {
     }
 
     pub fn exec(&self, step: &StepCommand, extra: &[(String, String)]) -> Result<Exit> {
-        self.exec_streaming(step, extra, None)
+        self.exec_streaming(step, extra, &agent::Tools::default(), None)
     }
 
     pub fn exec_streaming(
         &self,
         step: &StepCommand,
         extra: &[(String, String)],
+        tools: &agent::Tools,
         sink: Option<process::Sink>,
     ) -> Result<Exit> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -2707,6 +2709,7 @@ impl Vm {
             workdir,
             root: JOB_ROOT.to_owned(),
             user: self.user.clone(),
+            tools: tools.clone(),
         }))?;
         let deadline = Instant::now() + Duration::from_secs(step.timeout_secs.max(1));
         let (mut stdout, mut stderr) = (process::Tail::new(), process::Tail::new());

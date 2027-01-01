@@ -13,10 +13,12 @@
 #[cfg(feature = "agent-auth")]
 pub mod auth;
 
+use std::ffi::{OsStr, OsString};
+
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 
 /// The word on the guest's kernel command line that says its third drive has a Docker engine, which the agent starts.
 pub const ENGINE_ARG: &str = "sentinel.engine";
@@ -170,6 +172,49 @@ pub struct Exec {
     /// The image's `USER` in a microVM (`name`, `uid`, `name:group` or `uid:gid`); empty runs the step as root. On
     /// Windows [`SYSTEM`], for what the worker itself does to an image, or empty for a step.
     pub user: String,
+    /// Only the agent knows what `PATH` is without them: it may be the image's or that of a Windows user.
+    pub tools: Tools,
+}
+
+/// The directories that steps added to the `PATH` of the steps after them, the first to be searched first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tools {
+    pub dirs: Vec<String>,
+    /// Behind what `PATH` has: a tool is found there, and takes the place of no program.
+    pub last: bool,
+}
+
+/// Where a Linux program is looked for without a `PATH`.
+pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+impl Tools {
+    /// The `PATH` of a step that has `path` without them; `None` when nothing was added to it.
+    pub fn onto(&self, path: Option<&OsStr>) -> Option<OsString> {
+        if self.dirs.is_empty() {
+            return None;
+        }
+        let (separator, default) = if cfg!(windows) {
+            (";", "")
+        } else {
+            (":", DEFAULT_PATH)
+        };
+        let path = path.unwrap_or(default.as_ref());
+        let tools = self.dirs.join(separator);
+        // An empty entry would be the working directory.
+        Some(if path.is_empty() {
+            tools.into()
+        } else {
+            let (first, then) = if self.last {
+                (path, tools.as_ref())
+            } else {
+                (tools.as_ref(), path)
+            };
+            let mut all = first.to_owned();
+            all.push(separator);
+            all.push(then);
+            all
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +324,10 @@ mod tests {
             workdir: "/workspace".into(),
             root: "/job".into(),
             user: "65534:65534".into(),
+            tools: Tools {
+                dirs: vec!["/opt/tool/bin".into()],
+                last: true,
+            },
         });
         let frame = encode(&exec).unwrap();
         let len = body_len(frame[..4].try_into().unwrap()).unwrap();
@@ -296,6 +345,28 @@ mod tests {
         );
         let chunk = encode(&Reply::Data(vec![0; CHUNK])).unwrap();
         assert!(chunk.len() <= MAX_FRAME + 4);
+    }
+
+    #[test]
+    fn added_directories_go_before_path_or_behind_it_and_never_add_the_working_directory() {
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let joined = |parts: &[&str]| Some(OsString::from(parts.join(separator)));
+        let mut tools = Tools::default();
+        assert_eq!(tools.onto(Some("/bin".as_ref())), None);
+        tools.dirs = vec!["/b".into(), "/a".into()];
+        assert_eq!(
+            tools.onto(Some("/bin".as_ref())),
+            joined(&["/b", "/a", "/bin"])
+        );
+        assert_eq!(tools.onto(Some("".as_ref())), joined(&["/b", "/a"]));
+        tools.last = true;
+        assert_eq!(
+            tools.onto(Some("/bin".as_ref())),
+            joined(&["/bin", "/b", "/a"])
+        );
+        if !cfg!(windows) {
+            assert_eq!(tools.onto(None), joined(&[DEFAULT_PATH, "/b", "/a"]));
+        }
     }
 
     #[test]

@@ -459,6 +459,47 @@ jobs:
     place.no_machine_is_left();
 }
 
+#[test]
+#[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn what_a_windows_step_adds_to_path_declares_and_sums_up_reaches_who_comes_after_it() {
+    let place = Place::new(podman::Network::None);
+    let (run, jobs) = place.start(
+        r#"schema: 1
+on: [push]
+jobs:
+  adds:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    steps:
+      - id: pwsh
+        outputs: [one]
+        run: |
+          mkdir one | Out-Null
+          Set-Content one/first-tool.cmd '@echo first'
+          "$PWD\one" >> $env:SENTINEL_PATH
+          "one=1" >> $env:SENTINEL_OUTPUT
+          "done" >> $env:SENTINEL_SUMMARY
+      - id: old
+        shell: powershell
+        outputs: [two]
+        run: |
+          first-tool
+          mkdir two | Out-Null
+          Set-Content two/second-tool.cmd '@echo second'
+          "$PWD\two" >> $env:SENTINEL_PATH
+          "two=2" >> $env:SENTINEL_OUTPUT
+      - id: after
+        run: 'first-tool; second-tool; "$env:SENTINEL_OUTPUT_ONE$env:SENTINEL_OUTPUT_TWO"; cmd /c ver'
+"#,
+    );
+    let ended = place.ended(run, jobs[0].1, Duration::from_secs(600));
+    println!("{ended}");
+    assert_eq!(ended.outcome, Outcome::Passed);
+    for said in ["first", "second", "12"] {
+        assert!(ended.stdout.lines().any(|l| l == said), "{said}");
+    }
+}
+
 /// Exit codes have 32 bits here. Whatever keeps only the lowest eight turns these into a success.
 #[test]
 #[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
