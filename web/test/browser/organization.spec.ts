@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { BOT, NEWCOMER, RUI } from "../fake/office.ts";
+import { BOT, importOf, NEWCOMER, RUI } from "../fake/office.ts";
 import { expect, test } from "./base.ts";
 import { confirmed } from "./final.ts";
 
@@ -451,6 +451,68 @@ test.describe("as an administrator", () => {
     await expect(page.getByRole("dialog").getByRole("listitem")).toContainText("No job of that name yet");
   });
 
+  test("the import from GitHub Actions gives the command, the file for it by hand, and shows what came", async ({ page, fake }) => {
+    await page.goto(org("/secrets?repo=app"));
+    await page.getByRole("button", { name: "Import from GitHub Actions" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("sentinel secret import-actions --tenant acme --repo app", { exact: true })).toBeVisible();
+    await dialog.getByRole("button", { name: "Do it by hand instead" }).click();
+    await dialog.getByRole("button", { name: "Make the workflow" }).click();
+    await expect(dialog.getByLabel("Names", { exact: true })).toHaveAccessibleDescription(/Enter the names/);
+    await dialog.getByLabel("Names", { exact: true }).fill("api-token");
+    await dialog.getByRole("button", { name: "Make the workflow" }).click();
+    await expect(dialog.getByLabel("Names", { exact: true })).toHaveAccessibleDescription(/API-TOKEN cannot be a name here/);
+    expect(await fake("changes")).toEqual([]);
+    await dialog.getByLabel("Names", { exact: true }).fill("api_token, sentry_dsn");
+    await dialog.getByLabel("Environment", { exact: true }).fill("production");
+    await dialog.getByRole("button", { name: "Make the workflow" }).click();
+    await expect(dialog.getByText("git switch --orphan sentinel-import-0123456789abcdef")).toBeVisible();
+    await expect(dialog.getByLabel("The workflow")).toContainText("id-token: write");
+    expect((await fake("changes"))[0].body).toEqual({ names: ["API_TOKEN", "SENTRY_DSN"], environment: "production", runner: null, replace: false });
+
+    // Nothing says how to push before Sentinel knows the commit.
+    await expect(dialog.getByText("git push origin", { exact: false })).toHaveCount(0);
+    const commit = dialog.getByLabel(/The commit, as the last command printed it/);
+    await commit.fill("0123abc");
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(commit).toHaveAccessibleDescription(/all 40 characters/);
+    await commit.fill("0123456789ABCDEF0123456789abcdef01234567");
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(dialog.getByText("git push origin sentinel-import-0123456789abcdef")).toBeVisible();
+    expect((await fake("changes")).at(-1).body).toEqual({ sha: "0123456789abcdef0123456789abcdef01234567" });
+
+    // The run comes, and the window says so by itself.
+    const names = [
+      { name: "API_TOKEN", result: "stored", message: "stored" },
+      { name: "SENTRY_DSN", result: "bad_value", message: "not stored: GitHub gave no value" },
+    ];
+    const delivered = importOf(Date.now(), { state: "delivered", workflow: undefined, delivered: { at_ms: Date.now(), run: "9001", attempt: 1, names } });
+    await fake("office", { set: { imports: { app: [delivered] } } });
+    await expect(dialog.getByRole("heading", { name: "1 of 2 secrets stored in app" })).toBeVisible();
+    await expect(dialog.getByRole("listitem").filter({ hasText: "SENTRY_DSN" })).toContainText("Not stored: GitHub gave no value.");
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect(dialog).toHaveCount(0);
+  });
+
+  test("an import that cannot work says why, and an open one can be ended", async ({ page, fake }) => {
+    await page.goto(org("/secrets?repo=infrastructure"));
+    await page.getByRole("button", { name: "Import from GitHub Actions" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText(/This repository is not connected through a GitHub App/)).toBeVisible();
+    await expect(dialog.getByText(/sentinel secret import-actions/)).toHaveCount(0);
+    await fake("office", { set: { imports: { app: [importOf(Date.now())] } } });
+    await page.goto(org("/secrets?repo=app"));
+    await page.getByRole("button", { name: "Import from GitHub Actions" }).click();
+    await dialog.getByRole("button", { name: "End this import" }).click();
+    await expect(dialog.getByRole("heading", { name: "Import the secrets of app from GitHub Actions" })).toBeVisible();
+  });
+
+  test("the list says that a run of GitHub brought a secret", async ({ page }) => {
+    await page.goto(org("/secrets?repo=app"));
+    await expect(page.getByRole("row", { name: /CARGO_TOKEN/ })).toContainText("from GitHub");
+    await expect(page.getByRole("row", { name: /DEPLOY_KEY/ })).not.toContainText("from GitHub");
+  });
+
   test("a deleted secret says which job still expects it, and is not taken for one of the organization", async ({ page }) => {
     await page.goto(org("/secrets?repo=app"));
     await page.getByRole("button", { name: "Add a secret" }).click();
@@ -706,6 +768,18 @@ test.describe("as an administrator", () => {
     await page.getByRole("button", { name: "Open a pull request" }).click();
     await expect(page.getByRole("link", { name: "Pull request #31" })).toHaveAttribute("href", "https://github.com/acme/app/pull/31");
     expect((await fake("changes")).at(-1).body.jobs).toEqual([{ workflow: ".github/workflows/ci.yml", job: "test" }]);
+  });
+
+  test("the activity names the run of GitHub that brought secrets, and which", async ({ page, fake }) => {
+    const event = (seq: number, action: string, via: string, names: string[] | null, run: string | null) => ({ seq, at_ms: Date.now(), action, target: "imp_1", actor: "usr_1", via, client: null, details: { repository: "app", names, run } });
+    await fake("office", { set: { activity: [event(3, "deliver_import", "actions_run", ["API_TOKEN"], "9001"), event(2, "open_import", "session", ["API_TOKEN", "EMPTY"], null), event(1, "end_import", "session", null, null)] } });
+    await page.goto(org("/activity"));
+    const came = page.getByRole("row", { name: /Secrets came from GitHub Actions/ });
+    await expect(came).toContainText("app: API_TOKEN");
+    await expect(came).toContainText("Run of GitHub Actions 9001");
+    await expect(came).toContainText("Dana Okafor");
+    await expect(page.getByRole("row", { name: /Opened an import of secrets/ })).toContainText("app: API_TOKEN, EMPTY");
+    await expect(page.getByRole("row", { name: /Ended an import of secrets/ })).toBeVisible();
   });
 
   test("activity goes back page by page", async ({ page }) => {

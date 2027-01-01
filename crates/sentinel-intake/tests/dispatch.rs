@@ -1065,10 +1065,11 @@ fn a_deletion_runs_the_default_branch_for_whoever_declares_it() {
     ignored("not-declared", topic);
     assert_eq!(f.runs(), 0);
 
-    let on = "{push: {}, delete: {branches: [\"feature/*\"]}}";
+    let on = "{push: {}, delete: {branches: [\"feature/*\", \"sentinel-*\"]}}";
     let tip = git.commit("cleanup", &[(".sentinel.yml", &pipeline(on))]);
     ignored("other-branch", "refs/heads/dev");
     ignored("tag", "refs/tags/v1");
+    ignored("import", "refs/heads/sentinel-import-0123456789abcdef");
 
     let deleted = |id: &str| {
         let accepted = f.accept_push(id, topic, &old, GONE);
@@ -1104,6 +1105,11 @@ fn a_deletion_runs_the_default_branch_for_whoever_declares_it() {
     // Made again at the same commit and deleted again: that is a second deletion.
     assert_ne!(deleted("again"), run);
     assert_eq!(f.runs(), 2);
+
+    // The branch of an import is known by its whole name.
+    let own = f.accept_push("own", "refs/heads/sentinel-import-mine", &old, GONE);
+    let _ = f.validate(own);
+    assert!(matches!(f.resolve(own).0, Outcome::Dispatched { .. }));
 
     // A push that was on its way when the branch went comes too late.
     let late = f.accept_push("late", topic, &f.commits[1], &old);

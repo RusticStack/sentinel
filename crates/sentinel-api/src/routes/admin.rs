@@ -1701,10 +1701,16 @@ fn tenant_audit(state: &State, request: &Request, slug: &str, query: &str) -> Ro
                 operations::Actor::Credential(u) => ("credential", Some(u)),
                 operations::Actor::Session(u) => ("session", Some(u)),
                 operations::Actor::OAuth(u, _) => ("oauth", Some(u)),
+                operations::Actor::ActionsRun(u) => ("actions_run", Some(u)),
             };
             let target = match r.action {
                 operations::Action::CancelRun => {
                     sentinel_core::RunId::from_bytes(r.target).map(|id| id.to_string()).ok()
+                }
+                operations::Action::OpenImport
+                | operations::Action::EndImport
+                | operations::Action::DeliverImport => {
+                    sentinel_core::ActionsImportId::from_bytes(r.target).map(|id| id.to_string()).ok()
                 }
                 _ => sentinel_core::JobId::from_bytes(r.target).map(|id| id.to_string()).ok(),
             };
@@ -1717,11 +1723,15 @@ fn tenant_audit(state: &State, request: &Request, slug: &str, query: &str) -> Ro
                     operations::Action::RerunJob => "rerun_job",
                     operations::Action::ApproveJob => "approve_job",
                     operations::Action::RefuseJob => "refuse_job",
+                    operations::Action::OpenImport => "open_import",
+                    operations::Action::EndImport => "end_import",
+                    operations::Action::DeliverImport => "deliver_import",
                 },
                 "target": target,
                 "actor": actor.map(|u| u.to_string()),
                 "via": via,
                 "client": r.client,
+                "details": r.details.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
             })
         }).collect::<Vec<_>>(),
         "next": next,
