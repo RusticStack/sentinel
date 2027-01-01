@@ -33,13 +33,13 @@ sentinel secret import-actions --tenant acme --repo app                     # th
 sentinel secret import-actions --tenant acme --repo app --environment production --only DEPLOY_KEY,API_TOKEN
 ```
 
-The command puts one commit on a new branch `sentinel-import-…`. The commit has no parent and nothing but the workflow, so no other workflow runs and none of your branches is touched. It follows the run, says what became of each name, and removes the run and the branch again, also when the import fails or you press Ctrl-C. What it could not remove it names, with the command for it.
+The command makes one commit, tells Sentinel which one it is, and puts it on a new branch `sentinel-import-…`. The commit has no parent and nothing but the workflow, so no other workflow runs and none of your branches is touched. It follows the run, says what became of each name, and removes the run and the branch again, also when the import fails or you press Ctrl-C. What it could not remove it names, with the command for it.
 
-Without the CLI, the repository's Secrets page has **Import from GitHub Actions**. It shows the same workflow, to be put on its branch by hand.
+Without the CLI, the repository's Secrets page has **Import from GitHub Actions**. You name the secrets there, and it shows the same workflow to be put on its branch by hand. Commit it, give the page the commit's number, and only then push it.
 
 | | |
 |---|---|
-| Which secrets | All that a run of the repository sees, or those of `--only`. Those of an environment need `--environment`, once for each; its rules apply, so a run may wait for a reviewer |
+| Which secrets | All whose names gh may read, or those of `--only`, at most 200 in one import. Those of an environment need `--environment`, once for each; its rules apply, so a run may wait for a reviewer |
 | One that is here already | Stays, unless you give `--replace` |
 | Which jobs get them | Every job of the repository that names one, as on GitHub. `--no-bind` leaves that to you ([below](#give-it-to-a-job)) |
 | Names and values | As [above](#store-one). What does not fit is named with the reason and not stored |
@@ -49,9 +49,17 @@ Without the CLI, the repository's Secrets page has **Import from GitHub Actions*
 - **GitHub's machines have to reach Sentinel** over https, at its `public_url`. If that is a private address, or if GitHub starts no jobs for the repository, for example because its budget is used up, name a runner of your own with `--runner LABEL`. One of [runner mode](runner-mode.md) will do.
 - **Values do not follow.** One that is changed on GitHub later stays as it was here until you import it again, with `--replace`.
 - **Large ones.** All values of one run together have to stay below about 2 MB. Bring more in parts, with `--only`.
+- **Rules of an environment.** The run is one of a new branch. If the environment takes only selected branches, add the pattern `sentinel-import-*` to them for that time. If it takes only protected branches, the run cannot use it. If it has a custom protection rule, which is one of an app, GitHub fails the run at once, because it makes no deployment: turn the rule off for that time. The command looks for all three before it pushes.
+- **Rules for branches.** If a ruleset or a protection rule keeps every branch from being made or deleted, except `sentinel-import-*` from it for that time. The command stops before it pushes if it sees one.
 - **Workflows with `on: delete`** on the default branch would start when the import's branch is removed. The command finds them and stops before it pushes anything; `--allow-delete-workflows` goes on.
 
-An import is good for an hour and for one run. Sentinel takes the secrets only with a token that GitHub signed for that run: of this repository and its owner, started by a push to that one branch, for this import. Everybody else gets the same refusal. This gives nobody a new way to the values: whoever can push a workflow to a repository could always read its secrets. The activity of the organization has who opened an import, which run brought it and which names were stored, and the list of secrets says which ones came from GitHub.
+An import is good for an hour and for one run. Sentinel takes the secrets only with a token that GitHub signed for that run: of this repository and its owner, started by a push to that one branch, of the one commit it was told of, for this import. Everybody else gets the same refusal. This gives nobody a new way to the values: whoever can push a workflow to a repository could always read its secrets.
+
+**Why the commit.** Whoever may read the branch can read what the workflow proves itself with, and whoever may push could put a commit of their own there, which sends values of their own under the name of whoever opened the import. Sentinel takes only the run of the commit that the opener named before the branch was pushed, so such a run is refused. That holds for the command and for the page. Do not push first and read the number of the commit from GitHub afterwards: it could be somebody else's.
+
+GitHub's runner writes the variables of a step into its log and puts `***` in place of every secret. The workflow gives each secret a variable of its own, unchanged, which is the form that GitHub hides, and the command removes the run with its log.
+
+The organization's Activity page has who opened or ended an import, which run brought it and which names were stored, and the list of secrets says which ones came from GitHub. What became of each name is kept for 90 days, and longer while a secret still has its value from that import.
 
 ## Change or delete one
 

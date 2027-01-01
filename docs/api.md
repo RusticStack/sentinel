@@ -289,8 +289,9 @@ Needs `secrets:metadata` to read and `secrets:write` to change. A value is never
 | `DELETE /tenants/{slug}/secrets/{name}?repo` | `{proof}` with the secret's name ([last step](#the-last-step)), and `If-Match`. Destroys every version |
 | `POST /tenants/{slug}/secrets/import?repo` | An env file as the body, all or nothing. `If-Match: A=0,B=3` names every entry |
 | `GET /tenants/{slug}/secrets/actions-imports?repo` | Needs `secrets:write`. What a [workflow run brings from GitHub Actions](secrets.md#bring-them-over-from-github-actions): `{github_id, refused, imports}`, the open import and the ten newest that were delivered. `refused` is `{reason, message}` when none can be opened, `github_id` GitHub's number of the repository |
-| `POST /tenants/{slug}/secrets/actions-imports?repo` | Open one: `{names?, environment?, runner?, replace?, bind?}` → `201` and the import with its `branch` and `workflow: {path, text}`. Without `names` all that the run sees; `bind` is true unless you say otherwise. Good for one delivery within an hour, and one at a time for a repository: your own earlier one ends. `conflict` has a `reason`: `not_connected`, `other_server`, `open`, `no_public_url`, `not_https`, `private_address`, `tailnet_only` or `single_label_host` |
-| `GET /tenants/{slug}/secrets/actions-imports/{imp}?repo` | `state` is `open`, `expired`, `ended` or `delivered`; `delivered` has the `run` at GitHub, and for each name its `result` (`stored`, `replaced`, `kept`, `kept_organization`, `bad_name`, `bad_value`) and a `message` |
+| `POST /tenants/{slug}/secrets/actions-imports?repo` | Open one: `{names, environment?, runner?, replace?, bind?}` → `201` and the import with its `branch` and `workflow: {path, text}`, for 1 to 200 names. No run is accepted before its `commit` is known. `bind` is true unless you say otherwise. Good for one delivery within an hour, and one at a time for a repository: your own earlier one ends. `conflict` has a `reason`: `not_connected`, `other_server`, `open`, `no_public_url`, `not_https`, `private_address`, `tailnet_only` or `single_label_host` |
+| `PUT /tenants/{slug}/secrets/actions-imports/{imp}/commit?repo` | `{sha}`, the commit that has the workflow, told before it is pushed: only its run may bring anything. For who opened the import; `conflict` for anybody else and once it is no longer open |
+| `GET /tenants/{slug}/secrets/actions-imports/{imp}?repo` | `state` is `open`, `expired`, `ended` or `delivered`; `delivered` has the `run` at GitHub, and for each name its `result` (`stored`, `replaced`, `kept`, `kept_organization`, `bad_value`) and a `message` |
 | `DELETE /tenants/{slug}/secrets/actions-imports/{imp}?repo` | End an open one |
 | `POST /tenants/{slug}/secrets/{name}/versions/{version}/revoke?repo` | Destroy one version |
 | `GET /tenants/{slug}/secrets/{name}/allow?after&limit` | The repositories that may use the organization's secret |
@@ -361,7 +362,7 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/storage/cleanups?kind&older_than_days&repo` | What a clean-up of `logs` or `artifacts` would delete now → `{kind, before_ms, items, bytes, runs, pinned, oldest_ms, newest_ms, repos, more_repos}`. `pinned` are the ones that stay if they are still pinned when it begins. One count runs for each organization and two in all; `rate_limited` while another does. The bytes of artifacts are the most that can come free |
 | `POST /tenants/{slug}/storage/cleanups` | `{kind, before_ms, repo?, proof}` → `{id, starts_ms}`. `before_ms` is that of the preview, at least a day ago. `proof` is the [last step](#the-last-step) with the name of the repository, or of the organization without one. `conflict` when 8 have not ended |
 | `DELETE /tenants/{slug}/storage/cleanups/{id}` | Calls it off; what is deleted by then stays deleted. Those of the platform only the platform calls off |
-| `GET /tenants/{slug}/audit?before&limit` | Who canceled, reran, approved and refused what |
+| `GET /tenants/{slug}/audit?before&limit` | Who canceled, reran, approved and refused what, and who opened or ended an [import from GitHub Actions](secrets.md#bring-them-over-from-github-actions). For what a run of one brought, `via` is `actions_run` and `actor` who opened it. `details` of an import has the `repository`, the `names` asked for or stored, and the `run` at GitHub; for everything else it is null |
 | `GET /tenants/{slug}/runner-mode` | Member: `{enabled, classes, missing}` |
 | `POST /tenants/{slug}/runner-mode` | `{enabled}` → `{enabled, refused}`: repositories that are not private. `409` with `missing` permissions, `not_configured` or `no_private_repository` |
 | `GET /tenants/{slug}/github/app` | Member: the [GitHub App](github-app.md#http-contract) the organization speaks through |
@@ -468,7 +469,7 @@ Anybody.
 | `GET /ready` | [Ready or not](operate.md#is-it-healthy) |
 | `GET /version` | Signed in: version of the controller, its database and the worker protocol |
 | `POST /hooks/github/{gha}` | The webhooks of one GitHub App, checked by their signature |
-| `POST /hooks/actions-secrets` | What a workflow run [brings from GitHub Actions](secrets.md#bring-them-over-from-github-actions): `{NAME: value}`, at most 200 names and 12 MiB, with the run's OIDC token as the bearer. Every token that no open import waits for gets the same `401` |
+| `POST /hooks/actions-secrets` | What a workflow run [brings from GitHub Actions](secrets.md#bring-them-over-from-github-actions): each name and its value by turns, each ended by a zero byte, at most 200 names and 10 MiB, with the run's OIDC token as the bearer. Every token that no open import waits for gets the same `401`; `429` means to send it again in a minute |
 | `POST /intake/{repo}` | A push to any other repository, with its [hook secret](intake.md#hook-secrets) |
 | `GET /worker/install.sh` | The [installer](workers.md#add-a-machine) |
 | `GET /worker/release` | The worker packages this controller hands out |
