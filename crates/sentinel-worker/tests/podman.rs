@@ -2334,6 +2334,7 @@ fn a_step_is_over_when_its_program_is_and_what_it_left_goes_on() {
         .exec_streaming(
             &sh("head -c 1000000 /dev/zero", 60),
             &[],
+            &Default::default(),
             Some(std::sync::Arc::new(move |_, bytes: &[u8]| {
                 std::thread::sleep(Duration::from_millis(100));
                 count.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);

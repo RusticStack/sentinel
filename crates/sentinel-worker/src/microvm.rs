@@ -35,6 +35,7 @@ use std::{
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
+        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -98,7 +99,9 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Until somebody is signed in, which a machine whose files are read for the first time takes long for.
 const WINDOWS_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 /// The same after something was installed in it: Windows first finishes that.
-const WINDOWS_FINISH_TIMEOUT: Duration = Duration::from_secs(900);
+const WINDOWS_FINISH_TIMEOUT: Duration = Duration::from_secs(2400);
+/// How often Windows may start again by itself before it is done with that.
+const WINDOWS_RESTARTS: u32 = 3;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longer than the agent waits for the engine, so that its own answer says what went wrong.
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(70);
@@ -1742,7 +1745,7 @@ struct Plan<'a> {
     /// The attempt's VM directory and the scope its VMM runs in.
     dir: &'a Path,
     unit: &'a str,
-    boot_limit: Duration,
+    disk: Disk,
     cancel: &'a AtomicBool,
 }
 
@@ -1885,17 +1888,22 @@ impl Plan<'_> {
         let child = command
             .spawn()
             .map_err(|e| Error::Preparation(format!("{}: {e}", self.setup.monitor.name())))?;
-        Ok(Vmm { child, console })
+        Ok(Vmm {
+            child,
+            console,
+            ended_well: false,
+        })
     }
 
     /// Connects to the guest agent of a VMM just started in `dir`; a VMM that ends or a cancel stops the wait
     /// and the VM with it.
     fn await_agent(&self, vmm: &mut Vmm, dir: &Path, unit: &str) -> Result<Client> {
-        let deadline = Instant::now() + self.boot_limit;
+        let deadline = Instant::now() + boot_limit(self.shape.system, self.disk);
         let client = connect(&dir.join("vsock.sock"), deadline, &mut || {
             matches!(vmm.child.try_wait(), Ok(None)) && !self.cancel.load(Ordering::Acquire)
         });
         client.map_err(|e| {
+            vmm.ended_well = matches!(vmm.child.try_wait(), Ok(Some(ended)) if ended.success());
             kill_vmm(&mut vmm.child, unit);
             if self.cancel.load(Ordering::Acquire) {
                 return canceled_start();
@@ -1916,19 +1924,38 @@ impl Plan<'_> {
     /// The cold boot: the pinned kernel, the initramfs, the image and a fresh scratch disk.
     fn cold(&self) -> Result<(Vmm, Client)> {
         self.new_scratch(self.dir)?;
-        self.open_door(self.dir, true, true)?;
-        let args = self.setup.monitor.boot(self.dir, &self.shape, false)?;
         let rules = self.rules()?;
-        let mut vmm = self.spawn(
-            self.dir,
-            self.unit,
-            self.limits,
-            None,
-            self.caches,
-            rules.as_deref().map(|r| (r, self.network.is_egress())),
-            &args,
-        )?;
-        let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
+        let mut restarts = 0;
+        let (mut vmm, client) = loop {
+            self.open_door(self.dir, true, true)?;
+            let args = self.setup.monitor.boot(self.dir, &self.shape, false)?;
+            let mut vmm = self.spawn(
+                self.dir,
+                self.unit,
+                self.limits,
+                None,
+                self.caches,
+                rules.as_deref().map(|r| (r, self.network.is_egress())),
+                &args,
+            )?;
+            match self.await_agent(&mut vmm, self.dir, self.unit) {
+                Ok(client) => break (vmm, client),
+                // After some updates Windows starts once more before anybody can sign in, and the monitor ends with every
+                // restart. What the machine wrote is on its disk, and the next one goes on from there.
+                Err(_)
+                    if self.shape.system == System::Windows
+                        && self.disk == Disk::AsItIs
+                        && restarts < WINDOWS_RESTARTS
+                        && !self.cancel.load(Ordering::Acquire)
+                        && vmm.ended_well =>
+                {
+                    restarts += 1;
+                    stop_unit(OsStr::new(SYSTEMCTL), self.unit)?;
+                    clear_but_disk(self.dir)?;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         if let Err(e) = self.await_engine(&client) {
             kill_vmm(&mut vmm.child, self.unit);
             return Err(e);
@@ -1965,8 +1992,10 @@ impl Plan<'_> {
                 report.fallback = Some("a snapshot would take the disk space jobs need".into());
             } else {
                 // Asked for all the same: by the time it is made, another job may have ended.
-                report.fallback =
-                    templates::short_of_memory(self.shape.mib, templates::available_memory());
+                report.fallback = templates::short_of_memory(
+                    self.root,
+                    templates::taken(&self.shape, &self.limits),
+                );
                 *wanted = Some(templates::Template {
                     root: self.root.to_owned(),
                     setup: self.setup.clone(),
@@ -1983,6 +2012,17 @@ impl Plan<'_> {
             return Ok(None);
         };
         match self.restore(&snap) {
+            Ok((mut vmm, _))
+                if self.shape.system == System::Windows
+                    && snapshot::file_identity(&self.guest.rootfs)? != rootfs_id =>
+            {
+                // A new image may have taken the place of the old one before the VMM opened it, and the memory of the one
+                // over the disk of the other is a broken Windows.
+                kill_vmm(&mut vmm.child, self.unit);
+                Err(Error::Preparation(
+                    "the image was replaced while the machine started".into(),
+                ))
+            }
             Ok(started) => Ok(Some(started)),
             Err(e) => {
                 // A snapshot that cannot be restored is not tried again: the next attempt builds a new one.
@@ -2070,6 +2110,7 @@ impl Plan<'_> {
             workdir: "/".into(),
             root: JOB_ROOT.to_owned(),
             user: String::new(),
+            tools: agent::Tools::default(),
         }))?;
         let deadline = Instant::now() + WARM_UP_TIMEOUT;
         let replies = client
@@ -2210,18 +2251,40 @@ fn lost_by(ended: &str) -> Option<&'static str> {
         ("137", "0") => Some(
             "the virtual machine around the job was killed from outside. This is not the job's fault: run it again if it may run twice",
         ),
-        ("137", _) => Some(
+        // Of 143 it was something beside the VMM that the kernel killed, and systemd then ended the scope.
+        ("137" | "143", _) if killed != "0" => Some(
             "Linux ended the virtual machine around the job because memory ran out on the worker. This is Sentinel's fault and not the job's, which can only fill the memory inside: run it again if it may run twice",
         ),
         _ => None,
     }
 }
 
+/// How long the launch script may take to say how the VMM ended, after the connection to the guest or the process that the
+/// worker started is gone.
+const END_PATIENCE: Duration = Duration::from_secs(10);
+
+/// What the launch script in `dir` says of the end of its VMM.
+fn ended(dir: &Path, patience: Duration) -> Option<String> {
+    let deadline = Instant::now() + patience;
+    loop {
+        match fs::read_to_string(dir.join("ended")) {
+            Ok(ended) => return Some(ended),
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
+}
+
 /// How the end of a VMM is told: from outside, or with the last it said.
-fn end_of(dir: &Path, console: &Console) -> String {
-    let lost = fs::read_to_string(dir.join("ended"))
-        .ok()
-        .and_then(|ended| lost_by(&ended));
+fn end_of(dir: &Path, console: &Console, status: std::process::ExitStatus) -> String {
+    // The scope was ended, and what waits for the VMM in it may still be at its end.
+    let terminated = status.signal() == Some(libc::SIGTERM) || status.code() == Some(143);
+    let patience = if terminated {
+        END_PATIENCE
+    } else {
+        Duration::ZERO
+    };
+    let lost = ended(dir, patience).and_then(|ended| lost_by(&ended));
     lost.map_or_else(
         || {
             format!(
@@ -2243,7 +2306,7 @@ fn blamed(error: Error, vmm: &Mutex<Child>, dir: &Path, console: &Console) -> Er
     let until = Instant::now() + Duration::from_secs(1);
     loop {
         match vmm.lock().map(|mut vmm| vmm.try_wait()) {
-            Ok(Ok(Some(_))) => return Error::Runtime(end_of(dir, console)),
+            Ok(Ok(Some(status))) => return Error::Runtime(end_of(dir, console, status)),
             Ok(Ok(None)) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
             _ => return error,
         }
@@ -2397,7 +2460,7 @@ impl Vm {
             caches: links.as_deref(),
             dir,
             unit: &unit,
-            boot_limit: boot_limit(shape.system, disk),
+            disk,
             cancel,
         };
         let began = Instant::now();
@@ -2650,13 +2713,14 @@ impl Vm {
     }
 
     pub fn exec(&self, step: &StepCommand, extra: &[(String, String)]) -> Result<Exit> {
-        self.exec_streaming(step, extra, None)
+        self.exec_streaming(step, extra, &agent::Tools::default(), None)
     }
 
     pub fn exec_streaming(
         &self,
         step: &StepCommand,
         extra: &[(String, String)],
+        tools: &agent::Tools,
         sink: Option<process::Sink>,
     ) -> Result<Exit> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -2684,6 +2748,7 @@ impl Vm {
             workdir,
             root: JOB_ROOT.to_owned(),
             user: self.user.clone(),
+            tools: tools.clone(),
         }))?;
         let deadline = Instant::now() + Duration::from_secs(step.timeout_secs.max(1));
         let (mut stdout, mut stderr) = (process::Tail::new(), process::Tail::new());
@@ -2764,16 +2829,7 @@ impl Vm {
     /// Why the VM is gone when nobody here ended it: somebody or the kernel killed the VMM, which nothing inside the
     /// guest can do. `None` for a VM that runs or that ended by itself. For a step that could not be run.
     pub fn lost(&self) -> Option<&'static str> {
-        // The guest's connection ends before the scope has said how.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let ended = loop {
-            match fs::read_to_string(self.dir.join("ended")) {
-                Ok(ended) => break ended,
-                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                Err(_) => return None,
-            }
-        };
-        lost_by(&ended)
+        ended(&self.dir, END_PATIENCE).and_then(|ended| lost_by(&ended))
     }
 
     pub fn oom_kills(&self) -> Result<u64> {
@@ -3214,6 +3270,22 @@ fn clear_dir(dir: &Path) -> Result<()> {
     clear_held(&open_dir(dir)?)
 }
 
+/// Takes away what one machine left in its directory `dir` for the next one with the same disk.
+fn clear_but_disk(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if [snapshot::SCRATCH, SCRUB].contains(&&*entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Empties the directory held by `held`: every name is taken relative to the held descriptor, so nothing the
 /// path leading to it may become matters.
 fn clear_held(held: &fs::File) -> Result<()> {
@@ -3337,6 +3409,8 @@ fn scratch_disk(path: &Path, bytes: u64) -> Result<()> {
 struct Vmm {
     child: Child,
     console: Console,
+    /// It was gone before anybody ended it, and not for an error of its own.
+    ended_well: bool,
 }
 
 const CONSOLE_BYTES: usize = 2 << 10;
@@ -3590,6 +3664,28 @@ fn scrub(path: &Path) -> io::Result<()> {
 /// Whether the attempt runs in a VM here (its directory exists from the start of its start to destroy).
 pub fn exists(root: &Path, attempt: AttemptId) -> bool {
     vm_dir(root, attempt).is_dir()
+}
+
+/// Ends what is no job where the jobs may need the memory it takes. Called before the sandbox of a job starts.
+pub(crate) fn make_room(root: &Path) {
+    use crate::room::{Bound, ROOM};
+    let bound = Bound::beside(root);
+    if ROOM.is_overdrawn(&bound) {
+        templates::give_way();
+        if ROOM.is_overdrawn(&bound) {
+            windows::end_for_jobs(root);
+        }
+    }
+}
+
+/// What the VM of a job that asked for `memory` bytes may take.
+pub(crate) fn most(memory: u64, windows: bool) -> u64 {
+    let system = if windows {
+        System::Windows
+    } else {
+        System::Linux
+    };
+    memory::reserved_bytes(system.counted(memory))
 }
 
 /// What the VM of an attempt that asked for `memory` bytes takes of this machine, if it is there.
@@ -4753,6 +4849,7 @@ mod tests {
     #[test]
     fn only_a_vmm_that_was_killed_is_one_that_was_lost() {
         assert!(lost_by("137 1\n").unwrap().contains("memory ran out"));
+        assert!(lost_by("143 1\n").unwrap().contains("memory ran out"));
         assert!(lost_by("137 0\n").unwrap().contains("from outside"));
         // Shut down by the guest, ended by an error of its own, and stopped.
         for own in ["0 0", "1 0", "148 0", "143 0", "0 2", ""] {

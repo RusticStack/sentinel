@@ -973,12 +973,6 @@ pub fn settle_uninstalls(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<Wo
     Ok(ready)
 }
 
-pub fn seen_due(worker: &Worker, now: UnixMillis) -> bool {
-    worker
-        .last_seen
-        .is_none_or(|last| now.0.saturating_sub(last.0) >= SEEN_RECORD_INTERVAL_MS)
-}
-
 pub fn seen(tx: &Transaction<'_>, worker: WorkerId, now: UnixMillis) -> Result<()> {
     tx.prepare_cached(
         "UPDATE workers SET last_seen_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL

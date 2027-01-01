@@ -234,7 +234,7 @@ fn written(file: &Path) -> io::Result<File> {
 /// The bytes the job cannot do without: all but the files the kernel could write out and drop. `inactive_file` and
 /// `active_file` would not say how much those are, because the kernel takes what it is writing out off its lists, and
 /// neither would the difference to `memory.current`: the statistics lag behind it while a job grows.
-fn needed(stat: &str) -> u64 {
+pub(crate) fn needed(stat: &str) -> u64 {
     let of = |name| {
         let mut entries = stat.lines().filter_map(|line| line.split_once(' '));
         let found = entries.find(|(key, _)| *key == name);

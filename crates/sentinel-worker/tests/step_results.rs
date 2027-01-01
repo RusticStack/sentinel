@@ -274,6 +274,78 @@ fn a_later_step_and_the_job_see_what_a_step_declared() {
     );
 }
 
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_directory_that_a_step_adds_is_on_the_path_of_the_steps_after_it() {
+    use sentinel_protocol::secrets::{DeliveryBundle, DeliveryTarget, DeliveryValue, TargetKind};
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let job = r#"    secrets: [KEY]
+    steps:
+      - id: add
+        run: |
+          mkdir tools
+          printf '#!/bin/sh\necho tool\n' > tools/own-tool
+          cp tools/own-tool tools/id
+          chmod +x tools/*
+          echo "$SENTINEL_WORKSPACE/tools" >> "$SENTINEL_PATH"
+          if command -v own-tool; then exit 1; fi
+      - {id: plain, run: 'test "$(own-tool)" = tool && test "$(id)" = tool'}
+      - {id: secret, secrets: [KEY], run: 'test "$KEY" = of-the-step && test "$(own-tool)" = tool && test "$(id)" != tool'}
+      - {id: again, run: 'test "$(id)" = tool'}
+    finalize: {run: 'test "$(own-tool)" = tool'}
+"#;
+    let yaml = yaml(&format!("{IMAGE}:1.36"), job);
+    let ran = run_with(temp.path(), &yaml, DIGEST, None, |job| {
+        job.secret_bundle = DeliveryBundle {
+            values: vec![DeliveryValue::new("of-the-step".into())],
+            targets: vec![DeliveryTarget {
+                step: 2,
+                name: "KEY".into(),
+                value: 0,
+                target: TargetKind::Environment,
+            }],
+        };
+    });
+    assert_eq!(
+        ran.verdict,
+        Verdict::Passed,
+        "{:?}\n{}",
+        ran.summary,
+        ran.log
+    );
+    assert_eq!(ran.summary.finalizer.unwrap().outcome, StepOutcome::Passed);
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_step_that_leaves_anything_but_directories_for_the_path_fails() {
+    isolation::require();
+    for (run, why) in [
+        ("echo bin >> $SENTINEL_PATH", "not the absolute path"),
+        ("ln -s /etc/hosts $SENTINEL_PATH", "not a file"),
+        (
+            "yes /bin | head -c 9000 > $SENTINEL_PATH",
+            "more than 8 KiB",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let job = format!(
+            "    steps:\n      - {{id: add, run: '{run}'}}\n      - {{id: after, run: 'true'}}\n"
+        );
+        let ran = run_steps(temp.path(), &job);
+        let (class, said) = ran.failure();
+        assert_eq!(class, FailureClass::CommandFailed, "{run}: {said}");
+        assert!(said.contains(why), "{run}: {said}");
+        let steps: Vec<_> = ran.summary.steps.iter().map(|s| s.outcome).collect();
+        assert_eq!(
+            steps,
+            [StepOutcome::Failed { code: -1 }, StepOutcome::NotRun],
+            "{run}"
+        );
+    }
+}
+
 /// The job has 256 MiB of memory, and Podman puts a file system in memory there for a container with a read-only system.
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]

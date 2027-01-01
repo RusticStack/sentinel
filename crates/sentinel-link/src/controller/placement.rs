@@ -84,6 +84,8 @@ fn rank(standing: Standing) -> (i64, i64, i64) {
 pub enum OrderFactor {
     /// A higher operator priority (only under [`PlacementOrder::Priority`]).
     Priority,
+    /// The next one can do more, and is kept for jobs that need that: see [`tiers`].
+    Abilities,
     /// An earlier expected finish.
     ExpectedFinish,
     /// Equal finish: the smaller worker, which keeps the larger one free.
@@ -96,6 +98,7 @@ impl OrderFactor {
     pub fn as_str(self) -> &'static str {
         match self {
             OrderFactor::Priority => "priority",
+            OrderFactor::Abilities => "abilities",
             OrderFactor::ExpectedFinish => "expected_finish",
             OrderFactor::BestFit => "best_fit",
             OrderFactor::Identity => "identity",
@@ -116,19 +119,96 @@ pub struct Ranked {
 
 type OrderKey = (i32, (i64, i64, i64));
 
-/// The sort key of one worker: the (negated) priority first under [`PlacementOrder::Priority`] and a
-/// constant under [`PlacementOrder::Fastest`], then the speed rank. Lower sorts first.
-fn order_key(order: PlacementOrder, priority: i32, standing: Standing) -> OrderKey {
-    let lead = match order {
+/// The (negated) priority under [`PlacementOrder::Priority`] and a constant under [`PlacementOrder::Fastest`].
+fn lead(order: PlacementOrder, priority: i32) -> i32 {
+    match order {
         PlacementOrder::Fastest => 0,
         PlacementOrder::Priority => priority.saturating_neg(),
-    };
-    (lead, rank(standing))
+    }
 }
 
-fn ahead_because(ahead: OrderKey, behind: OrderKey) -> OrderFactor {
-    if ahead.0 != behind.0 {
+/// The sort key of one worker within its tier: what an operator has set, then the speed rank. Lower sorts first.
+fn order_key(order: PlacementOrder, priority: i32, standing: Standing) -> OrderKey {
+    (lead(order, priority), rank(standing))
+}
+
+/// Kinds of workers beyond which labels are not looked at: every kind is compared with every other.
+const MAX_KINDS: usize = 64;
+
+/// What [`tiers`] goes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kind<'a> {
+    lead: i32,
+    abilities: dispatch::Abilities<'a>,
+    pool: PoolId,
+}
+
+/// In which tier each worker is offered jobs. The next tier begins when the one before takes no more. A worker that can do
+/// more than another of its pool comes after it, or it would be full of jobs for which the other has room when one comes
+/// that only it can run. What an operator has set goes before that: a worker never comes after one of lower priority.
+///
+/// A job waits for none of this, because every tier has its turn in the same pass.
+fn tiers(workers: &[Kind<'_>]) -> Vec<usize> {
+    // The usual fleet.
+    if workers.array_windows().all(|[a, b]| a == b) {
+        return vec![0; workers.len()];
+    }
+    let (kinds, of) = kinds(workers.iter().copied(), MAX_KINDS).unwrap_or_else(|| {
+        let plain = workers.iter().map(|kind| Kind {
+            abilities: kind.abilities.without_labels(),
+            ..*kind
+        });
+        kinds(plain, usize::MAX).unwrap_or_default()
+    });
+    // Whoever has to come before a kind is before it here.
+    let mut order: Vec<usize> = (0..kinds.len()).collect();
+    order.sort_unstable_by_key(|&i| (kinds[i].lead, kinds[i].abilities.count()));
+    let mut tier = vec![0; kinds.len()];
+    for (done, &i) in order.iter().enumerate() {
+        let kind = &kinds[i];
+        let after = order[..done].iter().filter_map(|&b| {
+            let before = &kinds[b];
+            if before.pool != kind.pool {
+                None
+            } else if kind.abilities.outdo(before.abilities) {
+                Some(tier[b] + 1)
+            } else {
+                (before.lead < kind.lead).then_some(tier[b])
+            }
+        });
+        tier[i] = after.max().unwrap_or(0);
+    }
+    of.into_iter().map(|kind| tier[kind]).collect()
+}
+
+/// The different ones, and which of them each worker is; `None` when there are more than `most`.
+fn kinds<'a>(
+    workers: impl Iterator<Item = Kind<'a>>,
+    most: usize,
+) -> Option<(Vec<Kind<'a>>, Vec<usize>)> {
+    let mut kinds: Vec<Kind<'a>> = Vec::new();
+    let mut of = Vec::with_capacity(workers.size_hint().0);
+    for worker in workers {
+        let at = kinds.iter().position(|kind| *kind == worker);
+        of.push(at.unwrap_or(kinds.len()));
+        if at.is_none() {
+            if kinds.len() == most {
+                return None;
+            }
+            kinds.push(worker);
+        }
+    }
+    Some((kinds, of))
+}
+
+fn ahead_because(
+    (tier, ahead): (usize, OrderKey),
+    (next, behind): (usize, OrderKey),
+) -> OrderFactor {
+    if ahead.0 < behind.0 {
         OrderFactor::Priority
+    } else if tier != next {
+        OrderFactor::Abilities
     } else if (ahead.1).0 != (behind.1).0 {
         OrderFactor::ExpectedFinish
     } else if ((ahead.1).1, (ahead.1).2) != ((behind.1).1, (behind.1).2) {
@@ -139,23 +219,52 @@ fn ahead_because(ahead: OrderKey, behind: OrderKey) -> OrderFactor {
 }
 
 /// The order the next round uses, with the reason each worker is ahead of the next. The placement
-/// pass sorts by the same [`order_key`], so this is the order, not a description of it.
-fn ranking(order: PlacementOrder, entries: &[(WorkerId, i32, Standing)]) -> Vec<Ranked> {
-    let mut keyed: Vec<(OrderKey, WorkerId, i32)> = entries
+/// pass goes by the same [`tiers`] and sorts by the same [`order_key`], so this is the order, not a description of it.
+/// `tiers` has one for each entry, or is empty when there is only one.
+fn ranking(
+    order: PlacementOrder,
+    entries: &[(WorkerId, i32, Standing)],
+    tiers: &[usize],
+) -> Vec<Ranked> {
+    let mut keyed: Vec<((usize, OrderKey), WorkerId, i32)> = entries
         .iter()
-        .map(|(w, priority, standing)| (order_key(order, *priority, *standing), *w, *priority))
+        .enumerate()
+        .map(|(i, (w, priority, standing))| {
+            let tier = tiers.get(i).copied().unwrap_or(0);
+            (
+                (tier, order_key(order, *priority, *standing)),
+                *w,
+                *priority,
+            )
+        })
         .collect();
     keyed.sort_unstable_by_key(|(key, worker, _)| (*key, *worker));
     (0..keyed.len())
         .map(|i| Ranked {
             worker: keyed[i].1,
             priority: keyed[i].2,
-            expected_finish_ns: (keyed[i].0.1).0,
+            expected_finish_ns: ((keyed[i].0.1).1).0,
             ahead_because: keyed
                 .get(i + 1)
                 .map(|next| ahead_because(keyed[i].0, next.0)),
         })
         .collect()
+}
+
+/// A worker the store has not listed yet has stated nothing that could put it behind another.
+fn kind<'a>(
+    peer: &Peer,
+    approved: Option<&'a dispatch::Approved>,
+    order: PlacementOrder,
+) -> Kind<'a> {
+    Kind {
+        pool: peer.pool,
+        lead: lead(order, approved.map_or(0, |a| a.priority)),
+        abilities: approved.map_or(
+            dispatch::Abilities::new(0, &[]),
+            dispatch::Approved::abilities,
+        ),
+    }
 }
 
 /// The size the controller offers a worker: the store's effective size (the report under the approved
@@ -369,29 +478,29 @@ impl Inner {
             .map(|(w, p)| (*w, host_key(*w, p.host())))
             .collect();
         let (host_held, host_busy) = host_commitments(&fleet, &hosts, &held);
-        let entries: Vec<(WorkerId, i32, Standing)> = fleet
+        let order = self.placement_order();
+        // Looked at once: a session can state its profile meanwhile.
+        let (kinds, entries): (Vec<Kind<'_>>, Vec<(WorkerId, i32, Standing)>) = fleet
             .iter()
             .filter(|(_, p)| p.ranked())
             .map(|(w, p)| {
                 let size = effective_size(p, approved.get(w));
                 let host = hosts[w];
-                (
-                    *w,
-                    approved.get(w).map_or(0, |a| a.priority),
-                    Standing {
-                        cpu_millis: size.cpu_millis,
-                        memory_bytes: size.memory_bytes,
-                        committed_millis: host_held
-                            .get(&host)
-                            .copied()
-                            .unwrap_or(0)
-                            .max(host_busy.get(&host).copied().unwrap_or(0)),
-                        cache_bytes: p.cache_bytes.load(Ordering::Relaxed),
-                    },
-                )
+                let standing = Standing {
+                    cpu_millis: size.cpu_millis,
+                    memory_bytes: size.memory_bytes,
+                    committed_millis: host_held
+                        .get(&host)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(host_busy.get(&host).copied().unwrap_or(0)),
+                    cache_bytes: p.cache_bytes.load(Ordering::Relaxed),
+                };
+                let priority = approved.get(w).map_or(0, |a| a.priority);
+                (kind(p, approved.get(w), order), (*w, priority, standing))
             })
-            .collect();
-        ranking(self.placement_order(), &entries)
+            .unzip();
+        ranking(order, &entries, &tiers(&kinds))
     }
 
     pub(super) fn placement_pass(&self) {
@@ -459,11 +568,27 @@ impl Inner {
             .map(|(w, p)| (*w, host_key(*w, p.host())))
             .collect();
         let host_of: Vec<[u8; 16]> = peers.iter().map(|(w, _)| hosts[w]).collect();
-        let mut active: Vec<usize> = (0..peers.len()).collect();
-        for _ in 0..dispatch::MAX_HELD_ATTEMPTS {
-            if active.is_empty() {
-                return;
+        let kinds: Vec<Kind<'_>> = peers
+            .iter()
+            .map(|(w, p)| kind(p, approved.get(w), order))
+            .collect();
+        let tiers = tiers(&kinds);
+        let mut tier = 0;
+        let last = tiers.iter().copied().max().unwrap_or(0);
+        let in_tier = |tier| (0..peers.len()).filter(|&i| tiers[i] == tier).collect();
+        let mut active: Vec<usize> = in_tier(tier);
+        let mut rounds = 0;
+        loop {
+            if active.is_empty() || rounds == dispatch::MAX_HELD_ATTEMPTS {
+                if tier == last {
+                    return;
+                }
+                tier += 1;
+                rounds = 0;
+                active = in_tier(tier);
+                continue;
             }
+            rounds += 1;
             let (host_held, host_busy) = host_commitments(&fleet, &hosts, &held);
             active.sort_by_cached_key(|&i| {
                 let (worker, peer) = &peers[i];
@@ -679,7 +804,7 @@ mod tests {
     }
 
     fn order_of(order: PlacementOrder, entries: &[(WorkerId, i32, Standing)]) -> Vec<WorkerId> {
-        ranking(order, entries)
+        ranking(order, entries, &[])
             .into_iter()
             .map(|r| r.worker)
             .collect()
@@ -695,7 +820,7 @@ mod tests {
             vec![wrk(2), wrk(1)],
             "the fastest eligible host goes first however it is ranked by the operator"
         );
-        let ranked = ranking(PlacementOrder::Fastest, &entries);
+        let ranked = ranking(PlacementOrder::Fastest, &entries, &[]);
         assert_eq!(ranked[0].ahead_because, Some(OrderFactor::ExpectedFinish));
         assert_eq!(ranked[1].ahead_because, None);
     }
@@ -710,7 +835,7 @@ mod tests {
             (wrk(3), 10, idle),
             (wrk(4), -5, idle),
         ];
-        let ranked = ranking(PlacementOrder::Priority, &entries);
+        let ranked = ranking(PlacementOrder::Priority, &entries, &[]);
         assert_eq!(
             ranked.iter().map(|r| r.worker).collect::<Vec<_>>(),
             vec![wrk(3), wrk(2), wrk(1), wrk(4)]
@@ -739,12 +864,12 @@ mod tests {
             [(wrk(1), 7, large), (wrk(2), 7, small)],
             [(wrk(2), 7, small), (wrk(1), 7, large)],
         ] {
-            let ranked = ranking(order, &entries);
+            let ranked = ranking(order, &entries, &[]);
             assert_eq!(ranked[0].worker, wrk(2));
             assert_eq!(ranked[0].ahead_because, Some(OrderFactor::BestFit));
         }
         let twins = [(wrk(9), 7, small), (wrk(3), 7, small)];
-        let ranked = ranking(order, &twins);
+        let ranked = ranking(order, &twins, &[]);
         assert_eq!(ranked[0].worker, wrk(3));
         assert_eq!(ranked[0].ahead_because, Some(OrderFactor::Identity));
     }
@@ -793,24 +918,140 @@ mod tests {
                     )
                 })
                 .collect();
+            let pool = PoolId::new();
             for order in [PlacementOrder::Fastest, PlacementOrder::Priority] {
+                let kinds: Vec<Kind<'_>> = (entries.iter().enumerate())
+                    .map(|(i, (_, priority, _))| Kind {
+                        pool,
+                        lead: lead(order, *priority),
+                        abilities: dispatch::Abilities::new(
+                            1 << 10 | (i as i64 % 3) << 7,
+                            [&b""[..], b"gpu"][i % 2],
+                        ),
+                    })
+                    .collect();
                 let rounds = 200u32;
+                let tier_of = tiers(&kinds);
                 let start = std::time::Instant::now();
                 for _ in 0..rounds {
-                    std::hint::black_box(ranking(order, std::hint::black_box(&entries)));
+                    std::hint::black_box(ranking(order, std::hint::black_box(&entries), &tier_of));
                 }
                 let per_round = start.elapsed() / rounds;
+                let start = std::time::Instant::now();
+                for _ in 0..rounds {
+                    std::hint::black_box(tiers(std::hint::black_box(&kinds)));
+                }
+                let of_tiers = start.elapsed() / rounds;
                 println!(
-                    "ranking_cost workers={workers} order={} per_round_ns={}",
+                    "ranking_cost workers={workers} order={} per_round_ns={} of_tiers_ns={}",
                     order.as_str(),
-                    per_round.as_nanos()
+                    per_round.as_nanos(),
+                    of_tiers.as_nanos()
                 );
                 assert!(
                     per_round.as_micros() < bound_us,
                     "ordering {workers} workers took {per_round:?} per round"
                 );
+                // Once for all rounds of a pass.
+                assert!(of_tiers.as_micros() < 4 * bound_us, "{of_tiers:?}");
             }
         }
+    }
+
+    fn bits(all: &[sentinel_protocol::negotiate::Capabilities]) -> i64 {
+        all.iter().fold(0, |bits, c| bits | c.0) as i64
+    }
+
+    #[test]
+    fn a_worker_that_can_do_more_comes_after_those_of_its_pool_that_can_do_less() {
+        use sentinel_protocol::negotiate::Capabilities as C;
+        let pool = PoolId::new();
+        let linux = bits(&[C::OS_LINUX, C::ISOLATION_CONTAINER]);
+        let microvm = linux | bits(&[C::ISOLATION_MICROVM, C::MICROVM_DEFAULT]);
+        let windows = microvm | bits(&[C::OS_WINDOWS]);
+        let of = |pool, lead, capabilities, labels| Kind {
+            pool,
+            lead,
+            abilities: dispatch::Abilities::new(capabilities, labels),
+        };
+        let plain = of(pool, 0, linux, b"");
+        assert_eq!(tiers(&[]), [0; 0]);
+        assert_eq!(tiers(&[plain, plain]), [0, 0]);
+        assert_eq!(
+            tiers(&[of(pool, 0, windows, b""), plain, of(pool, 0, microvm, b"")]),
+            [2, 0, 1]
+        );
+        // Labels: one more, another, and one that does not make up for a system.
+        assert_eq!(
+            tiers(&[
+                of(pool, 0, linux, b"gpu\nssd"),
+                of(pool, 0, linux, b"ssd"),
+                of(pool, 0, linux, b"zfs"),
+                of(pool, 0, windows, b""),
+            ]),
+            [1, 0, 0, 2]
+        );
+        // What a machine does for a job that asks for nothing is no ability.
+        let defaults = linux | bits(&[C::MICROVM_DEFAULT]);
+        assert_eq!(tiers(&[plain, of(pool, 0, defaults, b"")]), [0, 0]);
+        // Another pool's worker takes none of its jobs.
+        assert_eq!(
+            tiers(&[of(pool, 0, windows, b""), of(PoolId::new(), 0, linux, b"")]),
+            [0, 0]
+        );
+    }
+
+    #[test]
+    fn an_operators_priority_goes_before_what_workers_can_do() {
+        use sentinel_protocol::negotiate::Capabilities as C;
+        let pool = PoolId::new();
+        let linux = bits(&[C::OS_LINUX]);
+        let windows = bits(&[C::OS_LINUX, C::OS_WINDOWS]);
+        let engine = windows | bits(&[C::DOCKER]);
+        let of = |priority, capabilities| Kind {
+            pool,
+            lead: lead(PlacementOrder::Priority, priority),
+            abilities: dispatch::Abilities::new(capabilities, &[]),
+        };
+        assert_eq!(tiers(&[of(10, windows), of(0, linux)]), [0, 0]);
+        assert_eq!(tiers(&[of(0, windows), of(0, linux)]), [1, 0]);
+        // The last one could go first but for its priority.
+        let kinds = [of(10, windows), of(5, engine), of(-5, linux)];
+        let tiers = tiers(&kinds);
+        assert_eq!(tiers, [0, 1, 1]);
+        let idle = standing(8_000, 0, 0);
+        let entries = [(wrk(1), 10, idle), (wrk(2), 5, idle), (wrk(3), -5, idle)];
+        let ranked = ranking(PlacementOrder::Priority, &entries, &tiers);
+        let order: Vec<WorkerId> = ranked.iter().map(|r| r.worker).collect();
+        assert_eq!(order, [wrk(1), wrk(2), wrk(3)]);
+        assert_eq!(ranked[0].ahead_because, Some(OrderFactor::Priority));
+        assert_eq!(ranked[1].ahead_because, Some(OrderFactor::Priority));
+    }
+
+    #[test]
+    fn in_a_fleet_of_many_kinds_labels_are_not_compared() {
+        use sentinel_protocol::negotiate::Capabilities as C;
+        let pool = PoolId::new();
+        let labels: Vec<String> = (0..=MAX_KINDS).map(|n| format!("l{n:03}")).collect();
+        let mut kinds: Vec<Kind<'_>> = labels
+            .iter()
+            .map(|label| Kind {
+                pool,
+                lead: 0,
+                abilities: dispatch::Abilities::new(bits(&[C::OS_LINUX]), label.as_bytes()),
+            })
+            .collect();
+        kinds.push(Kind {
+            abilities: dispatch::Abilities::new(bits(&[C::OS_LINUX]), &[]),
+            ..kinds[0]
+        });
+        kinds.push(Kind {
+            abilities: dispatch::Abilities::new(bits(&[C::OS_LINUX, C::OS_WINDOWS]), &[]),
+            ..kinds[0]
+        });
+        let tiers = tiers(&kinds);
+        assert!(tiers[..=MAX_KINDS + 1].iter().all(|tier| *tier == 0));
+        assert_eq!(tiers[MAX_KINDS + 2], 1);
     }
 
     #[test]

@@ -4,14 +4,9 @@ $licence = Get-CimInstance SoftwareLicensingProduct -Filter "PartialProductKey I
 if (@($licence).Count -ne 1) { throw "there are $(@($licence).Count) licences" }
 'licence {0} {1} {2}' -f $licence.LicenseStatus, $licence.GracePeriodRemaining, $licence.Description
 New-NetFirewallRule -Name SentinelAgent -DisplayName 'Sentinel agent' -Direction Inbound -Protocol TCP -LocalPort 1024 -Action Allow | Out-Null
-Get-NetFirewallRule -Direction Inbound -Enabled True | Where-Object Name -ne SentinelAgent | Disable-NetFirewallRule
-Set-Service sshd -StartupType Disabled
+& C:\sentinel\close.ps1
 Remove-Item C:\ProgramData\ssh\administrators_authorized_keys, C:\ProgramData\ssh\ssh_host_*
 Remove-Item -Recurse HKLM:\SOFTWARE\OpenSSH
-Disable-LocalUser Administrator
-# What the operator's updates were installed from.
-Stop-Service wuauserv, UsoSvc, BITS, DoSvc -Force -ErrorAction Ignore
-Remove-Item -Recurse -Force C:\Windows\SoftwareDistribution\Download\* -ErrorAction Ignore
 & C:\sentinel\flush.ps1 on
 Remove-Item -Recurse C:\sentinel, C:\Windows\Setup\Scripts
 'finish done'

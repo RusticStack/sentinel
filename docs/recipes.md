@@ -153,10 +153,11 @@ Jobs have no network unless they ask for a worker with the label `egress`. The e
 
 The caches are the same either way.
 
-## Symlinks are not cached
+## Links in a cache
 
-Only files and directories are kept. Tools that install links have to make them again:
+Symbolic links are kept as they are, so a `.venv`, `node_modules/.bin` and pnpm's layout come back whole. What a link leads to has to be there as well:
 
-- **Python**: `.venv/bin/python` is a link. Use `test -x .venv/bin/python || python -m venv .venv` before installing.
-- **npm, Bun**: run `npm ci --prefer-offline` or `bun install` also after a hit; it makes `node_modules/.bin` again.
-- **pnpm**: cache the store, or set `node-linker=hoisted` to cache `node_modules`.
+- **Python**: `.venv/bin/python` leads to the Python of the image. In a `dependencies` cache that is always the same image.
+- **pnpm**: `node_modules` leads into `node_modules/.pnpm`. In a workspace, name the `node_modules` of every package in the cache's `paths`, or cache only the store.
+
+[What does not come back](cache.md#what-happens-in-a-job) is in the description of caches.

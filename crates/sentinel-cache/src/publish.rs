@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
     io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -9,16 +10,16 @@ use std::{
 };
 
 use sentinel_core::UnixMillis;
-use sentinel_pipeline::schema::valid_relative_path;
 use sentinel_protocol::cache::{Class, Trust};
 
 use crate::{
     attach::{Attached, Target, entry_key},
+    clone,
     confined::{Base, Kind, Meta, Node, take},
     lease::{self, Lease, LeaseError, WriteLock, rand_u32},
     manifest::{
-        Basis, DirEntry, FileEntry, FilesBlob, MAX_FILE_ENTRIES, MAX_FILES_BLOB_BYTES, Manifest,
-        read_files,
+        Basis, DirEntry, FileEntry, FilesBlob, LinkEntry, MAX_FILE_ENTRIES, MAX_FILES_BLOB_BYTES,
+        Manifest, linkable, listable, read_files,
     },
     scope, settled, times,
 };
@@ -401,10 +402,16 @@ struct Plan<'a> {
     listed: HashMap<&'a str, &'a FileEntry>,
     planned: Vec<Planned>,
     dirs: Vec<DirEntry>,
+    links: Vec<LinkEntry>,
+    /// What the links of the restored generation say.
+    listed_links: HashMap<&'a str, &'a LinkEntry>,
     bases: Vec<Base>,
     bytes: u64,
     max_bytes: u64,
+    /// Sockets, pipes and devices, which hold nothing a cache could bring back.
     skipped: u64,
+    /// Whether something else of the tree was left out.
+    lost: bool,
     since_check: u32,
     /// Whether a new time alone makes a file a change. It does for compiler output: the tool looked at the file
     /// again, and the next job is spared the same work only if the new time is what it restores.
@@ -496,14 +503,21 @@ fn stage(
         .as_ref()
         .map(|(_, blob)| blob.entries.iter().map(|e| (e.path.as_str(), e)).collect())
         .unwrap_or_default();
+    let listed_links = source
+        .as_ref()
+        .map(|(_, blob)| blob.links.iter().map(|l| (l.path.as_str(), l)).collect())
+        .unwrap_or_default();
     let mut plan = Plan {
         listed,
         planned: Vec::new(),
         dirs: Vec::new(),
+        links: Vec::new(),
+        listed_links,
         bases: Vec::with_capacity(attached.targets.len()),
         bytes: 0,
         max_bytes: max_generation_bytes(budget_bytes),
         skipped: 0,
+        lost: false,
         since_check: 0,
         timed: attached.scope.class == Class::Compiler,
         unchanged: true,
@@ -519,15 +533,17 @@ fn stage(
         plan_target(&mut plan, index, target, below, deadline, cancel)?;
     }
     let whole = attached.scope.class == Class::Results;
-    if whole && plan.skipped > 0 {
+    // What misses a part passes for whole: a build tool that finds the rest takes the part for one that never was.
+    if plan.lost || whole && plan.skipped > 0 {
         return Ok(Published::Skipped(SkipReason::Incomplete));
     }
-    if plan.planned.is_empty() {
+    if plan.planned.is_empty() && plan.links.is_empty() {
         return Ok(Published::Skipped(SkipReason::Empty));
     }
     if plan.unchanged
         && let Some((dir, blob)) = &source
         && blob.entries.len() == plan.planned.len()
+        && blob.links.len() == plan.links.len()
     {
         if attached.finished
             && attached.keeps
@@ -569,15 +585,13 @@ fn stage(
         phases,
     )?;
     let sealing = Instant::now();
-    if whole && plan.skipped > 0 {
+    if plan.lost {
         return Ok(Published::Skipped(SkipReason::Incomplete));
-    }
-    if entries.is_empty() {
-        return Ok(Published::Skipped(SkipReason::Empty));
     }
     let mut blob = FilesBlob {
         entries,
         dirs: std::mem::take(&mut plan.dirs),
+        links: std::mem::take(&mut plan.links),
         basis: if plan.timed {
             attached.basis.clone()
         } else {
@@ -586,6 +600,7 @@ fn stage(
     };
     blob.entries.sort_by(|a, b| a.path.cmp(&b.path));
     blob.dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    blob.links.sort_by(|a, b| a.path.cmp(&b.path));
     let mut encoded = blob.encode();
     // Without its sources a generation still serves: every checked-out file then counts as new.
     if encoded.len() as u64 > MAX_FILES_BLOB_BYTES && blob.basis.sources.take().is_some() {
@@ -651,7 +666,7 @@ fn keep_dated(
     fs::create_dir_all(staging)?;
     // Never by linking the generation's own files, which have to keep their times.
     materialize(plan, staging, None, true, deadline, cancel, phases)?;
-    if plan.skipped > 0 {
+    if plan.lost {
         return Ok(());
     }
     settled::date(staging, blob)?;
@@ -706,7 +721,7 @@ fn plan_target(
         .ok()
         .and_then(slash_path)
     else {
-        plan.skipped += 1;
+        plan.lost = true;
         return Ok(());
     };
     let anchor = match Base::anchor(&target.root) {
@@ -729,7 +744,7 @@ fn plan_target(
             Ok(())
         }
         Node::Other => {
-            plan.skipped += 1;
+            plan.lost = true;
             Ok(())
         }
     }
@@ -785,11 +800,17 @@ impl Plan<'_> {
                 digest: Some(entry.digest),
             });
         }
+        for link in blob.links.iter().filter(|l| ours(&l.path)) {
+            if !beneath(hidden, &link.path) {
+                self.count(0)?;
+                self.links.push(link.clone());
+            }
+        }
         Ok(())
     }
 
     fn count(&mut self, size: u64) -> Result<(), Stop> {
-        if self.planned.len() + self.dirs.len() >= MAX_FILE_ENTRIES as usize {
+        if self.planned.len() + self.dirs.len() + self.links.len() >= MAX_FILE_ENTRIES as usize {
             return Err(PublishError::TooManyFiles.into());
         }
         self.bytes = self.bytes.saturating_add(size);
@@ -811,7 +832,7 @@ impl Plan<'_> {
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Stop> {
         if depth >= MAX_WALK_DEPTH {
-            self.skipped += 1;
+            self.lost = true;
             return Ok(());
         }
         let path = if rel.is_empty() {
@@ -819,8 +840,8 @@ impl Plan<'_> {
         } else {
             format!("{prefix}/{rel}")
         };
-        if !valid_relative_path(&path) {
-            self.skipped += 1;
+        if !listable(&path) {
+            self.lost = true;
             return Ok(());
         }
         if self.hidden.is_some() && depth > 0 && dir.opaque()? {
@@ -834,7 +855,7 @@ impl Plan<'_> {
         for (name, kind) in children {
             self.tick(deadline, cancel)?;
             let Some(text) = name.to_str() else {
-                self.skipped += 1;
+                self.lost = true;
                 continue;
             };
             let saved = rel.len();
@@ -853,7 +874,7 @@ impl Plan<'_> {
                     None => {
                         // What it holds, removals included, is unknown, so nothing of the layer under it may show.
                         self.hide(|| format!("{prefix}/{rel}"));
-                        self.skipped += 1;
+                        self.lost = true;
                         Ok(())
                     }
                 },
@@ -871,10 +892,14 @@ impl Plan<'_> {
                         )
                     }
                     None => {
-                        self.skipped += 1;
+                        self.lost = true;
                         Ok(())
                     }
                 },
+                Kind::Link => {
+                    let link = dir.link(&name)?;
+                    self.plan_link(format!("{prefix}/{rel}"), link)
+                }
                 Kind::Whiteout if self.hidden.is_some() => Ok(()),
                 Kind::Whiteout | Kind::Other => {
                     self.skipped += 1;
@@ -884,6 +909,30 @@ impl Plan<'_> {
             rel.truncate(saved);
             out?;
         }
+        Ok(())
+    }
+
+    fn plan_link(&mut self, path: String, link: Option<(OsString, i64)>) -> Result<(), Stop> {
+        let Some((target, mtime)) = link
+            .and_then(|(target, mtime)| Some((target.into_string().ok()?, mtime)))
+            .filter(|(target, _)| listable(&path) && linkable(target))
+        else {
+            self.lost = true;
+            return Ok(());
+        };
+        self.count(0)?;
+        let same = self
+            .listed_links
+            .get(path.as_str())
+            .is_some_and(|l| l.target == target && (!self.timed || l.mtime == mtime));
+        if !same {
+            self.unchanged = false;
+        }
+        self.links.push(LinkEntry {
+            path,
+            target,
+            mtime,
+        });
         Ok(())
     }
 
@@ -898,8 +947,8 @@ impl Plan<'_> {
         deadline: Deadline,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Stop> {
-        if !valid_relative_path(&entry) {
-            self.skipped += 1;
+        if !listable(&entry) {
+            self.lost = true;
             return Ok(());
         }
         let size = meta.size;
@@ -912,7 +961,7 @@ impl Plan<'_> {
                     Some(hash_reader(&mut file, size, self.buf())?)
                 }
                 _ => {
-                    self.skipped += 1;
+                    self.lost = true;
                     return Ok(());
                 }
             },
@@ -1029,8 +1078,8 @@ fn materialize(
                     (Content::Sealed, None) => None,
                 };
                 let Some((file, opened)) = opened else {
-                    plan.skipped += 1;
-                    continue;
+                    plan.lost = true;
+                    break;
                 };
                 let sparse = planned.sparse || opened.sparse();
                 let names = planned.shared.map_or(1, |file| names[&file]);
@@ -1071,6 +1120,13 @@ fn materialize(
             mode,
             mtime,
         });
+    }
+    for link in &plan.links {
+        let path = staging.join(&link.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        clone::link(&path, &link.target, times::from_ns(link.mtime))?;
     }
     settled::date_dirs(staging, &plan.dirs)?;
     phases.materialize_ns = ns_since(started);

@@ -464,6 +464,36 @@ fn a_worker_refuses_attempts_and_runners_that_it_may_have_no_room_for() {
     assert_eq!(taken(), (true, true));
 }
 
+/// Until the next session says so, the controller does not know of an activation.
+#[test]
+fn a_worker_refuses_a_job_that_does_not_fit_beside_an_activation() {
+    use crate::room::{Bound, Ends, ROOM};
+    let bed = attach(Controller::storing());
+    bed.executor.ready.store(true, Ordering::Release);
+    let offer = Offer {
+        attempt: AttemptId::new(),
+        tenant: TenantId::new(),
+        run: sentinel_core::RunId::new(),
+        job: sentinel_core::JobId::new(),
+        fence: Fence(1),
+        lease_until: UnixMillis(UnixMillis::now().0 + 30_000),
+        cpu_millis: 1_000,
+        memory_bytes: 1 << 50,
+        image_digest: String::new(),
+        image_platform: String::new(),
+        job_index: 0,
+    };
+    let bound = Bound::here();
+    let activation = ROOM.spare(1, Ends::ByItself, &bound, None).unwrap();
+    assert!(!bed.executor.offered(&offer));
+    drop(activation);
+    assert!(bed.executor.offered(&offer));
+    let short = || ROOM.short(1, &bound, None);
+    assert!(short().is_some(), "what it may take is promised");
+    bed.executor.stop(offer.attempt);
+    assert!(short().is_none(), "and free again");
+}
+
 #[test]
 fn offers_are_declined_while_the_runner_image_cannot_be_started() {
     let bed = attach(Controller::storing());

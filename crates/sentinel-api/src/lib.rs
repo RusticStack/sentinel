@@ -13,6 +13,8 @@ mod github;
 mod github_app;
 mod hint;
 mod http;
+// Only on Linux does it ask the system for its interfaces.
+#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
 mod interfaces;
 mod login_guard;
 mod markdown;

@@ -11,7 +11,10 @@
 use std::{
     fs, io,
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -35,15 +38,28 @@ const FIRST: u32 = 11;
 const RUN: u64 = 32_768;
 const INLINE: usize = 4;
 const LEAF: usize = 340;
+/// A shorter target of a link stands in the inode, in the place of the map.
+const FAST: usize = 60;
+
+/// What an entry of a directory is, in the numbers of ext4.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum Type {
+    File = 1,
+    Dir = 2,
+    Link = 7,
+}
 
 enum Kind {
-    /// Its entries as name, inode and whether that is a directory.
     Dir {
         parent: u32,
-        names: Vec<(Vec<u8>, u32, bool)>,
+        names: Vec<(Vec<u8>, u32, Type)>,
     },
     File {
         path: PathBuf,
+    },
+    Link {
+        target: Vec<u8>,
     },
 }
 
@@ -60,7 +76,10 @@ struct Node {
 
 impl Node {
     fn blocks(&self) -> u64 {
-        self.size.div_ceil(BLOCK)
+        match &self.kind {
+            Kind::Link { target } if target.len() < FAST => 0,
+            _ => self.size.div_ceil(BLOCK),
+        }
     }
 
     fn maps(&self) -> u64 {
@@ -99,7 +118,11 @@ fn inode(node: &Node) -> [u8; INODE as usize] {
     let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
     let (kind, links) = match &node.kind {
         Kind::File { .. } => (0o100_000, 1),
-        Kind::Dir { names, .. } => (0o040_000, 2 + names.iter().filter(|(.., dir)| *dir).count()),
+        Kind::Link { .. } => (0o120_000, 1),
+        Kind::Dir { names, .. } => {
+            let dirs = names.iter().filter(|(.., kind)| *kind == Type::Dir);
+            (0o040_000, 2 + dirs.count())
+        }
     };
     put(0, &(kind | node.mode as u16 & 0o7777).to_le_bytes());
     put(4, &(node.size as u32).to_le_bytes());
@@ -108,8 +131,6 @@ fn inode(node: &Node) -> [u8; INODE as usize] {
     put(26, &links.to_le_bytes());
     let sectors = (node.blocks() + node.maps()) * (BLOCK / SECTOR);
     put(28, &(sectors as u32).to_le_bytes());
-    // Its contents are named by runs of blocks.
-    put(32, &0x8_0000_u32.to_le_bytes());
     put(108, &((node.size >> 32) as u32).to_le_bytes());
     put(128, &32_u16.to_le_bytes());
     let (secs, nanos) = node.mtime;
@@ -120,6 +141,14 @@ fn inode(node: &Node) -> [u8; INODE as usize] {
         put(field, &(secs as u32).to_le_bytes());
         put(rest, &more);
     }
+    if let Kind::Link { target } = &node.kind
+        && target.len() < FAST
+    {
+        put(40, target);
+        return out;
+    }
+    // Its contents are named by runs of blocks.
+    put(32, &0x8_0000_u32.to_le_bytes());
     let mut map = Vec::with_capacity(60);
     if node.maps() == 0 {
         map_head(&mut map, runs(node).count(), INLINE, 0);
@@ -137,14 +166,14 @@ fn inode(node: &Node) -> [u8; INODE as usize] {
 }
 
 /// The blocks of a directory. It is read from front to back; the kernel remembers what it found.
-fn entries(own: u32, parent: u32, names: &[(Vec<u8>, u32, bool)]) -> Vec<u8> {
+fn entries(own: u32, parent: u32, names: &[(Vec<u8>, u32, Type)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut last = 0;
-    let dots = [(&b"."[..], own, true), (&b".."[..], parent, true)];
+    let dots = [(&b"."[..], own, Type::Dir), (&b".."[..], parent, Type::Dir)];
     let all = dots
         .into_iter()
         .chain(names.iter().map(|(n, i, d)| (&n[..], *i, *d)));
-    for (name, inode, dir) in all {
+    for (name, inode, kind) in all {
         let need = (8 + name.len()).next_multiple_of(4);
         let used = out.len() % BLOCK as usize;
         if used != 0 && used + need > BLOCK as usize {
@@ -153,7 +182,7 @@ fn entries(own: u32, parent: u32, names: &[(Vec<u8>, u32, bool)]) -> Vec<u8> {
         last = out.len();
         out.extend(inode.to_le_bytes());
         out.extend((need as u16).to_le_bytes());
-        out.extend([name.len() as u8, if dir { 2 } else { 1 }]);
+        out.extend([name.len() as u8, kind as u8]);
         out.extend(name);
         out.resize(last + need, 0);
     }
@@ -204,7 +233,7 @@ fn read(trees: &[Place<'_>], cancel: &AtomicBool) -> io::Result<Vec<Node>> {
                 Some(at) if !last && unread.iter().all(|(tree, _)| *tree != at) => at,
                 Some(_) => return Err(io::Error::other("one cache lies in another")),
                 None => {
-                    names.push((part.as_bytes().to_vec(), number(next), true));
+                    names.push((part.as_bytes().to_vec(), number(next), Type::Dir));
                     nodes.push(node(dir(number(above)), meta.as_ref()));
                     next
                 }
@@ -220,25 +249,26 @@ fn read(trees: &[Place<'_>], cancel: &AtomicBool) -> io::Result<Vec<Node>> {
         let mut names = Vec::with_capacity(found.len());
         for entry in found {
             let (meta, path) = (entry.metadata()?, entry.path());
-            let is_dir = meta.is_dir();
-            if !is_dir && !meta.is_file() {
-                return Err(io::Error::other(
-                    "a cache holds more than files and directories",
-                ));
-            }
-            names.push((
-                entry.file_name().as_bytes().to_vec(),
-                number(nodes.len()),
-                is_dir,
-            ));
-            if is_dir {
+            let inode = number(nodes.len());
+            let (kind, next) = if meta.is_dir() {
                 unread.push((nodes.len(), path));
-                nodes.push(node(dir(number(at)), Some(&meta)));
+                (Type::Dir, node(dir(number(at)), Some(&meta)))
+            } else if meta.is_symlink() {
+                let target = fs::read_link(path)?.into_os_string().into_vec();
+                let size = target.len() as u64;
+                let link = node(Kind::Link { target }, Some(&meta));
+                (Type::Link, Node { size, ..link })
+            } else if meta.is_file() {
+                let file = node(Kind::File { path }, Some(&meta));
+                let size = meta.len();
+                (Type::File, Node { size, ..file })
             } else {
-                let mut file = node(Kind::File { path }, Some(&meta));
-                file.size = meta.len();
-                nodes.push(file);
-            }
+                return Err(io::Error::other(
+                    "a cache holds more than files, directories and links",
+                ));
+            };
+            names.push((entry.file_name().as_bytes().to_vec(), inode, kind));
+            nodes.push(next);
         }
         if let Kind::Dir { names: own, .. } = &mut nodes[at].kind {
             *own = names;
@@ -409,7 +439,9 @@ fn lay_with(
 ) -> io::Result<Drive> {
     let mut nodes = read(trees, cancel)?;
     let mut contents = Vec::with_capacity(nodes.len());
-    let (mut dirs, mut files) = (Vec::new(), Vec::new());
+    // What stands in the listing besides the smallest files: the directories and the links that do not fit their inode.
+    let (mut listed, mut dirs) = (Vec::new(), 0);
+    let mut files = Vec::new();
     for (at, node) in nodes.iter_mut().enumerate() {
         match &node.kind {
             Kind::Dir { parent, names } => {
@@ -417,8 +449,16 @@ fn lay_with(
                 let body = entries(own, *parent, names);
                 node.size = body.len() as u64;
                 contents.push(body);
-                dirs.push(at);
+                listed.push(at);
+                dirs += 1;
             }
+            Kind::Link { target } if target.len() >= FAST => {
+                let mut body = target.clone();
+                body.resize(body.len().next_multiple_of(BLOCK as usize), 0);
+                contents.push(body);
+                listed.push(at);
+            }
+            Kind::Link { .. } => {}
             Kind::File { .. } if node.size > 0 => files.push(at),
             Kind::File { .. } => {}
         }
@@ -436,7 +476,7 @@ fn lay_with(
         ));
     }
     let maps = nodes.iter().map(Node::maps).sum::<u64>();
-    let head = blocks(&dirs) + maps + blocks(written);
+    let head = blocks(&listed) + maps + blocks(written);
     let rest = head + blocks(linked);
     let shape = Shape::of(u64::from(FIRST) - 1 + nodes.len() as u64, rest);
     if shape.blocks > u64::from(u32::MAX) {
@@ -449,7 +489,7 @@ fn lay_with(
         next += count;
         next - count
     };
-    for at in &dirs {
+    for at in &listed {
         nodes[*at].start = take(nodes[*at].blocks());
     }
     for node in &mut nodes {
@@ -460,7 +500,7 @@ fn lay_with(
     }
 
     let mut out = io::BufWriter::new(fs::File::create_new(dir.join(LISTING))?);
-    out.write_all(&shape.head(dirs.len() as u64))?;
+    out.write_all(&shape.head(dirs))?;
     let nobody = [0; INODE as usize];
     let table = shape.inodes * shape.groups;
     out.write_all(&nobody)?;
@@ -600,6 +640,12 @@ mod tests {
             fs::write(one.join(name), body).unwrap();
         }
         fs::set_permissions(one.join("d"), Permissions::from_mode(0o755)).unwrap();
+        // One whose target stands in its inode, the longest such, and ones that take a block.
+        let links =
+            [3, 59, 60, 4095].map(|length| (format!("deep/link-{length}"), "t".repeat(length)));
+        for (name, target) in &links {
+            std::os::unix::fs::symlink(target, one.join(name)).unwrap();
+        }
         // More than one block of a directory and one group of inodes.
         for name in 0..33_000 {
             fs::write(
@@ -664,6 +710,10 @@ mod tests {
                 assert!(same, "{extents}: {name}");
             }
             assert!(back.join("one/deep/er/empty").is_dir());
+            for (name, target) in &links {
+                let said = fs::read_link(back.join("one").join(name)).unwrap();
+                assert_eq!(said, Path::new(target), "{extents}: {name}");
+            }
             let stat = run("debugfs", &["-R", "stat /in/one/d", image]);
             assert!(
                 stat.contains("Mode:  0755") && stat.contains("Links: 1"),

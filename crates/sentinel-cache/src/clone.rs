@@ -11,7 +11,11 @@ use std::{
 
 #[cfg(unix)]
 use crate::publish::file_mode;
-use crate::{manifest::FileEntry, publish::stamp_file_mode, times};
+use crate::{
+    manifest::{FileEntry, LinkEntry},
+    publish::stamp_file_mode,
+    times,
+};
 
 const COPY_BUFFER: usize = 256 << 10;
 
@@ -34,6 +38,7 @@ pub struct Stats {
 pub(crate) struct Tree<'a> {
     pub dirs: Vec<(&'a str, i64)>,
     pub files: Vec<(&'a str, &'a FileEntry)>,
+    pub links: Vec<(&'a str, &'a LinkEntry)>,
 }
 
 /// Which modification times a restored tree gets.
@@ -99,7 +104,7 @@ fn probe(cache_root: &Path) -> Option<Backend> {
 }
 
 /// Payload digests are not re-verified: reading every byte would defeat the reflink path. The caller has checked that
-/// `src` holds exactly the regular files `tree` lists.
+/// `src` holds exactly what `tree` lists.
 pub(crate) fn tree(
     tree: &Tree<'_>,
     src: &Path,
@@ -131,6 +136,11 @@ pub(crate) fn tree(
             &mut stats,
             &mut buf,
         )?;
+    }
+    for (rel, entry) in &tree.links {
+        let at = dst.join(rel);
+        clear(&at)?;
+        link(&at, &entry.target, times.of(entry.mtime))?;
     }
     // Creating an entry renews its directory, so these come last.
     for (dir, time) in dated {
@@ -192,6 +202,22 @@ fn copy(input: &mut fs::File, output: &mut fs::File, buf: &mut Vec<u8>) -> io::R
     Ok(total)
 }
 
+/// Makes a link at `path`, where nothing may be.
+#[cfg(unix)]
+pub(crate) fn link(path: &Path, target: &str, time: SystemTime) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, path)?;
+    date_link(path, time)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn link(_path: &Path, _target: &str, _time: SystemTime) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn date_link(path: &Path, time: SystemTime) -> io::Result<()> {
+    fs::set_times_nofollow(path, fs::FileTimes::new().set_modified(time))
+}
+
 /// Whether the directory is new or was empty, so that it holds nothing but what is restored into it.
 fn ensure_dir(dst: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(dst) {
@@ -247,7 +273,7 @@ pub(crate) fn empty(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn clear(path: &Path) -> io::Result<()> {
+pub(crate) fn clear(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
@@ -343,6 +369,7 @@ mod tests {
             let listed = Tree {
                 dirs: self.dirs.clone(),
                 files: self.files.iter().map(|(rel, e)| (*rel, e)).collect(),
+                links: Vec::new(),
             };
             tree(&listed, &self.src, &self.dst, times, backend).unwrap()
         }

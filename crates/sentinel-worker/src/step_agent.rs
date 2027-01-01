@@ -25,7 +25,7 @@ use std::{
 };
 
 use sentinel_protocol::{
-    agent::{self, Exec, Reply, Request},
+    agent::{self, Exec, Reply, Request, Tools},
     logs::Stream,
 };
 
@@ -85,6 +85,7 @@ pub(crate) struct Step<'a> {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     pub workdir: String,
+    pub tools: Tools,
     /// Its standard input, which must fit into a pipe. Nothing reads as an empty one.
     pub input: Option<&'a [u8]>,
     pub deadline: Instant,
@@ -187,6 +188,7 @@ impl StepAgent {
             workdir: step.workdir,
             root: String::new(),
             user: String::new(),
+            tools: step.tools,
         });
         let sent = link.send(&request, &[&stdin, &stdout_end, &stderr_end]);
         // Only the step's processes hold these now, so the output ends with them.
@@ -548,6 +550,7 @@ mod tests {
                 argv: vec!["true".into()],
                 env: Vec::new(),
                 workdir: "/".into(),
+                tools: Tools::default(),
                 input: None,
                 deadline: Instant::now() + Duration::from_secs(30),
                 cancel: None,

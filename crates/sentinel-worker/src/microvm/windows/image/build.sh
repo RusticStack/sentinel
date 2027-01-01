@@ -3,6 +3,7 @@
 # licence lasts. Everything fetched is checked, and what may be kept is kept in /kept.
 #   WINDOWS                       the installation medium
 #   WINDOWS_URL, WINDOWS_SHA256   where it comes from, unless it is there
+#   UPDATES                       1 for the updates Microsoft offers
 #   BUILD_TOOLS                   1 for Microsoft's Build Tools
 #   RUST                          a version of Rust, or nothing
 #   MORE                          1 when /w/more.ps1 is the operator's own addition
@@ -161,8 +162,7 @@ settled() {
   local n ended
   for n in 1 2 3 4 5 6; do
     ended=0
-    # shellcheck disable=SC2016
-    there '$until = (Get-Date).AddMinutes(45); $cbs = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing"; $quiet = 0; while ((Get-Date) -lt $until) { $s = Get-Service TrustedInstaller; if ($s.Status -ne "Stopped" -or (Get-Process TiWorker, OOBEFodSetup -ErrorAction Ignore)) { $quiet = 0 } elseif ((++$quiet) -gt 25) { if ((Test-Path "$cbs\RebootPending") -or (Test-Path "$cbs\PackagesPending")) { exit 3 }; if ($s.StartType -eq "Manual") { exit 0 } }; Start-Sleep 3 }; exit 1' || ended=$?
+    there "$(cat s/rest.ps1)" || ended=$?
     case $ended in
       0) return 0 ;;
       3) again 2400 ;;
@@ -213,6 +213,16 @@ grep -q '1920x1080' said || { cat said; fail "the display is not there after a s
 say "PowerShell 7"
 bring /kept/pwsh.zip
 script pwsh
+if [ "$UPDATES" = 1 ]; then
+  for ((round = 1; ; round++)); do
+    say "Windows updates, round $round"
+    script updates
+    ! grep -q '^offered 0$' said || break
+    [ $round -lt 5 ] || fail "Windows still has updates to install after $round rounds"
+    again 2400
+    settled
+  done
+fi
 if [ "$BUILD_TOOLS" = 1 ]; then
   say "the Build Tools"
   got vs_BuildTools.exe https://aka.ms/vs/17/release/vs_BuildTools.exe
@@ -236,6 +246,7 @@ off
 say "closing the image"
 start disk.raw
 answers 600
+bring s/close.ps1
 script finish
 minutes=$(sed -n 's/^licence 1 \([0-9]*\) .*/\1/p' said)
 [ -n "$minutes" ] || fail "this Windows is not licensed: $(grep '^licence' said)"

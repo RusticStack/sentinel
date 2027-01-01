@@ -15,22 +15,30 @@
 //! overwritten: neither ever had the key outside the licence store.
 
 use std::{
+    cell::Cell,
     fs, io,
     os::unix::fs::MetadataExt,
     path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use sentinel_core::AttemptId;
-use sentinel_pipeline::run::StepCommand;
+use sentinel_pipeline::run::{SCRIPT_DIR, StepCommand};
 use sentinel_protocol::{agent::SYSTEM, secrets::SecretBytes};
 
 use super::{DISK, Image, Licence, Windows, build, paid::Paid};
 use crate::{
     Error, Result,
-    microvm::{Disk, Network, SCRUB, Vm, qcow2::Overlay, snapshot::clone_file, templates},
+    microvm::{
+        Disk, END_PATIENCE, Network, SCRUB, Vm, ended, most, qcow2::Overlay, snapshot::clone_file,
+    },
     podman::{Exit, Limits},
+    room::{self, Bound, Ends, ROOM},
     sync_dir,
 };
 
@@ -42,6 +50,8 @@ const ACTIVATE: Duration = Duration::from_secs(600);
 /// The checks, and questions to Microsoft until 30 minutes after the first, with time for the last. `activate.ps1` counts them.
 const ASK: Duration = Duration::from_secs(3600);
 const STOP: Duration = Duration::from_secs(600);
+/// The same after updates, which Windows installs in part while it shuts down.
+const STOP_CHANGED: Duration = Duration::from_secs(2700);
 /// With the words around it, it has to fit the 1024 bytes of a text that a controller takes of an image
 /// (`sentinel_protocol::windows::Image::is_sound`), or the worker loses its connection over it.
 const MAX_REASON: usize = 800;
@@ -56,11 +66,13 @@ const CONVERT_SCRIPT: &str = concat!(
     "try { & {\n",
     include_str!("image/flush.ps1"),
     "} on } catch { \"Error: $_\"; exit 1 }\n",
+    include_str!("image/manual.ps1"),
     include_str!("image/convert.ps1")
 );
 const CLEAR_SCRIPT: &str = concat!(
     include_str!("image/key.ps1"),
     include_str!("image/clear.ps1"),
+    "Assert-NoKey\n",
     include_str!("image/state.ps1")
 );
 const ACTIVATE_SCRIPT: &str = concat!(
@@ -69,6 +81,7 @@ const ACTIVATE_SCRIPT: &str = concat!(
 );
 const STATE_SCRIPT: &str = concat!(
     include_str!("image/key.ps1"),
+    "Assert-NoKey\n",
     include_str!("image/state.ps1")
 );
 
@@ -80,15 +93,15 @@ pub struct Key {
 
 /// What Windows says of itself: `state STATUS MINUTES EDITION CHANNEL`, where a one means licensed.
 #[derive(Debug, PartialEq, Eq)]
-struct State {
-    licensed: bool,
+pub(super) struct State {
+    pub(super) licensed: bool,
     /// Zero for a licence that does not end.
-    minutes: u64,
-    edition: String,
-    channel: String,
+    pub(super) minutes: u64,
+    pub(super) edition: String,
+    pub(super) channel: String,
 }
 
-fn state(said: &str) -> Option<State> {
+pub(super) fn state(said: &str) -> Option<State> {
     let mut words = said
         .lines()
         .rev()
@@ -261,9 +274,9 @@ pub(super) fn wipe(disk: &Overlay, key: &[u8]) -> io::Result<usize> {
     Ok(found)
 }
 
-/// The free space an activation needs. The disk is sparse, and so is its copy.
-fn room(disk: &Path) -> io::Result<u64> {
-    Ok(fs::metadata(disk)?.blocks() * 512 + WRITTEN)
+/// The free space for a copy of `disk` and `more` beside it. The disk is sparse, and so is its copy.
+pub(super) fn room(disk: &Path, more: u64) -> io::Result<u64> {
+    Ok(fs::metadata(disk)?.blocks() * 512 + more)
 }
 
 type Env = [(String, String)];
@@ -389,14 +402,35 @@ fn licensed(
     }
 }
 
+/// The memory that an activation may take while it runs.
+pub(crate) fn taken() -> u64 {
+    most(MEMORY, true)
+}
+
 /// What a machine runs over, and whether it gets to Microsoft.
 #[derive(Clone, Copy)]
-enum Over<'a> {
+pub(super) enum Over<'a> {
     /// The copy in this directory, which nobody needs if something goes wrong.
-    Copy(&'a Path),
+    Copy(&'a Path, &'a Network),
+    /// The same, which stays as it is.
+    Look(&'a Path),
     Kept(&'a Paid),
     Asking(&'a Paid, &'a Network),
 }
+
+/// One thing that runs in a machine.
+pub(super) struct Step<'a> {
+    pub(super) script: &'a str,
+    /// It is the operator's, and may need to be a file.
+    pub(super) own: bool,
+    /// Windows may start again by itself during it: that counts as [`RESTART`].
+    pub(super) restarts: bool,
+    pub(super) env: &'a Env,
+    pub(super) limit: Duration,
+}
+
+/// The code with which `rest.ps1` asks for another start.
+pub(super) const RESTART: i32 = 3;
 
 impl Windows {
     /// Turns the evaluation in the image into the edition of `key` and activates it, over the `network` jobs have. The image
@@ -417,13 +451,19 @@ impl Windows {
                 image.name
             )));
         }
-        if let Some(why) = templates::short_of_memory(MEMORY >> 20, templates::available_memory()) {
-            return Err(Error::Preparation(why));
-        }
+        // Jobs that come while it runs have to fit beside it: what was asked for from Microsoft cannot be cut off.
+        let _memory = ROOM
+            .spare(
+                taken(),
+                Ends::ByItself,
+                &Bound::beside(root),
+                room::available(),
+            )
+            .map_err(|short| Error::Preparation(format!("not now: {short}")))?;
         let room = if image.licence.is_kept() {
             WRITTEN
         } else {
-            room(&image.disk)?
+            room(&image.disk, WRITTEN)?
         };
         let work = build::claim(root, room)?;
         // One that was just finished there is another.
@@ -440,23 +480,39 @@ impl Windows {
             ));
         }
         let run = |over: Over, image: &Image, script: &str, env: &Env, limit| {
-            self.machine(
+            let step = Step {
+                script,
+                own: false,
+                restarts: false,
+                env,
+                limit,
+            };
+            let ended = self.machine(
                 root,
                 &work.join("workspace"),
                 over,
                 image,
-                script,
-                env,
-                limit,
-                key,
-            )
+                &[step],
+                Some(key),
+                &false.into(),
+            )?;
+            ended
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::Preparation("nothing ran".into()))
         };
         let paid = if let Some(paid) = kept {
             paid
         } else {
             clone_file(&image.disk, &work.join(DISK))?;
             let why = converted(key, |script, env, limit| {
-                run(Over::Copy(&work), &image, script, env, limit)
+                run(
+                    Over::Copy(&work, &Network::None),
+                    &image,
+                    script,
+                    env,
+                    limit,
+                )
             });
             if let Some(why) = why.unwrap_or_else(|error| Some(error.to_string())) {
                 return Err(nothing(&why, key));
@@ -481,23 +537,26 @@ impl Windows {
         )
     }
 
-    /// Runs `script` as the system in a machine, and puts what the machine wrote into the disk it ran over.
+    /// Runs `steps` as the system in a machine until one does not end with 0, and puts what the machine wrote into the disk it
+    /// ran over. How each that ran ended. Without a `key` nothing is overwritten, and what a failed step wrote goes with the
+    /// machine.
     #[allow(clippy::too_many_arguments)]
-    fn machine(
+    pub(super) fn machine(
         &self,
         root: &Path,
         empty: &Path,
         over: Over,
         image: &Image,
-        script: &str,
-        env: &Env,
-        limit: Duration,
-        key: &Key,
-    ) -> Result<Exit> {
-        let key = key.key.as_slice();
+        steps: &[Step],
+        key: Option<&Key>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Exit>> {
+        let changes = key.is_none();
+        let key = key.map_or_default(|key| key.key.as_slice());
         fs::create_dir_all(empty)?;
         let (disk, network) = match over {
-            Over::Copy(at) => (at.join(DISK), Network::None),
+            Over::Copy(at, network) => (at.join(DISK), network.clone()),
+            Over::Look(at) => (at.join(DISK), Network::None),
             Over::Kept(paid) => {
                 paid.finish(root, key)?;
                 (paid.disk(), Network::None)
@@ -513,12 +572,15 @@ impl Windows {
             memory_bytes: MEMORY,
             pids: 0,
             disk_bytes: image.bytes,
-            lifetime_secs: limit.as_secs(),
+            lifetime_secs: steps.iter().map(|step| step.limit.as_secs()).sum(),
         };
         let mut setup = self.setup();
         // Nobody else starts from this disk.
         setup.snapshots = false;
         let attempt = AttemptId::new();
+        if let Over::Copy(at, _) | Over::Look(at) = over {
+            build::note_machine(at, attempt)?;
+        }
         let mut vm = super::boot(
             root,
             &setup,
@@ -530,18 +592,18 @@ impl Windows {
             network,
             // What Microsoft answers has to be on it.
             Disk::AsItIs,
-            &false.into(),
+            cancel,
         )?;
         vm.user = SYSTEM.to_owned();
         let scrub = vm.dir.join(SCRUB);
         if let Over::Asking(paid, _) = over {
             // Before the key can be on its disk, which is wanted whatever becomes of it.
             paid.ask(attempt, &vm.disk(), key)?;
-        } else {
+        } else if !changes {
             // Before the key can be on its disk.
             fs::File::create_new(&scrub)?.sync_all()?;
         }
-        let command = |argv: &[&str], limit: Duration| StepCommand {
+        let command = |argv: &[&str], env: &Env, limit: Duration| StepCommand {
             script: None,
             argv: argv.iter().map(|&word| word.to_owned()).collect(),
             env: env.to_vec(),
@@ -551,26 +613,79 @@ impl Windows {
             workdir: None,
             timeout_secs: limit.as_secs(),
         };
-        let words = [
-            "powershell",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ];
-        let ran = vm.exec(&command(&words, limit), &[]).and_then(|exit| {
-            if exit.timed_out {
-                return Err(Error::Preparation("Windows did not finish in time".into()));
+        // Windows went down for another start before it was told to.
+        let restarted = Cell::new(false);
+        let run = |step: &Step| {
+            let mut words = vec!["powershell", "-NoProfile", "-NonInteractive"];
+            let file = format!("C:{SCRIPT_DIR}/step.ps1");
+            if step.own {
+                words.extend(["-ExecutionPolicy", "Bypass", "-File", &file]);
+            } else {
+                words.extend(["-Command", step.script]);
             }
-            Ok(exit)
+            let mut command = command(&words, step.env, step.limit);
+            // Windows PowerShell takes a file for the system's old code page unless a mark says otherwise.
+            command.script = step
+                .own
+                .then(|| ("step.ps1", format!("\u{feff}{}", step.script)));
+            match vm.exec(&command, &[]) {
+                Ok(exit) if exit.timed_out => {
+                    Err(Error::Preparation("Windows did not finish in time".into()))
+                }
+                Err(_)
+                    if step.restarts
+                        && vm.ended(Duration::from_secs(5)).is_ok()
+                        && vm.went_down()
+                        && !cancel.load(Ordering::Acquire) =>
+                {
+                    restarted.set(true);
+                    Ok(Exit {
+                        code: Some(RESTART),
+                        signal: None,
+                        timed_out: false,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+                ended => ended,
+            }
+        };
+        let (over_now, ended) = mpsc::channel::<()>();
+        let ran = thread::scope(|scope| -> Result<Vec<Exit>> {
+            scope.spawn(|| {
+                let ended = ended;
+                while ended.recv_timeout(Duration::from_millis(500))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = vm.halt();
+                        break;
+                    }
+                }
+            });
+            let mut ran = Vec::with_capacity(steps.len());
+            for step in steps {
+                let exit = run(step)?;
+                let went = exit.code == Some(0);
+                ran.push(exit);
+                if !went {
+                    break;
+                }
+            }
+            drop(over_now);
+            Ok(ran)
         });
+        let last = |ran: &[Exit]| ran.last().and_then(|exit| exit.code);
         let stop = || {
+            if restarted.get() {
+                return Ok(());
+            }
             let words = ["shutdown", "/s", "/f", "/t", "0"];
-            vm.exec(&command(&words, Duration::from_secs(60)), &[])?;
-            vm.ended(STOP)
+            vm.exec(&command(&words, &[], Duration::from_secs(60)), &[])?;
+            vm.ended(if changes { STOP_CHANGED } else { STOP })
         };
         if let Over::Asking(paid, _) = over {
-            let said = ran.as_ref().ok();
+            let said = ran.as_ref().ok().and_then(|ran: &Vec<Exit>| ran.last());
             let said = said.map(|exit| String::from_utf8_lossy(&exit.stdout));
             if !heard(paid, said.as_deref(), key, stop)? {
                 vm.halt()?;
@@ -579,10 +694,22 @@ impl Windows {
             paid.finish(root, key)?;
             return ran;
         }
-        let exit = ran?;
+        let ran = ran?;
+        if matches!(over, Over::Look(_)) || (changes && !matches!(last(&ran), Some(0 | RESTART))) {
+            vm.destroy()?;
+            return Ok(ran);
+        }
         stop()?;
+        if changes && !vm.went_down() {
+            // Its disk may lack what Windows had written last.
+            return Err(Error::Preparation(
+                "the machine was ended from outside before Windows had shut down".into(),
+            ));
+        }
         let wrote = Overlay::open(&vm.disk())?;
-        wipe(&wrote, key)?;
+        if !changes {
+            wipe(&wrote, key)?;
+        }
         if let Over::Kept(paid) = over {
             // The key is out of it, and whoever deletes the machine now must leave the other name what it holds.
             fs::remove_file(&scrub)?;
@@ -598,7 +725,7 @@ impl Windows {
             wrote.merge(&disk)?;
             vm.destroy()?;
         }
-        Ok(exit)
+        Ok(ran)
     }
 }
 
@@ -620,6 +747,11 @@ impl Vm {
             }
             thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Whether a machine that has ended was ended by its Windows and not by somebody else.
+    fn went_down(&self) -> bool {
+        ended(&self.dir, END_PATIENCE).is_some_and(|ended| ended.starts_with("0 "))
     }
 
     fn disk(&self) -> std::path::PathBuf {
@@ -644,7 +776,7 @@ mod tests {
         let file = fs::OpenOptions::new().write(true).open(&disk).unwrap();
         file.set_len(60 << 30).unwrap();
         file.sync_all().unwrap();
-        let more = room(&disk).unwrap() - WRITTEN;
+        let more = room(&disk, WRITTEN).unwrap() - WRITTEN;
         assert!((1 << 20..2 << 20).contains(&more), "{more}");
     }
 

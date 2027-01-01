@@ -10,7 +10,14 @@ mod guard;
 mod install;
 mod preflight;
 
-use std::{ffi::OsString, fs, os::unix::process::CommandExt, path::Path, process::Command};
+use std::{
+    ffi::OsString,
+    fs,
+    os::unix::process::CommandExt,
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{
     cli::{WindowsImageArgs, WorkerHostCommand},
@@ -58,9 +65,10 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
     if let WorkerHostCommand::WindowsImage(args) = &command {
         let own = rustix::process::geteuid().as_raw().to_string();
         if account(&mut host).is_ok_and(|uid| uid == own) {
-            // The build ends at an interrupt by itself, and what it made until then is still to be removed.
-            let _ = ctrlc::set_handler(|| ());
-            return crate::service::windows_image(args).map_err(|error| Failure {
+            // The build ends at an interrupt by itself, and what it made until then is still to be removed. A change is told.
+            static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+            let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Release));
+            return crate::service::windows_image(args, &INTERRUPTED).map_err(|error| Failure {
                 code: error.code,
                 message: error.message,
             });
@@ -192,6 +200,8 @@ fn windows_image(
         }
     }
     for (option, set) in [
+        ("--change", args.change),
+        ("--windows-updates", args.windows_updates),
         ("--build-tools", args.build_tools),
         ("--discard-activation", args.discard_activation),
         ("--accept-microsoft-terms", args.accept_microsoft_terms),
@@ -351,6 +361,12 @@ mod tests {
         assert_eq!(again.rust, asked.rust);
         assert_eq!(again.config, asked.config);
         assert!(again.build_tools && again.accept_microsoft_terms);
+        assert!(!again.change && !again.windows_updates);
+        let asked = words(&["--change", "--windows-updates"]);
+        let command = windows_image(&layout, &mut host, &asked).unwrap();
+        let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+        let again = words(&args[7..]);
+        assert!(again.change && again.windows_updates);
         let command = windows_image(&layout, &mut host, &words(&["--discard-activation"])).unwrap();
         assert!(command.get_args().any(|arg| arg == "--discard-activation"));
     }

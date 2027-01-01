@@ -1,8 +1,3 @@
-$ErrorActionPreference = 'Stop'
-# Windows would activate itself as soon as it has a network. It is asked to, once.
-$protection = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform\Activation'
-if (!(Test-Path $protection)) { New-Item $protection | Out-Null }
-Set-ItemProperty $protection Manual 1 -Type DWord
 $log = 'C:\Windows\Temp\sentinel-dism.log'
 $said = & dism.exe /English /Online /Set-Edition:$env:SENTINEL_EDITION /ProductKey:$env:SENTINEL_KEY /AcceptEula /Quiet /NoRestart /LogLevel:1 /LogPath:$log 2>&1 | Out-String
 $code = $LASTEXITCODE

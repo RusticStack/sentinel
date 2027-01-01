@@ -25,7 +25,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use sentinel_protocol::agent::{self, Reply, Request, Stream, auth};
+use sentinel_protocol::{
+    agent::{self, Reply, Request, Stream, auth},
+    step_summary,
+};
 use windows_sys::Win32::{
     Foundation::SYSTEMTIME,
     Networking::WinSock,
@@ -269,6 +272,9 @@ fn serve(stream: TcpStream, machine: &Machine) -> io::Result<()> {
         other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
     }
     machine.steps.wait_for_user(SIGN_IN)?;
+    // Every step writes files of its own here, and no program makes the directory first.
+    let summaries = place(&machine.root, &format!("{JOB_ROOT}{}", step_summary::MOUNT))?;
+    machine.steps.as_user(|| fs::create_dir_all(summaries))?;
     send(
         &writer,
         &Reply::Ready {

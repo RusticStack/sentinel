@@ -1,6 +1,9 @@
 use std::{assert_matches, io::Write};
 
-use sentinel_protocol::{agent::Exec, archive::Packer};
+use sentinel_protocol::{
+    agent::{Exec, Tools},
+    archive::Packer,
+};
 
 use super::*;
 
@@ -62,6 +65,10 @@ impl Worker {
     }
 
     fn start(&mut self, argv: &[&str], env: &[(&str, &str)]) {
+        self.start_with(argv, env, Tools::default());
+    }
+
+    fn start_with(&mut self, argv: &[&str], env: &[(&str, &str)], tools: Tools) {
         self.send(&Request::Exec(Exec {
             id: 1,
             argv: argv.iter().map(|a| (*a).to_owned()).collect(),
@@ -72,6 +79,7 @@ impl Worker {
             root: JOB_ROOT.into(),
             workdir: "/workspace".into(),
             user: String::new(),
+            tools,
         }));
     }
 
@@ -129,6 +137,28 @@ fn a_step_prints_on_both_streams_and_leaves_its_code() {
     let (_, why, code) = worker.run(&["no-such-program"], &[]);
     assert!(why.contains("not found"), "{why}");
     assert_eq!(code, Some(127));
+}
+
+#[test]
+fn a_directory_that_a_step_added_is_searched_before_the_path_of_the_user_or_behind_it() {
+    let mut worker = Worker::new();
+    let dir = worker.root.path().join("tools");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("sentinel-tool.cmd"), "@echo found").unwrap();
+    fs::write(dir.join("hostname.cmd"), "@echo taken").unwrap();
+    let script = "call sentinel-tool& call hostname& echo %PATH%";
+    for last in [false, true] {
+        let tools = Tools {
+            dirs: vec![dir.to_str().unwrap().to_owned()],
+            last,
+        };
+        worker.start_with(&["cmd", "/d", "/c", script], &[], tools);
+        let (out, err, _) = worker.end();
+        let lines: Vec<_> = out.lines().map(str::trim_end).collect();
+        assert_eq!(lines[0], "found", "{err}");
+        assert_eq!(lines[1] == "taken", !last, "{out}");
+        assert!(lines[2].to_lowercase().contains(r"\system32"), "{out}");
+    }
 }
 
 #[test]
@@ -270,6 +300,119 @@ fn files_go_in_and_out_and_what_a_step_wrote_is_told() {
     assert_eq!(worker.ask(&wipe), Reply::Done);
     let left = fs::read_dir(worker.root.path().join("workspace")).unwrap();
     assert_eq!(left.count(), 0);
+}
+
+/// PowerShell does not make a directory for the file it writes.
+#[test]
+fn a_step_can_write_its_summary_without_making_a_directory_first() {
+    let mut worker = Worker::new();
+    let file = worker.root.path().join("run/sentinel-summary/0.md");
+    let mut argv = POWERSHELL.to_vec();
+    argv.push("$ErrorActionPreference = 'Stop'; '# built' | Out-File -Encoding ascii $env:SENTINEL_SUMMARY");
+    let (_, err, code) = worker.run(&argv, &[("SENTINEL_SUMMARY", file.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(fs::read_to_string(file).unwrap().trim_end(), "# built");
+}
+
+/// The tree a job leaves, by way of the worker, to the next one. Making a link needs Developer Mode, which an image has.
+#[test]
+fn links_come_back_as_they_were_and_lead_where_they_led() {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+    let mut worker = Worker::new();
+    // mklink takes a slash for a switch.
+    let tree = worker.root.path().join(r"workspace\tree");
+    fs::create_dir_all(tree.join("shared/locales")).unwrap();
+    fs::create_dir_all(tree.join("tool")).unwrap();
+    fs::create_dir_all(tree.join("empty")).unwrap();
+    fs::write(tree.join("shared/locales/en"), "text").unwrap();
+    symlink_dir(r"..\shared\locales", tree.join("tool/locales")).unwrap();
+    symlink_file(r"..\shared\locales\en", tree.join("tool/en")).unwrap();
+    symlink_dir("empty", tree.join("a-to-nothing-yet")).unwrap();
+    symlink_file("absent", tree.join("dangling")).unwrap();
+    let whole = tree.join("shared");
+    symlink_dir(&whole, tree.join("whole")).unwrap();
+    let junction = tree.join("junction");
+    let made = Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([&junction, &whole])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let get = Request::Get {
+        root: "/job/workspace".into(),
+        paths: vec!["tree".into()],
+        links: true,
+    };
+    worker.send(&get);
+    let archive = worker.data();
+    let time = |path: &Path| fs::symlink_metadata(path).unwrap().modified().unwrap();
+    let link_time = time(&tree.join("tool/locales"));
+    let back = Request::Put {
+        root: "/job/workspace/back".into(),
+    };
+    worker.send(&back);
+    for part in archive.chunks(agent::CHUNK) {
+        worker.send(&Request::Data(part.to_vec()));
+    }
+    assert_eq!(worker.ask(&Request::End), Reply::Done);
+
+    let back = worker.root.path().join("workspace/back/tree");
+    assert_eq!(fs::read(back.join("tool/locales/en")).unwrap(), b"text");
+    assert_eq!(fs::read(back.join("tool/en")).unwrap(), b"text");
+    assert_eq!(time(&back.join("tool/locales")), link_time);
+    for name in ["whole", "junction"] {
+        assert_eq!(
+            fs::read(back.join(name).join("locales/en")).unwrap(),
+            b"text",
+            "{name}"
+        );
+        assert_eq!(fs::read_link(back.join(name)).unwrap(), whole, "{name}");
+    }
+    for (name, target, directory) in [
+        ("tool/locales", r"..\shared\locales", true),
+        ("tool/en", r"..\shared\locales\en", false),
+        ("a-to-nothing-yet", "empty", true),
+        ("dangling", "absent", false),
+    ] {
+        let link = back.join(name);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new(target), "{name}");
+        let kind = fs::symlink_metadata(&link).unwrap().file_type();
+        assert_eq!(kind.is_symlink_dir(), directory, "{name}");
+    }
+}
+
+/// What the worker's checkout says of a link is Git's, which does not tell what it leads to.
+#[test]
+fn a_link_packed_on_linux_leads_to_its_directory() {
+    let mut worker = Worker::new();
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, target) in [
+        ("a/second", "first"),
+        ("a/first", "../z/dir"),
+        ("a/file", "../z/dir/f"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder.append_link(&mut header, name, target).unwrap();
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_size(4);
+    header.set_mode(0o644);
+    builder
+        .append_data(&mut header, "z/dir/f", &b"text"[..])
+        .unwrap();
+    worker.send(&Request::Put {
+        root: "/job/workspace".into(),
+    });
+    worker.send(&Request::Data(builder.into_inner().unwrap()));
+    assert_eq!(worker.ask(&Request::End), Reply::Done);
+    let at = worker.root.path().join("workspace/a");
+    for path in ["first/f", "second/f", "file"] {
+        assert_eq!(fs::read(at.join(path)).unwrap(), b"text", "{path}");
+    }
 }
 
 /// A refused place must leave the next request readable.

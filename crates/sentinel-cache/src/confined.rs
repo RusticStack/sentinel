@@ -12,7 +12,12 @@ use std::{
 pub(crate) enum Kind {
     Dir,
     File,
+    Link,
     /// What the upper layer of an overlay holds where the job removed something of the lower one.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only Linux has overlays")
+    )]
     Whiteout,
     Other,
 }
@@ -52,7 +57,7 @@ mod imp {
         ffi::CStr,
         os::{
             fd::{AsRawFd, OwnedFd},
-            unix::ffi::OsStrExt,
+            unix::ffi::{OsStrExt, OsStringExt},
         },
     };
 
@@ -98,6 +103,7 @@ mod imp {
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => Kind::Dir,
             FileType::RegularFile => Kind::File,
+            FileType::Symlink => Kind::Link,
             FileType::CharacterDevice if stat.st_rdev == 0 => Kind::Whiteout,
             _ => Kind::Other,
         }
@@ -160,7 +166,7 @@ mod imp {
                     Err(e) if refused(e) => Node::Other,
                     Err(e) => return Err(e.into()),
                 },
-                Kind::File | Kind::Whiteout | Kind::Other => Node::Other,
+                Kind::File | Kind::Link | Kind::Whiteout | Kind::Other => Node::Other,
             })
         }
 
@@ -175,6 +181,7 @@ mod imp {
                 let kind = match entry.file_type() {
                     FileType::Directory => Kind::Dir,
                     FileType::RegularFile => Kind::File,
+                    FileType::Symlink => Kind::Link,
                     FileType::Unknown | FileType::CharacterDevice => {
                         match rustix::fs::statat(
                             &self.fd,
@@ -205,6 +212,21 @@ mod imp {
         pub(crate) fn stat(&self, name: &OsStr) -> io::Result<Option<Meta>> {
             match rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if kind(&stat) == Kind::File => Ok(Some(meta(&stat))),
+                Ok(_) | Err(Errno::NOENT) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+
+        /// What the link `name` says, and its time.
+        pub(crate) fn link(&self, name: &OsStr) -> io::Result<Option<(OsString, i64)>> {
+            let target = match rustix::fs::readlinkat(&self.fd, name, Vec::new()) {
+                Ok(target) => OsString::from_vec(target.into_bytes()),
+                // INVAL: no link any more.
+                Err(Errno::INVAL | Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            match rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if kind(&stat) == Kind::Link => Ok(Some((target, mtime(&stat)))),
                 Ok(_) | Err(Errno::NOENT) => Ok(None),
                 Err(e) => Err(e.into()),
             }
@@ -337,6 +359,8 @@ mod imp {
             Kind::Dir
         } else if t.is_file() {
             Kind::File
+        } else if t.is_symlink() {
+            Kind::Link
         } else {
             Kind::Other
         }
@@ -413,6 +437,19 @@ mod imp {
         pub(crate) fn stat(&self, name: &OsStr) -> io::Result<Option<Meta>> {
             match fs::symlink_metadata(self.path.join(name)) {
                 Ok(m) if m.is_file() => Ok(Some(meta(&m))),
+                Ok(_) => Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub(crate) fn link(&self, name: &OsStr) -> io::Result<Option<(OsString, i64)>> {
+            let path = self.path.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_symlink() => Ok(Some((
+                    fs::read_link(&path)?.into_os_string(),
+                    m.modified().map_or(0, crate::times::to_ns),
+                ))),
                 Ok(_) => Ok(None),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
