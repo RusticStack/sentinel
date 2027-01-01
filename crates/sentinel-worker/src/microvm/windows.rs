@@ -9,7 +9,9 @@ mod licence;
 mod paid;
 
 pub use build::Order;
+pub(crate) use build::end_for_jobs;
 pub use licence::Key;
+pub(crate) use licence::taken as activation_takes;
 pub use sentinel_protocol::windows::Licence;
 
 use std::{

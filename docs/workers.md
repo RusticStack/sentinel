@@ -183,7 +183,9 @@ A lower limit never stops running work: the machine gets nothing new until what 
 
 **Memory.** A job may hold as much as it declared, and ends if it needs more. Linux would also end jobs that only write files faster than the disk takes them, small ones first. So the worker lets the kernel write a job's files out at the limit instead, and a job of any size reaches at most 64 MiB more than it declared: while files are being written, or in the seconds before it ends. Those 64 MiB are not reserved. They come out of what the worker leaves to the machine, and a limit on all jobs together ([below](#beside-other-services)) counts them. If the whole machine runs out of memory nevertheless, the kernel ends jobs before other programs.
 
-**Memory of a microVM.** The job has what it declared, and the virtual machine around it takes 512 MiB and 4 % of the job's memory more: 8.8 GiB for a job of 8 GiB. The worker's limit counts all of it, so a job as large as that limit no longer fits: let the limit be that much larger, or the job smaller. What a job writes to its disk first stays in the machine's memory. When it has filled the room above the guest, only this virtual machine waits for the disk. A job whose virtual machine was ended from outside all the same fails as a fault of the machine, and runs again by itself only with `repeatable: true`.
+**Memory of a microVM.** The job has what it declared, and the virtual machine around it takes 512 MiB and 4 % of the job's memory more: 8.8 GiB for a job of 8 GiB. The worker's limit counts all of it, so a job as large as that limit no longer fits: let the limit be that much larger, or the job smaller. What a job writes to its disk first stays in the machine's memory. When it has filled the room above the guest, only this virtual machine waits for the disk. A job whose virtual machine was ended from outside all the same fails as a fault of the machine, which says whether memory ran out, and runs again by itself only with `repeatable: true`.
+
+**Machines that are no job.** Beside jobs the worker starts machines of its own: to make a snapshot from which later microVMs start, to activate a Windows image and to build one. They take only memory that no job may still need. What counts is what the accepted jobs may take at most, not what they use now. A snapshot waits for its memory up to ten minutes, and is ended and made later if a job comes that needs it. The memory of an activation and of an image build is left out of what the worker offers until they have ended, and neither starts while jobs leave too little.
 
 ### Which job goes first
 
@@ -250,7 +252,7 @@ sudo systemctl daemon-reload
 sudo systemctl restart sentinel-worker
 ```
 
-It lasts, over restarts and upgrades. From then on the worker offers the whole processors of its share by itself. Of the memory limit it does not know: set the one on the page below it, here to 40 GiB, so that a job meets its own limit first. Before you uninstall the worker, take it away:
+It lasts, over restarts and upgrades. From then on the worker offers the whole processors and the memory of its share by itself: 46 of the 48 GiB, as 2 stay for what runs beside the jobs. Its journal (`memory_limited`) and `sentinel worker --check` say how much that is and which limit it comes from. It reads the limit when it starts, so restart it after a change. Before you uninstall the worker, take it away:
 
 ```sh
 sudo rm -rf /etc/systemd/system/sentinel-worker.service.d /etc/systemd/system/sentinel-worker-disk.service.d

@@ -1,6 +1,7 @@
 //! The snapshots that VMs asked for, made one after the other beside the jobs. Nobody waits for one: a VM whose snapshot is
 //! not there boots cold. One at a time, because each boots a guest that no job's reservation covers and writes what that
-//! guest touched to the disk the jobs write to.
+//! guest touched to the disk the jobs write to. It takes only memory that no accepted job may need, and ends for a job that
+//! comes: that costs the job a moment, and waiting for the snapshot would cost it all of its making.
 
 use std::{
     collections::VecDeque,
@@ -9,11 +10,14 @@ use std::{
 };
 
 use super::*;
+use crate::room::{self, Bound, Ends, ROOM, Spare};
 
 /// Shapes that wait. One that finds no place is asked for again by the next VM that boots cold.
 const MAX_WAITING: usize = 16;
 /// How long whoever ends a build waits for its VM to go.
 const STOP_PATIENCE: Duration = Duration::from_secs(20);
+/// How long one waits for memory. It holds its images meanwhile, and the next VM that boots cold asks again.
+const MEMORY_PATIENCE: Duration = Duration::from_secs(600);
 
 /// All it takes to make one snapshot. It holds the leases of its images.
 pub(super) struct Template {
@@ -34,19 +38,29 @@ struct Building {
     name: String,
     vm: AttemptId,
     cancel: Arc<AtomicBool>,
+    /// A job needs its memory: it is made again when there is some.
+    again: bool,
+}
+
+struct Waiting {
+    template: Template,
+    since: Instant,
 }
 
 struct Builds {
-    waiting: VecDeque<Template>,
+    waiting: VecDeque<Waiting>,
     building: Option<Building>,
     /// Whether the thread is there. It ends with the last build.
     running: bool,
+    /// It waits for memory.
+    idle: bool,
 }
 
 static BUILDS: Mutex<Builds> = Mutex::new(Builds {
     waiting: VecDeque::new(),
     building: None,
     running: false,
+    idle: false,
 });
 static ENDED: Condvar = Condvar::new();
 
@@ -58,13 +72,18 @@ fn builds() -> MutexGuard<'static, Builds> {
 pub(super) fn order(template: Template) {
     let mut all = builds();
     let same = |root: &Path, name: &str| root == template.root && name == template.name;
-    let known = all.waiting.iter().any(|t| same(&t.root, &t.name))
+    let known = (all.waiting.iter()).any(|w| same(&w.template.root, &w.template.name))
         || (all.building.as_ref()).is_some_and(|b| same(&b.root, &b.name));
-    if known || all.waiting.len() >= MAX_WAITING {
-        return;
+    if !known && all.waiting.len() < MAX_WAITING {
+        all.waiting.push_back(Waiting {
+            template,
+            since: Instant::now(),
+        });
     }
-    all.waiting.push_back(template);
-    if !all.running {
+    // What lies idle on the machine changes without a word, and now somebody is there to look.
+    all.idle = false;
+    ROOM.wake();
+    if !all.running && !all.waiting.is_empty() {
         all.running = thread::Builder::new()
             .name("sentinel-snapshot".into())
             .spawn(work)
@@ -77,48 +96,85 @@ pub(super) fn order(template: Template) {
 
 fn work() {
     loop {
+        // Before the look, so that no change after it is missed.
+        let turn = ROOM.turn();
         let mut all = builds();
-        let Some(template) = all.waiting.pop_front() else {
+        (all.waiting).retain(|waiting| waiting.since.elapsed() < MEMORY_PATIENCE);
+        let Some(oldest) = all.waiting.front().map(|waiting| waiting.since) else {
             all.running = false;
+            all.idle = false;
             ENDED.notify_all();
             return;
         };
+        let Some((waiting, spare)) = next(&mut all.waiting) else {
+            all.idle = true;
+            drop(all);
+            ENDED.notify_all();
+            ROOM.wait(turn, MEMORY_PATIENCE.saturating_sub(oldest.elapsed()));
+            continue;
+        };
+        all.idle = false;
         let (name, vm, cancel) = (
-            template.name.clone(),
+            waiting.template.name.clone(),
             AttemptId::new(),
             Arc::new(AtomicBool::new(false)),
         );
         all.building = Some(Building {
-            root: template.root.clone(),
+            root: waiting.template.root.clone(),
             name: name.clone(),
             vm,
             cancel: Arc::clone(&cancel),
+            again: false,
         });
         drop(all);
-        // The template is gone, and with it the leases, before anybody is told that the build has ended.
-        let built = catch_unwind(AssertUnwindSafe(|| build(template, vm, &cancel)))
+        let built = catch_unwind(AssertUnwindSafe(|| build(&waiting.template, vm, &cancel)))
             .unwrap_or_else(|_| Err(Error::Runtime("the build panicked".into())));
         if let Err(why) = built
             && !cancel.load(Ordering::Acquire)
         {
             snapshot::note_failure(&name, why.to_string());
         }
-        builds().building = None;
+        drop(spare);
+        let mut all = builds();
+        if all.building.as_ref().is_some_and(|b| b.again) {
+            all.waiting.push_back(waiting);
+        } else {
+            drop(all);
+            // The template is gone, and with it the leases, before anybody is told that the build has ended.
+            drop(waiting);
+            all = builds();
+        }
+        all.building = None;
+        drop(all);
         ENDED.notify_all();
     }
 }
 
-fn build(template: Template, vm: AttemptId, cancel: &AtomicBool) -> Result<()> {
+/// The first that there is memory for.
+fn next(waiting: &mut VecDeque<Waiting>) -> Option<(Waiting, Spare)> {
+    let bound = Bound::here();
+    let available = room::available();
+    let (at, spare) = waiting.iter().enumerate().find_map(|(at, waiting)| {
+        let bytes = taken(&waiting.template.shape, &waiting.template.limits);
+        let spare = ROOM.spare(bytes, Ends::ForJobs, &bound, available).ok()?;
+        Some((at, spare))
+    })?;
+    Some((waiting.remove(at)?, spare))
+}
+
+/// What the VM that makes a snapshot may take, by its own limit.
+pub(super) fn taken(shape: &snapshot::Shape, limits: &Limits) -> u64 {
+    memory::reserved_bytes(shape.system.counted(limits.memory_bytes))
+}
+
+fn build(template: &Template, vm: AttemptId, cancel: &AtomicBool) -> Result<()> {
+    #[cfg(test)]
+    tests::hold(&template.name, cancel);
     let root = &template.root;
+    // The disk was looked at when the snapshot was asked for, but others were made since.
     let disk = crate::spool::free_bytes(root);
-    if snapshot::open(root, &template.name).is_some()
-        || !has_room(
-            &template.setup,
-            template.shape.mib,
-            available_memory(),
-            disk,
-        )
-    {
+    let written = (template.setup.monitor).expected_bytes(template.shape.mib);
+    if snapshot::open(root, &template.name).is_some() || !snapshot::leaves_room(disk, written) {
         return Ok(());
     }
     let dir = vm_dir(root, vm);
@@ -144,72 +200,81 @@ fn build(template: Template, vm: AttemptId, cancel: &AtomicBool) -> Result<()> {
 /// Ends the builds of this worker whose snapshot's name `of` picks, and waits until nothing of them is left.
 pub(super) fn stop(root: &Path, of: impl Fn(&str) -> bool) {
     let mut all = builds();
-    all.waiting.retain(|t| t.root != root || !of(&t.name));
-    let Some(building) = (all.building.as_ref()).filter(|b| b.root == root && of(&b.name)) else {
+    (all.waiting).retain(|Waiting { template: t, .. }| t.root != root || !of(&t.name));
+    // The thread ends with the last one.
+    ROOM.wake();
+    end(
+        all,
+        |building| building.root == root && of(&building.name),
+        false,
+    );
+}
+
+/// Ends the build that runs, whose memory a job needs.
+pub(super) fn give_way() {
+    end(builds(), |_| true, true);
+}
+
+fn end(mut all: MutexGuard<'_, Builds>, which: impl Fn(&Building) -> bool, again: bool) {
+    let Some(building) = all.building.as_mut().filter(|b| which(b)) else {
         return;
     };
-    let vm = building.vm;
-    building.cancel.store(true, Ordering::Release);
+    // One that was stopped for good is not made again because a job came too.
+    if !building.cancel.swap(true, Ordering::AcqRel) || !again {
+        building.again = again;
+    }
+    let (root, vm) = (building.root.clone(), building.vm);
     drop(all);
     // A build that waits for an answer of its VM gets none from now on.
-    let _ = stop_named(root, vm);
+    let _ = stop_named(&root, vm);
     drop(ENDED.wait_timeout_while(builds(), STOP_PATIENCE, |all| {
         all.building.as_ref().is_some_and(|b| b.vm == vm)
     }));
 }
 
-/// Waits until every snapshot that was asked for is made or has failed.
+/// Waits until every snapshot that was asked for is made, has failed or waits for memory.
 pub(super) fn settle(root: &Path) {
     drop(ENDED.wait_while(builds(), |all| {
-        all.waiting.iter().any(|t| t.root == root)
-            || all.building.as_ref().is_some_and(|b| b.root == root)
+        let waits = all.waiting.iter().any(|w| w.template.root == root);
+        (waits && !all.idle) || all.building.as_ref().is_some_and(|b| b.root == root)
     }));
 }
 
-/// Whether a guest with this much memory can be made beside the jobs. The disk was looked at when the snapshot was asked
-/// for, but others were made since.
-fn has_room(setup: &Setup, mib: u64, memory: Option<u64>, disk: Option<u64>) -> bool {
-    short_of_memory(mib, memory).is_none()
-        && snapshot::leaves_room(disk, setup.monitor.expected_bytes(mib))
-}
-
-/// What to say where a guest with this much memory cannot be made now. Jobs have been promised the memory of this machine,
-/// so a snapshot takes only what lies idle.
-pub(super) fn short_of_memory(mib: u64, free: Option<u64>) -> Option<String> {
-    let free = free? >> 20;
-    (free < mib).then(|| {
-        format!("no snapshot yet: making one takes {mib} MiB of free memory, and this machine has {free}")
-    })
-}
-
-pub(super) fn available_memory() -> Option<u64> {
-    let info = fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    Some(kib << 10)
+/// What to say of a start without a snapshot when there is no memory to make one now.
+pub(super) fn short_of_memory(bytes: u64) -> Option<String> {
+    let short = ROOM.short(bytes, &Bound::here(), room::available())?;
+    Some(format!("no snapshot yet: {short}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::microvm;
 
-    #[test]
-    fn the_memory_that_lies_idle_is_read() {
-        assert!(available_memory().unwrap() > 1 << 20);
+    /// Keeps the build of a template with this name going until it is ended.
+    const HELD: &str = "held";
+
+    pub(super) fn hold(name: &str, cancel: &AtomicBool) {
+        while name.starts_with(HELD) && !cancel.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
-    #[test]
-    fn a_snapshot_that_waited_is_made_only_where_memory_and_disk_still_have_room() {
-        const GIB: u64 = 1 << 30;
-        let mut setup = setup();
-        let room = |setup: &Setup, memory, disk| has_room(setup, 4096, memory, disk);
-        assert!(room(&setup, Some(4 * GIB), Some(20 * GIB)));
-        assert!(room(&setup, None, None));
-        assert!(!room(&setup, Some(4 * GIB - 1), Some(20 * GIB)));
-        assert!(!room(&setup, Some(4 * GIB), Some(GIB)));
-        // It writes the whole memory.
-        setup.monitor = Monitor::CloudHypervisor("/nowhere/cloud-hypervisor".into());
-        assert!(!room(&setup, Some(4 * GIB), Some(20 * GIB)));
+    fn promise(bytes: u64) -> room::Promise {
+        ROOM.promise(bytes, 0, Bound::here).unwrap()
+    }
+
+    fn building() -> Option<String> {
+        builds().building.as_ref().map(|b| b.name.clone())
+    }
+
+    #[track_caller]
+    fn eventually(what: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !what() {
+            assert!(Instant::now() < deadline, "not within 10 s");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn setup() -> Setup {
@@ -224,15 +289,57 @@ mod tests {
     }
 
     #[test]
-    fn a_machine_without_the_memory_for_a_snapshot_says_how_much_it_wants() {
-        assert_eq!(short_of_memory(4352, Some(4352 << 20)), None);
-        assert_eq!(short_of_memory(4352, None), None);
+    fn a_start_without_a_snapshot_says_how_much_memory_jobs_leave() {
+        let _all = promise(1 << 60);
         assert_eq!(
-            short_of_memory(4352, Some(2100 << 20)).as_deref(),
+            short_of_memory(4352 << 20).as_deref(),
             Some(
-                "no snapshot yet: making one takes 4352 MiB of free memory, and this machine has 2100"
+                "no snapshot yet: it takes 4352 MiB of memory, and the jobs of this worker leave 0"
             )
         );
+    }
+
+    #[test]
+    fn a_snapshot_waits_until_jobs_leave_its_memory() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = &file.path().join("data");
+        let jobs = promise(1 << 60);
+        order(template(root, "held"));
+        settle(root);
+        assert_eq!(building(), None);
+        assert_eq!(builds().waiting.len(), 1);
+        drop(jobs);
+        eventually(|| building().is_some());
+        // Asked for again while it is made.
+        order(template(root, "held"));
+        stop(root, |_| true);
+        assert!(snapshot::recently_failed("held").is_none());
+        eventually(|| !builds().running);
+    }
+
+    #[test]
+    fn a_job_that_needs_the_memory_of_a_snapshot_ends_its_build_which_begins_again_later() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = &file.path().join("data");
+        order(template(root, "held"));
+        eventually(|| building().is_some());
+        // One that fits beside it leaves it alone.
+        let small = promise(1);
+        microvm::make_room(root);
+        assert!(building().is_some());
+        let large = promise(1 << 60);
+        microvm::make_room(root);
+        assert_eq!(building(), None);
+        assert!(!ROOM.is_overdrawn(&Bound::here()));
+        assert!(
+            snapshot::recently_failed("held").is_none(),
+            "it did not fail"
+        );
+        assert_eq!(builds().waiting.len(), 1);
+        drop((small, large));
+        eventually(|| building().is_some());
+        stop(root, |_| true);
+        eventually(|| !builds().running);
     }
 
     /// A template whose VM cannot start: the kernel is not there.

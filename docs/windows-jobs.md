@@ -8,7 +8,7 @@ Sentinel contains no Windows and fetches none by itself. You build the image fro
 
 - x86_64 with `/dev/kvm`, and [microVMs](workers.md) that work.
 - 70 GiB of free disk while an image is built. A finished one takes about 20 GiB with the Build Tools and Rust, and 10 GiB of downloads stay beside it.
-- Memory for a job's machine: what the job asks for, 4 GiB at least, and as much again for the short time in which a [snapshot](#start-times) is made.
+- Memory for a job's machine: what the job asks for, 4 GiB at least, and [what its virtual machine takes beside that](workers.md#limits-and-priority). For a short time as much again makes a [snapshot](#start-times), if jobs leave it. An image is built only while they leave 9 GiB, and activated while they leave 5½.
 - `job_network = "egress"` for jobs that use the network, and for activation.
 - If you refuse private addresses to the worker's account, with `IPAddressDeny` of its slice for example, the exception `10.211.0.0/30`. The worker reaches a Windows machine there, in a network that exists for this machine alone:
 
@@ -79,7 +79,7 @@ An activation belongs to the image. All its machines share it, and a new snapsho
 
 ## Start times
 
-The first job of a size boots Windows. Beside it the worker makes a snapshot, and later jobs of that size start from it. It is written slowly enough that the job beside it keeps its disk, about 2 GiB in a minute or two, and until it is there other jobs of that size boot too. An image that was replaced, a new worker version or a new kernel of the host needs a new snapshot. The agent in a machine is always the worker's own, whatever the image was built with. A machine from a snapshot takes its job only once Windows has renewed its random numbers; if it does not, the job boots Windows.
+The first job of a size boots Windows. Beside it the worker makes a snapshot, and later jobs of that size start from it. It is written slowly enough that the job beside it keeps its disk, about 2 GiB in a minute or two, and until it is there other jobs of that size boot too. It needs as much memory as such a job, and if jobs need that memory it is made later. An image that was replaced, a new worker version or a new kernel of the host needs a new snapshot. The agent in a machine is always the worker's own, whatever the image was built with. A machine from a snapshot takes its job only once Windows has renewed its random numbers; if it does not, the job boots Windows.
 
 ## Keep it current
 

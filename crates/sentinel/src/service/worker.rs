@@ -1,6 +1,7 @@
 //! The worker: an executor for jobs and one link to the controller.
 
 use std::{
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -19,6 +20,7 @@ use sentinel_worker::{
         windows::{Order, Windows},
     },
     podman::Network,
+    room::Bound,
     runner::Sandbox,
 };
 
@@ -96,6 +98,7 @@ pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
         windows.unwrap_or_default(),
         sentinel_worker::host::report(&selection, absent.as_ref())
     );
+    let _ = write!(text, "\nmemory: {}", Bound::here());
     for fault in write_faults(&config.common.data_dir) {
         text.push_str("\nfault: ");
         text.push_str(&fault);
@@ -305,27 +308,11 @@ fn select(config: &WorkerConfig, setup: Option<&Setup>) -> Result<Selection, Err
 }
 
 /// The whole machine, less what it needs for itself. How much of it the controller uses is decided there.
-fn capacity() -> Capacity {
+fn capacity(memory: &Bound) -> Capacity {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
-    let total = fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("MemTotal:"))
-                .and_then(|rest| rest.trim().split(' ').next())
-                .and_then(|kb| kb.parse::<u64>().ok())
-        })
-        .map_or(1 << 30, |kb| kb * 1024);
-    // Only a container has a limit at the top of the hierarchy it sees. The limit of a systemd unit is further down, and
-    // is not the jobs': they run in scopes outside the unit.
-    let limit = fs::read_to_string("/sys/fs/cgroup/memory.max")
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok());
-    let total = limit.map_or(total, |limit| limit.min(total));
-    let reserve = (total / 8).clamp(512 << 20, 2 << 30);
     Capacity {
         cpu_millis: cores * 1000,
-        memory_bytes: total.saturating_sub(reserve).max(256 << 20),
+        memory_bytes: memory.for_jobs(),
     }
 }
 
@@ -343,7 +330,12 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
         }),
         Network::None => Network::None,
     };
-    let capacity = capacity();
+    let memory = Bound::here();
+    if memory.by.is_some() {
+        // The capacity the controller shows is then less than the machine, and nothing there says why.
+        tracing::info!(event = "memory_limited", "memory: {memory}");
+    }
+    let capacity = capacity(&memory);
     let load = load_source();
     std::thread::sleep(LOAD_WINDOW);
     let profile = sentinel_protocol::negotiate::Profile {

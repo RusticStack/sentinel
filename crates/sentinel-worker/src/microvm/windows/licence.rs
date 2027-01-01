@@ -29,8 +29,9 @@ use sentinel_protocol::{agent::SYSTEM, secrets::SecretBytes};
 use super::{DISK, Image, Licence, Windows, build, paid::Paid};
 use crate::{
     Error, Result,
-    microvm::{Disk, Network, SCRUB, Vm, qcow2::Overlay, snapshot::clone_file, templates},
+    microvm::{Disk, Network, SCRUB, Vm, most, qcow2::Overlay, snapshot::clone_file},
     podman::{Exit, Limits},
+    room::{self, Bound, Ends, ROOM},
     sync_dir,
 };
 
@@ -389,6 +390,11 @@ fn licensed(
     }
 }
 
+/// The memory that an activation may take while it runs.
+pub(crate) fn taken() -> u64 {
+    most(MEMORY, true)
+}
+
 /// What a machine runs over, and whether it gets to Microsoft.
 #[derive(Clone, Copy)]
 enum Over<'a> {
@@ -417,9 +423,10 @@ impl Windows {
                 image.name
             )));
         }
-        if let Some(why) = templates::short_of_memory(MEMORY >> 20, templates::available_memory()) {
-            return Err(Error::Preparation(why));
-        }
+        // Jobs that come while it runs have to fit beside it: what was asked for from Microsoft cannot be cut off.
+        let _memory = ROOM
+            .spare(taken(), Ends::ByItself, &Bound::here(), room::available())
+            .map_err(|short| Error::Preparation(format!("not now: {short}")))?;
         let room = if image.licence.is_kept() {
             WRITTEN
         } else {

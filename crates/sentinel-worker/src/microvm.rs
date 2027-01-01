@@ -1967,7 +1967,7 @@ impl Plan<'_> {
             } else {
                 // Asked for all the same: by the time it is made, another job may have ended.
                 report.fallback =
-                    templates::short_of_memory(self.shape.mib, templates::available_memory());
+                    templates::short_of_memory(templates::taken(&self.shape, &self.limits));
                 *wanted = Some(templates::Template {
                     root: self.root.to_owned(),
                     setup: self.setup.clone(),
@@ -3604,6 +3604,28 @@ fn scrub(path: &Path) -> io::Result<()> {
 /// Whether the attempt runs in a VM here (its directory exists from the start of its start to destroy).
 pub fn exists(root: &Path, attempt: AttemptId) -> bool {
     vm_dir(root, attempt).is_dir()
+}
+
+/// Ends what is no job where the jobs may need the memory it takes. Called before the sandbox of a job starts.
+pub(crate) fn make_room(root: &Path) {
+    use crate::room::{Bound, ROOM};
+    let bound = Bound::here();
+    if ROOM.is_overdrawn(&bound) {
+        templates::give_way();
+        if ROOM.is_overdrawn(&bound) {
+            windows::end_for_jobs(root);
+        }
+    }
+}
+
+/// What the VM of a job that asked for `memory` bytes may take.
+pub(crate) fn most(memory: u64, windows: bool) -> u64 {
+    let system = if windows {
+        System::Windows
+    } else {
+        System::Linux
+    };
+    memory::reserved_bytes(system.counted(memory))
 }
 
 /// What the VM of an attempt that asked for `memory` bytes takes of this machine, if it is there.

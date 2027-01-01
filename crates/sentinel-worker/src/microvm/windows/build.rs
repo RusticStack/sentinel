@@ -20,18 +20,20 @@ use super::{DISK, Image, Licence, META, Windows, dir, is_name, paid};
 use crate::{
     Error, Result, memory,
     microvm::{net, snapshot::clone_file, stop_unit},
-    podman, sync_dir,
+    podman, room, sync_dir,
 };
 
 /// Below the images, which have names without a dot in front.
 const WORK: &str = ".build";
 const KEPT: &str = ".kept";
 const LOCK: &str = ".build.lock";
-const UNIT: &str = "sentinel-windows-build";
+const UNIT: &str = room::IMAGE_BUILD;
+/// In the directory of a build that a worker has ended.
+const ENDED: &str = "ended-for-jobs";
 /// The rules of the network, for `build.sh`.
 const RULES: &str = "network.nft";
 /// The machine has 6 GiB; the rest is for preparing the medium.
-const MEMORY: &str = "MemoryMax=9G";
+const MEMORY: u64 = 9 << 30;
 const CPUS: &str = "CPUQuota=500%";
 const TASKS: &str = "TasksMax=2048";
 const TIME: &str = "RuntimeMaxSec=5h";
@@ -119,6 +121,7 @@ impl Windows {
     ) -> Result<Image> {
         order.check().map_err(unprepared)?;
         self.setup().check().map_err(unprepared)?;
+        room::beside_worker(MEMORY).map_err(|short| unprepared(format!("not now: {short}")))?;
         let work = claim(root, ROOM)?;
         fs::create_dir(work.join("s"))?;
         for (name, text) in FILES {
@@ -185,7 +188,16 @@ impl Windows {
         let mut child = crate::microvm::systemd_user("systemd-run")
             .args(["--scope", "--quiet", "--collect", "--unit", UNIT])
             .args([
-                "-p", MEMORY, "-p", CPUS, "-p", TASKS, "-p", TIME, "--", "bash",
+                "-p",
+                &format!("MemoryMax={MEMORY}"),
+                "-p",
+                CPUS,
+                "-p",
+                TASKS,
+                "-p",
+                TIME,
+                "--",
+                "bash",
             ])
             .arg(work.join("s/box.sh"))
             .args([work, kept])
@@ -227,6 +239,11 @@ impl Windows {
         });
         let status = child.wait()?;
         held?;
+        if !status.success() && work.join(ENDED).exists() {
+            return Err(unprepared(
+                "the worker has ended this, because its jobs need the memory: build the image when fewer of them run",
+            ));
+        }
         if !status.success() {
             return Err(unprepared(format!("the image was not built: {last}")));
         }
@@ -287,6 +304,12 @@ pub(super) fn claim(root: &Path, room: u64) -> Result<Work> {
     }
     fs::create_dir(&path)?;
     Ok(Work { path, _lock: lock })
+}
+
+/// Ends a build that began before its worker could leave its memory out of what it offers.
+pub(crate) fn end_for_jobs(root: &Path) {
+    let _ = fs::write(dir(root).join(WORK).join(ENDED), "");
+    let _ = stop_unit("systemctl".as_ref(), UNIT);
 }
 
 /// Finishes or removes what a worker or a command that was killed left of an image it made.
