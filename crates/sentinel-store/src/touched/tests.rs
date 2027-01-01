@@ -123,6 +123,28 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "actions_imports",
+        &[
+            "id",
+            "tenant_id",
+            "repo_id",
+            "forge_repo_id",
+            "audience",
+            "branch",
+            "names",
+            "environment",
+            "runner",
+            "replaces",
+            "binds",
+            "opened_by",
+            "opened_ms",
+            "expires_ms",
+            "forge_run_id",
+            "forge_run_attempt",
+            "outcome",
+        ],
+    ),
+    (
         "users",
         &[
             "id",
