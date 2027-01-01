@@ -688,7 +688,7 @@ impl Backend for ApiBackend<'_, '_> {
     }
 }
 
-/// One pipeline answers the explanation it always did; a document with several answers them as a list.
+/// One pipeline is answered as its own explanation, a document with several as a list of them.
 fn explain_document(
     pipelines: &[sentinel_pipeline::CompiledPipeline],
 ) -> Result<Value, serde_json::Error> {

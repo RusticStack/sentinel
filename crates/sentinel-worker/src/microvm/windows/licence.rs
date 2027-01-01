@@ -402,7 +402,7 @@ impl Windows {
     /// Turns the evaluation in the image into the edition of `key` and activates it, over the `network` jobs have. The image
     /// says afterwards how that ended, and one that Microsoft did not activate takes no jobs. An error means that the image
     /// is what it was, or that a copy is kept with which the next call goes on. Nothing here tries again but `activate.ps1`,
-    /// a few times, when Microsoft's service has an error.
+    /// a few times, when Microsoft's service has an error or no answer came.
     pub fn activate(&self, root: &Path, id: &str, key: &Key, network: Network) -> Result<Image> {
         self.setup().check().map_err(Error::Preparation)?;
         let mut image = Image::open(root, &self.image).map_err(Error::Preparation)?;

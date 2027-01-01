@@ -7,7 +7,6 @@ import { withStepUp } from "./step-up";
 import { sentence } from "@/components/page/load";
 import { toast } from "./messages";
 
-/** Changes sent at once. */
 const AT_ONCE = 4;
 
 /** What to report once a change is made, and how to take it back where that is possible. */

@@ -24,7 +24,7 @@ pub type EntryOpener = Box<
 pub struct HandoffPlan {
     pub entries: Vec<sentinel_protocol::handoff::Entry>,
     pub bytes: u64,
-    /// A closed closure keeps the store alive for the thread that streams the entries.
+    /// Keeps the store alive for the thread that streams the entries.
     pub open: EntryOpener,
 }
 

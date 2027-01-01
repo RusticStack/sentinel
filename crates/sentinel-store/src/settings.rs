@@ -250,7 +250,6 @@ impl Settings {
     }
 }
 
-/// The settings a database holds.
 pub fn load(conn: &Connection) -> Result<Settings> {
     serde_json::from_value(Value::Object(stated(conn)?)).map_err(|_| Error::Corrupt("settings"))
 }

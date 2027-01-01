@@ -357,13 +357,12 @@ pub(super) fn rests_until(queued: i64, reruns: i64) -> i64 {
 
 /// Whether an attempt that ends like this is followed by another one without anybody asking.
 ///
-/// Nobody may have asked for a cancel, and one of two things has to hold:
+/// Nobody may have asked for a cancel, and one of three things has to hold:
 ///
 /// - No step ran, which only the worker knows: it reports `Preparation` as the whole end of an attempt
 ///   ([`Reserved::Free`]) from before the first step. Nothing of the job had a say in that.
 /// - The controller itself found the worker gone, and the pipeline calls the steps `repeatable`. How far a silent worker
 ///   came is unknown, because the word that the steps started may be what was lost.
-///
 /// - The worker reports that the virtual machine around the steps was ended from outside ([`AttemptSummary::machine_lost`]),
 ///   and the pipeline calls the steps `repeatable`.
 ///

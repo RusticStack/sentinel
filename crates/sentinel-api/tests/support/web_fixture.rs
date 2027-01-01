@@ -1196,7 +1196,7 @@ impl Fixture {
         );
     }
 
-    /// Accounts for the step-up and shown-once browser checks (`web/test/ui.mjs`), kept out of `serving` because
+    /// Accounts for the step-up and shown-once browser checks, kept out of `serving` because
     /// they add members to `acme` that other tests count. Both administer `acme` and sign in with `PASSWORD`:
     /// `ivy`'s session is the one the five-wrong-proofs scenario ends, `mia` has an enrolled authenticator.
     pub fn seed_step_up_users(&self) -> StepUpSeed {

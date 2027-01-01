@@ -100,7 +100,6 @@ pub const DISK_BYTES: u64 = 16 << 30;
 /// How long the container has to be created and started.
 pub const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long [`Policy::prepare`] may take.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// The largest configuration a runner is started with, the same bound the link's frame carries.

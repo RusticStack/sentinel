@@ -38,8 +38,7 @@ pub(super) fn dispatch(client: &Client, output: Output, args: &Dispatch) -> Resu
         body["name"] = json!(name);
     }
     if !args.inputs.is_empty() {
-        // A value is what it parses as: `true`/`false` a boolean, digits an integer, anything else
-        // the string it was typed as. The engine checks it against the declaration that bounds it.
+        // The engine checks each value against the declaration that bounds it.
         let mut inputs = serde_json::Map::with_capacity(args.inputs.len());
         for argument in &args.inputs {
             let Some((name, value)) = argument.split_once('=') else {

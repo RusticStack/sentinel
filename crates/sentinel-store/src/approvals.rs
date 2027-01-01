@@ -22,7 +22,6 @@ use crate::{
     sweep::{self, Swept},
 };
 
-/// The longest reason a person can give.
 pub const MAX_REASON_CHARS: usize = 500;
 
 /// How a job with a question stands.

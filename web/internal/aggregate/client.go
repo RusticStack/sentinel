@@ -26,7 +26,7 @@ const (
 	totalTimeout = 12 * time.Second
 	readTimeout  = 8 * time.Second
 
-	// The controller answers with 8 handlers and serves 64 connections. All aggregates together stay well below.
+	// The controller answers with 9 handlers and serves 64 connections. All aggregates together stay well below.
 	readsAtOnce = 8
 
 	maxBody = 4 << 20

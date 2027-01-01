@@ -727,7 +727,7 @@ fn no_token_text_reaches_a_log_line_an_error_body_or_the_database() {
         );
     }
 
-    // Every file SQLite may have written: the database, its write-ahead log and its shared-memory index.
+    // The database and its write-ahead log.
     for name in ["metadata.sqlite", "metadata.sqlite-wal"] {
         let path = d.dir.path().join(name);
         if let Ok(bytes) = std::fs::read(&path) {

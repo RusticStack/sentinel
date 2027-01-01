@@ -15,7 +15,6 @@ use std::{
 
 use sentinel_core::{AttemptId, RunId};
 
-/// How often a wait looks at the attempt's cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// The part of its steps' time that the first content of an entry is waited for. The job that seals it ran without it, so

@@ -1,9 +1,9 @@
 //! The messages of a worker's session and the two ends that exchange them.
 //!
 //! A session is one or two TLS connections of one worker. A frame is a big-endian `u32` length and one encoded message;
-//! the length is checked against [`MAX_CONTROL_MESSAGE_BYTES`] before anything is allocated. Once a release exists, a
-//! message never gains a field and a variant is only appended, and a new one is sent only to a peer that negotiated the
-//! protocol version it came with.
+//! the length is checked against [`MAX_CONTROL_MESSAGE_BYTES`] before anything is allocated. A message
+//! never gains a field and a variant is only appended, and a new one is sent only to a peer that negotiated the
+//! protocol version it came with (docs/compatibility.md).
 //!
 //! **Opening.** The worker sends its [`Hello`] with its identifier and is answered with the negotiated version or a
 //! [`Rejection`]. TLS handshake and hello share one absolute [`HANDSHAKE_DEADLINE`], so a peer that drips bytes gains

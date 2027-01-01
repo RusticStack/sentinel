@@ -315,7 +315,6 @@ fn repeated_failures_lock_the_account_and_a_correct_password_cannot_unlock_it() 
     assert!(events(&store).contains(&Event::LoginLocked));
 }
 
-// One typo after an ended lockout window is one failure, not a new lockout.
 #[test]
 fn a_single_failure_after_an_ended_lockout_does_not_lock_again() {
     let (_dir, store) = store();

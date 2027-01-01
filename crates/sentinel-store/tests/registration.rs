@@ -999,8 +999,8 @@ fn a_host_local_invitation_is_not_a_way_for_a_platform_administrator_to_join_a_t
     assert_eq!(memberships_of(&f, dev), 1);
 }
 
-// The audited route stays open: an invitation issued under a credential (the API applies the override rules
-// a tenant administrator's, is delegated authority and is honoured for any account.
+// An invitation issued under a credential is delegated authority: the override rules apply when it is issued, so it is
+// honoured for any account.
 #[test]
 fn an_invitation_issued_through_a_credential_still_admits_a_platform_administrator() {
     let f = fixture();

@@ -35,8 +35,8 @@ pub const COMPLETE: &str = "complete";
 const ATTEMPT_PREFIX: &str = "attempt:";
 /// Schedules one pass claims. The rest stay due and are claimed by the next pass.
 pub const MAX_PER_PASS: u32 = 64;
-/// Instants one pass records for a single schedule. Beyond it the row still records the gap, and
-/// says how many instants it covers is at least this many.
+/// Instants one pass records for a single schedule. Beyond it the row of the gap says that its
+/// count is only a lower bound.
 pub const MAX_MISSED_RECORDED: usize = 4096;
 /// Settled occurrence rows are kept this long, then purged like any other retained record. A cursor
 /// only moves forward, so the dedup key it protects is never older than the gap in front of it.
@@ -561,7 +561,7 @@ fn advance(tx: &Transaction<'_>, schedule: Schedule, now: UnixMillis) -> Result<
     }))
 }
 
-/// Record one occurrence, and the instants of the gap ahead of it in the same row. Returns whether
+/// Record one occurrence, and the instants of the gap ahead of it in one row of their own. Returns whether
 /// this pass inserted it: a row already there is the same occurrence recorded by another pass.
 #[allow(clippy::too_many_arguments)]
 fn record(

@@ -132,7 +132,7 @@ struct Waiting {
     cancel: bool,
     resolved: bool,
     grouped: bool,
-    /// How many external resources the job declares; zero for the overwhelming majority.
+    /// How many external resources the job declares.
     locks: i64,
     /// How often the job was lost since it was last put to work, and which worker lost it last.
     lost: i64,

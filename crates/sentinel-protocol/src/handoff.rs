@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::limits::{MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_ENTRIES, MAX_ARTIFACT_PATH_BYTES};
 
-/// The most one handoff artifact may carry. An artifact past this is refused before a body travels; the
-/// publication itself enforces the same bound, so an artifact that could not exist is never fetched.
+/// The most one handoff artifact may carry, which is less than a publication may hold
+/// ([`MAX_ARTIFACT_BYTES`](crate::limits::MAX_ARTIFACT_BYTES)). A larger one is refused before a body travels.
 pub const MAX_BYTES: u64 = 1 << 30;
 pub const MAX_ENTRIES: usize = MAX_ARTIFACT_ENTRIES;
 pub const CHUNK_BYTES: usize = MAX_ARTIFACT_CHUNK_BYTES;

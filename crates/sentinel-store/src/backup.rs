@@ -806,7 +806,7 @@ impl BulkSync {
 }
 
 /// Makes the next sync of copied objects fail as on a disk with an error: `syncfs` is called without the C library, so a
-/// test cannot take its place. Built only with the `test-support` feature.
+/// test cannot take its place.
 #[cfg(feature = "test-support")]
 pub static FAIL_NEXT_SETTLE: AtomicBool = AtomicBool::new(false);
 
@@ -959,11 +959,6 @@ fn restore_object(
     Ok(())
 }
 
-/// Copies what changed in the attempt logs since the last backup.
-///
-/// Logs keep moving while they are copied. A log's index names its segments, so the index is copied first and every
-/// segment it names exists by then. A finished segment is compressed in the background, which writes `seg-N.z` and then
-/// removes `seg-N`: a segment that is gone when its turn comes is copied in its other form.
 fn go_on(stopped: &dyn Fn() -> bool) -> Result<()> {
     if stopped() {
         return Err(Error::InvalidInput("the controller is shutting down"));
@@ -971,6 +966,11 @@ fn go_on(stopped: &dyn Fn() -> bool) -> Result<()> {
     Ok(())
 }
 
+/// Copies what changed in the attempt logs since the last backup.
+///
+/// Logs keep moving while they are copied. A log's index names its segments, so the index is copied first and every
+/// segment it names exists by then. A finished segment is compressed in the background, which writes `seg-N.z` and then
+/// removes `seg-N`: a segment that is gone when its turn comes is copied in its other form.
 fn mirror_logs(
     data_dir: &Path,
     target: &Path,

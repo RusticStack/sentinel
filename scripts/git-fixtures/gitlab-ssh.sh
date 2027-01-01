@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# G08 fixture: GitLab CE over SSH, with a per-repository `custom_hooks/post-receive` under
+# Git fixture: GitLab CE over SSH, with a per-repository `custom_hooks/post-receive` under
 # Gitaly's hashed storage.
 #
 # Creates the user `root`'s project `gitlab-app` with a first pipeline commit, an SSH key for the

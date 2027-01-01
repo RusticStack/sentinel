@@ -150,7 +150,7 @@ struct GithubCheck<'a> {
 }
 
 /// Declared outputs are public within the tenant: plain text the worker refused to store if it repeated a delivered
-/// secret ([pipeline schema](../docs/pipeline-schema.md)).
+/// secret ([pipeline schema](../../../../docs/pipeline-schema.md)).
 struct Outputs<'a>(&'a [(String, String)]);
 
 impl Serialize for Outputs<'_> {

@@ -91,7 +91,7 @@ fn the_storage_report_names_each_class_the_trend_the_largest_artifacts_and_what_
     assert_eq!(status, 200, "{body}");
     let number = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("not a number: {v}"));
 
-    // Every class is reported, and the three the quota counts add up to the totals the page has always shown.
+    // Every class is reported, and the three the quota counts add up to the totals the page shows.
     let by_class = &body["classes"];
     for class in CLASSES {
         assert!(by_class[class].is_u64(), "{class} missing: {by_class}");

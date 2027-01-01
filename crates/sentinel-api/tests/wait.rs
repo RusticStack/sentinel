@@ -1048,7 +1048,7 @@ fn failure_view_parses_attempt_logs_with_stable_evidence_and_a_hard_budget() {
     assert_eq!(diagnostic["evidence"][0]["end"]["sequence"], 73);
     assert_eq!(body["log_complete"], true);
     assert!(body["text_bytes"].as_u64().unwrap() <= 8192);
-    // With no budget the whole body, metadata included, is the plan's 8 KiB failure view.
+    // With no budget the whole body, metadata included, stays within 8 KiB.
     assert!(serde_json::to_vec(&body).unwrap().len() <= 8 * 1024);
 
     let (status, small) = get(&d, &format!("{path}?budget=32"));

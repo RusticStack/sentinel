@@ -470,7 +470,7 @@ impl Backend for Stdio<'_> {
     }
 }
 
-/// One pipeline answers the explanation it always did; a document with several answers them as a list.
+/// One pipeline answers with its explanation itself, a document with several with a list of them.
 fn explain_document(
     pipelines: &[sentinel_pipeline::CompiledPipeline],
 ) -> std::result::Result<Value, serde_json::Error> {

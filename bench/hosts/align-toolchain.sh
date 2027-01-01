@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Align a verification host's Sentinel toolchain with the reference host (reference-host) without touching the OS:
-# Podman 5.8.11 and conmon 2.1.13 from the signed podman-static bundle under /opt, the host's runc (Docker CE's 1.5.1 where present),
-# passt 2026_01_20.386b5f5 built from source under /opt, all wired through the account's containers.conf;
-# Rust 1.101.0, one cargo-nextest version and mbx, the build cache on-host.sh uses, in the account; Node 26.15.1 and
-# pnpm 12.30.1 under the account.
+# Podman and conmon from the signed podman-static bundle, runc where the host's own is another version, and passt built
+# from source, all under /opt and wired through the account's containers.conf; Rust, cargo-nextest, mbx (the build cache
+# on-host.sh uses), Node and pnpm in the account.
 #   sudo bash align-toolchain.sh ACCOUNT        (run as root; idempotent)
 set -euo pipefail
 ACCOUNT=$1

@@ -292,7 +292,6 @@ impl Sandbox {
         }
     }
 
-    /// Whether the steps run on Windows.
     pub fn is_windows(&self) -> bool {
         matches!(self, Sandbox::Vm(vm) if vm.is_windows())
     }

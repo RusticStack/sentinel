@@ -158,7 +158,6 @@ impl Layout {
     }
 }
 
-/// An account's ids.
 #[derive(Clone, Copy, Debug)]
 pub struct Account {
     pub uid: u32,

@@ -151,8 +151,7 @@ pipelines:
         assert_eq!(pipelines[0].aggregate_check(), format!("sentinel / {name}"));
     }
 
-    // A job called `ci` in the unnamed pipeline publishes the name it always has: nothing an older
-    // document declared changes meaning.
+    // A job called `ci` in the unnamed pipeline may share the name of its aggregate.
     let pipelines = compile(
         "schema: 1
 on: [push]

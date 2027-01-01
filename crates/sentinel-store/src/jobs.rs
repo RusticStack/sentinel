@@ -110,7 +110,7 @@ pub struct JobRow {
     pub cancel_requested: bool,
     pub failure_class: Option<FailureClass>,
     pub timestamps: AttemptTimestamps,
-    /// How many external resources the job declares; zero for every job that declares none.
+    /// How many external resources the job declares.
     pub locks: i64,
     pub may_fail: bool,
     pub approval: Option<crate::approvals::Standing>,

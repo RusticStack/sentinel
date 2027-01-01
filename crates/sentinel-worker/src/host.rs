@@ -108,8 +108,7 @@ impl Isolation {
 /// The operator's `isolation` setting for a worker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Preference {
-    /// The plan's runtime-selection table: a microVM where KVM is usable and the microVM executor is set up,
-    /// rootless Podman otherwise.
+    /// A microVM where KVM is usable and the microVM executor is set up, rootless Podman otherwise.
     #[default]
     Auto,
     Container,
@@ -137,9 +136,8 @@ pub struct Selection {
     pub virtualization: Virtualization,
 }
 
-/// Applies the runtime-selection table. `microvm_ready` says whether the microVM executor is set up
-/// (VMM, guest kernel); an explicit `microvm` preference without it is a configuration error. `windows_ready` says the
-/// same of Windows machines.
+/// `microvm_ready` says whether the microVM executor is set up (VMM, guest kernel); an explicit `microvm` preference
+/// without it is a configuration error. `windows_ready` says the same of Windows machines.
 pub fn select(
     preference: Preference,
     virtualization: Virtualization,

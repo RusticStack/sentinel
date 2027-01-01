@@ -1,4 +1,4 @@
-//! Run-level and runner-mode artifacts over the API (E04): attaching files to a run through the
+//! Run-level and runner-mode artifacts over the API: attaching files to a run through the
 //! existing upload sessions records them with their uploader, a runner-mode job records what
 //! `upload-artifact` produced under its GitHub run and job, and both are refused by scope, by the
 //! repository permission, by the tenant quota and by the run budget.

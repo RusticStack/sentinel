@@ -214,7 +214,8 @@ pub fn expired_scoped(
     })
 }
 
-/// Ends the job; it is never queued again, because what the attempt already did is unknown.
+/// Ends the attempt. What it already did is unknown, so its job ends with it, unless the pipeline calls its steps
+/// `repeatable`: then it may run again.
 ///
 /// The lease is judged again here, for good, in the same transaction as the transition: a renewal since the sweep
 /// looked wins, and one after this finds the lease over.
@@ -303,7 +304,7 @@ pub fn lapse_due(
 }
 
 /// A restarted worker gives up what its previous process held. An acknowledged attempt may have run, so its job ends
-/// and is not queued again.
+/// as in [`expire`]. Any other goes back to the queue.
 pub fn abandon(
     tx: &Transaction<'_>,
     worker: WorkerId,

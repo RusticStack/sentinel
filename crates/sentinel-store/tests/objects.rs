@@ -988,7 +988,6 @@ fn a_symlink_at_the_target_or_a_file_in_the_way_is_refused() {
     );
 }
 
-/// Directories planted while the extract runs never lead out: whatever the interleaving, nothing lands outside.
 #[cfg(unix)]
 #[test]
 fn a_racing_swapper_never_makes_the_extract_write_outside() {

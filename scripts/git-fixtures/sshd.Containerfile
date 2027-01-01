@@ -1,4 +1,4 @@
-# G08 fixture: a bare repository behind its own sshd, without root and without a forge.
+# Git fixture: a bare repository behind its own sshd, without root and without a forge.
 #
 # The repository, its hook and the authorized key are created inside the container (a named
 # volume), so nothing here depends on how the runtime maps uids onto the host file system.

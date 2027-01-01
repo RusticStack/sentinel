@@ -73,17 +73,16 @@ const SETUP_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(10), 5);
 const SETUP_CEILING: Rate = Rate::per_sec(1, 5);
 const SETUP_STATUS_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(2), 10);
 const SETUP_STATUS_CEILING: Rate = Rate::per_sec(20, 40);
-// Per platform administrator, not per address: one enrollment per 6 s sustained, 5 in a burst; 1 a second overall.
+// Per platform administrator, not per address.
 const ENROLLMENT_ACTOR: Rate = Rate::new(std::time::Duration::from_secs(6), 5);
 const ENROLLMENT_CEILING: Rate = Rate::per_sec(1, 5);
-// Worker archives, tens of megabytes each, to anyone: a rack behind one address gets 10 at once, then one every 30 s.
+// Worker archives, tens of megabytes each, to anyone; a whole rack may ask from behind one address.
 const DOWNLOAD_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(30), 10);
 const DOWNLOAD_CEILING: Rate = Rate::per_sec(2, 10);
-// Host policy and uninstall requests, per platform administrator: 10 in a burst, then one a second.
+// Host policy and uninstall requests, per platform administrator.
 const HOST_POLICY_ACTOR: Rate = Rate::new(std::time::Duration::from_secs(1), 10);
 const HOST_POLICY_CEILING: Rate = Rate::per_sec(2, 10);
-// Enrollment secrets that open nothing: 5 per address then one every 12 s, and 20 then one every 3 s overall. Each may
-// write an audit row.
+// Enrollment secrets that open nothing. Each may write an audit row.
 const REDEEM_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(12), 5);
 const REDEEM_CEILING: Rate = Rate::new(std::time::Duration::from_secs(3), 20);
 

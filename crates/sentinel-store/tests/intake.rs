@@ -229,7 +229,6 @@ fn merge_group_terms_are_bounded_immutable_and_follow_their_delivery() {
         accept_merge(&mut f, "mg-1", "checks_requested", QUEUE_A, SHA_A, SHA_B).unwrap(),
         Accepted::Duplicate(accepted)
     );
-    // The same delivery ID naming other commits is a conflict, as for any delivery.
     assert_matches!(
         accept_merge(
             &mut f,

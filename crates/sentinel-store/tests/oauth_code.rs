@@ -161,7 +161,6 @@ fn consent_offers_the_accounts_active_memberships() {
     );
 }
 
-/// Lookups must not reveal whether a repository name exists to an account that cannot see it.
 #[test]
 fn consent_repository_lookup_hides_what_the_account_cannot_see() {
     let (_dir, store, i) = fixture();

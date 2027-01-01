@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-test for the G08 fixtures. Runs no container and pulls no image: it checks what can be
+# Self-test for the Git fixtures. Runs no container and pulls no image: it checks what can be
 # checked without a runtime, and in particular that every script's preflight fails cleanly —
 # exit 3 and a message naming what is missing — when there is no runtime at all.
 #

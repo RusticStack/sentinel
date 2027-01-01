@@ -142,7 +142,6 @@ function Running({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
   );
 }
 
-/** Who and what. */
 function Change({ run }: { run: Run }) {
   const branch = branchOf(run);
   const source = sourceOf(run);

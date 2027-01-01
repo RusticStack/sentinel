@@ -865,7 +865,6 @@ fn what_is_opened_for_the_owner_of_the_data_is_never_behind_a_link() {
     assert!(!copy.join("seg-000009").exists());
 }
 
-// A backup that completed with losses recorded must still bring everything else back.
 #[test]
 fn a_restore_goes_on_without_the_objects_the_backup_recorded_as_lost() {
     let f = fixture();
@@ -1084,7 +1083,6 @@ fn the_exposure_counts_the_interval_and_the_backup_duration() {
     );
 }
 
-// A controller killed at any instant of a backup (power cut, OOM kill) must leave only complete backups behind.
 #[test]
 fn backups_killed_at_staggered_points_leave_only_complete_ones() {
     const CHILD: &str = "SENTINEL_R07_BACKUP_CHILD";
@@ -1329,13 +1327,12 @@ fn takes_a_backup(scheduler: &Arc<backup::Scheduler>) -> bool {
     status["last_failure"].is_null()
 }
 
-// A controller restarted more often than its interval used to start the clock again each time and never take a backup.
 #[test]
 fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_one() {
     let f = fixture();
     f.backup();
 
-    // Overdue: the newest backup is two intervals old.
+    // Overdue: the newest backup is older than the interval.
     redate_newest(&f, UnixMillis::now().0 - 2 * 3_600_000);
     let before = backup::list(&f.target()).unwrap().len();
     assert!(
@@ -1399,7 +1396,6 @@ fn made_as(f: &Fixture, scheduler: &backup::Scheduler, made: backup::Made, id: &
     fs::rename(f.target().join(report.id), f.target().join(id)).unwrap();
 }
 
-// Whoever repeated a backup by hand pushed every older one out.
 #[test]
 fn twenty_backups_by_hand_leave_every_one_of_the_schedule_and_the_schedule_leaves_those_by_hand() {
     use backup::Made::{ByHand, BySchedule};
@@ -1451,7 +1447,7 @@ fn twenty_backups_by_hand_leave_every_one_of_the_schedule_and_the_schedule_leave
     assert_eq!(backup::list(&f.target()).unwrap(), expected);
 }
 
-// One by hand counted as the schedule's, so repeating it put the next one of the schedule off for ever.
+// If one by hand counted as the schedule's, repeating it would put the next one of the schedule off for ever.
 #[test]
 fn a_backup_by_hand_does_not_put_the_schedule_off() {
     let f = fixture();

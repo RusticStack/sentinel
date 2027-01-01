@@ -2,9 +2,9 @@
 //!
 //! In a microVM it is the guest's `/init`. Boot: mount the job image (`/dev/vda`, read-only ext4) under a writable overlay
 //! on the attempt's scratch disk (`/dev/vdb`), give it `/proc`, `/sys`, `/dev` and a `/tmp` sized to the scratch disk as a
-//! container has, then serve the worker on vsock port [`agent::PORT`]. Steps run as root chrooted into that overlay, each in
-//! its own session; the VM is the boundary. As PID 1 the agent reaps every orphan, and one reaper thread reports a step's
-//! end so an orphan reap can never swallow it.
+//! container has, then serve the worker on vsock port [`agent::PORT`]. Steps run as the image's user, chrooted into that
+//! overlay, each in its own session; the VM is the boundary. As PID 1 the agent reaps every orphan, and one reaper thread
+//! reports a step's end so an orphan reap can never swallow it.
 //!
 //! In a container ([`container`]) the runtime has set everything up. Podman may start it once more, as the process that
 //! keeps the network of a job with services ([`container::pause`]).

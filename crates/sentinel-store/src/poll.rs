@@ -130,7 +130,6 @@ pub fn due(conn: &Connection, now: UnixMillis, limit: u16) -> Result<Vec<Config>
 
 pub(crate) const NEXT_DUE_SQL: &str = "SELECT MIN(next_poll_ms) FROM poll_configs";
 
-/// When the next configuration is due.
 pub fn next_due(conn: &Connection) -> Result<Option<UnixMillis>> {
     let at: Option<i64> = conn
         .prepare_cached(NEXT_DUE_SQL)?

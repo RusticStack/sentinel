@@ -43,7 +43,6 @@ interface PanelProps {
   opened: Opened | null;
 }
 
-/** Why a job failed. */
 export function ErrorPanel(props: PanelProps) {
   const { run, group, pipeline } = props;
   if (lookOf(group.state) === "infra") return <BeforeSteps run={run} group={group} title={ending(group, pipeline)} />;

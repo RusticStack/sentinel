@@ -24,16 +24,14 @@ pub const MAX_RETENTION_MS: i64 = 366 * DAY_MS;
 pub const DEFAULT_SOFT_PERCENT: u8 = 80;
 pub const DEFAULT_HARD_PERCENT: u8 = 100;
 
-/// The per-tenant default a deployment that states no `tenant_quota_bytes` gives every organization, and
-/// the personal namespace's own default: a twentieth of the data file system for a tenant, a fifth of that
-/// for one person's namespace, each clamped so a small disk still gets a workable limit and a large one
-/// still bounds a single tenant.
+/// The bounds of [`sized_quota`]: a small disk still gets a workable limit, and a large one still bounds a single
+/// tenant.
 pub const DEFAULT_TENANT_QUOTA_BYTES: u64 = 50 << 30;
 pub const MIN_TENANT_QUOTA_BYTES: u64 = 8 << 30;
 pub const DEFAULT_PERSONAL_QUOTA_BYTES: u64 = 10 << 30;
 pub const MIN_PERSONAL_QUOTA_BYTES: u64 = 2 << 30;
 
-/// The defaults a data file system of `total` bytes sizes: a tenant's and a personal namespace's. One
+/// The quotas a data file system of `total` bytes gives a tenant and a personal namespace that state none. One
 /// function so the controller, the upgrade preflight and the tests agree on the arithmetic the page states.
 pub const fn sized_quota(total: u64) -> (u64, u64) {
     let tenant = total / 20;
@@ -57,7 +55,7 @@ pub const fn sized_quota(total: u64) -> (u64, u64) {
 
 /// The deployment's default quota for one tenant, by what kind of namespace it is: a personal namespace
 /// answers to `personal_quota_bytes`, every other to `tenant_quota_bytes`. A tenant's own quota wins over
-/// either, and a repository's narrows it, as before.
+/// either, and a repository's narrows it.
 pub const fn default_quota(d: &Deployment, personal: bool) -> u64 {
     if personal {
         d.personal_quota_bytes

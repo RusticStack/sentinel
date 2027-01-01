@@ -75,6 +75,6 @@ Exit code 0 passes. Every other one fails the job, and the steps after it are le
 
 A canceled job gets 30 seconds to end by itself.
 
-**Outputs.** A step can export up to 8 values and a job 8, each text of at most 1 KiB. One that repeats a [secret](secrets.md) fails the step.
+**Outputs.** A step can export up to 8 values and the steps of a job 16 together, of which the job can pass on 8 to others. Each is text of at most 1 KiB. One that repeats a [secret](secrets.md) fails the step.
 
 **`finalize`** runs a last command after the steps, for example to delete something in the cloud. It has 60 seconds, at most 5 minutes, gets no secrets, and never changes the result. Its output is not in the log. It does not run after a cancellation.

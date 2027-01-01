@@ -140,7 +140,7 @@ The speed of a warm run comes from here: toolchain images, Git mirrors, dependen
 | The workspace enters a microVM as a stream. A cache is shown to it on a read-only drive of which the worker writes only the listing: the contents are the cached files themselves. Only what a job changed comes back | Firecracker has no shared file system. A start then takes the same time whatever a cache holds, and nothing is held twice | virtio block devices for the workspace, which every job changes. A drive with the archive of a cache. Copying the cache in, which took minutes for the large ones and is still done for a job with a Docker engine |
 | Our own pipeline language, strict | What it does not know is an error, so nothing is silently ignored. The compiler knows inputs, outputs and caches before anything runs | Interpreting GitHub's workflow syntax. A repository that wants to keep its workflows uses [runner mode](runner-mode.md), where GitHub's own runner reads them |
 | Results reach GitHub through an outbox | GitHub being slow or down delays a check, not a job | Calling GitHub from the path of a job |
-| No release, so no compatibility | Old formats cost code and tests for users who do not exist | Reading every format there ever was |
+| [Stored data is carried along](compatibility.md); commands and the HTTP API may still change | Installations hold data that has to stay, but no release has promised anybody a command | Starting again with an empty database when a format changes. Keeping every old command |
 
 ## Deliberately absent
 

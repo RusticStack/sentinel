@@ -113,7 +113,7 @@ jobs:
     )
 }
 
-/// What a protocol-7 worker reports about itself. Each worker is its own
+/// What a worker reports about itself. Each worker is its own
 /// host here, so host-level aggregation cannot mask per-worker capacity.
 fn profile(host: u8, disk_bytes: u64) -> Profile {
     let mut host_id = [0u8; 16];
@@ -1205,7 +1205,6 @@ fn start_members(
     )
 }
 
-/// Workers that also state their own architecture and capabilities.
 /// Every started host has to be in the ranking before a test asserts on its order: a worker is absent
 /// from the ranking for the instant it is mid-report, so the read waits for the whole fleet instead of
 /// whichever moment it landed on.

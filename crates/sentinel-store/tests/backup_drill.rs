@@ -32,7 +32,7 @@ const RUNS: u32 = 20_000;
 const BIG_DEFAULT: u32 = 2_048;
 const SMALL: u32 = 1_000;
 const LOGS: u32 = 200;
-// Each frame stays under the 32 KiB frame cap.
+// Each frame stays under `MAX_LOG_FRAME_BYTES`.
 const LOG_FRAMES: u64 = 128;
 
 fn bytes(seed: u64, len: usize) -> Vec<u8> {

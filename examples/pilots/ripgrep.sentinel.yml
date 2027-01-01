@@ -1,4 +1,4 @@
-# The ripgrep pilot's Sentinel pipeline (B06/B10): ci.yml's `test` job,
+# The ripgrep pilot's Sentinel pipeline: ci.yml's `test` job,
 # stable x86_64 Linux row, same cargo commands. Crates come from crates.io
 # through an egress worker; the registry and target directory are Sentinel
 # caches. The zsh-completion step stays on Actions (the image has no zsh).

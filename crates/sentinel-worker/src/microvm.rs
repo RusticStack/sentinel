@@ -235,7 +235,6 @@ fn unit_name(root: &Path, attempt: AttemptId) -> String {
     format!("{}{attempt}", unit_prefix(root))
 }
 
-/// The name of the systemd scope an attempt's VM runs in.
 pub fn scope_name(root: &Path, attempt: AttemptId) -> String {
     format!("{}.scope", unit_name(root, attempt))
 }
@@ -251,8 +250,6 @@ fn systemd_user(program: impl AsRef<OsStr>) -> Command {
     command.env_remove("NOTIFY_SOCKET").arg("--user");
     command
 }
-
-// ---------------------------------------------------------------- initramfs
 
 /// The initramfs with the agent as `/init`, written once per agent binary (named by its digest).
 pub fn initramfs(root: &Path, setup: &Setup) -> Result<PathBuf> {
@@ -320,8 +317,6 @@ fn cpio_entry(out: &mut Vec<u8>, ino: &mut u32, name: &str, mode: u32, data: &[u
         out.push(0);
     }
 }
-
-// ---------------------------------------------------------------- images
 
 /// A job image as the guest sees it: its root file system and the environment a container of it would start with.
 #[derive(Clone, Debug)]
@@ -889,8 +884,6 @@ fn thread_tag() -> u64 {
     h.finish()
 }
 
-// ---------------------------------------------------------------- guest image GC
-
 /// A cached guest image, for the image budget (see [`crate::images`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestEntry {
@@ -1017,8 +1010,6 @@ pub fn sweep_guest_orphans(root: &Path) -> usize {
             .filter(|name| fs::remove_file(dir.join(name)).is_ok())
             .count()
 }
-
-// ---------------------------------------------------------------- agent client
 
 /// Replies the reader holds for whoever asked, each at most [`agent::MAX_FRAME`]. Past them it stops reading, so
 /// a guest that prints faster than the worker keeps up waits, as a container does behind its pipe.
@@ -1616,8 +1607,6 @@ fn unpack_bounded(source: impl Read, host: &Path, budget: &mut u64, layer: bool)
     drained?;
     unpacked
 }
-
-// ---------------------------------------------------------------- the VM
 
 /// How a VM's guest came up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2647,7 +2636,6 @@ impl Vm {
         })
     }
 
-    /// How this VM's guest came up and how long it took to be ready.
     pub fn start_report(&self) -> &StartReport {
         &self.start
     }
@@ -3472,8 +3460,6 @@ fn stop_vm(systemctl: &OsStr, dir: &Path, unit: &str) -> Result<()> {
     }
 }
 
-// ---------------------------------------------------------------- by name, from other threads
-
 /// A cancel: SIGTERM to every guest process, SIGKILL after `grace`, through a connection of its own. A guest
 /// that does not confirm in time loses its VM instead.
 pub fn terminate_named(root: &Path, attempt: AttemptId, grace: Duration) -> Result<Terminated> {
@@ -3888,8 +3874,6 @@ mod tests {
         remove_dir(&dir).unwrap();
         assert!(!dir.exists());
     }
-
-    // ------------------------------------------------------------ guest images
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
     const OTHER: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
@@ -4403,8 +4387,6 @@ mod tests {
         assert_eq!(sweep_guest_orphans(&root.path().join("nowhere")), 0);
     }
 
-    // ------------------------------------------------------------ snapshots beside the image GC and reconciliation
-
     /// A complete snapshot of the image `key`, as a finished build publishes it.
     fn plant_snapshot(root: &Path, key: &str, suffix: &str, bytes: usize) -> String {
         let name = format!("{key}-{suffix}");
@@ -4625,8 +4607,6 @@ mod tests {
         assert!(!dir.exists() && owned(&root).is_empty());
     }
 
-    // ------------------------------------------------------------ the VM configuration
-
     #[test]
     fn the_guest_keeps_exactly_the_paths_the_worker_delivers_secrets_to_in_memory() {
         assert_eq!(
@@ -4671,8 +4651,6 @@ mod tests {
         assert_eq!(cleared("0x80000001", "ecx"), 1 << 2, "SVM");
         assert_eq!(config["cpuid_modifiers"].as_array().unwrap().len(), 2);
     }
-
-    // ------------------------------------------------------------ reconciliation, without a KVM host
 
     /// A stand-in for `systemctl`: logs every call and answers `is-active` and `list-units` as told.
     struct FakeSystemctl {
@@ -4941,8 +4919,6 @@ mod tests {
         let (_, after) = calls.split_once("the scope starts").unwrap();
         assert!(after.contains("stop "), "{calls}");
     }
-
-    // ------------------------------------------------------------ cancel and lease loss, without a KVM host
 
     /// Accepts one connection, answers the greeting of both sides and hands the stream to `serve`.
     fn serve_agent<T: Send + 'static>(
@@ -5523,8 +5499,6 @@ mod tests {
         assert!(!exists(&root, attempt));
         assert!(owned(&root).is_empty());
     }
-
-    // ------------------------------------------------------------ host side of a sync
 
     /// A workspace whose checkout planted `link -> outside`, with `outside/sub/keep` standing for a host
     /// directory the worker owns (another tenant's cache, say).

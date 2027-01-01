@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the pinned microVM guest kernel (plan 16.8, TODO M02/M03): Linux VERSION with Firecracker's own
+# Builds the pinned microVM guest kernel: Linux VERSION with Firecracker's own
 # CI guest configuration (FC_TAG's resources/guest_configs/microvm-kernel-ci-x86_64-SERIES.config), booted
 # directly by Firecracker and, through PVH, by Cloud Hypervisor. The compile runs in a throwaway rootless
 # container (BUILDER), so the host needs no kernel build packages; the tarball is verified on the host.

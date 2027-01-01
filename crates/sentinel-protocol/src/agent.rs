@@ -112,19 +112,19 @@ pub enum Request {
     },
     /// Removes everything inside each of `dirs` (absolute guest paths under the job root; the directory itself
     /// stays, it may be a mount point; a missing one is skipped) and answers `Done`, or `Failed` for a path
-    /// outside the job root. Version 3.
+    /// outside the job root.
     Wipe {
         dirs: Vec<String>,
     },
     /// Waits until no command started by `Exec` is running, for at most `timeout_ms`, and answers `Idle`
     /// with whether that happened: what a cancel asks after its polite signal, to tell a step that stopped
-    /// by itself from one that needs the forced stop. Version 3.
+    /// by itself from one that needs the forced stop.
     WaitIdle {
         timeout_ms: u32,
     },
     /// Caps the memory the steps share at `bytes` (a memory cgroup the agent keeps its own processes out of),
     /// so a step that outgrows its reservation is OOM-killed instead of starving the agent. Answers `Done`, or
-    /// `Failed` when the guest kernel has no memory cgroups. Version 3.
+    /// `Failed` when the guest kernel has no memory cgroups.
     MemoryLimit {
         bytes: u64,
     },

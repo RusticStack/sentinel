@@ -851,7 +851,7 @@ fn a_class_change_during_a_download_never_truncates_it() {
     assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
 }
 
-/// Every identifier the Part added is scoped by the caller's tenant: a member of another organization, holding
+/// Every identifier of these routes is scoped by the caller's tenant: a member of another organization, holding
 /// everything its own tenant grants, gets the same `not_found` for a run, an artifact, an entry, an archive and a
 /// link as for one that does not exist.
 #[test]

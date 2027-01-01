@@ -23,7 +23,6 @@ pub struct ApiCall {
 pub enum ToolAction {
     Api(ApiCall),
     ValidatePipeline(String),
-    /// One manifest entry read as text: the artifact's manifest, then the entry's object bytes, both bounded.
     ArtifactFile {
         run: String,
         artifact: String,

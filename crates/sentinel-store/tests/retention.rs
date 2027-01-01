@@ -474,7 +474,7 @@ fn a_tenants_unlimited_is_an_explicit_zero_only_a_platform_administrator_can_sta
 #[test]
 fn a_tenant_at_its_limit_stays_there_when_the_default_takes_effect() {
     let f = fixture();
-    // Before the change the deployment stated no limit, so nothing was refused.
+    // While the deployment states no limit, nothing is refused.
     let unlimited = Deployment {
         tenant_quota_bytes: 0,
         personal_quota_bytes: 0,
@@ -483,7 +483,7 @@ fn a_tenant_at_its_limit_stays_there_when_the_default_takes_effect() {
     f.upload(900).unwrap();
     assert_eq!(f.standing(unlimited).state, State::Ok);
 
-    // The same 900 bytes against the new default, with no policy row written: the tenant is past its hard
+    // The same 900 bytes against a default, with no policy row written: the tenant is past its hard
     // threshold, and it stays there through an unrelated policy write.
     let sized = Deployment {
         tenant_quota_bytes: 500,

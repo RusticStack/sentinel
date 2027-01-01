@@ -290,12 +290,10 @@ pub fn enrollment_status(
     enrollment_status_of(conn, id, now)
 }
 
-/// The most enrollments one listing returns.
 pub const ENROLLMENT_PAGE_MAX: u16 = 200;
 
-/// Worker enrollments newest first, optionally for one pool, with the terms and state but never the
-/// secret (only its digest is stored). `before` is the `created` time of the last row of the
-/// previous page (platform administration only).
+/// Worker enrollments newest first, optionally for one pool (platform administration only). `before` is the
+/// `created` time of the last row of the previous page.
 pub fn list_enrollments(
     conn: &Connection,
     authority: Authority,
@@ -461,7 +459,6 @@ pub fn redeem(
             exposed
         ],
     );
-    // Leave the enrollment unspent on a conflict so the real machine can still redeem it.
     if let Err(rusqlite::Error::SqliteFailure(code, _)) = &inserted
         && code.code == rusqlite::ErrorCode::ConstraintViolation
     {
@@ -494,8 +491,7 @@ pub fn redeem(
     }))
 }
 
-// Every refusal is counted; only the first few per peer and per window also write an audit row, and the
-// first refusal of a later window writes one row summarising the counted-only ones before it.
+// The first refusal of a later window writes one audit row that sums up the ones before it that were only counted.
 pub fn record_refusal(tx: &Transaction<'_>, peer: Peer, now: UnixMillis) -> Result<()> {
     let window = now.0.div_euclid(REFUSAL_WINDOW_MS) * REFUSAL_WINDOW_MS;
     let (unsummarized, windows): (i64, i64) = tx
@@ -1224,8 +1220,6 @@ mod tests {
 
     #[test]
     fn a_size_nobody_stated_is_never_over() {
-        // A worker that has not reported (0) or a disk nobody measured (0) is not enforced, so held
-        // work cannot be over it.
         let over = view((1_000, 4, 10), (0, 0, 0)).over_cap();
         assert!(!over.is_over());
     }

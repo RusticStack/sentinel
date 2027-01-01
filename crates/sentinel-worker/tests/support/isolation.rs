@@ -115,7 +115,6 @@ pub fn sandboxes(worker: WorkerId, worker_dir: &Path) -> usize {
     podman::owned(worker).unwrap().len() + microvm::owned(worker_dir).len()
 }
 
-/// Whether the attempt's sandbox still exists.
 pub fn sandbox_exists(worker: WorkerId, worker_dir: &Path, attempt: AttemptId) -> bool {
     if microvm() {
         return microvm::exists(worker_dir, attempt);

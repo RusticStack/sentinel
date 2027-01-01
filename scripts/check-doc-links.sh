@@ -3,8 +3,8 @@
 #
 #   scripts/check-doc-links.sh [file.md ...]
 #
-# Without arguments it checks README.md, SECURITY.md, TODO.md, docs/*.md and every CLAUDE.md. It checks
-# relative links to files, and `#anchor` fragments against the target's headings using GitHub's
+# Without arguments it checks the pages listed in `files` below. It checks relative
+# links to files, and `#anchor` fragments against the target's headings using GitHub's
 # slug rules (lower case, punctuation dropped, spaces to hyphens, -1/-2 for repeated headings).
 # External links are not fetched. Links inside fenced code and inline code are ignored.
 set -u

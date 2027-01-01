@@ -25,7 +25,7 @@ use crate::{
 /// namespace, which has no organization to register a runner in. Sign-in reads only the account's
 /// numeric id and asks no scope.
 ///
-/// Nothing here can write to a repository. The runner label pull request needs `contents`,
+/// Nothing here can write a repository's contents. The runner label pull request needs `contents`,
 /// `pull_requests` and `workflows` at write, which an operator who wants it adds to the App
 /// ([GitHub App](../../../docs/github-app.md#the-runner-label-pull-request)).
 pub const PERMISSIONS: [(&str, &str); 8] = [

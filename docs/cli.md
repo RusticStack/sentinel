@@ -125,7 +125,7 @@ A job gets a secret only if the secret exists **and** is bound to it ([secrets](
 
 `--repo REPO` makes it a secret of that repository instead of the organization.
 
-- **Values** are 1 to 65,536 bytes. A file or standard input is taken as it is, with a newline at its end. The file must be readable to you alone. A value on the command line is refused.
+- **Values** are 4 to 65,536 bytes. A shorter one is stored, but a job that names it fails. A file or standard input is taken as it is, with a newline at its end. The file must be readable to you alone. A value on the command line is refused.
 - **An import file** has one `NAME=value` per line, in UTF-8. Everything after the first `=` is the value: quotes, escapes and `#` have no meaning. Empty lines and lines that begin with `#` are skipped.
 - **`import --preview`** shows what would happen and prints an `--if-versions` option. With it, the import changes nothing if a secret was changed in between.
 - **When the outcome is unknown** (status 6) the message has the `--idempotency-key` to repeat the command with. It then returns the first result instead of replacing the secret twice. Agents should pass a key of their own from the start.
@@ -182,19 +182,19 @@ What is safe to repeat is tried three times before status 6, with the pause the 
 | Command | For |
 |---|---|
 | `bootstrap`, `tenant create`, `pool create`, `token issue\|list\|revoke`, `worker enroll` | From nothing to the first run without a browser ([onboarding](onboarding.md)) |
-| `source …`, `schedule set\|disable\|show`, `intake list` | Repositories that are not on GitHub ([sources](sources.md#commands)), their [schedules](#host-local-schedules), and what became of a push ([intake](intake.md)) |
+| `source …`, `schedule set\|disable\|show`, `intake list` | Repositories that are not on GitHub ([sources](sources.md#commands)), their [schedules](schedules.md), and what became of a push ([intake](intake.md)) |
+| `github add\|list\|remove` | A [GitHub App](github-app.md) that exists already |
 | `settings show\|set\|reset` | The deployment's [settings](configuration.md#settings) |
 | `status`, `recover`, `mfa disable`, `session …`, `identity …`, `account …`, `worker revoke` | Getting back in, and shutting somebody out ([local authentication](accounts.md#sign-in), [step-up](accounts.md#confirm-it-is-you)) |
 | `invite …`, `policy …`, `oauth-client …` | Who may come in, and with which client ([admission](accounts.md#who-may-come-in), [OAuth](api.md#oauth)) |
 | `backup create\|list\|verify`, `objects verify`, `upgrade check`, `diagnostics` | Looking after the data ([backup](operate.md#back-up), [upgrades](upgrades.md), [monitoring](operate.md#metrics)) |
 | `storage usage\|clean\|call-off` | What takes the disk, and [deleting logs or artifacts](operate.md#storage) before their time |
+| `pool bound`, `source bound` | [How much of a machine](tenancy.md#what-one-repository-may-hold) one repository may hold |
+| `worker others-have-root` | Whether [other people have root](workers.md#a-machine-where-others-have-root) on a machine |
+| `windows show\|set-key\|activate\|remove-key` | The product key for [Windows images](windows-jobs.md#activate-an-image), and their activation |
 | `restore`, `key rotate\|reseal` | Only while the controller is stopped ([backup](operate.md#back-up), [sealed storage](operate.md#the-key)) |
 
 A refused command exits 2 and says why; `backup create` and the checks also exit 2 when they found something wrong.
-
-## Host-local schedules
-
-`sentinel admin schedule set|disable|show --repo rep_...` stores the schedule of a repository; the controller picks it up on its next pass. `set` takes `--cron` (five UTC fields), `--ref` (default `refs/heads/main`) and `--overlap skip|cancel`, and prints the first occurrence as `next_at_ms`; `disable` stops firing while keeping the row; `show --repo` prints one row and `show --all` prints every schedule, oldest cursor first. The semantics — deduplicated occurrences, the overlap default, the missed-occurrence bound, pinned revisions and suspension — are in [schedules](schedules.md).
 
 ## `sentinel api`
 

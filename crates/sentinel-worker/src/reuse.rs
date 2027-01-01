@@ -489,27 +489,22 @@ mod tests {
     fn changing_any_declared_component_forces_a_fresh_run() {
         // Each case is one pipeline the task declares: the entry sealed under the first is never served.
         let moves: Vec<(&str, &str)> = vec![
-            // The command.
             (
                 "command",
                 "reuse: {inputs: [src/**.txt], paths: [out]}\nsteps: [{id: s, run: echo changed}]",
             ),
-            // The environment the pipeline declares, on the job.
             (
                 "job env",
                 "env: {MODE: fast}\nreuse: {inputs: [src/**.txt], paths: [out]}\nsteps: [{id: s, run: echo hi}]",
             ),
-            // The environment the pipeline declares, on the step.
             (
                 "step env",
                 "reuse: {inputs: [src/**.txt], paths: [out]}\nsteps: [{id: s, run: echo hi, env: {MODE: fast}}]",
             ),
-            // The image reference the job states.
             (
                 "image reference",
                 "reuse: {inputs: [src/**.txt], paths: [out]}\nsteps: [{id: s, run: echo hi}]",
             ),
-            // The declared input files, by digest.
             (
                 "input digest",
                 "reuse: {inputs: [src/**.txt], paths: [out]}\nsteps: [{id: s, run: echo hi}]",

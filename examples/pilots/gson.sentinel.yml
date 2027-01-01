@@ -1,4 +1,4 @@
-# The gson pilot's Sentinel pipeline (B06/B10): build.yml's `build` rows for
+# The gson pilot's Sentinel pipeline: build.yml's `build` rows for
 # Temurin JDK 17, 21 and 25 with `mvn verify javadoc:jar`. Artifacts come from
 # Maven Central through an egress worker; the local repository is a Sentinel
 # downloads cache. The JDK 11 and jdk+jmods rows stay on Actions.

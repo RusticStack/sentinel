@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-//! Digest-first artifact transfer (E02) through the real wire: a loopback worker link, the real controller and
+//! Digest-first artifact transfer through the real wire: a loopback worker link, the real controller and
 //! `artifacts::capture`, with every file the worker sends journalled so a body the tenant already held can be
 //! shown to have stayed on the worker.
 

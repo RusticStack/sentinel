@@ -1095,8 +1095,6 @@ fn a_cancel_during_the_start_leaves_no_vm() {
     assert_scope_gone(root.path(), attempt);
 }
 
-// ---------------------------------------------------------------- lifecycle (cancel, lease loss, crashes)
-
 /// Records a functional observation: on stderr, and as a JSON line in `SENTINEL_MICROVM_LIFECYCLE_OUT` when set.
 /// These are single runs on a host that does other work, not benchmarks.
 fn observe(name: &str, millis: u128) {
@@ -1582,7 +1580,6 @@ fn a_worker_killed_with_sigkill_mid_attempt_leaves_only_what_recovery_removes() 
         // Wide, because the machine may be busy with other suites; the record above says what it took.
         assert!(took < Duration::from_secs(30), "recovery took {took:?}");
         assert_vm_left_nothing(root.path(), attempt, &pids);
-        // A second pass finds nothing.
         let (again, _) = sentinel_worker::recovery::recover(root.path(), WorkerId::new()).unwrap();
         assert_eq!(again.containers_removed, 0, "{again:?}");
     }
@@ -1653,8 +1650,6 @@ fn a_worker_killed_at_any_point_of_a_vm_start_leaves_nothing_after_recovery() {
         }
     }
 }
-
-// ---------------------------------------------------------------- snapshot warm start
 
 fn start_net(
     root: &std::path::Path,
@@ -1957,8 +1952,6 @@ fn vm_image_bytes(root: &std::path::Path) -> u64 {
         .map(|e| e.metadata().unwrap().len())
         .sum()
 }
-
-// ---------------------------------------------------------------- isolation between restored attempts
 
 /// A random marker no file of the guest or the host has any reason to hold.
 fn marker() -> String {
@@ -2324,8 +2317,6 @@ fn a_worker_that_ends_takes_the_snapshot_being_made_with_it() {
     assert!(snapshots(root.path()).is_empty());
 }
 
-// ---------------------------------------------------------------- network
-
 /// A listener the guest must never reach; it records whether anything connected.
 fn listener(addr: &str) -> (std::net::TcpListener, std::net::SocketAddr) {
     let listener = std::net::TcpListener::bind(format!("{addr}:0")).unwrap();
@@ -2491,8 +2482,6 @@ fn a_restored_guest_keeps_its_network_and_its_policy() {
     b.destroy().unwrap();
     nothing_left(root.path(), &[a_id, b_id]);
 }
-
-// ---------------------------------------------------------------- the boundary, probed from inside
 
 /// The pids of a VM's network namespace holder, as the launch script recorded them (see [`network_pids`]).
 fn netns_id(root: &std::path::Path, attempt: AttemptId) -> String {
@@ -2829,9 +2818,9 @@ fn a_guest_tmp_is_sized_to_the_declared_disk_and_cannot_pass_it() {
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    // 2 GiB of disk and 3 GiB of memory: the old fixed 1 GiB /tmp would be half the disk the job declared. The
-    // tmpfs follows the scratch disk (a little less after ext4's own metadata) and cannot pass it, so the 2.5 GiB
-    // write below is refused by /tmp itself, before the memory limit is reached.
+    // 2 GiB of disk and 3 GiB of memory: the tmpfs follows the scratch disk (a little less after ext4's own
+    // metadata) and cannot pass it, so the 2.5 GiB write below is refused by /tmp itself, before the memory limit
+    // is reached.
     let (_, vm) = start_with(
         root.path(),
         &setup,

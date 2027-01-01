@@ -1901,8 +1901,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn shutdown_does_not_need_the_wake_address_to_be_reachable() {
-        // A listener on an address a self-connect cannot reach used to cost the whole retry budget (about 6 s) and leave
-        // the acceptor detached; the listener-level wake does not use the address at all.
+        // A self-connect cannot reach every address a listener may have; the listener-level wake does not use the
+        // address at all.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut conns = listen(
             listener,

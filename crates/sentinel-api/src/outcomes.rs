@@ -4,8 +4,8 @@
 //! The controller does this here rather than on a request because the flaky list must not depend on anyone
 //! opening a failure view: the attempt's queue row is written in its terminal transaction, and this pass
 //! turns it into named outcomes and takes the row in the same transaction. What the pass reads is bounded
-//! the same way the failure view's own report reading is: at most four files of 4 MiB and one 4 MiB log
-//! page per attempt, at most [`sentinel_store::outcomes::MAX_QUEUE_BATCH`] attempts a round, and expiry of
+//! the same way the failure view's own report reading is: a few report files and one log page per attempt,
+//! at most [`sentinel_store::outcomes::MAX_QUEUE_BATCH`] attempts a round, and expiry of
 //! the rows follows the log retention they were parsed beside.
 
 use std::{
@@ -339,8 +339,8 @@ const fn rank(status: TestStatus) -> u8 {
     }
 }
 
-/// The attempt's captured report files, as bytes, bounded as the failure view bounds them: at most four
-/// files, each read up to its own limit. The artifact bytes are the repository's own claim and are never
+/// The attempt's captured report files, as bytes, bounded as the failure view bounds them: at most
+/// `MAX_REPORT_FILES`, each read up to its own limit. The artifact bytes are the repository's own claim and are never
 /// redacted, so they are read here only to be reduced to names and statuses.
 fn artifact_reports(
     store: &Store,

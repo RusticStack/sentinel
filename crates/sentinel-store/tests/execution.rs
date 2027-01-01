@@ -577,7 +577,6 @@ fn an_oversized_summary_is_dropped_and_the_pass_stands() {
     assert_eq!(stored, None);
 }
 
-// A worker that resends a step report or a completion changes nothing the first one wrote.
 #[test]
 fn a_duplicate_report_is_refused_and_leaves_the_job_where_it_was() {
     let f = fixture();

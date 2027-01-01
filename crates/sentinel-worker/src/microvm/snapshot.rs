@@ -471,8 +471,6 @@ fn copy_extent(
     Ok(())
 }
 
-// ---------------------------------------------------------------- failed builds
-
 type Failures = Mutex<HashMap<String, (Instant, String)>>;
 
 fn failures() -> &'static Failures {
@@ -713,7 +711,7 @@ mod tests {
     }
 
     /// Whether this file system can say where a sparse file's holes are. Without `SEEK_HOLE` a copy cannot skip
-    /// them, so the sparse assertion above only holds where the report exists.
+    /// them, so the sparse assertion below only holds where the report exists.
     fn holes_are_reported(path: &Path) -> bool {
         let file = fs::File::open(path).unwrap();
         // SAFETY: `file` is an open descriptor.

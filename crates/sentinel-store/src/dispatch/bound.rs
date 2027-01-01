@@ -58,7 +58,6 @@ impl Scope {
         }
     }
 
-    /// What is left of the bound.
     pub(super) fn left(&self) -> Capacity {
         self.bound.without(self.held)
     }

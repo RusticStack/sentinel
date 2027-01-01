@@ -673,7 +673,8 @@ impl Tenants {
 
     /// Bounds what is kept, takes back every key that a file still open or a killed worker left with the kernel, and
     /// returns the bytes that stay. A directory that is open is bounded by what is in it. Of the others, whose names say
-    /// nothing now, whole ones go: those that had no job for two weeks and, over the budget, those that had none for longest.
+    /// nothing now, whole ones go: those that had no job for `IDLE` and, over the budget, those that had none for
+    /// longest.
     pub fn sweep(self: &Arc<Tenants>, caches: u64, mirrors: u64) -> u64 {
         *held(&self.budgets) = (caches, mirrors);
         let mut total: u64 = self.open().iter().map(|place| self.trim(&place.dir)).sum();
