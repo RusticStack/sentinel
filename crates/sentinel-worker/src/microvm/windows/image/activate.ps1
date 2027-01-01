@@ -32,13 +32,16 @@ function Assert-Ready {
   $off = ([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse($date, [Globalization.CultureInfo]::InvariantCulture)).TotalMinutes
   if ([Math]::Abs($off) -gt 5) { throw ('the clock of Windows is {0:0} minutes off' -f $off) }
 }
-# Windows gets the key again as if it were entered now, because the copy of the image has none beside the licence store. For a
-# Retail key Windows leaves one in the registry, and its activation may need that. slmgr would take it as an argument.
+# After DISM has changed the edition with the key, Windows has a Retail key of its own for the edition, also when the one it was
+# given is a volume key. So it gets the key again as if it were entered now, and has to name its last group before Microsoft is
+# asked. slmgr would take it as an argument.
 # "To prevent instability in the license service, the system should be restarted or the Software Protection Service should be
 # restarted" (slmgr /ipk, learn.microsoft.com/windows-server/get-started/activation-slmgr-vbs-options).
 function Set-Key {
   Get-CimInstance SoftwareLicensingService | Invoke-CimMethod -MethodName InstallProductKey -Arguments @{ ProductKey = $env:SENTINEL_KEY } | Out-Null
   Restart-Service sppsvc -Force -WarningAction SilentlyContinue
+  $held = @(Get-CimInstance SoftwareLicensingProduct -Filter 'PartialProductKey IS NOT NULL AND ApplicationID=''55c92734-d682-4d71-983e-d6ec3f16059f''')
+  if ($held.Count -ne 1 -or $held[0].PartialProductKey -ne ($env:SENTINEL_KEY -split '-')[-1]) { throw 'Windows did not take the product key' }
 }
 try {
   Assert-Ready
@@ -80,6 +83,8 @@ foreach ($log in 'Application', 'Microsoft-Client-Licensing-Platform/Admin', 'Mi
   if ($log -eq 'Application') { $wanted.ProviderName = 'Microsoft-Windows-Security-SPP' }
   # Not every Windows has each.
   try { $events = @(Get-WinEvent -FilterHashtable $wanted -MaxEvents 100 -ErrorAction Stop) } catch { continue }
+  # 1003 lists the state of every licence, with codes that are no error.
+  $events = $events | Where-Object Id -ne 1003
   foreach ($one in $events | Where-Object { $_.Level -in 1, 2, 3 -or $_.Message -match '0x(?!0{8})[0-9A-Fa-f]{8}' } | Select-Object -First 2) { 'log: {0} {1}: {2}' -f ($one.ProviderName -replace '^Microsoft-(Windows-)?'), $one.Id, ($one.Message -replace '\s+', ' ') }
 }
 exit 0
