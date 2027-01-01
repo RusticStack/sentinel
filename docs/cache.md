@@ -50,7 +50,18 @@ If two jobs store the same cache at the same time, one wins and the other's chan
 
 **Jobs that share a cache keep their own version of it.** A job whose compiler output comes back also gets the version of the other caches that this output was built beside, even if other jobs have stored newer ones or the lock file has changed since; what is missing in it, the tool downloads. So what one job adds does not make another build again. Every other job gets the newest version. Versions share the files that are the same in them, and up to 16 are kept beside the newest and those that running jobs use, the least recently used going first. If a job's own version is gone, it gets the newest: all of it then counts as new for that output, so everything is built once, and it is copied once to get its time. The copy stays beside the cache for the jobs after that, needs as much room again and counts towards the size of the caches. There are at most two of them for one cache, and the one not used for longest makes room for a new one.
 
-**Links are not stored.** Only files and directories are. That breaks a `.venv`, `node_modules/.bin` and pnpm's default layout; [recipes](recipes.md#symlinks-are-not-cached) shows what to do.
+**A cache comes back whole or not at all.** Files, empty directories and symbolic links come back with their names, contents, permissions and times, and a link leads where it led. If one thing cannot be kept, the cache is not stored and has `incomplete`: a build that finds the rest of a tree mostly takes the missing part for something that never was there, and passes without it. That happens with a name or a link target that is not UTF-8, a path of more than about 2,000 bytes, more than 60 directories inside each other, a file that changes while it is stored, and a path of the cache that the job made a link or a file.
+
+These do not come back, and the cache is stored without them:
+
+- The owner, the access and change times and the number of a file. Git notices that and compares contents again; its `status` is right.
+- Sockets, pipes and devices. Only the [result of a job](#reuse-the-result-of-a-whole-job) is not stored with one.
+- That several names are one file. In a copy each can be a file of its own.
+- In a [Windows job](windows-jobs.md) the hidden attribute, alternate data streams and permissions other than read-only. A junction comes back as a symbolic link.
+
+A link can lead out of the cache, for example from a `.venv` to the image's Python. Only the link is kept then. Give what it leads to the same paths, or make it before you use the cache.
+
+A checkout that your script makes can be in a cache. Sentinel does not bring it up to date: fetch and check out the commit you want in every job, and have `git status` fail the job when something is changed. A script that only compares `HEAD` builds whatever files are there.
 
 ## Who shares a cache
 
@@ -113,6 +124,7 @@ The run's page and `sentinel cache show` say why a cache was not stored:
 | `too_slow` | See above |
 | `too_large`, `too_many_files` | More than one cache may have, or more than fits on the job's disk |
 | `no_space` | The worker's disk is full |
+| `incomplete` | It held something that [cannot be kept](#what-happens-in-a-job) |
 | `unreadable`, `not_copied` | A file could not be read in the microVM, or not be made on the worker. Such a cache is left out whole, because half of one would pass for a whole one |
 | `vm_lost` | The microVM stopped answering while it was copied |
 | `cache_changed` | On the worker a file of a cache that the job was shown is no longer what was stored, so the job's caches are not trusted. The next job starts without them |
