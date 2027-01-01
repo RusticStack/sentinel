@@ -522,6 +522,9 @@ pub(crate) fn route(
         ("GET", ["mcp"]) => crate::mcp::get(state, request),
         ("DELETE", ["mcp"]) => crate::mcp::delete(state, request),
         ("POST", ["api", "v1", "hooks", "github", app]) => github_hook(state, request, app),
+        ("POST", ["api", "v1", "hooks", "actions-secrets"]) => {
+            crate::actions_imports::deliver(state, request)
+        }
         ("POST", ["api", "v1", "intake", repo]) => generic_intake(state, request, repo),
         ("POST", ["api", "v1", "login"]) => login(state, request),
         ("POST", ["api", "v1", "logout"]) => logout(state, request),

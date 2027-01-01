@@ -127,6 +127,11 @@ const READS: &[(&str, &str, &str)] = &[
     ),
     (
         "administration",
+        "ActionsImports",
+        "/tenants/acme/secrets/actions-imports?repo={repository}",
+    ),
+    (
+        "administration",
         "AllowedRepositories",
         "/tenants/acme/secrets/{secret}/allow",
     ),
@@ -301,6 +306,25 @@ impl World {
                      FROM runs r LEFT JOIN run_provenance p ON p.run_id = r.id WHERE r.id = ?1",
                     (shown.as_bytes(), now),
                 )?;
+                for delivered in [false, true] {
+                    tx.execute(
+                        "INSERT INTO actions_imports(id, tenant_id, repo_id, forge_repo_id, audience, branch, names,
+                            environment, runner, replaces, binds, opened_by, opened_ms, expires_ms, delivered_ms,
+                            forge_run_id, forge_run_attempt, outcome)
+                         SELECT ?1, ?2, ?3, 74, hex(?1), 'sentinel-import-0123456789abcdef', iif(?4, NULL, '[\"A\"]'),
+                            iif(?4, 'production', NULL), iif(?4, 'self-hosted', NULL), 0, 1, ?5, ?6, ?6 + 3600000,
+                            iif(?4, ?6, NULL), iif(?4, 9001, NULL), iif(?4, 1, NULL),
+                            iif(?4, '[[\"A\",\"stored\"]]', NULL)",
+                        (
+                            sentinel_core::ActionsImportId::new().as_bytes(),
+                            tenant.as_bytes(),
+                            app.as_bytes(),
+                            delivered,
+                            dana.as_bytes(),
+                            now,
+                        ),
+                    )?;
+                }
                 tx.execute(
                     "INSERT INTO windows_key(id, edition, sealed, tail, set_by, set_ms)
                      VALUES (1, 'ServerDatacenter', x'00', 'EEE12', ?1, ?2)",

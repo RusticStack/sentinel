@@ -143,6 +143,15 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
+
+    /// Whether what runs at GitHub reaches this controller.
+    pub(crate) fn reachable(&self) -> Result<(), Unreachable> {
+        self.reachable
+    }
+
     pub(crate) fn apps(&self) -> &Apps {
         &self.setup.apps
     }
