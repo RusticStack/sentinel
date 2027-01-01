@@ -1,6 +1,6 @@
 //! Taking a product off this machine: everything the installer makes, and nothing else.
 
-use std::{fs, io, path::Path};
+use std::{fs, io, path::Path, time::Duration};
 
 use super::{Account, Failure, Host, Layout, Result, State, hand_over, staged};
 
@@ -29,6 +29,13 @@ pub fn everything(
         for service in all() {
             host.run(&["systemctl", "reset-failed", service]);
         }
+    }
+    // What a killed run had started goes on, and would add the account after its removal.
+    for _ in 0..100 {
+        if !host.running("useradd") {
+            break;
+        }
+        host.pause(Duration::from_millis(100));
     }
     let lingers = state.get(State::ENABLED_LINGER).is_some();
     for account in state.get(State::ACCOUNTS).unwrap_or("").split(' ') {

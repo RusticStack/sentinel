@@ -36,7 +36,7 @@ echo "loginctl $*" >>/stub/log
 bus=/run/user/$(id -u "$2")
 case $1 in
     enable-linger)
-        [ ! -e /stub/hold ] || { touch /stub/held; sleep 600; }
+        while [ -e /stub/hold ]; do touch /stub/held; sleep 0.1; done
         [ -e /stub/no-bus ] || { mkdir -p "$bus" && touch "$bus/bus"; }
         ;;
     disable-linger) rm -rf "$bus" ;;
@@ -401,7 +401,7 @@ fn an_interrupted_installation_is_cleared_by_itself_or_by_the_next_run() {
         machine.ok("touch /stub/hold; setsid sh /stub/command >/stub/said 2>&1 &");
         machine.ok("for i in $(seq 600); do [ -e /stub/held ] && exit 0; sleep 0.1; done; cat /stub/said; exit 1");
         let stop = format!(
-            "rm /stub/hold; pkill -{signal} -f '^/var/tmp/.*/sentinel worker install'; pkill -x sleep; \
+            "pkill -{signal} -f '^/var/tmp/.*/sentinel worker install'; rm /stub/hold; \
              for i in $(seq 300); do pgrep -f '^/var/tmp/.*/sentinel worker install' >/dev/null || exit 0; sleep 0.1; done; exit 1"
         );
         let stopped = machine.sh(&stop);

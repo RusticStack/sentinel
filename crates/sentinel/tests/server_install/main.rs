@@ -232,13 +232,18 @@ fn a_failed_or_killed_installation_is_taken_back() {
     assert_eq!(machine.state(), before);
     machine.ok("pkill perl; sleep 0.2");
 
-    // Killed as soon as the accounts exist; the next run clears what is there and goes on.
+    // Killed while it makes an account, which goes on without it; the next run clears what is there and goes on.
+    machine.write(
+        "/usr/local/sbin/useradd",
+        "#!/bin/sh\ntouch /stub/adds\nsleep 2\nexec /usr/sbin/useradd \"$@\"\n",
+    );
     machine.ok(&format!(
-        "setsid {INSTALL} >/stub/said 2>&1 </dev/null & \
-         for i in $(seq 200); do getent passwd sentinel-web >/dev/null && break; sleep 0.02; done; pkill -KILL -x sentinel"
+        "chmod +x /usr/local/sbin/useradd; setsid {INSTALL} >/stub/said 2>&1 </dev/null & \
+         for i in $(seq 600); do [ -e /stub/adds ] && break; sleep 0.1; done; pkill -KILL -x sentinel"
     ));
     machine.ok("test -s /opt/sentinel/install.state");
     let done = machine.sh(INSTALL);
+    machine.ok("rm /usr/local/sbin/useradd");
     assert_eq!(done.code, Some(0), "{}", done.text);
     assert!(
         done.text.contains("unfinished installation"),

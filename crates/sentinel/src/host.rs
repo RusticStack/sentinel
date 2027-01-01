@@ -370,6 +370,8 @@ pub trait Host {
     fn is_root(&self) -> bool;
     fn run(&mut self, command: &[&str]) -> Ran;
     fn pause(&mut self, wait: Duration);
+    /// Whether a process of this program is at work, whoever started it.
+    fn running(&mut self, program: &str) -> bool;
     /// Whether the operator wants the run to end.
     fn interrupted(&self) -> bool;
     /// Whether nobody listens at an address of this machine.
@@ -414,6 +416,20 @@ impl Host for System {
 
     fn pause(&mut self, wait: Duration) {
         thread::sleep(wait);
+    }
+
+    fn running(&mut self, program: &str) -> bool {
+        // A process that has ended and that nobody has waited for is listed too, as a zombie.
+        let works = |stat: &str| {
+            stat.split_once('(')
+                .and_then(|(_, rest)| rest.rsplit_once(") "))
+                .is_some_and(|(name, state)| name == program && !state.starts_with(['Z', 'X']))
+        };
+        fs::read_dir("/proc").is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                fs::read_to_string(entry.path().join("stat")).is_ok_and(|stat| works(&stat))
+            })
+        })
     }
 
     fn interrupted(&self) -> bool {
@@ -505,6 +521,9 @@ pub mod testing {
             Ran { ok, out }
         }
         fn pause(&mut self, _: Duration) {}
+        fn running(&mut self, _: &str) -> bool {
+            false
+        }
         fn interrupted(&self) -> bool {
             self.interrupt_after.is_some_and(|n| self.ran.len() >= n)
         }
