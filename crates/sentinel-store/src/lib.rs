@@ -460,6 +460,8 @@ impl Changes {
 pub const READER_LIMIT: usize = 8;
 pub const READ_ADMISSION: Duration = Duration::from_secs(2);
 pub const WRITE_WAIT: Duration = Duration::from_secs(10);
+/// The same [while the process starts](Store::starting). The service manager gives the start half an hour.
+const START_WAIT: Duration = Duration::from_secs(600);
 
 pub const WRITER_QUEUE: usize = 256;
 
@@ -481,6 +483,7 @@ pub struct Writer {
     /// Set by a drain before it queues the stop, so work submitted afterwards is refused instead of
     /// queueing behind a stop that will never consume it.
     stopping: AtomicBool,
+    starting: AtomicBool,
     drained: Arc<(Mutex<bool>, Condvar)>,
     changes: Arc<Changes>,
     touched: Arc<touched::Touched>,
@@ -520,6 +523,7 @@ impl Writer {
             sender,
             thread: Mutex::new(Some(thread)),
             stopping: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
             drained,
             changes,
             touched,
@@ -563,8 +567,13 @@ impl Writer {
         if self.stopping.load(Ordering::Acquire) {
             return Err(Error::WriterUnavailable);
         }
+        let wait = if self.starting.load(Ordering::Relaxed) {
+            START_WAIT
+        } else {
+            WRITE_WAIT
+        };
         match self.sender.try_send(Message::Run(job)) {
-            Ok(()) => match done.recv_timeout(WRITE_WAIT) {
+            Ok(()) => match done.recv_timeout(wait) {
                 Ok(result) => result,
                 Err(RecvTimeoutError::Timeout) => Err(Error::WriteAmbiguous),
                 Err(RecvTimeoutError::Disconnected) => Err(Error::WriterUnavailable),
@@ -762,6 +771,11 @@ impl Store {
 
     pub fn writer(&self) -> &Writer {
         &self.writer
+    }
+
+    /// While a process starts nobody waits for an answer, and the start would end over a write that only takes long.
+    pub fn starting(&self, yes: bool) {
+        self.writer.starting.store(yes, Ordering::Relaxed);
     }
 
     pub fn changes(&self) -> &Changes {

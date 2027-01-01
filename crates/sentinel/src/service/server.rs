@@ -196,6 +196,7 @@ fn start(
     let Checked { config, mail } = checked;
     let data_dir = &config.common.data_dir;
     let store = Arc::new(open_store(data_dir)?);
+    store.starting(true);
     let key = Arc::new(master_key::open(data_dir, &store).map_err(Error::config)?);
     let identity = identity(data_dir, "controller")?;
     let fingerprint = identity.fingerprint();
@@ -366,6 +367,7 @@ fn start(
         }),
         Part::new("maintenance", move || maintenance.stop()),
     ]);
+    store.starting(false);
     Ok(Running { parts, store })
 }
 

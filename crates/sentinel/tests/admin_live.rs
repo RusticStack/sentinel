@@ -67,9 +67,10 @@ impl Server {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let mut base = None;
+        let (mut base, mut told) = (None, Vec::new());
         for line in lines.by_ref() {
-            let record: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            told.push(line.unwrap());
+            let record: Value = serde_json::from_str(told.last().unwrap()).unwrap();
             let fields = &record["fields"];
             match fields["event"].as_str() {
                 Some("api_listening") => {
@@ -84,7 +85,7 @@ impl Server {
         Server {
             child,
             root,
-            base: base.expect("the API's address"),
+            base: base.unwrap_or_else(|| panic!("the controller has no address: {told:#?}")),
         }
     }
 
