@@ -19,6 +19,7 @@ use std::{
 
 use crate::oauth::{Endpoints, decode};
 
+pub mod actions;
 mod git;
 
 pub use git::Published;
