@@ -272,6 +272,18 @@ fn files_go_in_and_out_and_what_a_step_wrote_is_told() {
     assert_eq!(left.count(), 0);
 }
 
+/// PowerShell does not make a directory for the file it writes.
+#[test]
+fn a_step_can_write_its_summary_without_making_a_directory_first() {
+    let mut worker = Worker::new();
+    let file = worker.root.path().join("run/sentinel-summary/0.md");
+    let mut argv = POWERSHELL.to_vec();
+    argv.push("$ErrorActionPreference = 'Stop'; '# built' | Out-File -Encoding ascii $env:SENTINEL_SUMMARY");
+    let (_, err, code) = worker.run(&argv, &[("SENTINEL_SUMMARY", file.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(fs::read_to_string(file).unwrap().trim_end(), "# built");
+}
+
 /// The tree a job leaves, by way of the worker, to the next one. Making a link needs Developer Mode, which an image has.
 #[test]
 fn links_come_back_as_they_were_and_lead_where_they_led() {
