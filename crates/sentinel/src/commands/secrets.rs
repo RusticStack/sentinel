@@ -106,6 +106,7 @@ pub fn run(client: &Client, output: Output, command: SecretCommand) -> Result<()
                 idempotency: idempotency_key.as_deref(),
             },
         ),
+        SecretCommand::ImportActions(args) => super::actions_import::run(client, output, &args),
         SecretCommand::Bind {
             name,
             target,
@@ -154,7 +155,7 @@ pub fn run(client: &Client, output: Output, command: SecretCommand) -> Result<()
     }
 }
 
-fn validate_name(name: &str) -> Result<(), Error> {
+pub(super) fn validate_name(name: &str) -> Result<(), Error> {
     let bytes = name.as_bytes();
     if !(1..=64).contains(&bytes.len())
         || !(bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
@@ -185,7 +186,7 @@ fn scope_path(client: &Client, scope: &SecretScopeArgs) -> Result<(String, Optio
     Ok((path, scope.repo.clone()))
 }
 
-fn with_query(path: &str, pairs: &[(&str, Option<&str>)]) -> String {
+pub(super) fn with_query(path: &str, pairs: &[(&str, Option<&str>)]) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     for (key, value) in pairs {
         if let Some(value) = value {
@@ -505,7 +506,7 @@ struct Selector<'a> {
     step: Option<&'a str>,
 }
 
-fn repo_target(client: &Client, target: &SecretRepoArgs) -> Result<String, Error> {
+pub(super) fn repo_target(client: &Client, target: &SecretRepoArgs) -> Result<String, Error> {
     validate_repo(&target.repo)?;
     let tenant = tenant(client, target.tenant.clone())?;
     Ok(tenant)
