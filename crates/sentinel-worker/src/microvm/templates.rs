@@ -135,7 +135,7 @@ fn build(template: Template, vm: AttemptId, cancel: &AtomicBool) -> Result<()> {
         caches: None,
         dir: &dir,
         unit: &unit_name(root, vm),
-        boot_limit: boot_limit(template.shape.system, Disk::Disposable),
+        disk: Disk::Disposable,
         cancel,
     };
     plan.build_snapshot(&template.name, &template.basis, vm)
