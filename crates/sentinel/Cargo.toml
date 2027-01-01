@@ -10,12 +10,13 @@ publish.workspace = true
 
 [features]
 default = []
-server = ["dep:sentinel-store", "dep:sentinel-link", "sentinel-link/controller", "dep:sentinel-api", "dep:sentinel-github", "dep:sentinel-intake", "dep:sentinel-checks", "dep:sentinel-mail", "dep:ctrlc", "dep:toml", "dep:tracing", "dep:tracing-subscriber"]
-worker = ["dep:aws-lc-rs", "dep:sentinel-link", "dep:sentinel-worker", "dep:ctrlc", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
+server = ["dep:sentinel-store", "dep:sentinel-link", "sentinel-link/controller", "dep:sentinel-api", "dep:sentinel-github", "dep:sentinel-intake", "dep:sentinel-checks", "dep:sentinel-mail", "dep:toml", "dep:tracing", "dep:tracing-subscriber"]
+worker = ["dep:aws-lc-rs", "dep:sentinel-link", "dep:sentinel-worker", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
 
 [dependencies]
 blake3.workspace = true
 clap.workspace = true
+ctrlc.workspace = true
 form_urlencoded.workspace = true
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-core = { path = "../sentinel-core", features = ["trust"] }
@@ -43,7 +44,6 @@ sentinel-api = { path = "../sentinel-api", optional = true }
 sentinel-store = { path = "../sentinel-store", optional = true }
 sentinel-link = { path = "../sentinel-link", optional = true }
 sentinel-worker = { path = "../sentinel-worker", optional = true }
-ctrlc = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true, features = ["json", "registry"] }

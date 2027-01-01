@@ -588,31 +588,33 @@ fn a_trust_mismatch_is_a_typed_refusal() {
     assert!(!entry_of(&root, &a).exists());
 }
 
+#[cfg(unix)]
 #[test]
-fn unsupported_entries_are_skipped_not_followed() {
+fn a_link_is_stored_as_what_it_says_and_never_followed() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
     let view = tmp.path().join("view");
     let outside = tmp.path().join("outside");
     put(&view, "real", b"real-bytes");
     put(&outside, "secret", b"do-not-publish");
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(outside.join("secret"), view.join("linked")).unwrap();
-        std::os::unix::fs::symlink(&outside, view.join("linked-dir")).unwrap();
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::os::windows::fs::symlink_file(outside.join("secret"), view.join("linked"));
-        let _ = std::os::windows::fs::symlink_dir(&outside, view.join("linked-dir"));
-    }
+    std::os::unix::fs::symlink(outside.join("secret"), view.join("linked")).unwrap();
+    std::os::unix::fs::symlink(&outside, view.join("linked-dir")).unwrap();
     let scope = test_scope(Trust::Protected);
     let a = attached(scope, vec![target(view)]);
     let out = commit(&root, &a, 1_000).unwrap();
-    let Published::Sealed { files, .. } = out else {
+    let Published::Sealed { generation, .. } = out else {
         panic!("expected sealed, got {out:?}")
     };
-    assert_eq!(files, 1, "only the regular file may be staged");
+    assert_eq!(listed(&root, &a, &generation), ["payload/0/real"]);
+    let (_, blob) = sealed(&entry_of(&root, &a), &generation);
+    let links: Vec<_> = blob.links.iter().map(|l| (&*l.path, &*l.target)).collect();
+    assert_eq!(
+        links,
+        [
+            ("payload/0/linked", outside.join("secret").to_str().unwrap()),
+            ("payload/0/linked-dir", outside.to_str().unwrap()),
+        ]
+    );
 }
 
 /// Staging must keep the exec bit: restore re-applies each payload file's mode, and
@@ -819,7 +821,7 @@ fn publish_refuses_a_symlinked_intermediate_component() {
     let out = commit(&root, &a, 1_000).unwrap();
     assert_eq!(
         out,
-        Published::Skipped(SkipReason::Empty),
+        Published::Skipped(SkipReason::Incomplete),
         "nothing beneath a planted link may be walked"
     );
     assert!(current_gen(&entry_of(&root, &a)).is_none());
@@ -899,16 +901,8 @@ fn publish_opens_files_nofollow() {
     )
     .unwrap();
     assert!(swapped.load(Ordering::SeqCst), "the swap ran mid-commit");
-    let Published::Sealed {
-        generation,
-        skipped,
-        ..
-    } = out
-    else {
-        panic!("expected sealed, got {out:?}")
-    };
-    assert_eq!(skipped, 1, "the swapped entry is counted, not staged");
-    assert_eq!(listed(&root, &a, &generation), ["payload/0/keep"]);
+    assert_eq!(out, Published::Skipped(SkipReason::Incomplete));
+    assert!(current_gen(&entry_of(&root, &a)).is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -1155,11 +1149,11 @@ fn a_task_result_with_an_entry_the_store_cannot_hold_is_not_sealed() {
     let root = tmp.path().join("cache");
     let view = tmp.path().join("view");
     put(&view, "lib.so.1", b"library");
-    std::os::unix::fs::symlink("lib.so.1", view.join("lib.so")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(view.join("daemon.sock")).unwrap();
     let mut scope = test_scope(Trust::Protected);
     let deps = attached(scope.clone(), vec![target(view.clone())]);
     let Published::Sealed { skipped, .. } = commit(&root, &deps, 1_000).unwrap() else {
-        panic!("a cache is still useful without its links")
+        panic!("a socket holds nothing to bring back")
     };
     assert_eq!(skipped, 1);
 
@@ -1174,7 +1168,7 @@ fn a_task_result_with_an_entry_the_store_cannot_hold_is_not_sealed() {
 
 #[cfg(unix)]
 #[test]
-fn a_file_where_a_target_was_a_directory_does_not_break_the_entry() {
+fn a_file_where_a_target_was_a_directory_is_not_stored_as_a_missing_one() {
     let tmp = tempfile::tempdir().unwrap();
     let scope = test_scope(Trust::PullRequest);
     let root = tmp.path().join("cache");
@@ -1185,13 +1179,12 @@ fn a_file_where_a_target_was_a_directory_does_not_break_the_entry() {
     put(&first, "one/kept", b"kept");
     fs::remove_dir(first.join("two")).unwrap();
     fs::write(first.join("two"), b"a file now").unwrap();
-    let Published::Sealed { skipped, .. } = commit(&root, &a, 1_000).unwrap() else {
-        panic!("expected sealed")
-    };
-    assert_eq!(skipped, 1);
-    let b = restored_in(scope.clone(), &root, &second, &["one", "two"], "deps-shape");
-    assert!(b.outcome.is_hit(), "{:?}", b.outcome);
-    assert_eq!(fs::read(second.join("one/kept")).unwrap(), b"kept");
+    assert_eq!(
+        commit(&root, &a, 1_000).unwrap(),
+        Published::Skipped(SkipReason::Incomplete)
+    );
+    let b = restored_in(scope, &root, &second, &["one", "two"], "deps-shape");
+    assert!(!b.outcome.is_hit(), "{:?}", b.outcome);
 }
 
 #[cfg(unix)]

@@ -17,6 +17,8 @@ import { MOVED, once, receiver, RULES, secretPath } from "./secret-paths";
 
 const load = () => import("./secret-dialogs");
 const Dialogs = later(load);
+const loadImport = () => import("./secret-import");
+const Import = later(loadImport);
 const Final = later(() => import("@/components/form/final"));
 
 export interface SecretsView {
@@ -33,9 +35,11 @@ export interface SecretsView {
 }
 
 /** One dialog about secrets at a time, and the way to open it. */
-function useQuestions(view: SecretsView): [ask: (question: SecretQuestion) => void, dialog: ReactNode] {
-  const [asked, ask] = useState<SecretQuestion | null>(null);
-  return [ask, asked ? <Dialogs key="dialog" {...view} asked={asked} onAsk={ask} onClose={() => ask(null)} /> : null];
+function useQuestions(view: SecretsView): [ask: (question: SecretQuestion | { of: "import" }) => void, dialog: ReactNode] {
+  const [asked, ask] = useState<SecretQuestion | { of: "import" } | null>(null);
+  const close = () => ask(null);
+  if (asked?.of === "import") return [ask, view.repo ? <Import key="import" slug={view.slug} repo={view.repo} onClose={close} /> : null];
+  return [ask, asked ? <Dialogs key="dialog" {...view} asked={asked} onAsk={ask} onClose={close} /> : null];
 }
 
 export function AddSecret({ size, ...view }: SecretsView & { size?: "sm" }) {
@@ -136,6 +140,7 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
             <span className="md:hidden">{secret.active ? "changed " : "deleted "}</span>
             <Ago ms={secret.updated_ms} />
             {secret.updated_by ? <span title={secret.updated_by} className="md:block md:truncate"> by {secret.updated_by}</span> : null}
+            {secret.actions_run ? <span title={`Brought by run ${secret.actions_run} of GitHub Actions`} className="md:block md:truncate"> from GitHub</span> : null}
           </>
         ) : null,
     },
@@ -176,6 +181,12 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       </Button>
     ) : null;
 
+  const fromGithub = repo ? (
+    <Button aria-haspopup="dialog" onPointerEnter={loadImport} onFocus={loadImport} onClick={() => ask({ of: "import" })}>
+      Import from GitHub Actions
+    </Button>
+  ) : null;
+
   const entries = ({ name, secret }: Line): MenuEntry[] => {
     const mine = secret !== null && own.has(secret.id);
     const icon = "size-4 text-muted-foreground";
@@ -207,11 +218,11 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
           mark={() => <KeyRoundIcon className="text-faint" />}
         />
       ) : (
-        <Empty title={`${repo ?? slug} has no secret yet`} className="border-t" action={<div className="flex flex-wrap gap-2"><AddSecret {...view} />{useShared}</div>}>
+        <Empty title={`${repo ?? slug} has no secret yet`} className="border-t" action={<div className="flex flex-wrap gap-2"><AddSecret {...view} />{fromGithub}{useShared}</div>}>
           A secret is written once and never shown again. {repo ? "You name the jobs that get it." : "You choose the repositories that may use it."}
         </Empty>
       )}
-      {useShared && any ? <div className="px-(--gutter) py-3">{useShared}</div> : null}
+      {any && (fromGithub || useShared) ? <div className="flex flex-wrap gap-2 px-(--gutter) py-3">{fromGithub}{useShared}</div> : null}
       {dialog}
       {deleting ? (
         <Final

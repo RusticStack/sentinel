@@ -23,3 +23,14 @@ export function expectedVersion(name: string, existing: Secret[]): number {
   const known = existing.find((secret) => secret.name === name);
   return known?.active ? known.version : 0;
 }
+
+/** The names typed for an import, or what is wrong with them; GitHub keeps them in capitals. */
+export function importedNames(typed: string): { names: string[]; wrong: string | null } {
+  const names = [...new Set(typed.toUpperCase().split(/[\s,]+/).filter(Boolean))];
+  if (!names.length) return { names, wrong: "Enter the names of the secrets to bring." };
+  const wrong = names.find((name) => nameProblem(name) || name.startsWith("GITHUB_"));
+  if (wrong?.startsWith("GITHUB_")) return { names, wrong: `${wrong} is GitHub's own. No secret there has a name that begins with GITHUB_.` };
+  if (wrong) return { names, wrong: `${wrong} cannot be a name here. Use capital letters, digits and underscores, at most 64.` };
+  if (names.length > 200) return { names, wrong: "One import takes at most 200 names." };
+  return { names, wrong: null };
+}

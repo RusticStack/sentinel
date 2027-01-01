@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::client::{self, Client, ClientArgs, Error, Output};
 
+mod actions_import;
 mod artifacts;
 mod fleet;
 mod logs;
@@ -413,6 +414,8 @@ pub enum SecretCommand {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
+    /// Bring a repository's secrets over from GitHub Actions, through a workflow run that gh starts and removes again
+    ImportActions(ActionsImportArgs),
     /// Bind a secret to a repository, optionally to one job or one job step
     Bind {
         name: String,
@@ -500,6 +503,30 @@ pub struct SecretScopeArgs {
     /// Repository name; omit for tenant-wide secrets
     #[arg(long)]
     pub repo: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ActionsImportArgs {
+    #[command(flatten)]
+    pub target: SecretRepoArgs,
+    /// Also the secrets of this environment of the repository on GitHub; can be given more than once
+    #[arg(long, value_name = "NAME")]
+    pub environment: Vec<String>,
+    /// The runs-on label of a runner of your own, where GitHub's do not start or do not reach Sentinel
+    #[arg(long, value_name = "LABEL")]
+    pub runner: Option<String>,
+    /// Only these names
+    #[arg(long, value_name = "A,B,...", value_delimiter = ',')]
+    pub only: Vec<String>,
+    /// Replace secrets that Sentinel already has; without it they stay
+    #[arg(long)]
+    pub replace: bool,
+    /// Store them without giving them to the repository's jobs
+    #[arg(long)]
+    pub no_bind: bool,
+    /// Go on although workflows of the repository start when the import removes its branch
+    #[arg(long)]
+    pub allow_delete_workflows: bool,
 }
 
 #[derive(Args, Clone, Debug, Default)]

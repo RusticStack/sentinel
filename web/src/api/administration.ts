@@ -96,6 +96,38 @@ export interface Secret {
   updated_by: string | null;
   /** When a job last got it; null for never. */
   last_used_ms: number | null;
+  /** GitHub's number of the workflow run that brought this version; null when somebody wrote it. */
+  actions_run: string | null;
+}
+
+/** One time that a workflow run brings secrets from GitHub Actions. */
+export interface ActionsImport {
+  id: string;
+  state: "open" | "expired" | "ended" | "delivered";
+  /** The only branch a run may be of. */
+  branch: string;
+  /** The only commit a run may be of. Until it is known, none is accepted. */
+  commit: string | null;
+  names: string[];
+  environment: string | null;
+  runner: string | null;
+  replace: boolean;
+  bind: boolean;
+  opened_by: string;
+  opened_ms: number;
+  expires_ms: number;
+  /** What became of each name; values are told nowhere. */
+  delivered: { at_ms: number; run: string; attempt: number; names: { name: string; result: string; message: string }[] } | null;
+  /** While it is open, for who may write the secrets. */
+  workflow?: { path: string; text: string };
+}
+
+export interface ActionsImports {
+  /** GitHub's number of the repository. */
+  github_id: number | null;
+  /** Why a run on a machine of GitHub's could bring nothing. */
+  refused: { reason: string; message: string } | null;
+  imports: ActionsImport[];
 }
 
 export interface Secrets {
@@ -254,7 +286,17 @@ export interface RunnerSwitched {
 }
 
 export interface OrganizationAudit {
-  events: { seq: number; at_ms: number; action: string; target: string | null; actor: string | null; via: string; client: string | null }[];
+  events: {
+    seq: number;
+    at_ms: number;
+    action: string;
+    target: string | null;
+    actor: string | null;
+    via: string;
+    client: string | null;
+    /** Of an import of secrets: the names asked for, or those that were stored, and the run on GitHub that brought them. */
+    details: { repository: string; names: string[] | null; run: string | null } | null;
+  }[];
   next: number | null;
 }
 

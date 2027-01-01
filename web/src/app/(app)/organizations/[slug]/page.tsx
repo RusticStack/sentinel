@@ -166,7 +166,7 @@ const Runner = async ({ slug }: { slug: string }) =>
     enabled ? missing.length ? <Warn>On, but the GitHub App lacks a permission</Warn> : "On: jobs of GitHub Actions run on your workers" : "Off. It runs jobs of GitHub Actions on your workers",
   );
 
-const DID: Record<string, string> = { cancel_run: "canceled a run", cancel_job: "canceled a job", rerun_job: "ran a job again", approve_job: "approved a job", refuse_job: "refused a job" };
+const DID: Record<string, string> = { cancel_run: "canceled a run", cancel_job: "canceled a job", rerun_job: "ran a job again", approve_job: "approved a job", refuse_job: "refused a job", open_import: "opened an import of secrets", end_import: "ended an import of secrets", deliver_import: "got secrets from GitHub Actions" };
 
 async function LastEvent({ slug }: { slug: string }) {
   const [audit, members] = await Promise.all([read<OrganizationAudit>(`${tenantPath(slug)}/audit?limit=1`), membersOf(slug)]);
@@ -176,7 +176,7 @@ async function LastEvent({ slug }: { slug: string }) {
         {(last.actor && memberNames(members.ok ? members.value.members : []).get(last.actor)) ?? (last.actor ? "Somebody" : "The operator")} {DID[last.action] ?? words(last.action)}, <Ago ms={last.at_ms} />
       </>
     ) : (
-      "Nobody has stopped or repeated a run yet"
+      "Nothing has been done here yet"
     ),
   );
 }

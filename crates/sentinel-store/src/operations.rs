@@ -14,6 +14,9 @@ pub enum Action {
     RerunJob = 3,
     ApproveJob = 4,
     RefuseJob = 5,
+    OpenImport = 6,
+    EndImport = 7,
+    DeliverImport = 8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +25,8 @@ pub enum Actor {
     Credential(UserId),
     Session(UserId),
     OAuth(UserId, GrantId),
+    /// A run of GitHub Actions, for the one who asked for it.
+    ActionsRun(UserId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +36,8 @@ pub struct Record {
     pub target: [u8; 16],
     pub actor: Actor,
     pub client: Option<String>,
+    /// JSON of what the target alone does not say.
+    pub details: Option<String>,
 }
 
 /// The OAuth client is copied in the same statement, so it survives grant purges.
@@ -42,18 +49,31 @@ pub fn record(
     actor: Actor,
     now: UnixMillis,
 ) -> Result<()> {
+    record_with(tx, tenant, action, target, actor, None, now)
+}
+
+pub(crate) fn record_with(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    action: Action,
+    target: [u8; 16],
+    actor: Actor,
+    details: Option<&str>,
+    now: UnixMillis,
+) -> Result<()> {
     let (user, via, grant) = match actor {
         Actor::HostLocal => (None, 0u8, None),
         Actor::Credential(user) => (Some(user), 1, None),
         Actor::Session(user) => (Some(user), 2, None),
         Actor::OAuth(user, grant) => (Some(user), 3, Some(grant)),
+        Actor::ActionsRun(user) => (Some(user), 4, None),
     };
     tx.prepare_cached(
         "INSERT INTO operation_audit(seq, at_ms, tenant_id, action, target, actor_user_id, via,
-            grant_id, client_id)
+            grant_id, client_id, details)
          VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM operation_audit WHERE tenant_id = ?2),
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-            (SELECT client_id FROM oauth_grants WHERE id = ?7))",
+            (SELECT client_id FROM oauth_grants WHERE id = ?7), ?8)",
     )?
     .execute(params![
         now.0,
@@ -63,6 +83,7 @@ pub fn record(
         user.as_ref().map(UserId::as_bytes),
         via,
         grant.as_ref().map(GrantId::as_bytes),
+        details,
     ])?;
     Ok(())
 }
@@ -81,7 +102,7 @@ pub fn page(
     limit: u32,
 ) -> Result<Vec<(i64, Record)>> {
     let mut statement = conn.prepare_cached(
-        "SELECT at_ms, action, target, actor_user_id, via, grant_id, client_id, seq
+        "SELECT at_ms, action, target, actor_user_id, via, grant_id, client_id, seq, details
          FROM operation_audit WHERE tenant_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
     )?;
     let rows = statement.query_map(
@@ -96,18 +117,22 @@ pub fn page(
                 r.get::<_, Option<[u8; 16]>>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         },
     )?;
     let mut records = Vec::new();
     for row in rows {
-        let (at, action, target, user, via, grant, client, seq) = row?;
+        let (at, action, target, user, via, grant, client, seq, details) = row?;
         let action = match action {
             1 => Action::CancelRun,
             2 => Action::CancelJob,
             3 => Action::RerunJob,
             4 => Action::ApproveJob,
             5 => Action::RefuseJob,
+            6 => Action::OpenImport,
+            7 => Action::EndImport,
+            8 => Action::DeliverImport,
             _ => return Err(Error::Corrupt("operation_audit.action")),
         };
         let user = user
@@ -121,6 +146,7 @@ pub fn page(
                 user,
                 GrantId::from_bytes(grant).map_err(|_| Error::Corrupt("operation_audit.grant"))?,
             ),
+            (4, Some(user), None) => Actor::ActionsRun(user),
             _ => return Err(Error::Corrupt("operation_audit.via")),
         };
         records.push((
@@ -131,6 +157,7 @@ pub fn page(
                 target,
                 actor,
                 client,
+                details,
             },
         ));
     }

@@ -50,7 +50,7 @@ fn purge_expired(store: &Store, batch: u32) -> bool {
     let wall = UnixMillis::now();
     // Idempotency keys are stamped by the deadline clock, so their TTL is judged on it.
     let steady = UnixMillis::steady();
-    let purges: [(&str, Purge, UnixMillis); 15] = [
+    let purges: [(&str, Purge, UnixMillis); 16] = [
         ("setup", setup::purge, wall),
         ("github_app_states", sentinel_store::github_app::purge, wall),
         ("oauth", sentinel_store::oauth::purge_expired, wall),
@@ -82,6 +82,11 @@ fn purge_expired(store: &Store, batch: u32) -> bool {
             "schedule_occurrences",
             sentinel_store::schedule::purge,
             UnixMillis(wall.0 - sentinel_store::schedule::OCCURRENCE_RETENTION_MS),
+        ),
+        (
+            "actions_imports",
+            sentinel_store::actions_imports::purge,
+            UnixMillis(wall.0 - sentinel_store::actions_imports::RETENTION_MS),
         ),
         ("deliveries", purge_deliveries, wall),
         ("github_receipts", purge_receipts, wall),

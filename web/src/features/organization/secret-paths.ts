@@ -5,6 +5,9 @@ const tenant = (slug: string) => `/api/v1/tenants/${encodeURIComponent(slug)}`;
 /** `repo` null: the secret is the whole organization's. */
 export const secretPath = (slug: string, name: string, repo: string | null, rest = "") => `${tenant(slug)}/secrets/${name}${rest}${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`;
 
+/** What workflow runs bring from GitHub Actions: all of a repository's imports, or one. */
+export const importsPath = (slug: string, repo: string, id?: string, part?: "commit") => `${tenant(slug)}/secrets/actions-imports${id ? `/${id}` : ""}${part ? `/${part}` : ""}?repo=${encodeURIComponent(repo)}`;
+
 export const bindingPath = (slug: string, repo: string, { name, job, step }: Pick<SecretBinding, "name" | "job" | "step">) =>
   `${tenant(slug)}/secret-bindings/${name}?${new URLSearchParams({ repo, ...(job ? { job } : null), ...(step ? { step } : null) })}`;
 

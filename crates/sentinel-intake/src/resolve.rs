@@ -20,7 +20,7 @@ use sentinel_pipeline::{
     permissions::{Access, Scope},
 };
 use sentinel_store::{
-    Error as StoreError, Store,
+    Error as StoreError, Store, actions_imports,
     intake::{self, Delivery, MergeDelivery, PrDelivery},
     overview,
     provenance::Provenance,
@@ -2025,6 +2025,10 @@ impl Resolver {
         };
         let gone = sentinel_protocol::intake::is_zero_sha(new_sha);
         match delivery.event.as_str() {
+            // Sentinel made that branch for an hour: removing it is nobody's wish to clean something up.
+            _ if gone && actions_imports::is_branch(ref_name) => {
+                Err(Outcome::Ignored("ref_deleted"))
+            }
             "push" | "ref_update" if gone => Ok(Plan {
                 kind: EventKind::Delete,
                 policy_ref: ref_name.clone(),

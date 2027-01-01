@@ -2376,21 +2376,22 @@
       "repo": null,
       "secrets": [
         {
+          "actions_run": null,
           "active": true,
           "approval": "none",
-          "created_ms": 1798525169527,
-          "id": "sec_e362af46-9b6d-406e-a1cb-6ddb4954d9bf",
+          "created_ms": 1798818500359,
+          "id": "sec_17e14397-28e9-4033-9327-1d1a3f04a4e8",
           "last_used_ms": null,
           "name": "NPM_TOKEN",
           "repo": null,
           "repositories": "chosen",
-          "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2",
+          "tenant": "tnt_aa35cf3a-e108-4eb2-a83d-33cdd4e60fd2",
           "updated_by": "Root Admin",
-          "updated_ms": 1798525169527,
+          "updated_ms": 1798818500359,
           "version": 1
         }
       ],
-      "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2"
+      "tenant": "tnt_aa35cf3a-e108-4eb2-a83d-33cdd4e60fd2"
     },
     "module": "administration",
     "request": "/tenants/acme/secrets",
@@ -2399,28 +2400,88 @@
   {
     "answer": {
       "next": null,
-      "repo": "rep_1121673c-370b-441a-8b9a-8905c51c9e30",
+      "repo": "rep_81331886-4156-4c81-8a84-89a73b9902d6",
       "secrets": [
         {
+          "actions_run": null,
           "active": true,
           "approval": "none",
-          "created_ms": 1798525169524,
-          "id": "sec_3e6935d9-e740-4c06-b131-66f8220fc40c",
+          "created_ms": 1798818500354,
+          "id": "sec_839fd0d3-f850-4600-a6ce-e2b1e37c7796",
           "last_used_ms": null,
           "name": "DEPLOY_TOKEN",
-          "repo": "rep_1121673c-370b-441a-8b9a-8905c51c9e30",
+          "repo": "rep_81331886-4156-4c81-8a84-89a73b9902d6",
           "repositories": null,
-          "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2",
+          "tenant": "tnt_aa35cf3a-e108-4eb2-a83d-33cdd4e60fd2",
           "updated_by": "Root Admin",
-          "updated_ms": 1798525169524,
+          "updated_ms": 1798818500354,
           "version": 1
         }
       ],
-      "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2"
+      "tenant": "tnt_aa35cf3a-e108-4eb2-a83d-33cdd4e60fd2"
     },
     "module": "administration",
     "request": "/tenants/acme/secrets?repo={repository}",
     "type": "Secrets"
+  },
+  {
+    "answer": {
+      "github_id": null,
+      "imports": [
+        {
+          "bind": true,
+          "branch": "sentinel-import-0123456789abcdef",
+          "commit": null,
+          "delivered": null,
+          "environment": null,
+          "expires_ms": 1798828502248,
+          "id": "imp_ffbd15de-aa33-45b5-afe5-31d5613cee21",
+          "names": [
+            "A"
+          ],
+          "opened_by": "Dana",
+          "opened_ms": 1798824902248,
+          "replace": false,
+          "runner": null,
+          "state": "open"
+        },
+        {
+          "bind": true,
+          "branch": "sentinel-import-0123456789abcdef",
+          "commit": "1111111111111111111111111111111111111111",
+          "delivered": {
+            "at_ms": 1798824902248,
+            "attempt": 1,
+            "names": [
+              {
+                "message": "stored",
+                "name": "A",
+                "result": "stored"
+              }
+            ],
+            "run": "9001"
+          },
+          "environment": "production",
+          "expires_ms": 1798828502248,
+          "id": "imp_1a253431-f5f4-4e30-8a81-972ff78f7e11",
+          "names": [
+            "A"
+          ],
+          "opened_by": "Dana",
+          "opened_ms": 1798824902248,
+          "replace": false,
+          "runner": "self-hosted",
+          "state": "delivered"
+        }
+      ],
+      "refused": {
+        "message": "this repository is not connected through a GitHub App, so nothing proves that a workflow run is its own; connect it under Add repositories, or store the values with sentinel secret import --env-file",
+        "reason": "not_connected"
+      }
+    },
+    "module": "administration",
+    "request": "/tenants/acme/secrets/actions-imports?repo={repository}",
+    "type": "ActionsImports"
   },
   {
     "answer": {
@@ -2611,12 +2672,29 @@
       "events": [
         {
           "action": "rerun_job",
-          "actor": "usr_6f9a6b73-0a91-447b-9a23-60a09bed2392",
-          "at_ms": 1798503945681,
+          "actor": "usr_b946d076-ed27-4337-b65c-bfa47b04d823",
+          "at_ms": 1798824902429,
           "client": null,
-          "seq": 1,
-          "target": "job_451d777e-0f2a-4ee0-9857-830fc77b7ed5",
+          "details": null,
+          "seq": 2,
+          "target": "job_65ecdc90-b139-4e98-936c-692a83cbd0f1",
           "via": "credential"
+        },
+        {
+          "action": "deliver_import",
+          "actor": "usr_ff9a29f5-d938-40dd-8a1a-490d023c6331",
+          "at_ms": 1798824902248,
+          "client": null,
+          "details": {
+            "names": [
+              "A"
+            ],
+            "repository": "app",
+            "run": "9001"
+          },
+          "seq": 1,
+          "target": "imp_ec034be6-1983-4dc9-b334-cd38993ebeee",
+          "via": "actions_run"
         }
       ],
       "next": null

@@ -174,9 +174,72 @@ fn fill(store: &Store, dir: &std::path::Path) {
             crate::windows_images::ask(tx, local, Some(root), worker, false, NOW)?;
             let level = Level::Repo(tenant, repo);
             shorter::wait(tx, &local, level, Kind::Logs, Some(86_400_000), NOW)?;
-            Ok(())
+            fill_imports(tx, owner, tenant, &key)
         })
         .unwrap();
+}
+
+/// A repository of a GitHub App, with an import from GitHub Actions that brought a secret and one that is open.
+fn fill_imports(
+    tx: &rusqlite::Transaction<'_>,
+    owner: Principal,
+    tenant: TenantId,
+    key: &Key,
+) -> crate::Result<()> {
+    use crate::{actions_imports as imports, forge_repos, github_app, sources_forge};
+    use sentinel_core::{RunnerPermissions, WritePermissions};
+    let installation = sources_forge::refresh(
+        tx,
+        sources_forge::Snapshot {
+            app: github_app::stand_in(tx)?,
+            external_id: 42,
+            account_id: 73,
+            login: "acme-inc",
+            personal: false,
+            suspended: false,
+            permissions_valid: true,
+            runner: RunnerPermissions::NONE,
+            write: WritePermissions::grants(true, true, false),
+            expected: 0,
+        },
+        NOW,
+    )?;
+    crate::registration::bind_installation_trusted(tx, installation, tenant, NOW)?;
+    let site = forge_repos::Seen {
+        id: 74,
+        name: "site".into(),
+        remote: "https://github.com/acme-inc/site.git".into(),
+        default_branch: Some("main".into()),
+        archived: false,
+    };
+    let authority = Authority::credential(owner);
+    let added = forge_repos::add(tx, authority, tenant, installation, &[site], NOW)?;
+    let opening = imports::Opening {
+        names: vec!["DEPLOY_KEY".into()],
+        environment: Some("production".into()),
+        runner: None,
+        replace: false,
+        bind: true,
+    };
+    let (repo, actor) = (added[0].repo, crate::operations::Actor::Session(owner.user));
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let open = || {
+        let import = imports::open(tx, owner, actor, repo, &opening, NOW)?.unwrap();
+        imports::pin(tx, owner, repo, import.id, commit, NOW)
+    };
+    let import = open()?;
+    let claims = imports::Claims {
+        audience: &import.audience,
+        git_ref: &format!("refs/heads/{}", import.branch),
+        commit,
+        workflow_commit: commit,
+        repository: 74,
+        owner: 73,
+        run: 9_001,
+        attempt: 1,
+    };
+    imports::deliver(tx, &claims, &[("DEPLOY_KEY", b"a made-up key")], key, NOW)?.unwrap();
+    open().map(drop)
 }
 
 /// Each table with its columns.
@@ -281,6 +344,8 @@ fn an_upgrade_keeps_every_row_even_of_a_table_it_rebuilds() {
         "retention_changes",
         "github_commits",
         "windows_key",
+        "actions_imports",
+        "secret_versions",
     ] {
         let filled = before
             .iter()
