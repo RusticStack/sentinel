@@ -12,7 +12,7 @@ import { RunRow } from "@/features/feed/row";
 import { titleOf } from "@/features/runs/names";
 import { bytes, clock, count, duration, percent, refName, words } from "@/lib/format";
 import { capital, inWords } from "@/lib/in-words";
-import { organizationHref, workerHref, workersHref } from "@/lib/places";
+import { organizationHref, platformHref, workerHref, workersHref } from "@/lib/places";
 import { jobHref, repositoryHref, runHref } from "@/lib/routes";
 import { standsWords, stateLabel } from "@/lib/states";
 import { by } from "./by";
@@ -72,6 +72,10 @@ function lineOf(need: Exclude<Need, { kind: "failed"; run: RunSummary }>, at: nu
     }
     case "outdated":
       return { mark: "warning", title: `${capital(inWords(need.count))} ${need.count === 1 ? "worker runs" : "workers run"} another version than the controller`, line: "The page about workers has the command that updates them", href: workersHref() };
+    case "release":
+      return need.failed
+        ? { mark: "warning", title: `The update to Sentinel ${need.version} failed`, line: "The version before runs again", href: platformHref("updates") }
+        : { mark: "warning", title: `Sentinel ${need.version} can be installed`, line: "What is new in it, and the button that installs it", href: platformHref("updates") };
     case "storage": {
       const { organization, care } = need;
       return {

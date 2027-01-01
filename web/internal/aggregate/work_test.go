@@ -124,6 +124,25 @@ func TestWhatAnAdministratorHasToPutRight(t *testing.T) {
 	}
 }
 
+func TestAReleaseIsToldOfUntilSomebodyInstallsIt(t *testing.T) {
+	upstream := office()
+	front := serve(t, upstream, "")
+	for _, one := range []struct{ answer, newer, failed string }{
+		{`{"mode":"tell","newest":{"version":"2.0.0","is_newer":true},"running":null,"last":null}`, "2.0.0", ""},
+		{`{"mode":"tell","newest":{"version":"2.0.0","is_newer":false},"last":{"version":"2.0.0","phase":"done"}}`, "", ""},
+		{`{"mode":"tell","newest":{"version":"2.0.0","is_newer":true,"avoided":true},"last":{"version":"2.0.0","phase":"failed"}}`, "", "2.0.0"},
+		{`{"mode":"tell","newest":{"version":"2.0.0","is_newer":true},"running":{"version":"2.0.0"}}`, "", ""},
+		{`{"mode":"auto","newest":{"version":"2.0.0","is_newer":true}}`, "", ""},
+		{`{"mode":"off","newest":null}`, "", ""},
+	} {
+		upstream.answers["/api/v1/admin/updates"] = one.answer
+		_, all, _ := ask(t, front.URL+"/work?of=updates", nil)
+		if got := value(t, all["updates"]); got["newer"] != one.newer || got["failed"] != one.failed {
+			t.Errorf("%s: %v", one.answer, got)
+		}
+	}
+}
+
 func TestASlugCannotReachAnotherParameter(t *testing.T) {
 	upstream := office()
 	front := serve(t, upstream, "")

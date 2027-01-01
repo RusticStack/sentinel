@@ -331,6 +331,7 @@ export interface PlatformSettings {
   auto_join: string[];
   runners: { classes: string[]; group_id: number };
   backup: { interval_secs: number; keep: number };
+  updates: Pick<Updates, "mode" | "from_hour" | "to_hour">;
   storage: {
     /** 0 is no limit. */
     quota_bytes: number;
@@ -614,4 +615,45 @@ export interface WindowsImage {
   said_ms: number;
   /** One that has not ended. */
   activation: { by: string | null; asked_ms: number; /** Whether the worker has the key. */ given: boolean } | null;
+}
+
+/** New releases of Sentinel, and how far this installation is with them. */
+export interface Updates {
+  installed: string;
+  mode: "off" | "tell" | "auto";
+  /** In the time of the controller's machine, for `auto`. The same hour twice is any hour. */
+  from_hour: number;
+  to_hour: number;
+  /** What that machine's clock says, as "14:05". */
+  clock: string | null;
+  newest: {
+    version: string;
+    notes: string;
+    published_ms: number | null;
+    page: string | null;
+    is_newer: boolean;
+    /** It did not come up here, or somebody went back from it: it is not installed unasked. */
+    avoided: boolean;
+  } | null;
+  checked_ms: number | null;
+  check_error: string | null;
+  checking: boolean;
+  running: { version: string; by: string | null; since_ms: number; phase: "waiting" | "checking" | "downloading" | "installing" } | null;
+  last: { version: string; phase: "done" | "refused" | "failed"; ended_ms: number; message: string } | null;
+  /** The machine has what updates it. */
+  able: boolean;
+  /** The workers can check what this controller would give them. */
+  workers_follow: boolean;
+  command: string;
+  workers_command: string;
+  workers: WorkerUpdate[];
+}
+
+export interface WorkerUpdate {
+  id: string;
+  name: string;
+  version: string | null;
+  state: "current" | "waits" | "drains" | "updates" | "failed" | "later" | "by_hand" | "unknown";
+  detail: string | null;
+  connected: boolean;
 }

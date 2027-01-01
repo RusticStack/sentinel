@@ -89,6 +89,13 @@ test("the sentence never says that all is well when something was not read", () 
   assert.equal(sentenceOf([], null, true), "Not everything could be read");
 });
 
+test("a release to install, and one that did not come up, are told of", () => {
+  const needs = (newer: string, failed: string) => needsOf(work({ updates: { ok: true, value: { newer, failed } } })).map((need) => need.kind === "release" && [need.version, need.failed]);
+  assert.deepEqual(needs("", ""), []);
+  assert.deepEqual(needs("2.0.0", ""), [["2.0.0", false]]);
+  assert.deepEqual(needs("", "2.0.0"), [["2.0.0", true]]);
+});
+
 test("a few red branches do not hide the other kinds", () => {
   const need = (kind: string, key: string) => ({ kind, key }) as unknown as Need;
   const needs = [...["a", "b", "c", "d", "e", "f"].map((key) => need("failed", key)), need("stuck", "s"), need("storage", "t")];

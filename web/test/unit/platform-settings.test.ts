@@ -6,6 +6,7 @@ import { GIB } from "../../src/lib/amounts.ts";
 
 const defaults: Settings["defaults"] = {
   placement_order: "fastest",
+  updates: { mode: "tell", from_hour: 2, to_hour: 5 },
   source_destinations: [],
   auto_join: [],
   runners: { classes: [], group_id: 1 },
