@@ -46,6 +46,7 @@ import time
 import traceback
 import urllib.request
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -226,12 +227,12 @@ class Machine:
         command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
         # The host has other work: both machines together move less than 100 MB/s, past its page cache, because throttled
         # data in there holds up everybody's fsync, and their own flushes stay here. A reset loses what the machine had
-        # not written, with or without those. In memory a disk has no direct I/O and holds nobody up.
+        # not written, with or without those. Zeros, which `full` writes by the ten GiB, take no room. In memory a disk has no direct I/O and holds nobody up.
         in_memory = subprocess.run(["stat", "-f", "-c", "%T", self.dir], capture_output=True, text=True, check=True).stdout.strip() == "tmpfs"
         pace = "cache=unsafe" if in_memory else "cache.direct=on,cache.no-flush=on,throttling.bps-total=48000000,throttling.iops-total=2000"
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
-            "-drive", f"file={disk},if=virtio,discard=unmap,{pace}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            "-drive", f"file={disk},if=virtio,discard=unmap,detect-zeroes=unmap,{pace}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
             "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
@@ -406,10 +407,11 @@ class Proof:
             both = (self.work, self.record, base)
             self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (7081, 7081)], memory=1536 if self.args.tcg else 2560)
             # A job that names no resources takes 4 GiB, and that of `full` 8.
-            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if not self.args.tcg and (not self.args.only or "full" in self.args.only) else {"memory": 6144}))
+            full = not self.args.tcg and (not self.args.only or "full" in self.args.only)
+            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if full else {"memory": 6144}))
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "selinux", "beside", "stress", "near", "inside", "marked", "together", "journal", "kept", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
+                    for name in ("job", "selinux", "beside", "stress", "near", "inside", "marked", "together", "journal", "kept", "coolify", "network", "microvm", "full", "restart", "reboot", "weekly", "power", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -446,6 +448,17 @@ class Proof:
             # What the distribution does on its first boot ends by itself.
             machine.run("cloud-init status --wait >/dev/null 2>&1", timeout=600 * self.slow)
             say(f"{machine.name} answers {time.monotonic() - machine.started:.0f} s after its start")
+            # The upgrades that a distribution installs by itself, once a day, restart what uses a library they replace.
+            machine.run("sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer dnf-automatic.timer dnf-makecache.timer; sudo systemctl stop unattended-upgrades")
+            machine.ok(f"""sudo tee /usr/local/sbin/disk-wait >/dev/null <<'E'
+{self.DISK_WAIT}E
+sudo tee /etc/systemd/system/disk-wait.service >/dev/null <<'E'
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/disk-wait
+[Install]
+WantedBy=multi-user.target
+E
+sudo systemctl enable --quiet --now disk-wait""")
         self.system = self.server.ok("uname -r; systemctl --version | head -1; ldd --version 2>&1 | head -1; getenforce 2>/dev/null || true; systemd-detect-virt")
         self.show("a fresh machine, systemd as PID 1", self.server.ok("cat /proc/1/comm").strip() == "systemd", self.system)
         self.behind = self.args.proxy.removeprefix("coolify-") if self.args.proxy.startswith("coolify-") else None
@@ -1046,6 +1059,29 @@ $as run --rm --pull never --network none --security-opt label=level:{categories}
                   w.ok(f"sudo ls -lZ {data} {data}/registry-auth"))
         self.wait(running)
 
+    def restart(self):
+        """The controller stops and starts in order while a job runs, as an upgrade of a library makes it."""
+        count = json.dumps("for n in $(seq 60); do echo line $n of 60; sleep 1; done")
+        for kind in self.kinds():
+            run = self.push(self.pipeline(kind, "", count).replace("    steps:", self.SMALL + "    steps:"), f"a restart beside it, {kind}")
+            self.wait(run, ("running",))
+            before = self.retry(lambda: self.beginning(run), 60)
+            began = time.monotonic()
+            self.server.ok("sudo systemctl restart sentinel-server")
+            took = time.monotonic() - began
+            ended = self.wait(run, limit=180)
+            job, lines = ended["jobs"][0], re.findall(r"line (\d+) of 60", self.log(ended))
+            self.show(f"a job goes on while the controller restarts, and no line of it is lost, {kind}",
+                      ended["state"] == "passed" and lines == [str(n) for n in range(1, 61)] and job["attempt"] == before["attempt"],
+                      f"restarted in {took:.0f} s; {ended['state']}; {len(lines)} lines, {len(set(lines))} different; the same attempt: {job['attempt'] == before['attempt']}")
+
+    def beginning(self, run: str):
+        """The job of a run that has written its first lines and has more to write."""
+        seen = self.api.call("GET", f"/api/v1/runs/{run}")
+        if seen["jobs"][0]["state"] != "running" or "line 3 of" not in self.log(seen):
+            raise Failed(f"{run} is {seen['state']} and has not written yet")
+        return seen["jobs"][0]
+
     def reboot(self):
         s, w = self.server, self.worker
         finished = self.quick()
@@ -1181,6 +1217,9 @@ $as run --rm --pull never --network none --security-opt label=level:{categories}
             # One that the disk had before that stays. Podman makes the short link of a layer again when it is missing.
             older = not state["containers"] and state["links"] <= state["layers"] < first["layers"]
             self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or older), f"{facts}; with the jobs {busy}; after the start {state}")
+            if not same:
+                told = w.run("sudo journalctl -b --no-pager -o cat -u sentinel-worker | grep unwritten_images_removed")[1]
+                self.show(f"round {n}: the worker names the images it removed", "/busybox@sha256:" in told, told)
         ran = self.wait(self.push(pinned("echo it ran"), "after the last round"))
         self.show("a job after that", ran["state"] == "passed", self.ended(ran))
 
@@ -1483,6 +1522,9 @@ for group, most in seen.items():
     print("MiB at most in", group.rsplit("/", 1)[-1][:24], most)
 """
 
+    # In GiB. One cache may take a twentieth of the worker's disk, and the file system itself needs some of that.
+    FULL_CACHE = 7
+
     def full(self):
         """A guest whose memory is all in use while a step writes many times as much, on a slow disk."""
         w = self.worker
@@ -1669,6 +1711,33 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
         self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "350000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
 
+    # Since the start of the machine: when each second's write of 4 KiB was on its disk, and how long that took.
+    DISK_WAIT = """import os, time
+disk = os.open("/var/tmp/disk-wait", os.O_WRONLY | os.O_CREAT)
+with open("/run/disk-wait", "w", buffering=1) as told:
+    while True:
+        began = time.monotonic()
+        os.pwrite(disk, os.urandom(4096), 0)
+        os.fsync(disk)
+        told.write(f"{time.time():.0f} {time.monotonic() - began:.1f}\\n")
+        time.sleep(1)
+"""
+
+    def held_up(self, line: str) -> str | None:
+        """How long the disks of these machines, which have a limit, held a write when the line was written, if that is what it is about."""
+        late = {"write outcome unknown": 10, "write_ambiguous": 10, "peer stopped answering": 15}
+        wait, at = next((s for text, s in late.items() if text in line), None), re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", line)
+        if not wait or not at:
+            return None
+        at = datetime.fromisoformat(at[0] + "+00:00").timestamp()
+        for m in (self.server, self.worker):
+            for told in m.run("cat /run/disk-wait", quiet=True)[1].splitlines():
+                end, took = (float(n) for n in told.split())
+                # The write began before the one that gave up did, or while it waited.
+                if took >= wait / 2 and end - took < at < end + wait:
+                    return f"the disk of {m.name} held a write for {took} s then"
+        return None
+
     def kept(self):
         """The space of the worker's file system stays reserved, and what was lost comes back below a file system in use."""
         w, data = self.worker, "/var/lib/sentinel-worker"
@@ -1719,14 +1788,16 @@ done"""
         """What both machines write by themselves, for a reader to judge."""
         time.sleep(self.args.idle * 60)
         for m in (self.server, self.worker):
-            text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
+            text = m.ok("sudo journalctl -b --no-pager -o short-iso")
             (self.record / f"{m.name}.journal").write_text(text)
             loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -vE 'setup_required|cache_costly_hit' | tail -30; "
                          # The caches of these jobs save no work, and the worker is right to say so.
                          "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30; "
                          # Intended until somebody has set the controller up, and not after that.
                          f"sudo journalctl -b --no-pager -o short-iso --since @{self.set_up} -u 'sentinel*' | grep setup_required")[1]
-            self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
+            lines = [line for line in loud.splitlines() if line.strip() and line != "-- No entries --"]
+            told = [f"{line} ({self.held_up(line) or 'nothing explains it'})" for line in lines]
+            self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning but of a disk that stood still", not any("nothing explains it" in line for line in told), "; ".join(told) or "none")
 
     # "keep" copies the database, "compare" counts what the copy has and the database does not: nothing of these may go.
     DATABASE = """import contextlib, json, os, sqlite3, sys
