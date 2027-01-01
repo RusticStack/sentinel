@@ -2802,7 +2802,6 @@ fn withdraw(job: &Job, cache_root: &Path) {
     }
 }
 
-/// How what a job left is put away.
 struct PutAway<'a> {
     report: &'a dyn Report,
     cancel: &'a Cancel,
@@ -3328,11 +3327,9 @@ fn offer_caches(
     }
 }
 
-/// I04's sandbox-free gate: declared outputs and finalizers through a real shell.
 #[cfg(all(test, target_os = "linux"))]
 #[path = "attempt/output_provisioning.rs"]
 mod output_provisioning;
-/// One canary through bind, deliver, stage, run, log, diagnostic and teardown.
 #[cfg(all(test, target_os = "linux"))]
 #[path = "attempt/secret_provisioning.rs"]
 mod secret_provisioning;
@@ -3917,7 +3914,6 @@ mod tests {
         ) {
             self.costly.lock().unwrap().push((name.to_owned(), costly));
         }
-        /// Takes one artifact of a job this attempt needs from the controller, writing it through `sink`.
         fn fetch_handoff(
             &self,
             _attempt: AttemptId,

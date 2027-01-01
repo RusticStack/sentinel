@@ -238,7 +238,7 @@ pub fn record_refused(
     )
 }
 
-/// The bound the `artifacts.failure` column keeps and the trigger that follows it repeats.
+/// The bound of the `artifacts.failure` column.
 pub const MAX_FAILURE_BYTES: usize = 512;
 
 /// [`record`], under the artifact's declared class: `None` takes the deployment's default class.
@@ -379,7 +379,6 @@ pub fn run_upload_exists(conn: &Connection, run: RunId, name: &str) -> Result<bo
         })?)
 }
 
-/// What is recorded of one artifact of an attempt.
 pub fn state(conn: &Connection, attempt: AttemptId, name: &str) -> Result<Option<State>> {
     conn.prepare_cached("SELECT state_code FROM artifacts WHERE attempt_id = ?1 AND name = ?2")?
         .query_row(params![attempt.as_bytes().as_slice(), name], |r| r.get(0))

@@ -36,7 +36,7 @@ mod process;
 mod pull_error;
 #[cfg(target_os = "linux")]
 pub mod quota;
-/// A step's output callback: the log path and tests take it.
+/// A step's output callback, public for the tests that read it.
 #[cfg(target_os = "linux")]
 pub use process::Sink as OutputSink;
 #[cfg(target_os = "linux")]

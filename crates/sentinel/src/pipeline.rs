@@ -30,7 +30,6 @@ pub fn run_with(file: &Path, explain: bool, output: Output) -> ExitCode {
         }
         ExitCode::from(1)
     };
-    // Bound the read itself: device, FIFO and procfs files report length 0, and files can grow after a size check.
     let text = match bounded::text(file, MAX_PIPELINE_FILE_BYTES as u64) {
         Ok(t) => t,
         Err(ReadError::TooLarge { limit }) => {

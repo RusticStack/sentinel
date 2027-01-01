@@ -11,8 +11,8 @@
 #   podman build --format docker -f examples/Containerfile.web -t localhost/sentinel-web:<version> .
 #
 # `pnpm install --frozen-lockfile` is what ties the dependencies to the tag
-# (pnpm-lock.yaml). NODE is an exact tag pinned to the multi-platform index digest
-# resolved on the verification host, and so is GO. PNPM is the version in web/package.json's
+# (pnpm-lock.yaml). NODE is an exact tag pinned to the multi-platform index digest,
+# and so is GO. PNPM is the version in web/package.json's
 # `packageManager`. See docs/deployment.md#container-examples.
 ARG NODE=docker.io/library/node:26.15.1-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 ARG GO=docker.io/library/golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50

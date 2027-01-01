@@ -98,7 +98,7 @@ impl Pending {
     }
 
     /// Record that `ip` authenticated a worker. Returns the key to persist when the store should hear
-    /// of it (first sight, or not written for an hour).
+    /// of it: at first sight, and again after `KNOWN_PERSIST_EVERY`.
     pub fn vouch(&self, ip: IpAddr, now: Instant) -> Option<[u8; 16]> {
         let key = source_key(ip);
         let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
@@ -170,7 +170,7 @@ pub const FDS_PER_SESSION: usize = 2;
 /// `MAX_OPEN_WRITERS` writers open and `MAX_SESSIONS` does not exceed it, so one pair per session bounds them all.
 pub const LOG_FDS_PER_SESSION: usize = 2;
 /// Descriptors outside any session: standard streams, the link and API listeners, the API's connection pool
-/// (`CONNECTIONS` is 64), the database files, the object and log directories and a margin
+/// (`sentinel_api::CONNECTIONS`), the database files, the object and log directories and a margin
 /// for outbound sockets (GitHub, mail, S3, checks).
 pub const FD_BASE: usize = 192;
 /// Fewer sessions than this is not a controller worth starting: refuse with a message instead.

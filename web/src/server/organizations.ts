@@ -38,25 +38,6 @@ export const repositoriesOf = cache(async (slug: string): Promise<RepositoryList
   return { repositories, fault, complete };
 });
 
-/** The reader's organizations, or the one asked for. A slug that is not theirs is still asked: the controller decides. */
-export async function chosenOrganizations(asked: string | string[] | undefined): Promise<{ all: Tenant[]; chosen: string[]; one: string | undefined }> {
-  const current = await session();
-  const all = current.ok ? current.value.tenants : [];
-  const one = typeof asked === "string" && /^[a-z0-9-]{1,63}$/.test(asked) ? asked : undefined;
-  return { all, chosen: one ? [one] : all.map(({ slug }) => slug), one };
-}
-
-/** Every repository the reader may open, as `organization/repository`. */
-export async function allRepositories(): Promise<{ names: string[]; complete: boolean }> {
-  const current = await session();
-  if (!current.ok) return { names: [], complete: false };
-  const lists = await Promise.all(current.value.tenants.map(async ({ slug }) => ({ slug, ...(await repositoriesOf(slug)) })));
-  return {
-    names: lists.flatMap(({ slug, repositories }) => repositories.map(({ name }) => `${slug}/${name}`)),
-    complete: lists.every(({ complete }) => complete),
-  };
-}
-
 /** The organization a page is about; the frame around the page and the page itself share one read. */
 export const organization = cache(async (slug: string): Promise<Loaded<Organization>> => required(await read<Organization>(`${tenantPath(slug)}/settings`)));
 

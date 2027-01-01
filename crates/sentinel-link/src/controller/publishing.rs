@@ -12,8 +12,6 @@ use sentinel_store::{
 use super::Inner;
 use crate::session::ArtifactCode;
 
-/// The remote store's budget when none is configured: a tenth of the data file system, from 1 GiB up to the
-/// maximum every storage budget shares.
 /// The refusal an operator reads on the artifact row: what the tenant stores, the line it crossed, the bytes the
 /// publication would have added and where the bytes already are. Bounded by `artifacts::MAX_FAILURE_BYTES`.
 pub(super) fn quota_refusal(

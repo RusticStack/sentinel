@@ -39,7 +39,7 @@ use super::{
 
 const DEFAULT_BUDGET: usize = 8 << 10;
 const MAX_BUDGET: usize = 64 << 10;
-/// With no `budget` the whole body, not only its text, stays within the plan's 8 KiB failure view.
+/// With no `budget` this bounds the whole body, not only its text.
 const DEFAULT_BODY_BYTES: usize = 8 << 10;
 /// A capped diagnostic message keeps at least its first bytes, where Go, Cargo and JUnit put the assertion.
 const KEPT_MESSAGE_BYTES: usize = 256;

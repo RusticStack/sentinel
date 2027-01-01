@@ -837,7 +837,7 @@ fn a_line_is_found_in_the_frame_holding_its_first_byte() {
 }
 
 /// Every line of a log whose frames cut lines anywhere resolves to the frame a byte-by-byte model names, across
-/// the index's checkpoints (a line checkpoint every 64 frames and at each step change).
+/// the index's checkpoints (a line checkpoint every `INDEX_EVERY` frames and at each step change).
 #[test]
 fn every_line_resolves_like_a_byte_model_across_checkpoints() {
     let temp = tempfile::tempdir().unwrap();

@@ -25,7 +25,6 @@ pub const OUTPUTS_EXTENSION: &str = "outputs";
 /// Extension of the directory with the kernel's scratch space of an attempt's overlay mounts (`<attempt>.overlays`).
 pub const OVERLAYS_EXTENSION: &str = "overlays";
 
-/// The job `/tmp` directory that belongs to the workspace at `workspace`.
 pub fn tmp_beside(workspace: &Path) -> PathBuf {
     workspace.with_extension(TMP_EXTENSION)
 }
@@ -131,7 +130,6 @@ pub fn remove_attempt_dirs(workspace: &Path) -> Result<()> {
     tmp.and(outputs).and(overlays)
 }
 
-/// What one pass over the leftovers did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Reaped {
     pub removed: usize,
@@ -139,7 +137,7 @@ pub struct Reaped {
     pub failed: Vec<(AttemptId, String)>,
 }
 
-/// Removes the workspaces and job `/tmp` directories left under `root` by attempts that `is_active` does not
+/// Removes the workspaces and the directories beside them left under `root` by attempts that `is_active` does not
 /// name. The directory is listed before `is_active` is asked about each attempt: an attempt creates its
 /// workspace only after it is registered as active and is unregistered only after its own cleanup, so an
 /// attempt that is not active when asked has nothing in progress, whatever the listing saw.

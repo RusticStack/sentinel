@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Records what the G08 fixtures' post-receive hooks deliver.
+"""Records what the Git fixtures' post-receive hooks deliver.
 
 The fixtures configure the shipped hook with an intake URL on this listener, so a push exercises
 the hook's real path (`curl`, spool, delivery id) with no controller involved. Every request is

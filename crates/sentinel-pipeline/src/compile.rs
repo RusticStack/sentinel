@@ -36,8 +36,8 @@ impl CompiledPipeline {
     }
 }
 
-/// The aggregate check of a document that declares no named pipelines. Branch protection rules name it.
 pub const AGGREGATE_PREFIX: &str = "sentinel / ";
+/// The aggregate check of a document that declares no named pipelines. Branch protection rules name it.
 pub const DEFAULT_AGGREGATE: &str = "sentinel / ci";
 
 pub fn aggregate_check_name(pipeline: Option<&str>) -> String {
@@ -422,8 +422,8 @@ pub fn compile_document(document: Document) -> Result<Vec<CompiledPipeline>, Com
 /// document makes itself, between a named pipeline's aggregate and another pipeline's job, or
 /// between the unnamed pipeline's `sentinel / ci` and a pipeline named `ci`.
 fn check_identities(pipelines: &[CompiledPipeline]) -> Result<(), CompileError> {
-    // The unnamed pipeline keeps the names it has always published, its own aggregate included: a
-    // document that compiled before this schema reads the same way, so nothing it declared moves.
+    // The jobs of the unnamed pipeline may share its aggregate's name, as those of a named one may: only names of two
+    // pipelines collide.
     let mut seen: Vec<(String, Option<String>, String)> = Vec::new();
     let mut record = |name: String,
                       pipeline: Option<&str>,

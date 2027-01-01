@@ -56,7 +56,9 @@ env_file=.env
 # no limit on writing holds, so the memory has to hold the largest link: that of the release takes more than 3 GB. How much may
 # wait to be written follows from the memory.
 # `own` is the size of the runs' own file system in GiB, `keep` what has to stay free beside it, `write` the MB a second
-# it takes from the runs, `write_containers` those it takes from what they start in containers and microVMs (what the worker there may write comes on top; kvm compiles nothing, so most of it goes to the microVMs), and `watch` the milliseconds that 99 of 100 fsyncs of the machine have to stay below.
+# it takes from the runs, `write_containers` those it takes from what they start in containers and microVMs (what the
+# worker there may write comes on top; kvm compiles nothing, so most of it goes to the microVMs), and `watch` the
+# milliseconds that 99 of 100 fsyncs of the machine have to stay below.
 # On kvm 12 to 23 are the second threads of 0 to 11. Two processors cannot be divided by naming them.
 own= keep= write= write_containers= watch=
 case $host in

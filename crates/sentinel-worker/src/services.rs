@@ -816,7 +816,6 @@ fn whole_lines(output: &[u8]) -> &[u8] {
         .map_or(&[], |(_, rest)| rest)
 }
 
-/// What became of a service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Ended { code: String, out_of_memory: bool },

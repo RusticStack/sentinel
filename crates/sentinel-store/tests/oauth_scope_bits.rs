@@ -137,7 +137,7 @@ fn a_grant_carries_artifacts_write_through_the_code_grant_and_its_refresh_chain(
         wanted,
         "the rotated access token keeps artifacts:write"
     );
-    // A refresh may still narrow it away, which is the one direction the column bound never gated.
+    // A refresh may still narrow it away.
     let narrowed = oauth::refresh(
         &store,
         CLI_CLIENT_ID,
@@ -190,7 +190,7 @@ fn a_device_authorization_carries_artifacts_write_from_start_to_access_token() {
     assert_eq!(rotated.scopes, wanted);
 }
 
-/// The widened column admits the bit; the client cap still decides who may hold it.
+/// The column admits the bit; the client cap decides who may hold it.
 #[test]
 fn a_client_capped_one_bit_narrower_is_refused_artifacts_write() {
     let (_dir, store, i) = fixture();
@@ -224,7 +224,7 @@ fn a_client_capped_one_bit_narrower_is_refused_artifacts_write() {
         "a cap without the bit refuses the code"
     );
 
-    // The same client may hold it once an operator widens the cap, which the column now stores.
+    // The same client may hold it once an operator widens the cap.
     store
         .writer()
         .write(move |tx| {

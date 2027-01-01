@@ -152,7 +152,6 @@ pub fn killed() {
     }
 }
 
-/// A child of the agent was reaped.
 pub fn reaped(pid: i32) {
     let _ = PID.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
 }

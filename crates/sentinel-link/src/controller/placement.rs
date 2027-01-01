@@ -773,8 +773,7 @@ mod tests {
     }
 
     /// The ordering step of one placement round (the sort key of every free worker, then the sort) at
-    /// the fleet size of `tests/fleet_sessions.rs`. Ignored because it measures time:
-    /// `cargo test --release -p sentinel-link --lib ranking_cost -- --ignored --nocapture`.
+    /// the fleet size of `tests/fleet_sessions.rs`. Ignored because it measures time.
     #[test]
     #[ignore = "ordering cost: cargo test --release -p sentinel-link --lib ranking_cost -- --ignored --nocapture"]
     fn ranking_cost_stays_microseconds_for_a_hundred_and_a_thousand_workers() {

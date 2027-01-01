@@ -4096,7 +4096,18 @@ fn secret_bindings_allowlists_and_revocation_are_served_over_http() {
     assert_eq!(
         put(
             "/api/v1/tenants/acme/secrets/OWN2?repo=widget",
-            b"x",
+            b"xyz",
+            "w0",
+            "0"
+        )
+        .0,
+        400,
+        "no job would get a value that cannot be hidden in logs"
+    );
+    assert_eq!(
+        put(
+            "/api/v1/tenants/acme/secrets/OWN2?repo=widget",
+            b"long",
             "w1",
             "0"
         )
@@ -4572,7 +4583,7 @@ fn mcp_artifact_tools_ask_every_http_session_for_artifacts_read() {
             ],
         )
     };
-    // A registered MCP client may hold no scope outside `Scopes::MCP`, which now carries `artifacts:read`: the widest
+    // A registered MCP client may hold no scope outside `Scopes::MCP`, which carries `artifacts:read`: the widest
     // session reaches every artifact tool, and a session narrowed to the MCP default is refused each of them with the
     // challenge that names what it needs.
     let widest = mcp_session(&d, "artifact-mcp-widest", Scopes::MCP);

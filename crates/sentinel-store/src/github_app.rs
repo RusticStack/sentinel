@@ -178,7 +178,7 @@ pub fn spend(
     Ok(Ok(Spent { app, tenant }))
 }
 
-/// Audits a refused state, at most five rows per account in ten seconds so a client repeating
+/// Audits a refused state, only so many rows per account and window, so a client repeating
 /// a bad state cannot grow the log without bound.
 pub fn audit_refusal(
     tx: &Transaction<'_>,
@@ -665,7 +665,7 @@ pub fn linked_github_id(
         .transpose()
 }
 
-/// Whether `tenant` is a personal namespace (`Some(true)`), an organization or absent.
+/// Whether `tenant` is a personal namespace and not an organization; `NotFound` when it is absent or suspended.
 pub fn tenant_is_personal(conn: &Connection, tenant: TenantId) -> Result<bool> {
     let kind: i64 = conn
         .prepare_cached("SELECT kind FROM tenants WHERE id = ?1 AND active = 1")?
@@ -781,7 +781,7 @@ pub fn is_expected(
 }
 
 /// The App of tests that only need installations to have one: shared, with an id that never changes and a key that does
-/// not open. Built only with the `test-support` feature, which dev-dependencies enable and no shipped binary does.
+/// not open.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn stand_in(conn: &Connection) -> Result<GithubAppId> {

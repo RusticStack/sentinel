@@ -432,7 +432,7 @@ impl Controller {
         let waker = listener.try_clone()?;
         let pending = admission::Pending::default();
         let wall = UnixMillis::now().0;
-        // A failed read leaves every source a stranger until it connects, as before a restart was survivable.
+        // A failed read leaves every source a stranger until it connects.
         if let Ok(known) = store.read(|c| {
             sentinel_store::known_sources::load(c, wall, admission::KNOWN_TTL.as_millis() as i64)
         }) {

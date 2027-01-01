@@ -458,8 +458,8 @@ fn first_axis(template: &Template) -> Option<String> {
     used.into_iter().next()
 }
 
-/// Text that names a matrix value renders the cell's value; every other `${{ … }}` is the text it was,
-/// exactly as it was before matrices existed, so a shell script that holds one keeps running.
+/// Text that names a matrix value renders the cell's value; every other `${{ … }}` stays the text it
+/// is, so a shell script that holds one runs.
 fn render_text(path: &str, text: &str, cell: &Cell) -> Result<String, CompileError> {
     if !text.contains("${{") {
         return Ok(text.to_owned());
@@ -469,7 +469,7 @@ fn render_text(path: &str, text: &str, cell: &Cell) -> Result<String, CompileErr
     while let Some(start) = rest.find("${{") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 3..];
-        // An interpolation that never closes is text, and always was.
+        // An interpolation that never closes is text.
         let Some(end) = after.find("}}") else {
             out.push_str(&rest[start..]);
             return Ok(out);

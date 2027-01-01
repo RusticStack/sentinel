@@ -58,7 +58,7 @@ pub const CONNECTIONS_PER_PEER: usize = 16;
 pub const PUBLIC_BODIES: usize = 4;
 /// Public body slots that clients behind a trusted proxy hold together; the rest are for direct clients.
 pub const PROXY_BODIES: usize = 3;
-/// The longest a client behind a trusted proxy holds a public body slot (direct clients: 10 s).
+/// The longest a client behind a trusted proxy holds a public body slot; direct clients have `public_body_time`.
 pub const PROXY_BODY_TIME: Duration = Duration::from_secs(5);
 const _: () = assert!(
     PROXY_BODIES >= 1 && PROXY_BODIES < PUBLIC_BODIES,
@@ -124,9 +124,9 @@ pub struct Options {
     pub github_app: GithubAppSetup,
     /// What a machine needs to become a worker of this controller.
     pub worker_setup: Option<Arc<WorkerSetup>>,
-    /// How often the storage-notice pass looks for a threshold crossing (default 60 s); a test shortens it.
+    /// How often the storage-notice pass looks for a threshold crossing (`notices::EVERY`); a test shortens it.
     pub notices_every: Option<std::time::Duration>,
-    /// How often the test-outcome pass reads finished attempts' reports (default 60 s); a test shortens it.
+    /// How often the test-outcome pass reads finished attempts' reports (`outcomes::EVERY`); a test shortens it.
     pub outcomes_every: Option<std::time::Duration>,
     /// Reads repositories; without it there are no excerpts and nothing to say of a repository's files.
     pub sources: Option<Sources>,

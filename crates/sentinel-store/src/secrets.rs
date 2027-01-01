@@ -422,7 +422,10 @@ fn put_owned(
         value,
         ..
     } = *update;
-    if !name_valid(name) || !(1..=MAX_VALUE).contains(&value.len()) || expected >= i64::MAX as u64 {
+    if !name_valid(name)
+        || !(sentinel_protocol::redact::MIN_SECRET_BYTES..=MAX_VALUE).contains(&value.len())
+        || expected >= i64::MAX as u64
+    {
         return Err(Error::InvalidInput("secret name, value or version"));
     }
     let current = match lookup(tx, tenant, repo, name) {

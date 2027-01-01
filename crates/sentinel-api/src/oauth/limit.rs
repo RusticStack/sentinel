@@ -247,7 +247,7 @@ const CONNECTION_TAG: u64 = 0xC0DE_0000_0000_0000;
 /// The key for rate limits, lockouts and body slots.
 ///
 /// It is `client_key` except for a trusted proxy that sent no valid client address: those requests are
-/// keyed by the proxy's connection (its address and source port), so the clients of one proxy no longer
+/// keyed by the proxy's connection (its address and source port), so the clients of one proxy do not
 /// share a single bucket, lockout pair and body slot. A connection is the finest identity the controller
 /// has without the header. A client that opens a new connection for each request gets a fresh key there;
 /// the global ceilings, the handler and body pools and the store's account-wide lock still bound it.

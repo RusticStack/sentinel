@@ -37,7 +37,8 @@ StopSignal=SIGTERM
 
 [Service]
 Restart=on-failure
-TimeoutStartSec=120
+# The first start of a new release copies and migrates the database before it is ready.
+TimeoutStartSec=1800
 TimeoutStopSec=40
 
 [Install]

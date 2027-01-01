@@ -42,8 +42,7 @@ pub struct Capacity {
     pub memory_bytes: u64,
 }
 
-/// What a worker sends. Postcard numbers variants by position, so from the first release on a variant is only ever
-/// appended.
+/// What a worker sends. Postcard numbers variants by position, so a variant is only ever appended.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ClientMessage {
     /// The first frame of the control connection.

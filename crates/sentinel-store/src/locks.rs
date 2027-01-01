@@ -109,7 +109,6 @@ pub fn acquire(
             now.0
         ])?;
         if taken == 0 {
-            // The names this attempt did take go back with it, so the pass continues from clean state.
             tx.prepare_cached(
                 "DELETE FROM resource_locks WHERE tenant_id = ?1 AND attempt_id = ?2",
             )?

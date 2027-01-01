@@ -1,6 +1,5 @@
 //! A tenant's feature switch: what turning one on or off did.
 
-/// What turning a tenant's switch asked for did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Switch {
     /// The tenant now reads what was asked for, and the change is audited.

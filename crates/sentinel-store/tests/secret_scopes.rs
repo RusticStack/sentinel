@@ -363,7 +363,7 @@ fn every_sealed_row_is_resealed_so_old_keys_can_be_retired() {
         Scope::Repo(repo),
         "OLD",
         1,
-        b"v2",
+        b"second",
     )
     .unwrap();
     s.store
@@ -432,7 +432,7 @@ fn every_sealed_row_is_resealed_so_old_keys_can_be_retired() {
         Scope::Repo(repo),
         "NEW",
         0,
-        b"n",
+        b"renewed",
     )
     .unwrap();
     // The revoked version holds nothing to reseal.

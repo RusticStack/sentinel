@@ -381,7 +381,7 @@ pub fn default_branch(conn: &Connection, repo: RepoId) -> Result<Option<String>>
         .flatten())
 }
 
-/// Longest name a repository keeps, as its column checks.
+/// Longest name of a default branch that is kept, as its column checks.
 pub const MAX_BRANCH: usize = 512;
 
 /// `None`: nobody knows it.

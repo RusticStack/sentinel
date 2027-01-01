@@ -1,5 +1,5 @@
-//! I04's gate on the paths that need no sandbox: declared outputs through a real `/bin/sh`, the two bounds a step
-//! and its job declare, and a finalizer that is bounded and cannot decide a verdict.
+//! What needs no sandbox: declared outputs through a real `/bin/sh`, the two bounds a step and its job declare, and a
+//! finalizer that is bounded and cannot decide a verdict.
 //!
 //! The output directory is staged at its real host path and bound into this process's file system by substituting
 //! the mount paths with it — the substitution a container's bind mounts make, and the one

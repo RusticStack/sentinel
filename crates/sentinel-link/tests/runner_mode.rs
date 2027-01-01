@@ -58,8 +58,6 @@ fn at(ms: i64) -> UnixMillis {
     UnixMillis(ms)
 }
 
-// ---------------------------------------------------------------- GitHub, by its documentation
-
 #[derive(Clone)]
 struct Registered {
     id: u64,
@@ -495,8 +493,6 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String, Value
     Some((method, target, token, body))
 }
 
-// ---------------------------------------------------------------- Sentinel, seeded
-
 struct Deployment {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
@@ -709,8 +705,6 @@ impl Deployment {
             .unwrap()
     }
 }
-
-// ---------------------------------------------------------------- the worker
 
 /// A worker whose sandboxes run until they are stopped or `exit`.
 #[derive(Default)]
@@ -934,8 +928,6 @@ fn settle() {
     thread::sleep(Duration::from_secs(6));
 }
 
-// ---------------------------------------------------------------- the runners
-
 #[test]
 fn each_queued_job_gets_one_runner_that_stays_registered_while_it_lives() {
     let d = deployment();
@@ -1092,8 +1084,6 @@ fn a_lost_registration_answer_leaves_no_runner_behind() {
     );
 }
 
-// ---------------------------------------------------------------- the link
-
 #[test]
 fn a_lost_link_changes_nothing_for_a_running_runner() {
     let d = deployment();
@@ -1140,8 +1130,6 @@ fn a_sandbox_the_controller_does_not_count_is_stopped() {
     machine.runners.held.lock().unwrap().push(stray);
     eventually("the stop", || machine.runners.stopped().contains(&stray));
 }
-
-// ---------------------------------------------------------------- what GitHub never told
 
 #[test]
 fn a_queued_job_nobody_announced_is_found_in_a_run_already_in_progress() {
@@ -1197,8 +1185,6 @@ fn a_start_and_an_end_that_were_never_delivered_are_read_from_github() {
         d.leases()[0].reason.as_deref() == Some(runner_lease::JOB_COMPLETED)
     });
 }
-
-// ---------------------------------------------------------------- who is served
 
 #[test]
 fn only_a_private_repository_gets_a_runner() {
@@ -1263,8 +1249,6 @@ fn a_worker_without_the_class_label_is_never_given_a_runner() {
     assert_eq!(d.github.registered(), 0);
 }
 
-// ---------------------------------------------------------------- GitHub's time is not ours
-
 #[test]
 fn a_github_that_does_not_answer_holds_up_neither_dispatch_nor_a_runner() {
     let d = deployment();
@@ -1295,8 +1279,6 @@ fn a_github_that_does_not_answer_holds_up_neither_dispatch_nor_a_runner() {
     assert!(machine.runners.stopped().is_empty());
     assert_eq!(d.leases()[0].reason, None);
 }
-
-// ---------------------------------------------------------------- the canary
 
 /// A log sink that keeps every event this process emits, at every level.
 struct LogSink(Arc<Mutex<Vec<u8>>>);

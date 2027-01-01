@@ -551,7 +551,7 @@ publish:
       run: ./publish.sh "$SENTINEL_OUTPUT_VERSION_VERSION"   # job name, then output name
 ```
 
-In variable names letters are upper case and `-` becomes `_`. A value has at most 1 KiB, a step at most 8 outputs, a job 16. Everyone who may read the run sees them, so a step that writes one of its secrets fails.
+In variable names letters are upper case and `-` becomes `_`. A value has at most 1 KiB, a step at most 8 outputs, the steps of a job 16 together, and a job passes on at most 8. Everyone who may read the run sees them, so a step that writes one of its secrets fails.
 
 ## Summaries
 

@@ -239,6 +239,8 @@ pub enum ImportFault {
     InvalidLine,
     InvalidName,
     EmptyValue,
+    /// No job would get it.
+    ValueTooShort,
     ValueTooLarge,
     DuplicateName,
     TooManyEntries,
@@ -270,6 +272,9 @@ impl fmt::Display for ImportError {
             ImportFault::InvalidLine => "env file line must be NAME=value",
             ImportFault::InvalidName => "env file contains an invalid secret name",
             ImportFault::EmptyValue => "env file contains an empty value",
+            ImportFault::ValueTooShort => {
+                "env file contains a value shorter than 4 bytes, which could not be hidden in logs"
+            }
             ImportFault::ValueTooLarge => "env file contains a value over the byte limit",
             ImportFault::DuplicateName => "env file contains a duplicate secret name",
             ImportFault::TooManyEntries => "env file contains too many secrets",
@@ -328,6 +333,9 @@ pub fn parse_env_file(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ImportErro
         let value = &line[eq + 1..];
         if value.is_empty() {
             return Err(at(ImportFault::EmptyValue));
+        }
+        if value.len() < crate::redact::MIN_SECRET_BYTES {
+            return Err(at(ImportFault::ValueTooShort));
         }
         if value.len() > MAX_SECRET_BYTES {
             return Err(at(ImportFault::ValueTooLarge));
@@ -389,8 +397,8 @@ mod tests {
     #[test]
     fn a_utf8_bom_is_skipped_and_utf16_is_named() {
         assert_eq!(
-            parse_env_file(b"\xEF\xBB\xBFA=1\r\n").unwrap(),
-            [("A".into(), b"1".to_vec())]
+            parse_env_file(b"\xEF\xBB\xBFA=long\r\n").unwrap(),
+            [("A".into(), b"long".to_vec())]
         );
         let utf16 = parse_env_file(b"\xFF\xFEA\x00=\x001\x00").unwrap_err();
         assert_eq!(utf16.fault, ImportFault::Utf16);
@@ -411,15 +419,16 @@ mod tests {
                 line: 1
             }
         );
-        assert_eq!(parse_env_file(b"A=1\nB=2\rC=3\n").unwrap_err().line, 2);
+        assert_eq!(parse_env_file(b"A=long\nB=2\rC=3\n").unwrap_err().line, 2);
     }
 
     #[test]
     fn rejects_duplicate_invalid_empty_and_oversized_values_without_echoing_them() {
         for (body, fault, line) in [
-            (&b"A=one\nA=two"[..], ImportFault::DuplicateName, 2),
+            (&b"A=first\nA=second"[..], ImportFault::DuplicateName, 2),
             (&b"A"[..], ImportFault::InvalidLine, 1),
-            (&b"A=1\n\nB="[..], ImportFault::EmptyValue, 3),
+            (&b"A=long\n\nB="[..], ImportFault::EmptyValue, 3),
+            (&b"A=long\nB=abc"[..], ImportFault::ValueTooShort, 2),
             (&b"bad-name=x"[..], ImportFault::InvalidName, 1),
             (&b"export A=1"[..], ImportFault::InvalidName, 1),
             (&b"   "[..], ImportFault::InvalidLine, 1),
@@ -430,8 +439,10 @@ mod tests {
         let error = parse_env_file(&[b"A=".as_slice(), &vec![b'x'; MAX_SECRET_BYTES + 1]].concat())
             .unwrap_err();
         assert_eq!(error.fault, ImportFault::ValueTooLarge);
-        let message = parse_env_file(b"A=one\nA=two").unwrap_err().to_string();
-        assert!(message.ends_with("(line 2)") && !message.contains("one"));
+        let message = parse_env_file(b"A=first\nA=second")
+            .unwrap_err()
+            .to_string();
+        assert!(message.ends_with("(line 2)") && !message.contains("first"));
         assert_eq!(
             parse_env_file(&vec![b'#'; MAX_IMPORT_BYTES + 1])
                 .unwrap_err()
@@ -439,7 +450,7 @@ mod tests {
             ImportFault::TooLarge
         );
         let many: String = (0..=MAX_IMPORT_ENTRIES)
-            .map(|i| format!("K{i}=v\n"))
+            .map(|i| format!("K{i}=long\n"))
             .collect();
         assert_eq!(
             parse_env_file(many.as_bytes()).unwrap_err(),

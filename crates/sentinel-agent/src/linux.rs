@@ -200,7 +200,6 @@ fn scratch_capacity(path: &str) -> io::Result<u64> {
     Ok(stat.f_blocks.saturating_mul(stat.f_frsize))
 }
 
-/// The memory the guest has.
 fn memory_capacity() -> io::Result<u64> {
     let mut info = std::mem::MaybeUninit::<libc::sysinfo>::zeroed();
     // SAFETY: `info` is a writable `sysinfo`.

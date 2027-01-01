@@ -25,7 +25,7 @@ pub struct Machine {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Machines {
-    /// By name, the first eight.
+    /// By name, at most `NAMED`.
     pub named: Vec<Machine>,
     pub more: usize,
 }
@@ -155,7 +155,7 @@ pub enum WaitReason {
     FreeWorker,
     /// Every connected worker that could run it is draining.
     Drain(Machines),
-    /// The reasons from here on compare the organization with the others, and are for platform administrators.
+    /// This reason and the next two compare the organization with the others, and are for platform administrators.
     Capacity,
     FairnessHold(First),
     LocalityWait,

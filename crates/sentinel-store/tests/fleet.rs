@@ -2139,7 +2139,7 @@ pipelines:
     assert_eq!(state(&f, beta_jobs[0]), JobState::Queued);
     assert_eq!(state(&f, alpha2[0]), JobState::Queued);
 
-    // The unnamed pipeline's group is the one it always had, byte for byte.
+    // The unnamed pipeline's group is the declared one, byte for byte.
     let plain = "schema: 1
 on: [push]
 concurrency: { group: deploy, cancel_in_progress: true }

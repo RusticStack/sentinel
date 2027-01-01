@@ -112,7 +112,7 @@ const SNAPSHOTS: &str =
         worker_cache_bytes FROM storage_class_snapshots
         WHERE tenant_id = ?1 ORDER BY day DESC LIMIT ?2";
 
-/// Every statement this module adds, named, so a test can assert each one is answered by a key and not a table scan.
+/// The statements that a key has to answer and not a table scan, named for the test that asserts it.
 pub const STATEMENTS: &[(&str, &str)] = &[
     ("tenant", TENANT),
     ("reported", REPORTED),
@@ -227,9 +227,9 @@ pub fn recount(conn: &Connection, tenant: TenantId) -> Result<Classes> {
 
 /// Publishes what a complete walk of the remote cache store found, per repository: each tenant's bundles become its
 /// `remote_cache` class, and a tenant that held bytes and no longer does goes to zero. A repository no row names is
-/// not attributed. Batched like the other passes (one writer transaction per 256 tenants) and idempotent, so a crash
-/// midway only leaves some tenants on the previous pass's figure. Call it only with a complete walk: a partial one
-/// would report a smaller total than the store holds.
+/// not attributed. Batched like the other passes (one writer transaction per `REPORT_BATCH` tenants) and idempotent, so
+/// a crash midway only leaves some tenants on the previous pass's figure. Call it only with a complete walk: a partial
+/// one would report a smaller total than the store holds.
 pub fn report_remote_cache(store: &Store, repos: &[(RepoId, u64)]) -> Result<()> {
     let mut totals: HashMap<[u8; 16], u64> = HashMap::new();
     for chunk in repos.chunks(REPORT_BATCH) {
@@ -304,7 +304,8 @@ pub fn day_of(at: UnixMillis) -> i64 {
 /// One batch of the day's snapshot: the next `limit` tenants after `after` (in key order) that have usage rows each
 /// get their row for `day` unless they already have it, so a pass that is repeated or resumed after a restart adds
 /// nothing twice. Returns the tenants seen and the last key; a batch of `limit` means more may follow, from that key.
-/// A tenant's oldest rows beyond the newest ninety leave in the same statement (trigger), so the bound holds for any writer.
+/// A tenant's oldest rows beyond [`SNAPSHOT_DAYS`] leave in the same statement (trigger), so the bound holds for any
+/// writer.
 pub fn snapshot_day(
     tx: &Transaction<'_>,
     day: i64,

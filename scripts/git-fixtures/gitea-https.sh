@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# G08 fixture: Gitea over HTTPS, a local CA the binding pins, and a read:repository token.
+# Git fixture: Gitea over HTTPS, a local CA the binding pins, and a read:repository token.
 #
 # Creates the user `ci`, the private repository `ci/app` with a first pipeline commit, and
 # `hooks/post-receive.d/sentinel` carrying the shipped post-receive hook, then writes the binding

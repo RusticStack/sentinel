@@ -137,7 +137,6 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   type Send = (status: number, body: unknown, headers?: Record<string, string>) => void;
   type Refuse = (status: number, code: string, message: string, details?: object) => void;
 
-  /** Not in the controller yet: the contract stands in the interface's requests to it. */
   function events(query: URLSearchParams, request: IncomingMessage, gone: AbortSignal, refuse: Refuse, response: ServerResponse) {
     if (query.has("tenant") && !state.repositories[query.get("tenant")!]) return refuse(404, "not_found", "not found");
     const last = request.headers["last-event-id"] as string | undefined;

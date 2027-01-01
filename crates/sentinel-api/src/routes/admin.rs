@@ -340,7 +340,7 @@ fn create_tenant(state: &State, request: &mut Request) -> Route {
     if Namespace::parse(&body.slug).is_none() {
         return Err(err(
             ErrorCode::InvalidRequest,
-            "slug must be 1-63 lowercase letters, digits or inner hyphens",
+            "slug must be 2-63 lowercase letters, digits or inner hyphens",
         ));
     }
     let tenant = TenantId::new();

@@ -40,7 +40,6 @@ pub fn create_run_without(
 ) -> Result<Vec<JobId>> {
     crate::sources::validate_source(tx, repo, &spec.source)?;
     jobs::insert_run(tx, tenant, repo, run, &spec.source.sha, now)?;
-    // Only a named pipeline states one, so the insert for every other run is untouched.
     if let Some(name) = spec.pipeline.name.as_deref() {
         tx.prepare_cached("UPDATE runs SET pipeline = ?2 WHERE id = ?1")?
             .execute(params![run.as_bytes(), name])?;
@@ -319,9 +318,8 @@ fn render_group(
     let Ok(rendered) = concurrency.group.render(&context, MAX_GROUP_BYTES) else {
         return Ok(None);
     };
-    // Two pipelines of one repository never share a group, whatever their templates render to: the
-    // name is part of the scope, as it is part of the check identity. An unnamed pipeline keeps the
-    // group it always had, byte for byte.
+    // The name is part of the scope, as it is part of the check identity, so two pipelines of a repository share a group
+    // only when the unnamed one's template renders to the name of the other, a colon and that one's group.
     Ok(match spec.pipeline.name.as_deref() {
         None => Some(rendered),
         Some(name) => {

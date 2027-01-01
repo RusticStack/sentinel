@@ -51,7 +51,7 @@ export function linesOf(points: Points, step: number): { lines: number; exact: b
   return { lines: last[1] - (before?.[1] ?? 0), exact: points[from]![0] === (before?.[0] ?? 0) + 1 && (!next || next[0] === last[0] + 1) };
 }
 
-/** How much was written in each of `bins` equal parts of the time from the first point to `end`. */
+/** How much was written in each of `bins` equal parts of the time from `start` to `end`. */
 export function density(points: Points, bins: number, start: number, end: number): number[] {
   const out = Array<number>(bins).fill(0);
   const bin = (ms: number) => Math.min(bins - 1, Math.max(0, ((ms - start) / Math.max(1, end - start)) * bins));

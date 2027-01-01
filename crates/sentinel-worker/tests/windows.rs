@@ -68,7 +68,6 @@ struct Place {
     repo: RepoId,
 }
 
-/// How a job ended.
 struct Ended {
     outcome: Outcome,
     failure: Option<FailureClass>,

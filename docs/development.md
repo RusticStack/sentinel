@@ -7,7 +7,7 @@ For people who change Sentinel. [Architecture](architecture.md) explains the par
 - Git and rustup. `rust-toolchain.toml` pins the compiler, and rustup installs it on the first Cargo command.
 - A C toolchain. On Windows: the Visual Studio Build Tools with the C++ workload and a Windows SDK.
 - `cargo-nextest` for tests.
-- For the web interface: Node 22.18 or newer, pnpm (its version is in `web/package.json`) and Go 1.25 or newer.
+- For the web interface: Node 22.18 or newer, pnpm (its version is in `web/package.json`) and Go 1.27 or newer.
 
 The controller and the worker run on Linux only, x86_64 or arm64. The CLI also builds on Windows. macOS is not supported, and WSL is not a place to test the worker.
 
@@ -72,8 +72,8 @@ The addresses are in `.env`, which Git ignores; [`.env.example`](../.env.example
 
 | `-H` | Host |
 |---|---|
-| `kvm` (default) | x86_64 with KVM: everything, microVMs included |
-| `reference` | x86_64 without KVM |
+| `kvm` | x86_64 with KVM: everything, microVMs included |
+| `reference` (default) | x86_64 without KVM |
 | `arm64` | arm64 without KVM |
 | `local` | A machine of your own, over SSH or a WSL 2 distribution with systemd on Windows. In WSL nothing starts while the drive of the distribution or of `TEMP` has less than 15 GB free |
 

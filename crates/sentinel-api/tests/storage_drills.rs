@@ -1,4 +1,4 @@
-//! The storage Part's failure drills: a policy changed on a running controller, a tenant at its hard
+//! Storage failure drills: a policy changed on a running controller, a tenant at its hard
 //! threshold, retention lowered to recover space, and one tenant's storage touching nobody else's.
 //!
 //! Each drives the real controller — its maintenance thread, its writer transactions and its own HTTP

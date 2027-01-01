@@ -78,7 +78,7 @@ function Image({ image, held, now }: { image: WindowsImage; held: Windows["key"]
             <span>Microsoft may have activated a copy of this image, and the worker keeps it. It now looks at what that Windows says and finishes the image, without a network. That takes a few minutes and uses no other activation.</span>
           ) : (
             <span>
-              The worker turns the image into {editionName(held.edition)} with the key that ends in {held.ends_in}. That takes about an hour. Only while Microsoft&apos;s service has an error does the worker ask again, three times at most, which can take another half hour. The image takes no jobs meanwhile, and none afterwards if Microsoft refuses. The activation is this image's alone: an image you build later needs another.
+              The worker turns the image into {editionName(held.edition)} with the key that ends in {held.ends_in}. That takes about an hour. Only when Microsoft&apos;s service has an error or does not answer does the worker ask again, for half an hour at most. The image takes no jobs meanwhile, and none afterwards if Microsoft refuses. The activation is this image's alone: an image you build later needs another.
             </span>
           )}
         </Final>

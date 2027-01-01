@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check examples/sentinel-worker.service (V02): systemd accepts it, its sandbox
+# Check examples/sentinel-worker.service: systemd accepts it, its sandbox
 # scores no worse than the recorded exposure, a copy of it started in the
 # calling user's systemd instance, with every sandbox directive the instance can
 # apply kept, runs `sentinel worker --check` to success, and, where rootless

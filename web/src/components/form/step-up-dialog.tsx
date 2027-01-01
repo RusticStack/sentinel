@@ -18,7 +18,6 @@ import { useForm } from "./use-form";
 
 type Method = "totp" | "recovery" | "password";
 
-/** Asked for by a few changes on a few pages, so it is fetched with the first of them. */
 export default function StepUpDialog({ onDone }: { onDone: (confirmed: boolean) => void }) {
   const [security, setSecurity] = useState<Loaded<Security> | null>(null);
   const read = () => void get<Security>("/api/v1/me/security").then(setSecurity);

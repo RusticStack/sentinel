@@ -5,10 +5,8 @@ use serde::{Deserialize, Serialize};
 pub struct ProtocolVersion(pub u16);
 
 /// The worker protocol this build speaks. `SUPPORTED_MIN` trails `SUPPORTED_MAX` by what is still served.
-///
-/// 1. The first.
-/// 2. The controller says how fast it takes the copy of a cache ([`CACHE_CREDIT`]).
-/// 3. The worker says how fast it takes one ([`FETCH_CREDIT`]).
+/// What a version added is said at its constant: [`CACHE_CREDIT`], [`FETCH_CREDIT`], [`USUAL_TIME`] and
+/// [`WINDOWS_IMAGES`](crate::windows::WINDOWS_IMAGES).
 pub const SUPPORTED_MIN: ProtocolVersion = ProtocolVersion(1);
 pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(4);
 

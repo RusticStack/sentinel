@@ -578,7 +578,6 @@ kill "$pasta" 2>/dev/null
 exit "$rc"
 "#;
 
-/// The launch script's path in a VM directory.
 pub fn launch_script(dir: &Path) -> std::path::PathBuf {
     dir.join("launch.sh")
 }

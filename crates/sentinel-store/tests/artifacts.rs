@@ -445,7 +445,6 @@ fn a_deduped_stage_never_deletes_the_committed_object() {
     assert_eq!(out, b"same body");
 }
 
-// A creator's discard after a dedup commit must not remove the shared object's file.
 #[test]
 fn a_creator_discarding_after_a_dedup_commit_keeps_the_object() {
     let f = fixture();

@@ -466,7 +466,8 @@ fn tenant_usage_tracks_objects_uploads_and_reclaims() {
     );
 }
 
-// The 24 hours an unreferenced object is kept run from the moment something last wanted its bytes, not from their first creation.
+// The grace of an unreferenced object runs from the moment something last wanted its bytes, not from
+// their first creation.
 #[test]
 fn a_dedup_seal_of_an_aged_unreferenced_object_survives_the_next_reclaim() {
     let mut fx = fixture();
@@ -498,7 +499,7 @@ fn a_dedup_seal_of_an_aged_unreferenced_object_survives_the_next_reclaim() {
     );
     tx.commit().unwrap();
 
-    // A pass that runs when the object's first 24 hours have just passed must not take what the session now authorizes.
+    // A pass that runs when the object's first grace has just passed must not take what the session now authorizes.
     let first_grace_over = UnixMillis(created + objects::UNREFERENCED_GRACE_MS + 10);
     let tx = fx.conn.transaction().unwrap();
     assert_eq!(
@@ -511,7 +512,7 @@ fn a_dedup_seal_of_an_aged_unreferenced_object_survives_the_next_reclaim() {
     drop(tx);
     fx.objects.meta(&fx.conn, fx.tenant, digest).unwrap();
 
-    // The grace was restarted, not lifted: 24 hours after the seal the unreferenced object goes, as a fresh one would.
+    // The grace was restarted, not lifted: counted from the seal, it ends as that of a fresh object would.
     let later = UnixMillis(UnixMillis::now().0 + objects::UNREFERENCED_GRACE_MS + 1);
     let tx = fx.conn.transaction().unwrap();
     assert_eq!(fx.objects.reclaim(&tx, later, 256).unwrap().objects, 1);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# G08 fixture: Gitea served over its own built-in SSH server, with a deploy key and a pinned
+# Git fixture: Gitea served over its own built-in SSH server, with a deploy key and a pinned
 # known_hosts line.
 #
 # The admin API stays on plain HTTP on loopback (the binding never uses it); the remote the

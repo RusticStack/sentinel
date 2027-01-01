@@ -2,7 +2,7 @@ import type { Secret } from "@/api/administration.ts";
 
 /** The controller's bounds for one secret. */
 export const MAX_SECRET_BYTES = 65_536;
-/** Shorter values are stored, but no job can get them: they could not be kept out of its log. */
+/** Shorter values are refused: they could not be kept out of a job's log. */
 export const LEAST_DELIVERED = 4;
 
 export function nameProblem(name: string): string | null {
@@ -14,7 +14,7 @@ export function nameProblem(name: string): string | null {
 export function valueProblem(value: string): string | null {
   const bytes = new TextEncoder().encode(value).length;
   if (!bytes) return "Enter the value.";
-  if (bytes < LEAST_DELIVERED) return "Use at least 4 characters. A shorter value could not be hidden in logs, so no job would get it.";
+  if (bytes < LEAST_DELIVERED) return "Use at least 4 characters. A shorter value could not be hidden in logs.";
   return bytes > MAX_SECRET_BYTES ? "A value can have at most 64 KiB." : null;
 }
 

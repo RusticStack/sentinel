@@ -1284,7 +1284,7 @@ fn storage_policy_is_administered_per_level_and_an_expired_log_says_so() {
     let (status, body) = get(&f, &format!("/api/v1/attempts/{alpha}/logs"), &f.auth);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["expired_ms"], 2);
-    // `next` is optional in web/src/lib/types.ts because this reply has none.
+    // `next` is optional in web/src/api/types.ts because this reply has none.
     assert!(body.get("next").is_none(), "{body}");
     assert_eq!(body["frames"].as_array().map(Vec::len), Some(0));
     assert_eq!(body["complete"], true);

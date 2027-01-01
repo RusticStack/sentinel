@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks on-host.sh against a host: all of a command's output arrives, with its exit code, a run that was ended is no
-# success, nor is one whose wait on the host ended early, one that writes while the disk of the machine is slow is ended, of two worktrees that use a name at once one is refused and the other tests its own files, and a name that is
+# success, nor is one whose wait on the host ended early, one that writes while the disk of the machine is slow is
+# ended, of two worktrees that use a name at once one is refused and the other tests its own files, and a name that is
 # removed takes what it has built with it.
 #
 #   scripts/verify/on-host-test.sh [-H kvm|reference|arm64|local]

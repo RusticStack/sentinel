@@ -1,4 +1,4 @@
-//! One artifact entry's bytes for the run page's browser: text up to 1 MiB and images up to 8 MiB, never a document.
+//! One artifact entry's bytes for the run page's browser: text and images, never a document.
 //!
 //! The page needs an entry's first bytes to show a log, a report or a screenshot, and it must be able to do so without
 //! turning a job's output into a page in the controller's origin. So every preview is served as an attachment with

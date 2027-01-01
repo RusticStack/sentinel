@@ -42,7 +42,6 @@ const CHUNK: usize = 64 << 10;
 const MAX_REPLY: usize = 4 << 10;
 /// How long the agent may take to accept a request. It reads nothing else, so only a container that is stuck needs it.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a cancel is looked for where a step has one.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// The static executable that is the first process of every sandbox: beside the worker's own, unless
@@ -439,7 +438,6 @@ fn discard(mut pipes: [Option<File>; 2]) {
 }
 
 impl Link {
-    /// Sends a request with the files that go with it.
     fn send(&mut self, request: &Request, files: &[&OwnedFd; 3]) -> io::Result<()> {
         let frame = agent::encode(request).map_err(|e| io::Error::other(format!("{e:?}")))?;
         let files = files.map(AsRawFd::as_raw_fd);

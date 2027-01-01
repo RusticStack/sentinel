@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::limits::{MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_ENTRIES, MAX_ARTIFACT_PATH_BYTES};
 
-/// The most one handoff artifact may carry. An artifact past this is refused before a body travels; the
-/// publication itself enforces the same bound, so an artifact that could not exist is never fetched.
+/// The most one handoff artifact may carry, which is less than a publication may hold
+/// ([`MAX_ARTIFACT_BYTES`](crate::limits::MAX_ARTIFACT_BYTES)). A larger one is refused before a body travels.
 pub const MAX_BYTES: u64 = 1 << 30;
 pub const MAX_ENTRIES: usize = MAX_ARTIFACT_ENTRIES;
 pub const CHUNK_BYTES: usize = MAX_ARTIFACT_CHUNK_BYTES;
@@ -71,7 +71,7 @@ pub enum Refusal {
     Absent = 1,
     /// The worker does not hold this attempt, or its fence moved.
     Denied = 2,
-    /// The controller could not read the publication, or the artifact is past its retention.
+    /// The controller could not read the publication, or the artifact is past its retention or [`MAX_BYTES`].
     Unavailable = 3,
 }
 
@@ -96,7 +96,9 @@ impl Refusal {
             Refusal::NotDeclared => "the job does not declare it",
             Refusal::Absent => "the producing job published no such artifact",
             Refusal::Denied => "the attempt was refused",
-            Refusal::Unavailable => "the controller could not read the publication",
+            Refusal::Unavailable => {
+                "the controller could not read it, or it is larger than the 1 GiB a job can take over"
+            }
         }
     }
 }
@@ -129,6 +131,12 @@ pub enum Part {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_names_the_size_a_job_can_take_over() {
+        let limit = format!("{} GiB", MAX_BYTES >> 30);
+        assert!(Refusal::Unavailable.reason().contains(&limit));
+    }
 
     #[test]
     fn an_entry_must_stay_inside_the_artifact_and_its_bounds() {

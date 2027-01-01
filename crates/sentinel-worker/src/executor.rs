@@ -182,7 +182,7 @@ pub fn admission_floor(total: u64) -> u64 {
 }
 
 /// The scratch disk a host offers jobs out of `free` bytes on the data directory's file system: the free
-/// space less the same reserve the admission floor keeps (an eighth, 512 MiB to 2 GiB).
+/// space less the [`admission_floor`].
 pub fn job_disk_room(free: u64) -> u64 {
     free.saturating_sub(admission_floor(free))
 }
@@ -1145,8 +1145,8 @@ impl Executor {
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether the scratch disk offered to the controller follows the data directory's free space (`true`,
-    /// the default for a worker whose operator states no `disk_bytes`) or stays the figure sent at connect.
+    /// Whether the scratch disk offered to the controller follows the data directory's free space or stays the figure
+    /// sent at connect.
     pub fn set_measured_disk(&self, measured: bool) {
         self.measured_disk
             .store(measured, std::sync::atomic::Ordering::Relaxed);
@@ -1323,7 +1323,6 @@ impl Executor {
         }
     }
 
-    /// The default executor and, where microVMs can run, their setup.
     pub fn set_runtime(&self, runtime: attempt::Runtime) {
         self.state().runtime = runtime;
     }
@@ -1870,7 +1869,6 @@ impl Inner {
         }
     }
 
-    /// Removes the sandbox of an attempt by its name.
     fn remove_sandbox(&self, attempt: AttemptId, store: podman::Store) {
         let footprint = self
             .state()

@@ -460,7 +460,8 @@ impl Changes {
 pub const READER_LIMIT: usize = 8;
 pub const READ_ADMISSION: Duration = Duration::from_secs(2);
 pub const WRITE_WAIT: Duration = Duration::from_secs(10);
-/// The same [while the process starts](Store::starting). The service manager gives the start half an hour.
+/// The same [while the process starts](Store::starting). `examples/sentinel-server.service` gives the start half an
+/// hour.
 const START_WAIT: Duration = Duration::from_secs(600);
 
 pub const WRITER_QUEUE: usize = 256;

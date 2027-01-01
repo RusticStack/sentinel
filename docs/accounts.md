@@ -108,7 +108,7 @@ sudo sentinel admin tenant create --slug acme
 
 ### Take the members from GitHub
 
-An organization that is connected to a GitHub organization's App installation can follow its membership. Switch it with [`PUT /tenants/{slug}/membership-source`](api.md), or on the machine:
+An organization that is connected to a GitHub organization's App installation can follow its membership. Switch it with **Change** on the organization's Members page, with [`PUT /tenants/{slug}/membership-source`](api.md), or on the machine:
 
 ```sh
 sudo sentinel admin source github-backing --tenant tnt_...          # --off returns to managing members here

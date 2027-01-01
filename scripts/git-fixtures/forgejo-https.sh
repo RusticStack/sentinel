@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# G08 fixture: Forgejo over HTTPS, a local CA the binding pins, and a read:repository token.
+# Git fixture: Forgejo over HTTPS, a local CA the binding pins, and a read:repository token.
 #
 # Same shape as the Gitea HTTPS fixture on its own port: the user `ci`, the private repository
 # `ci/app` with a first pipeline commit, and `hooks/post-receive.d/sentinel` carrying the shipped

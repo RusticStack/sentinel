@@ -569,7 +569,8 @@ fn the_history_queries_are_keyed_searches_without_a_sort_or_a_scan() {
             }),
             "{what} scans a table: {plan:?}"
         );
-        // One run's jobs (at most 64) are put in pipeline order; every other statement reads its index in order.
+        // One run's jobs (at most `MAX_JOBS`) are put in pipeline order; every other statement reads its index in
+        // order.
         assert!(
             what == "log targets" || plan.iter().all(|p| !p.contains("TEMP B-TREE")),
             "{what} sorts: {plan:?}"

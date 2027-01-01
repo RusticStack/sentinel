@@ -120,7 +120,7 @@ fn a_stalled_write_is_reported_as_ambiguous_not_as_failed() {
     let (_dir, store) = store();
     let tenant = TenantId::new();
     // The closure blocks until released, so it outlasts the wait however slow the host is; a fixed
-    // sleep only just outlasted it and raced the scheduler.
+    // sleep would race the scheduler.
     let (release, held) = std::sync::mpsc::channel::<()>();
     let started = Instant::now();
     let outcome = store.writer().write(move |tx| {
@@ -218,8 +218,7 @@ fn a_panicking_read_returns_its_connection_to_the_pool() {
 #[test]
 fn a_shared_store_drains_while_another_handle_is_alive() {
     // A controller shares one store with every lane and session, so a stop can never wait for
-    // exclusive ownership: an outstanding handle used to make the drain report a stall without
-    // waiting for the writer at all, and the process exited non-zero on a clean signal.
+    // exclusive ownership.
     let (dir, store) = store();
     let path = dir.path().join("metadata.sqlite");
     let shared = Arc::new(store);

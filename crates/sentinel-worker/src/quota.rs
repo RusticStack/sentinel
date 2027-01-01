@@ -6,7 +6,7 @@
 //! (hard links once, symbolic links never followed, nothing across a mount boundary; at least [`ENTRY_BYTES`] each,
 //! because the file system runs out of inodes too), and the moment the total
 //! passes the job's declared `resources.disk` it stops the container. The overshoot is what a job writes
-//! between two samples: the interval follows the cost of a walk (an eighth of a core at most, 0.5 to 5 s), so a
+//! between two samples: the interval follows the cost of a walk ([`next_interval`]), so a
 //! fast writer can pass the limit by its rate times that interval before the stop lands. It is a bounded
 //! overshoot, not a kernel byte quota; microVMs have a size-bound scratch disk instead and need no guard.
 //!
@@ -55,12 +55,10 @@ const ENTRY_BYTES: u64 = 4096;
 const MAX_FOREIGN: usize = 1024;
 const MAX_FOREIGN_PATH_BYTES: usize = 1 << 20;
 
-/// What one walk found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
     /// Bytes the files and directories occupy on disk (allocated blocks, not apparent sizes).
     pub bytes: u64,
-    /// Entries visited.
     pub entries: u64,
     /// False when the walk stopped early (time budget, abort, depth) or met a directory it could not read;
     /// `bytes` is then a lower bound.
@@ -477,7 +475,6 @@ fn wait_stopped(shared: &Shared, wait: Duration) -> bool {
     *stopped
 }
 
-/// What one sample of all roots found.
 struct Sample {
     bytes: u64,
     too_deep: bool,
@@ -487,7 +484,6 @@ struct Sample {
 
 /// What the in-namespace count of the directories the walk was refused found.
 struct Counted {
-    /// Bytes the directories and everything below them occupy.
     bytes: u64,
     /// False when the count reported an error (a directory vanished, one it could not read): a lower bound.
     complete: bool,

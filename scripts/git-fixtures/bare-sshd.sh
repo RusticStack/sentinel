@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# G08 fixture: a bare repository served by a bare sshd container, no forge in the way.
+# Git fixture: a bare repository served by a bare sshd container, no forge in the way.
 #
 # Creates `git@127.0.0.1:2222:/srv/git/app.git` with a first pipeline commit, an authorized key
 # for the fixture's own pushes, and a plain `hooks/post-receive` carrying the shipped hook. The

@@ -1,5 +1,5 @@
 //! The repository history routes: duration percentiles, a two-attempt phase comparison and a bounded log search
-//! across recent runs, including the route-latency gate of U16.
+//! across recent runs, including the route-latency gate.
 
 #[path = "support/web_fixture.rs"]
 mod fixture;
@@ -472,7 +472,7 @@ fn big_summary(n: u64) -> Vec<u8> {
     s.encode().unwrap()
 }
 
-/// The gate of U16: the p95 route latency on a repository of 10,000 runs.
+/// The p95 route latency on a repository of 10,000 runs.
 ///
 /// The gate is 200 ms and is asserted whole. The figure is a nearest-rank p95 of 30 timed calls after 3 discarded
 /// warm-ups, so it is the 29th-fastest call: one slow call on a loaded host (a stall, a page fault storm) cannot fail

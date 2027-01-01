@@ -13,7 +13,7 @@
 //!   is removed from it when the listener ends. It is never an argument, an environment value or a
 //!   host file.
 //!
-//! Only Linux guests exist.
+//! A runner never gets a Windows guest.
 
 use std::{
     path::{Path, PathBuf},
@@ -47,7 +47,6 @@ pub const CONFIG_FILE: &str = "jitconfig";
 pub const ENV_CONFIG: &str = "SENTINEL_RUNNER_CONFIG";
 /// How long the listener has to stop on a cancel before the guest's processes are killed.
 const STOP_GRACE: Duration = Duration::from_secs(10);
-/// How often a running guest's cancel flag is looked at.
 const CANCEL_POLL: Duration = Duration::from_millis(200);
 
 /// One runner guest as it is started and then torn down. Data until [`Plan::start`]: a plan that is

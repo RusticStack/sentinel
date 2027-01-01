@@ -1728,8 +1728,8 @@ fn a_repository_that_cannot_be_read_keeps_its_grant_and_does_not_stop_the_walk()
 }
 
 // GitHub is the independent authority for a backed tenant, so a platform administrator whose
-// linked GitHub account GitHub confirms becomes a member like anyone else (documented in
-// step-up.md and admission.md); nothing else makes one a member.
+// linked GitHub account GitHub confirms becomes a member like anyone else; nothing else
+// makes one a member.
 #[test]
 fn a_platform_administrator_is_derived_as_a_member_only_when_github_confirms_the_linked_account() {
     let f = fixture();

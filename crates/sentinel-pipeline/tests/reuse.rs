@@ -70,7 +70,7 @@ fn every_refusal_names_the_shape_it_cannot_key() {
         )
         .contains("step `if`"),
     );
-    // The step/job output values I04 added are text a dependent job reads; a served job writes none.
+    // Step and job outputs are text a dependent job reads; a served job writes none.
     assert!(
         refused(
             "schema: 1\non: [push]\njobs:\n  a:\n    image: busybox\n    steps: [{id: s, run: x, outputs: [version]}]\n    outputs: [version]\n    reuse: {inputs: [src/**], paths: [out]}\n"

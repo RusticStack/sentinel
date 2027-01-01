@@ -2,7 +2,7 @@
 //! cost the request a reader at most, never the single writer. A request files the user here and moves on;
 //! one background thread drains the filed users in a single transaction. A user filed once is not filed
 //! again for the on-demand gap, and a full queue drops the request: the lane's own schedule
-//! (`member_recheck_secs`) still reaches that member, only later.
+//! (`recheck_ms` of its timing) still reaches that member, only later.
 
 use std::{
     collections::HashMap,

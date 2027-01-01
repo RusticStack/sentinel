@@ -730,7 +730,6 @@ pub fn binding(conn: &Connection, tenant: TenantId, repo: RepoId) -> Result<Opti
     Ok(found.pop())
 }
 
-/// Every live GitHub binding of the tenant.
 pub fn tenant_bindings(conn: &Connection, tenant: TenantId) -> Result<Vec<Binding>> {
     bindings(conn, tenant, None)
 }
@@ -779,7 +778,6 @@ fn lease_id(bytes: [u8; 16]) -> Result<RunnerLeaseId> {
     RunnerLeaseId::from_bytes(bytes).map_err(|_| Error::Corrupt("runner lease id"))
 }
 
-/// One lease as it stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lease {
     pub id: RunnerLeaseId,

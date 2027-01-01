@@ -12,14 +12,14 @@ It needs no database server, message broker or hosted account. It works with Git
 |---|---|
 | **Pipelines** | Job graphs, conditions, matrices, typed inputs, schedules, caches, artifacts, secrets, concurrency groups |
 | **Triggers** | Pushes, tags, pull requests, merge queues and deleted branches, from GitHub webhooks, or without pull requests and merge queues from a `post-receive` hook or polling; schedules; manual runs |
-| **Execution** | Rootless Podman on Linux x86_64 and arm64, or a microVM per job on x86_64 hosts with KVM. A job has no network unless the worker's operator allows it |
+| **Execution** | Rootless Podman on Linux x86_64 and arm64, or a microVM per job on x86_64 hosts with KVM, there also with [Windows](docs/windows-jobs.md). A job has no network unless the worker's operator allows it |
 | **Workers** | Added with one pasted command. They dial out to the controller, so they work behind NAT without a VPN or an open port |
 | **Interfaces** | Web, CLI, HTTP API with live event streams, an MCP server for coding agents, GitHub checks |
 | **Accounts** | Organizations, invitations, second factors, GitHub sign-in, scoped tokens |
 
 Built, but not proven outside its tests: the installers anywhere but in x86_64 virtual machines, and [running GitHub Actions jobs](docs/runner-mode.md) of private repositories on Sentinel workers.
 
-Not available: jobs on Windows or macOS, runs for pull requests from forks, more than one active controller. [Ideas](docs/ideas.md) says what most of them would take, and [Security](SECURITY.md) what is protected and what is not.
+Not available: jobs on macOS, runs for pull requests from forks, more than one active controller. [Ideas](docs/ideas.md) says what most of them would take, and [Security](SECURITY.md) what is protected and what is not.
 
 ## How fast it is
 
@@ -49,7 +49,7 @@ cargo run -p sentinel -- pipeline validate fixtures/pipelines/valid/minimal.yml
 
 ## Documentation
 
-- **Run it:** [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [behind Coolify](docs/coolify.md), [configuration](docs/configuration.md), [workers](docs/workers.md), [accounts](docs/accounts.md), [several organizations](docs/tenancy.md), [GitHub App](docs/github-app.md), [operate it](docs/operate.md)
+- **Run it:** [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [behind Coolify](docs/coolify.md), [configuration](docs/configuration.md), [workers](docs/workers.md), [accounts](docs/accounts.md), [several organizations](docs/tenancy.md), [GitHub App](docs/github-app.md), [operate it](docs/operate.md), [Windows jobs](docs/windows-jobs.md), [upgrades](docs/upgrades.md)
 - **Write pipelines:** [reference](docs/pipeline-schema.md), [what a job runs in](docs/jobs.md), [recipes](docs/recipes.md), [caches](docs/cache.md), [secrets](docs/secrets.md), [schedules](docs/schedules.md), [flaky tests](docs/flaky-tests.md)
 - **Integrate:** [CLI](docs/cli.md), [HTTP API](docs/api.md), [MCP](docs/mcp.md)
 - **Contribute:** [architecture](docs/architecture.md), [development](docs/development.md), [open work](TODO.md)

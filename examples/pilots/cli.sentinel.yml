@@ -1,4 +1,4 @@
-# The cli pilot's Sentinel pipeline (B06/B10): go.yml's `build` job, ubuntu-latest
+# The cli pilot's Sentinel pipeline: go.yml's `build` job, ubuntu-latest
 # row, same go commands. Modules come from proxy.golang.org through an egress
 # worker; the module store and build cache are Sentinel caches. GOFLAGS=-count=1
 # keeps every test fresh. Temporary files stay out of the checkout: Go runs a

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and package a Sentinel release for this host's architecture, or verify
-# one that was built (docs/deployment.md).
+# one that was built (docs/releasing.md).
 #
 #   scripts/release/package.sh build  [--out DIR] [--allow-dirty] [--skip-microvm] [--skip-web] [--assets DIR]
 #   scripts/release/package.sh fetch-assets [--assets DIR] [--accept-microsoft-terms]
@@ -146,7 +146,7 @@ node_archive() {
     aarch64) echo "node-$NODE_VERSION-linux-arm64" ;;
   esac
 }
-# helpers_json: Node, for each server package in $out that carries it, and Firecracker and the kernel, when the x86_64
+# helpers_json: Node, for each server package in $out that carries it, and the files for microVMs, when the x86_64
 # worker does.
 helpers_json() {
   local arch worker server
@@ -223,7 +223,8 @@ embed_workers() {
   rm -rf "$work"
 }
 
-# assemble: the Windows agent in the worker, the workers in the server packages, then SHA256SUMS and release-manifest.json over every archive in $out.
+# assemble: the Windows agent in the worker, the workers in the server packages, then SHA256SUMS and
+# release-manifest.json over every archive in $out.
 assemble() {
   [ -d "$out" ] || die "$out does not exist"
   embed_agent
@@ -296,8 +297,8 @@ stage_web() {
   rm -rf "$unpack"
 }
 
-# fetch-assets: what a build needs and $assets lacks: the pinned Node, Firecracker and Cloud Hypervisor, downloaded, and the guest kernel,
-# built in a container.
+# fetch-assets: what a build needs and $assets lacks: the pinned Node, Firecracker and Cloud Hypervisor, downloaded, and
+# the guest kernel, built in a container.
 fetch_assets() {
   local node name kernel sha url
   node=$(node_archive)

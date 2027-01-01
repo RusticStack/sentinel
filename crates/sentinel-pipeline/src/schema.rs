@@ -35,10 +35,8 @@ pub const MAX_REPO_NAME_BYTES: usize = 256;
 pub const MAX_SECRETS: usize = 16;
 pub const MAX_LOCKS: usize = 4;
 pub const MAX_LOCK_NAME_BYTES: usize = 128;
-/// A job's matrix: at most four axes of at most sixteen values each, and at most thirty-two
-/// combinations — each cell is a job of its own, with its own container, budget and check. Past the
-/// bound the document is refused, never truncated. Not `workflow::MAX_MATRIX_AXES`: that bounds what
-/// the analyzer will inventory in a GitHub workflow, never what Sentinel will run.
+/// A job's matrix. Each cell is a job of its own, with its own container, budget and check. Past a bound the document
+/// is refused, never truncated.
 pub const MAX_AXES: usize = 4;
 pub const MAX_AXIS_VALUES: usize = 16;
 pub const MAX_CELLS_PER_JOB: usize = 32;
@@ -376,7 +374,7 @@ impl Job {
 pub struct RunsOn {
     pub arch: Option<Arch>,
     pub labels: Vec<String>,
-    /// `None` keeps the pre-microVM meaning: Linux, on whatever executor the worker runs.
+    /// `None`: Linux, on whatever executor the worker runs.
     pub os: Option<Os>,
     pub isolation: Option<Isolation>,
 }
@@ -2827,14 +2825,6 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     })
 }
 
-/// ```yaml
-/// reuse:
-///   inputs: [Cargo.toml, Cargo.lock, "crates/**/src/**.rs"]   # by digest, in the key
-///   paths: [target/release]                                   # directories the result consists of
-/// ```
-///
-/// Reuse is opt-in and narrow on purpose: a task whose inputs the document cannot name completely is not
-/// reusable, so every shape that would make the key a guess is refused here instead of at the worker.
 /// The shapes of one job a reuse declaration has to be judged against: everything that would make a key
 /// incomplete or a served result behave differently from a run.
 struct Shapes<'a> {
@@ -2851,6 +2841,14 @@ struct Shapes<'a> {
     docker: bool,
 }
 
+/// ```yaml
+/// reuse:
+///   inputs: [Cargo.toml, Cargo.lock, "crates/**/src/**.rs"]   # by digest, in the key
+///   paths: [target/release]                                   # directories the result consists of
+/// ```
+///
+/// Reuse is opt-in and narrow on purpose: a task whose inputs the document cannot name completely is not
+/// reusable, so every shape that would make the key a guess is refused here instead of at the worker.
 fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
     let mut map = Map::new(path, node)?;
     let inputs_path = map.child("inputs");

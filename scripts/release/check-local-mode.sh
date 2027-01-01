@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fully local operation (V02): a controller, one worker and a generic Git remote
+# Fully local operation: a controller, one worker and a generic Git remote
 # on one host, with no GitHub, no mail and no outbound network. A push to
 # the remote runs the repository's `post-receive` hook, the hook posts the ref
 # update to the controller, and the worker runs the pipeline's job.
@@ -18,7 +18,6 @@
 #  - <work-dir> must not exist yet or be empty; everything is written below it.
 # It listens on loopback ports 42222 (sshd), 47080 (API) and 47443 (worker link).
 # Exit status is 0 only when the job passed and both processes stopped with 0.
-# as $ME, inside a network namespace that has only loopback.
 set -uo pipefail
 SP_DIR=${1:?server package dir}; WP_DIR=${2:?worker package dir}; R=${3:?work dir}; mkdir -p "$R/tmp"; R=$(cd "$R" && pwd)
 HOOK_SRC=$(cd "$(dirname "$0")/../.." && pwd)/examples/hooks/post-receive; ME=$(id -un)

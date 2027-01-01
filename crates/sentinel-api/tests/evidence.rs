@@ -418,8 +418,6 @@ fn no_registered_value_token_prefix_or_pem_block_survives_into_the_bundle() {
     // The first is the case the second pass exists for: the value was registered as this attempt's
     // after the frame was written, which is what a secret created for a value an older log already
     // contains looks like. The rest are text no value registration can cover.
-    // Assembled here rather than committed: the committed-key guard refuses a PEM private key in the
-    // tree, and a generated body is the same text to the scanner.
     // The header is assembled from parts so no line of this file carries a whole header followed by a
     // body: the committed-key guard reads that shape as a key, and a fixture is not one.
     let pem = format!(

@@ -331,10 +331,9 @@ impl Totals {
     }
 }
 
-/// The flaky tests of one repository over the window that starts at `since_ms`, worst first. A test is
-/// flaky for a commit when an attempt of a job failed it and a later attempt of the same job on the same commit
-/// passed it; a failure in another job, on another commit, or after the pass, is not a flake, and a test that failed on every attempt
-/// is broken rather than flaky. `rows` is ordered by identity and commit, so each group is contiguous and
+/// The flaky tests of one repository over the window that starts at `since_ms`, worst first. The
+/// module says what a flake is: a failure after the pass is none, and a test that failed on every attempt is broken
+/// rather than flaky. `rows` is ordered by identity and commit, so each group is contiguous and
 /// the scan holds one group at a time.
 pub fn flakes(
     conn: &Connection,

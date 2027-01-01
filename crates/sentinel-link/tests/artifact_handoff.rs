@@ -1,4 +1,4 @@
-//! I04's gate on artifact handoff: a job's worker takes an earlier job's published artifact from the controller,
+//! Artifact handoff: a job's worker takes an earlier job's published artifact from the controller,
 //! entry by entry, over the worker link — the same publication, digests and retention the artifact system already
 //! records, with no second copy of anything.
 

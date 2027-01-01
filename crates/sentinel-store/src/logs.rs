@@ -2432,7 +2432,7 @@ fn step_moved_on(entries: &[Entry], want: u32) -> bool {
 }
 
 /// Where a lookup by line landed. Every field is derived from stored data; the cursor is a plain sequence number,
-/// so `read_page(dir, after, ..)` continues from it and no cursor format changes.
+/// so `read_page(dir, after, ..)` continues from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineSeek {
     /// Frames with `seq > after` start at, or just before, the first byte of the line; `0` for line 1.

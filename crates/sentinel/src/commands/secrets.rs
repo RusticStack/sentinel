@@ -303,8 +303,11 @@ fn write_secret(client: &Client, output: Output, input: WriteInput<'_>) -> Resul
     validate_name(name)?;
     let idempotency = idempotency_key(idempotency)?;
     let value = WipeBytes(read_input(file, stdin)?);
-    if value.0.is_empty() || value.0.len() > sentinel_protocol::secrets::MAX_SECRET_BYTES {
-        return Err(Error::usage("secret value must be 1 to 65536 bytes"));
+    // No job would get a shorter one: it could not be kept out of its log.
+    let bounds =
+        sentinel_protocol::redact::MIN_SECRET_BYTES..=sentinel_protocol::secrets::MAX_SECRET_BYTES;
+    if !bounds.contains(&value.0.len()) {
+        return Err(Error::usage("secret value must be 4 to 65536 bytes"));
     }
     let (base, repo) = scope_path(client, scope)?;
     let endpoint = secret_path(&base, name, repo.as_deref());

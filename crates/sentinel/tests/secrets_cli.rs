@@ -188,10 +188,19 @@ fn stdin_values_rotate_with_stable_exit_codes() {
     let implicit = cli(
         &d,
         &[&["secret", "set", "TOKEN"][..], &scope].concat(),
-        Some(b"v2\n"),
+        Some(b"second\n"),
     );
     assert_eq!(code(&implicit), 0, "{}", err(&implicit));
-    assert_eq!(stored(&d, Some(d.repo), "TOKEN", 2), b"v2\n");
+    assert_eq!(stored(&d, Some(d.repo), "TOKEN", 2), b"second\n");
+
+    let short = cli(
+        &d,
+        &[&["secret", "set", "TOKEN"][..], &scope].concat(),
+        Some(b"xyz"),
+    );
+    assert_eq!(code(&short), 2);
+    assert!(err(&short).contains("4 to 65536 bytes"), "{}", err(&short));
+    assert!(!err(&short).contains("xyz"));
 
     let rotated = cli(
         &d,
@@ -200,7 +209,7 @@ fn stdin_values_rotate_with_stable_exit_codes() {
             &scope,
         ]
         .concat(),
-        Some(b"v3"),
+        Some(b"third"),
     );
     assert_eq!(code(&rotated), 0, "{}", err(&rotated));
     let stale = cli(
@@ -492,7 +501,7 @@ fn bindings_allowlists_and_revocation_run_through_the_cli() {
     );
     assert_eq!(code(&deny), 0);
 
-    for value in [&b"one"[..], b"two"] {
+    for value in [&b"first"[..], b"second"] {
         let set = cli(
             &d,
             &["secret", "set", "ROTATED", "--tenant", "acme", "--stdin"],

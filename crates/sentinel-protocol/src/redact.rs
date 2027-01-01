@@ -1,7 +1,6 @@
 //! Redaction runs before any byte reaches the spool, so a stored log never holds a registered value.
-//! It lives here because two holders apply the same one: the worker before a byte reaches the spool,
-//! and the controller again over an evidence bundle, which must redact the way the log was redacted
-//! or not at all.
+//! The controller applies the same one again over an evidence bundle, which must redact the way the log
+//! was redacted or not at all.
 
 use std::{borrow::Cow, ops::Range};
 
