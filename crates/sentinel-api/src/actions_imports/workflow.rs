@@ -1,5 +1,8 @@
-//! The workflow that brings the secrets. It uses no action of anybody, and nothing secret is ever an argument of a program
-//! or a line of the log: a value goes from the environment of the step into curl's input.
+//! The workflow that brings the secrets. It uses no action of anybody, and no value is ever an argument of a program. The
+//! runner does write one into the log: it prints the `env` block of a step, each value in full, with everything it knows as
+//! a secret replaced by *** (ScriptHandler.PrintActionDetails and Worker.InitializeSecretMasker, actions/runner). What it
+//! knows is the value itself and each of its lines. So a variable holds exactly one secret as it is, in no other form, and
+//! only the step that sends them has any.
 
 use sentinel_store::actions_imports::Import;
 use serde_json::json;
@@ -21,33 +24,12 @@ pub(super) fn render(import: &Import, url: &str) -> String {
             text(name)
         )
     });
-    let (variables, sends) = match &import.names {
-        Some(names) => {
-            let variables = names
-                .iter()
-                .enumerate()
-                .map(|(n, name)| format!("          S{n}: ${{{{ toJSON(secrets.{name}) }}}}\n"))
-                .collect::<String>();
-            let pairs: Vec<String> = names
-                .iter()
-                .enumerate()
-                .map(|(n, name)| {
-                    format!(
-                        "            printf '%s\"{name}\":%s' '{}' \"$S{n}\"\n",
-                        if n == 0 { "{" } else { "," }
-                    )
-                })
-                .collect();
-            (
-                variables,
-                format!("{}            printf '}}'\n", pairs.concat()),
-            )
-        }
-        None => (
-            "          S: ${{ toJSON(secrets) }}\n".to_owned(),
-            "            printf '%s' \"$S\"\n".to_owned(),
-        ),
+    let rows = |line: &dyn Fn(usize, &str) -> String| -> String {
+        let names = import.names.iter().enumerate();
+        names.map(|(n, name)| line(n, name)).collect()
     };
+    let variables = rows(&|n, name| format!("          S{n}: ${{{{ secrets.{name} }}}}\n"));
+    let sends = rows(&|n, name| format!("            printf '%s\\0' {name} \"$S{n}\"\n"));
     format!(
         r#"# Brings secrets of this repository to Sentinel, once. Sentinel made this file. Delete the branch and the run afterwards.
 name: {name}
@@ -59,7 +41,7 @@ permissions:
 jobs:
   import:
     runs-on: {runner}
-    timeout-minutes: 5
+    timeout-minutes: 10
 {environment}    steps:
       - name: Prove which run this is
         shell: bash
@@ -83,8 +65,8 @@ jobs:
           secrets() {{
 {sends}          }}
           code=0
-          status=$(secrets | curl -sS --max-time 180 --retry 3 -o /dev/null -w '%{{http_code}}' -H @"$proof" \
-            -H 'Content-Type: application/json' --data-binary @- '{url}') || code=$?
+          status=$(secrets | curl -sS --max-time 120 --retry 5 --retry-delay 15 -o /dev/null -w '%{{http_code}}' -H @"$proof" \
+            -H 'Content-Type: application/octet-stream' --data-binary @- '{url}') || code=$?
           if [ "$status" != 200 ]; then
             echo "::error title=Sentinel::Sentinel did not take the secrets (HTTP $status, curl $code)."
             exit 1

@@ -326,7 +326,7 @@ fn challenge(state: &State, request: &Request, path: &str, error: &ApiError) -> 
     }
 }
 
-fn actor(who: &Identity) -> operations::Actor {
+pub(crate) fn actor(who: &Identity) -> operations::Actor {
     match (who.via, who.grant) {
         (Via::OAuth, Some(grant)) => operations::Actor::OAuth(who.user, grant),
         (Via::Session, _) => operations::Actor::Session(who.user),

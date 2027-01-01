@@ -13,7 +13,6 @@ The four gates and their latest results are in [performance](docs/performance.md
 
 - [ ] Taking over the secrets that a repository has in GitHub Actions.
 - [ ] A new version of an activated Windows image without another activation: updates and tools go into a copy of it, which then takes its place.
-- [ ] A controller and a worker without a job that wake less than once a second.
 - [ ] MicroVMs for jobs with a Docker engine: their caches are still copied into the guest, which takes minutes for large ones.
 
 ## To prove outside the tests

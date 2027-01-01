@@ -131,6 +131,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "forge_repo_id",
             "audience",
             "branch",
+            "commit_sha",
             "names",
             "environment",
             "runner",

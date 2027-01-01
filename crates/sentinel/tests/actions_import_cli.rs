@@ -40,8 +40,12 @@ enum Runner {
     Delivers,
     /// Runs on until it is cancelled.
     Hangs,
+    /// Delivers and does not end, until it is cancelled.
+    Lingers,
     /// The annotation of an account without a budget.
     NotPaid,
+    /// While it runs, somebody else pushes to its branch.
+    Joined,
 }
 
 struct Github {
@@ -49,14 +53,31 @@ struct Github {
     scopes: &'static str,
     enabled: bool,
     protected: bool,
+    /// Somebody has a branch of whatever name is asked for.
+    taken: bool,
+    /// Rules for new branches, and whether who asks may pass them by.
+    rules: Value,
+    bypass: &'static str,
+    patterns: Value,
+    /// Of the environment "production".
+    policy: Value,
+    branches: Value,
+    custom: Value,
     workflow: &'static str,
     trees: BTreeMap<String, Value>,
     commits: BTreeMap<String, Value>,
     refs: BTreeMap<String, String>,
-    runs: BTreeMap<u64, (String, String, &'static str)>,
+    runs: BTreeMap<u64, Run>,
     asked: Vec<String>,
     /// What the jobs brought, and what the controller said.
     brought: Vec<(Value, u16)>,
+}
+
+struct Run {
+    git_ref: String,
+    commit: String,
+    workflow: String,
+    state: &'static str,
 }
 
 struct World {
@@ -164,6 +185,13 @@ fn world(public_url: Option<&str>) -> World {
         scopes: "gist, repo, workflow",
         enabled: true,
         protected: false,
+        taken: false,
+        rules: json!([]),
+        bypass: "never",
+        patterns: json!([]),
+        policy: Value::Null,
+        branches: json!([]),
+        custom: json!([]),
         workflow: "on: push\n",
         trees: BTreeMap::new(),
         commits: BTreeMap::new(),
@@ -178,6 +206,7 @@ fn world(public_url: Option<&str>) -> World {
         signer,
         issuer: keys.base(),
         sentinel: base.clone(),
+        store: Arc::clone(&store),
     };
     thread::spawn({
         let github = Arc::clone(&github);
@@ -219,11 +248,13 @@ struct Job {
     signer: Signer,
     issuer: String,
     sentinel: String,
+    store: Arc<Store>,
 }
 
 impl Job {
     /// Sends what the workflow on `git_ref` names. `environment` comes from the workflow too.
-    fn deliver(&self, git_ref: &str, workflow: &str) -> (Value, u16) {
+    fn deliver(&self, run: &Run) -> (Value, u16) {
+        let workflow = run.workflow.as_str();
         let (_, rest) = workflow.split_once("&audience=").unwrap();
         let (audience, _) = rest.split_once('"').unwrap();
         let of = match workflow.contains("    environment:\n      name: \"production\"\n") {
@@ -231,14 +262,21 @@ impl Job {
             false => "repository",
         };
         let values: serde_json::Map<String, Value> = workflow
-            .split("toJSON(secrets.")
+            .split("${{ secrets.")
             .skip(1)
-            .map(|rest| rest.split_once(')').unwrap().0)
+            .map(|rest| rest.split_once(" }}").unwrap().0)
             .map(|name| (name.to_owned(), json!(format!("{CANARY} {of} {name}"))))
             .collect();
-        let claims = self
+        let now = UnixMillis::now();
+        let mut claims = self
             .signer
-            .claims(&self.issuer, audience, git_ref, UnixMillis::now());
+            .claims(&self.issuer, audience, &run.git_ref, now);
+        claims["sha"] = json!(run.commit);
+        claims["workflow_sha"] = json!(run.commit);
+        let sent: String = values
+            .iter()
+            .map(|(name, value)| format!("{name}\0{}\0", value.as_str().unwrap()))
+            .collect();
         let body = Value::Object(values);
         let status = ureq::post(format!("{}/api/v1/hooks/actions-secrets", self.sentinel))
             .config()
@@ -248,7 +286,7 @@ impl Job {
                 "authorization",
                 format!("Bearer {}", self.signer.sign(&claims)),
             )
-            .send(body.to_string())
+            .send(sent)
             .unwrap()
             .status()
             .as_u16();
@@ -305,7 +343,15 @@ impl Github {
             return (200, body);
         }
         if path == "/graphql" {
-            assert!(body["query"].as_str().unwrap().starts_with("query("));
+            let query = body["query"].as_str().unwrap();
+            assert!(query.starts_with("query("));
+            if query.contains("branchProtectionRules") {
+                let rules = json!({"nodes": self.patterns});
+                return (
+                    200,
+                    json!({"data": {"repository": {"branchProtectionRules": rules}}}),
+                );
+            }
             let entries = json!([{"name": "ci.yml", "object": {"text": self.workflow}}]);
             return (
                 200,
@@ -322,6 +368,24 @@ impl Github {
             ("GET", "actions/secrets") => names(&["API_TOKEN", "DEPLOY_KEY"]),
             ("GET", "actions/organization-secrets") => names(&["NPM_TOKEN"]),
             ("GET", "environments/production/secrets") => names(&["DEPLOY_KEY"]),
+            ("GET", "environments/production") => {
+                (200, json!({"deployment_branch_policy": self.policy}))
+            }
+            ("GET", "environments/production/deployment-branch-policies") => {
+                (200, json!({"branch_policies": self.branches}))
+            }
+            ("GET", "environments/production/deployment_protection_rules") => {
+                let rules = json!({"custom_deployment_protection_rules": self.custom});
+                (200, rules)
+            }
+            ("GET", "branches") => (200, json!([{"name": "main", "protected": true}])),
+            ("GET", "rulesets/42") => (
+                200,
+                json!({"id": 42, "name": "all branches", "current_user_can_bypass": self.bypass}),
+            ),
+            ("GET", _) if path.starts_with("rules/branches/sentinel-import-") => {
+                (200, self.rules.clone())
+            }
             ("GET", _) if path.starts_with("environments/") => missing,
             ("POST", "git/trees") => {
                 assert!(body.get("base_tree").is_none());
@@ -338,6 +402,19 @@ impl Github {
             ("POST", "git/refs") => {
                 let name = body["ref"].as_str().unwrap().to_owned();
                 let commit = body["sha"].as_str().unwrap().to_owned();
+                // From now on others can read the branch, and only this commit may bring anything.
+                let pinned: String = job
+                    .store
+                    .read(|c| {
+                        let sql =
+                            "SELECT commit_sha FROM actions_imports WHERE delivered_ms IS NULL";
+                        Ok(c.query_row(sql, [], |r| r.get(0))?)
+                    })
+                    .unwrap();
+                assert_eq!(pinned, commit);
+                if self.taken {
+                    self.refs.insert(name.clone(), commit.clone());
+                }
                 if self.refs.contains_key(&name) {
                     return (422, json!({"message": "Reference already exists"}));
                 }
@@ -347,8 +424,14 @@ impl Github {
                 assert_eq!(files[0]["path"], ".github/workflows/sentinel-import.yml");
                 let text = files[0]["content"].as_str().unwrap().to_owned();
                 let id = 9000 + self.commits.len() as u64;
-                self.refs.insert(name.clone(), commit);
-                self.runs.insert(id, (name, text, "queued"));
+                self.refs.insert(name.clone(), commit.clone());
+                let run = Run {
+                    git_ref: name,
+                    commit,
+                    workflow: text,
+                    state: "queued",
+                };
+                self.runs.insert(id, run);
                 (201, json!({}))
             }
             ("GET", "actions/runs") => {
@@ -356,10 +439,10 @@ impl Github {
                     .runs
                     .iter()
                     .filter(|(_, run)| {
-                        let branch = run.0.trim_prefix("refs/heads/");
-                        query.contains(&format!("branch={branch}&"))
+                        let branch = run.git_ref.trim_prefix("refs/heads/");
+                        query.contains(&format!("branch={branch}&head_sha={}&", run.commit))
                     })
-                    .map(|(id, _)| json!({"id": id}))
+                    .map(|(id, run)| json!({"id": id, "head_sha": run.commit}))
                     .collect();
                 (200, json!({"workflow_runs": found}))
             }
@@ -373,9 +456,9 @@ impl Github {
             }
             ("POST", _) if path.ends_with("/cancel") => {
                 let run = self.runs.get_mut(&run.unwrap()).unwrap();
-                match run.2 {
+                match run.state {
                     "queued" | "in_progress" => {
-                        run.2 = "cancelled";
+                        run.state = "cancelled";
                         (202, json!({}))
                     }
                     _ => (
@@ -388,16 +471,29 @@ impl Github {
                 let Some(run) = self.runs.get_mut(&id) else {
                     return missing;
                 };
-                let (next, answer) = match (run.2, self.runner) {
+                let (next, answer) = match (run.state, self.runner) {
                     ("queued", _) => ("in_progress", json!({"status": "queued"})),
                     ("in_progress", Runner::Hangs) => {
                         ("in_progress", json!({"status": "in_progress"}))
                     }
                     ("in_progress", Runner::Delivers) => {
-                        self.brought.push(job.deliver(&run.0, &run.1));
+                        self.brought.push(job.deliver(run));
                         (
                             "success",
                             json!({"status": "completed", "conclusion": "success"}),
+                        )
+                    }
+                    ("in_progress", Runner::Lingers) => {
+                        if self.brought.is_empty() {
+                            self.brought.push(job.deliver(run));
+                        }
+                        ("in_progress", json!({"status": "in_progress"}))
+                    }
+                    ("in_progress", Runner::Joined) => {
+                        self.refs.insert(run.git_ref.clone(), MAIN.into());
+                        (
+                            "failure",
+                            json!({"status": "completed", "conclusion": "failure"}),
                         )
                     }
                     ("in_progress", Runner::NotPaid) => (
@@ -406,10 +502,10 @@ impl Github {
                     ),
                     (ended, _) => (ended, json!({"status": "completed", "conclusion": ended})),
                 };
-                run.2 = next;
+                run.state = next;
                 (200, answer)
             }
-            ("DELETE", _) if let Some(id) = run => match self.runs.get(&id).map(|run| run.2) {
+            ("DELETE", _) if let Some(id) = run => match self.runs.get(&id).map(|run| run.state) {
                 Some("queued" | "in_progress") => {
                     (403, json!({"message": "Workflow run is in progress"}))
                 }
@@ -432,7 +528,10 @@ impl Github {
                 if method == "DELETE" {
                     self.refs.remove(&name);
                 }
-                (if method == "GET" { 200 } else { 204 }, Value::Null)
+                match self.refs.get(&name) {
+                    Some(sha) => (200, json!({"ref": name, "object": {"sha": sha}})),
+                    None => (204, Value::Null),
+                }
             }
             _ => panic!("{method} {path}"),
         }
@@ -540,7 +639,7 @@ fn an_interrupted_import_cleans_up() {
     let started = Instant::now();
     let running = || {
         let github = w.github.lock().unwrap();
-        github.runs.values().any(|run| run.2 == "in_progress")
+        github.runs.values().any(|run| run.state == "in_progress")
     };
     while !running() {
         assert!(started.elapsed() < Duration::from_secs(60));
@@ -557,6 +656,53 @@ fn an_interrupted_import_cleans_up() {
     w.clean();
     assert_eq!(w.open_imports(), 0);
     assert!(w.stored().is_empty());
+}
+
+#[test]
+fn an_import_interrupted_after_the_delivery_says_that_the_secrets_are_stored() {
+    let w = world(Some("https://ci.example.com"));
+    w.github.lock().unwrap().runner = Runner::Lingers;
+    let child = w.command(&["--only", "API_TOKEN"]).spawn().unwrap();
+    let started = Instant::now();
+    while w.github.lock().unwrap().brought.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(50));
+    }
+    let signalled = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signalled.success());
+    let (code, out, err) = said(&child.wait_with_output().unwrap());
+    assert_eq!((code, out.as_str()), (1, "API_TOKEN stored\n"), "{err}");
+    assert!(err.contains("The secrets had come before that"), "{err}");
+    w.clean();
+}
+
+/// GitHub says in the same way that a name is taken, whoever has it.
+#[test]
+fn a_branch_that_the_import_did_not_make_stays() {
+    let w = world(Some("https://ci.example.com"));
+    w.github.lock().unwrap().taken = true;
+    let (code, out, err) = w.import(&["--only", "API_TOKEN"]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("Reference already exists"), "{err}");
+    {
+        let github = w.github.lock().unwrap();
+        assert_eq!(github.refs.len(), 2);
+        assert!(!github.asked.iter().any(|asked| asked.starts_with("DELETE")));
+    }
+    assert_eq!(w.open_imports(), 0);
+
+    // Its own, to which somebody else has pushed since.
+    let w = world(Some("https://ci.example.com"));
+    w.github.lock().unwrap().runner = Runner::Joined;
+    let (code, _, err) = w.import(&["--only", "API_TOKEN"]);
+    assert_eq!(code, 8, "{err}");
+    assert!(err.contains("somebody pushed another commit"), "{err}");
+    let github = w.github.lock().unwrap();
+    assert_eq!(github.refs.len(), 2);
+    assert!(github.runs.is_empty());
 }
 
 #[test]
@@ -610,11 +756,62 @@ fn nothing_is_pushed_when_it_could_not_work() {
     refused(&w, &[], "ci.yml");
     change(&w, |g| g.workflow = "on: push\n");
     refused(&w, &["--only", "GONE"], "has no secret GONE");
+
+    change(&w, |g| {
+        g.rules = json!([{"type": "deletion", "ruleset_id": 42}])
+    });
+    refused(&w, &[], "The ruleset all branches");
+    // What lets workflows start at the end is no reason to leave the branch there.
+    refused(&w, &["--allow-delete-workflows"], "lets nobody remove");
+    change(&w, |g| {
+        g.rules = json!([{"type": "creation", "ruleset_id": 42}])
+    });
+    refused(&w, &[], "lets nobody make");
+    change(&w, |g| g.rules = json!([]));
+    change(&w, |g| {
+        g.patterns = json!([{"pattern": "*", "allowsDeletions": false}])
+    });
+    refused(&w, &[], "The branch protection rule *");
+    change(&w, |g| g.patterns = json!([]));
+
+    let production = ["--environment", "production"];
+    change(
+        &w,
+        |g| g.policy = json!({"protected_branches": false, "custom_branch_policies": true}),
+    );
+    change(
+        &w,
+        |g| g.branches = json!([{"name": "main", "type": "branch"}, {"name": "*", "type": "tag"}]),
+    );
+    refused(&w, &production, "Add the pattern sentinel-import-*");
+    change(
+        &w,
+        |g| g.policy = json!({"protected_branches": true, "custom_branch_policies": false}),
+    );
+    refused(&w, &production, "takes only protected branches");
+    change(&w, |g| g.policy = Value::Null);
+    change(&w, |g| {
+        g.custom = json!([{"enabled": true, "app": {"slug": "gatekeeper"}}])
+    });
+    refused(&w, &production, "a protection rule of the app gatekeeper");
     refused(
         &w,
         &["--environment", "staging"],
         "environments/staging/secrets",
     );
+
+    // Nothing of it stands in the way of one that fits.
+    change(&w, |g| {
+        g.custom = json!([{"enabled": false, "app": {"slug": "gatekeeper"}}]);
+        g.policy = json!({"protected_branches": false, "custom_branch_policies": true});
+        g.branches = json!([{"name": "sentinel-import-*", "type": "branch"}]);
+        g.rules = json!([{"type": "deletion", "ruleset_id": 42}, {"type": "update"}]);
+        g.bypass = "always";
+        g.patterns = json!([{"pattern": "main", "allowsDeletions": false}]);
+    });
+    let (code, _, err) = w.import(&production);
+    assert_eq!(code, 0, "{err}");
+    w.clean();
 
     for address in [None, Some("https://10.0.0.5")] {
         let w = world(address);

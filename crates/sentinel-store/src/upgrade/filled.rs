@@ -231,17 +231,24 @@ fn fill_imports(
     let authority = Authority::credential(owner);
     let added = forge_repos::add(tx, authority, tenant, installation, &[site], NOW)?;
     let opening = imports::Opening {
-        names: Some(vec!["DEPLOY_KEY".into()]),
+        names: vec!["DEPLOY_KEY".into()],
         environment: Some("production".into()),
         runner: None,
         replace: false,
         bind: true,
     };
-    let open = || Ok::<_, Error>(imports::open(tx, owner, added[0].repo, &opening, NOW)?.unwrap());
+    let (repo, actor) = (added[0].repo, crate::operations::Actor::Session(owner.user));
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let open = || {
+        let import = imports::open(tx, owner, actor, repo, &opening, NOW)?.unwrap();
+        imports::pin(tx, owner, repo, import.id, commit, NOW)
+    };
     let import = open()?;
     let claims = imports::Claims {
         audience: &import.audience,
         git_ref: &format!("refs/heads/{}", import.branch),
+        commit,
+        workflow_commit: commit,
         repository: 74,
         owner: 73,
         run: 9_001,

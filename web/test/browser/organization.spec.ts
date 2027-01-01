@@ -457,6 +457,8 @@ test.describe("as an administrator", () => {
     const dialog = page.getByRole("dialog");
     await expect(dialog.getByText("sentinel secret import-actions --tenant acme --repo app", { exact: true })).toBeVisible();
     await dialog.getByRole("button", { name: "Do it by hand instead" }).click();
+    await dialog.getByRole("button", { name: "Make the workflow" }).click();
+    await expect(dialog.getByLabel("Names", { exact: true })).toHaveAccessibleDescription(/Enter the names/);
     await dialog.getByLabel("Names", { exact: true }).fill("api-token");
     await dialog.getByRole("button", { name: "Make the workflow" }).click();
     await expect(dialog.getByLabel("Names", { exact: true })).toHaveAccessibleDescription(/API-TOKEN cannot be a name here/);
@@ -467,6 +469,17 @@ test.describe("as an administrator", () => {
     await expect(dialog.getByText("git switch --orphan sentinel-import-0123456789abcdef")).toBeVisible();
     await expect(dialog.getByLabel("The workflow")).toContainText("id-token: write");
     expect((await fake("changes"))[0].body).toEqual({ names: ["API_TOKEN", "SENTRY_DSN"], environment: "production", runner: null, replace: false });
+
+    // Nothing says how to push before Sentinel knows the commit.
+    await expect(dialog.getByText("git push origin", { exact: false })).toHaveCount(0);
+    const commit = dialog.getByLabel(/The commit, as the last command printed it/);
+    await commit.fill("0123abc");
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(commit).toHaveAccessibleDescription(/all 40 characters/);
+    await commit.fill("0123456789ABCDEF0123456789abcdef01234567");
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(dialog.getByText("git push origin sentinel-import-0123456789abcdef")).toBeVisible();
+    expect((await fake("changes")).at(-1).body).toEqual({ sha: "0123456789abcdef0123456789abcdef01234567" });
 
     // The run comes, and the window says so by itself.
     const names = [
@@ -755,6 +768,18 @@ test.describe("as an administrator", () => {
     await page.getByRole("button", { name: "Open a pull request" }).click();
     await expect(page.getByRole("link", { name: "Pull request #31" })).toHaveAttribute("href", "https://github.com/acme/app/pull/31");
     expect((await fake("changes")).at(-1).body.jobs).toEqual([{ workflow: ".github/workflows/ci.yml", job: "test" }]);
+  });
+
+  test("the activity names the run of GitHub that brought secrets, and which", async ({ page, fake }) => {
+    const event = (seq: number, action: string, via: string, names: string[] | null, run: string | null) => ({ seq, at_ms: Date.now(), action, target: "imp_1", actor: "usr_1", via, client: null, details: { repository: "app", names, run } });
+    await fake("office", { set: { activity: [event(3, "deliver_import", "actions_run", ["API_TOKEN"], "9001"), event(2, "open_import", "session", ["API_TOKEN", "EMPTY"], null), event(1, "end_import", "session", null, null)] } });
+    await page.goto(org("/activity"));
+    const came = page.getByRole("row", { name: /Secrets came from GitHub Actions/ });
+    await expect(came).toContainText("app: API_TOKEN");
+    await expect(came).toContainText("Run of GitHub Actions 9001");
+    await expect(came).toContainText("Dana Okafor");
+    await expect(page.getByRole("row", { name: /Opened an import of secrets/ })).toContainText("app: API_TOKEN, EMPTY");
+    await expect(page.getByRole("row", { name: /Ended an import of secrets/ })).toBeVisible();
   });
 
   test("activity goes back page by page", async ({ page }) => {

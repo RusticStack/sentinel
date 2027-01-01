@@ -109,6 +109,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
       before: admin,
       then: async (page) => {
         await byHand(page);
+        await page.getByLabel("Names", { exact: true }).fill("API_TOKEN, SENTRY_DSN");
         await press("Make the workflow")(page);
         await page.getByLabel("The workflow").waitFor();
       },

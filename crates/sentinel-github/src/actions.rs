@@ -34,6 +34,10 @@ pub struct Claims {
     pub audience: String,
     /// The whole ref, such as `refs/heads/main`.
     pub git_ref: String,
+    /// The commit that started the run: for a push the new tip of the branch.
+    pub commit: String,
+    /// The commit the workflow was read from.
+    pub workflow_commit: String,
     pub event: String,
     pub repository: u64,
     pub owner: u64,
@@ -45,7 +49,7 @@ pub struct Claims {
 pub enum Refused {
     /// Not a token of GitHub that is good now.
     Invalid,
-    /// GitHub did not say which keys it signs with.
+    /// The key is not known, and GitHub could not be asked for it, or not yet again.
     Unavailable,
 }
 
@@ -124,6 +128,7 @@ impl Issuer {
         wanted: &str,
         away: impl FnOnce() -> T,
     ) -> std::result::Result<Arc<[Key]>, Refused> {
+        let began = Instant::now();
         let usable = |known: &Known, age: Duration| {
             known.read.is_some_and(|at| at.elapsed() < age)
                 && known.keys.iter().any(|key| key.id == wanted)
@@ -134,12 +139,16 @@ impl Issuer {
         }
         if known.asking {
             drop(known);
-            let _away = away();
-            let (told, _) = self
-                .told
-                .wait_timeout_while(self.lock(), WAIT, |known| known.asking)
-                .unwrap_or_else(|p| p.into_inner());
-            known = told;
+            {
+                // Coming back can wait for others, who in turn may want the keys: nothing is held then.
+                let _away = away();
+                drop(
+                    self.told
+                        .wait_timeout_while(self.lock(), WAIT, |known| known.asking)
+                        .unwrap_or_else(|p| p.into_inner()),
+                );
+            }
+            known = self.lock();
         } else if known.asked.is_none_or(|at| at.elapsed() >= AGAIN) {
             known.asking = true;
             known.asked = Some(Instant::now());
@@ -159,9 +168,9 @@ impl Issuer {
         if usable(&known, STALE) {
             return Ok(Arc::clone(&known.keys));
         }
-        // With keys that were just read, an unknown one is the token's fault.
+        // An unknown key is the token's fault only if the keys were read for it: GitHub may have a new one.
         Err(match known.read {
-            Some(at) if at.elapsed() < FRESH => Refused::Invalid,
+            Some(at) if at >= began => Refused::Invalid,
             _ => Refused::Unavailable,
         })
     }
@@ -248,6 +257,8 @@ fn claims(payload: &str, issuer: &str, now_s: i64) -> Option<Claims> {
     Some(Claims {
         audience: text("aud")?.to_owned(),
         git_ref: text("ref")?.to_owned(),
+        commit: text("sha")?.to_owned(),
+        workflow_commit: text("workflow_sha")?.to_owned(),
         event: text("event_name")?.to_owned(),
         repository: number("repository_id")?,
         owner: number("repository_owner_id")?,
@@ -286,6 +297,8 @@ mod tests {
             Claims {
                 audience: "sentinel-1".into(),
                 git_ref: "refs/heads/x".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                workflow_commit: "0123456789abcdef0123456789abcdef01234567".into(),
                 event: "push".into(),
                 repository: 74,
                 owner: 65,
@@ -316,6 +329,8 @@ mod tests {
             ("no end", "exp", Value::Null),
             ("an end that is text", "exp", json!("9999999999")),
             ("several audiences", "aud", json!(["sentinel-1"])),
+            ("no commit", "sha", Value::Null),
+            ("no commit of the workflow", "workflow_sha", Value::Null),
             ("no repository", "repository_id", Value::Null),
             (
                 "a repository that is no number",
@@ -386,7 +401,6 @@ mod tests {
                 "the same key name, another key",
                 Signer::new("one").sign(&good),
             ),
-            ("an unknown key", Signer::new("two").sign(&good)),
         ] {
             assert_eq!(check(&issuer, &token), Err(Refused::Invalid), "{what}");
         }
@@ -409,6 +423,31 @@ mod tests {
         );
     }
 
+    /// The guard takes a handler permit again. Whoever has one may be waiting for the keys, so the wait for a permit must
+    /// not hold them.
+    #[test]
+    fn a_handler_is_waited_for_without_holding_the_keys() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let signer = Signer::new("one");
+        let (_github, issuer) = served(&signer);
+        let token = signer.sign(&signer.claims(&issuer.address, "sentinel-1", "refs/heads/x", NOW));
+        issuer.lock().asking = true;
+        let held = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                issuer.verify(&token, NOW, || {
+                    std::mem::DropGuard::new((), |()| {
+                        held.store(issuer.known.try_lock().is_err(), Ordering::Release);
+                    })
+                })
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            issuer.lock().asking = false;
+            issuer.told.notify_all();
+        });
+        assert!(!held.load(Ordering::Acquire));
+    }
+
     #[test]
     fn github_is_asked_for_its_keys_at_most_once_a_minute() {
         let (signer, unknown) = (Signer::new("one"), Signer::new("two"));
@@ -423,13 +462,15 @@ mod tests {
             let _ = issuer.verify(&token, NOW, || waits += 1);
         }
         assert_eq!(waits, 1);
+        // GitHub can have a new key that it was not asked about yet, so this is not the last word.
+        let unknown = unknown.sign(&claims);
+        assert_eq!(check(&issuer, &unknown), Err(Refused::Unavailable));
+        issuer.lock().asked = Instant::now().checked_sub(AGAIN);
+        assert_eq!(check(&issuer, &unknown), Err(Refused::Invalid));
         // Keys that were read stay good when GitHub is gone.
         drop(github);
         issuer.lock().asked = Instant::now().checked_sub(AGAIN);
-        assert_eq!(
-            check(&issuer, &unknown.sign(&claims)),
-            Err(Refused::Invalid)
-        );
+        assert_eq!(check(&issuer, &unknown), Err(Refused::Unavailable));
         assert!(check(&issuer, &signer.sign(&claims)).is_ok());
 
         let nobody = Issuer::at("http://127.0.0.1:1");

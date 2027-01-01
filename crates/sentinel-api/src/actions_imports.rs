@@ -4,7 +4,6 @@
 
 use std::{
     collections::HashSet,
-    fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,11 +16,9 @@ use sentinel_github::{
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
     Connection, Error as StoreError,
-    actions_imports::{
-        self as imports, Claims, Fate, Import, MAX_NAMES, MAX_TOLD_NAME, Opening, Refusal,
-    },
+    actions_imports::{self as imports, Claims, Fate, Import, MAX_NAMES, Opening, Refusal},
 };
-use serde::{Deserialize, Deserializer, de};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
@@ -29,7 +26,7 @@ use crate::{
     auth::Identity,
     http::Request,
     oauth::limit::{Limiter, Rate},
-    routes::{Reply, Route, body_limit, err, header_value, id, ok, parse, store_error},
+    routes::{Reply, Route, actor, body_limit, err, header_value, id, ok, parse, store_error},
     secret_routes::{params, read_identity, resolve, secret_body, write_identity, write_key},
 };
 
@@ -38,8 +35,8 @@ mod workflow;
 /// One import is a token or two. Every token costs a signature check, which is why there is a ceiling for all.
 const CLIENT: Rate = Rate::new(Duration::from_secs(2), 10);
 const CEILING: Rate = Rate::per_sec(20, 40);
-/// 200 secrets of 48 KB, GitHub's limits, and what JSON adds to them.
-const MAX_BODY: usize = 12 << 20;
+/// 200 secrets of 48 KB, which is GitHub's limit, with their names.
+const MAX_BODY: usize = 10 << 20;
 /// Bodies in memory at once, no more than one of an organization.
 const BODIES: usize = 2;
 /// Names and settings of an import that is opened.
@@ -121,7 +118,6 @@ fn told(fate: Fate) -> &'static str {
         Fate::Replaced => "replaced",
         Fate::Kept => "kept: the repository has one of this name",
         Fate::KeptOrganization => "kept: the organization gives the repository one of this name",
-        Fate::BadName => "not stored: a name here has at most 64 characters of A-Z, 0-9 and _",
         Fate::BadValue => {
             "not stored: GitHub gave no value, or one that does not have 4 to 65,536 bytes"
         }
@@ -139,6 +135,8 @@ fn import_json(import: &Import, now: UnixMillis) -> Value {
         "id": import.id.to_string(),
         "state": state,
         "branch": import.branch,
+        // Until it is known, no run is accepted.
+        "commit": import.commit,
         "names": import.names,
         "environment": import.environment,
         "runner": import.runner,
@@ -245,8 +243,7 @@ const fn yes() -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenBody {
-    #[serde(default)]
-    names: Option<Vec<String>>,
+    names: Vec<String>,
     #[serde(default)]
     environment: Option<String>,
     #[serde(default)]
@@ -287,7 +284,7 @@ pub(crate) fn open(state: &State, request: &mut Request, slug: &str, query: &str
             if let Err(why) = reached {
                 return Ok(Err((why.0, why.1.to_owned())));
             }
-            let opened = imports::open(tx, who.principal, repo, &opening, now)?;
+            let opened = imports::open(tx, who.principal, actor(&who), repo, &opening, now)?;
             Ok(opened.map_err(|why| refusal(why, now)))
         })
         .map_err(store_error)?
@@ -297,6 +294,38 @@ pub(crate) fn open(state: &State, request: &mut Request, slug: &str, query: &str
         with_workflow(state, &who, &opened, now),
         Vec::new(),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinBody {
+    sha: String,
+}
+
+/// `PUT .../{import}/commit`: which commit has the workflow, told before it is pushed.
+pub(crate) fn pin(
+    state: &State,
+    request: &mut Request,
+    slug: &str,
+    import: &str,
+    query: &str,
+) -> Route {
+    let who = write_identity(state, request)?;
+    let (import, repo): (ActionsImportId, _) = (id(import, "import")?, named(query)?);
+    let PinBody { sha } = parse(&body_limit(request, MAX_OPENING)?)?;
+    let slug = slug.to_owned();
+    let now = UnixMillis::now();
+    let principal = who.principal;
+    let (who, pinned) = state
+        .store
+        .writer()
+        .write(move |tx| {
+            let (_, repo) = repository(tx, &who, &slug, &repo)?;
+            let pinned = imports::pin(tx, principal, repo, import, &sha, now)?;
+            Ok((who, pinned))
+        })
+        .map_err(store_error)?;
+    ok(with_workflow(state, &who, &pinned, now))
 }
 
 pub(crate) fn close(
@@ -315,7 +344,7 @@ pub(crate) fn close(
         .writer()
         .write(move |tx| {
             let (_, repo) = repository(tx, &who, &slug, &repo)?;
-            imports::close(tx, who.principal, repo, import, now)
+            imports::close(tx, who.principal, actor(&who), repo, import, now)
         })
         .map_err(store_error)?;
     ok(import_json(&ended, now))
@@ -358,13 +387,15 @@ pub(crate) fn deliver(state: &State, request: &mut Request) -> Route {
             Refused::Invalid => nobody(),
             Refused::Unavailable => err(
                 ErrorCode::RateLimited,
-                "GitHub's signing keys could not be read; retry in a minute",
+                "the key that signed this token is not known yet; retry in a minute",
             )
             .with_detail("retry_after_ms", 60_000),
         })?;
     let claims = Claims {
         audience: &run.audience,
         git_ref: &run.git_ref,
+        commit: &run.commit,
+        workflow_commit: &run.workflow_commit,
         repository: run.repository,
         owner: run.owner,
         run: run.run,
@@ -394,14 +425,12 @@ pub(crate) fn deliver(state: &State, request: &mut Request) -> Route {
         .take(expected.tenant)
         .ok_or_else(|| err(ErrorCode::RateLimited, "busy; retry shortly"))?;
     let body = secret_body(request, MAX_BODY)?;
-    let brought: Brought = serde_json::from_slice(&body.0).map_err(|_| {
-        // Nothing of the reason: it can quote the body.
-        err(
+    if brought(&body.0).is_none() {
+        return Err(err(
             ErrorCode::InvalidRequest,
-            "the body is no JSON object of at most 200 names with text",
-        )
-    })?;
-    drop(body);
+            "the body is no list of at most 200 names with values, each ended by a zero byte",
+        ));
+    }
     let (number, attempt) = (run.run, run.attempt);
     let stored = state
         .store
@@ -410,16 +439,14 @@ pub(crate) fn deliver(state: &State, request: &mut Request) -> Route {
             let claims = Claims {
                 audience: &run.audience,
                 git_ref: &run.git_ref,
+                commit: &run.commit,
+                workflow_commit: &run.workflow_commit,
                 repository: run.repository,
                 owner: run.owner,
                 run: run.run,
                 attempt: run.attempt,
             };
-            let values: Vec<(&str, &[u8])> = brought
-                .0
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_bytes()))
-                .collect();
+            let values = brought(&body.0).expect("read before");
             imports::deliver(tx, &claims, &values, &key, UnixMillis::now())
         })
         .map_err(store_error)?
@@ -435,44 +462,19 @@ pub(crate) fn deliver(state: &State, request: &mut Request) -> Route {
     ok(json!({ "ok": true }))
 }
 
-/// What a run sends: names with values, each name once.
-struct Brought(Vec<(String, String)>);
-
-impl Drop for Brought {
-    fn drop(&mut self) {
-        for (_, value) in &mut self.0 {
-            sentinel_auth::secret::wipe_string(value);
+/// What a run sends: a name and its value by turns, each ended by a zero byte, which neither can have. They are read where
+/// they lie, so that no copy of a value has to be wiped.
+fn brought(body: &[u8]) -> Option<Vec<(&str, &[u8])>> {
+    let mut parts = body.strip_suffix(&[0])?.split(|byte| *byte == 0);
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    while let Some(name) = parts.next() {
+        let value = parts.next()?;
+        let fits = (1..=64).contains(&name.len())
+            && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !fits || out.len() == MAX_NAMES || !seen.insert(name) {
+            return None;
         }
+        out.push((str::from_utf8(name).ok()?, value));
     }
-}
-
-impl<'de> Deserialize<'de> for Brought {
-    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        struct Names;
-        impl<'de> de::Visitor<'de> for Names {
-            type Value = Brought;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object of names with text")
-            }
-
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Brought, A::Error> {
-                let mut out = Brought(Vec::new());
-                let mut seen = HashSet::new();
-                while let Some(name) = map.next_key::<String>()? {
-                    let fits = (1..=MAX_TOLD_NAME).contains(&name.len())
-                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-                    // One more than an import takes: the token of the run itself comes along.
-                    if !fits || out.0.len() > MAX_NAMES || !seen.insert(name.clone()) {
-                        return Err(de::Error::custom("name"));
-                    }
-                    // GitHub writes null or nothing for a secret that it does not have.
-                    let value = map.next_value::<Option<String>>()?.unwrap_or_default();
-                    out.0.push((name, value));
-                }
-                Ok(out)
-            }
-        }
-        from.deserialize_map(Names)
-    }
+    Some(out)
 }

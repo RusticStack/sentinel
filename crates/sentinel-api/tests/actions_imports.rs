@@ -25,6 +25,8 @@ const DELIVERY: &str = "/api/v1/hooks/actions-secrets";
 const IMPORTS: &str = "/api/v1/tenants/acme/secrets/actions-imports";
 const WIDGET: &str = "/api/v1/tenants/acme/secrets/actions-imports?repo=widget";
 const PUBLIC: &str = "https://ci.example.com";
+/// The commit that has the workflow, as in the documentation's example.
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 /// In no answer, log line or database file, whatever happens to it.
 const CANARY: &str = "canary-9d41f07c2b6e";
 
@@ -194,7 +196,7 @@ impl World {
 
     fn ask(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
         let body = match method {
-            "POST" => body.to_string(),
+            "POST" | "PUT" => body.to_string(),
             _ => String::new(),
         };
         let headers = [("authorization", self.token.as_str())];
@@ -202,9 +204,18 @@ impl World {
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
+    /// An open import whose commit is known, for A and API_TOKEN if `body` has no names.
     fn open(&self, body: &Value) -> Value {
-        let (status, import) = self.ask("POST", WIDGET, body);
+        let mut body = body.clone();
+        if body["names"].is_null() {
+            body["names"] = json!(["A", "API_TOKEN"]);
+        }
+        let (status, import) = self.ask("POST", WIDGET, &body);
         assert_eq!(status, 201, "{import}");
+        assert_eq!(import["commit"], Value::Null);
+        let (status, import) = self.ask("PUT", &commit(&import), &json!({"sha": COMMIT}));
+        assert_eq!(status, 200, "{import}");
+        assert_eq!(import["commit"], COMMIT);
         import
     }
 
@@ -237,14 +248,29 @@ impl World {
     }
 }
 
+fn commit(import: &Value) -> String {
+    format!(
+        "{IMPORTS}/{}/commit?repo=widget",
+        import["id"].as_str().unwrap()
+    )
+}
+
+/// What the workflow sends.
+fn body(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let pairs = pairs
+        .iter()
+        .map(|(name, value)| format!("{name}\0{value}\0"));
+    pairs.collect::<String>().into_bytes()
+}
+
 #[test]
 fn a_run_brings_the_secrets_once_and_no_answer_has_a_value() {
     let w = world(Some(PUBLIC));
     let import = w.open(&json!({"names": ["API_TOKEN", "EMPTY"]}));
     assert_eq!(import["state"], "open");
     let token = w.signer.sign(&w.claims(&import));
-    let body = json!({"API_TOKEN": CANARY, "EMPTY": null, "github_token": CANARY, "OTHER": CANARY});
-    let (status, answer) = w.bring(&token, body.to_string().as_bytes());
+    let body = body(&[("API_TOKEN", CANARY), ("EMPTY", ""), ("OTHER", CANARY)]);
+    let (status, answer) = w.bring(&token, &body);
     assert_eq!((status, answer.as_str()), (200, r#"{"ok":true}"#));
 
     let path = format!("{IMPORTS}/{}?repo=widget", import["id"].as_str().unwrap());
@@ -275,6 +301,15 @@ fn a_run_brings_the_secrets_once_and_no_answer_has_a_value() {
     assert_eq!(list["secrets"][0]["name"], "API_TOKEN");
     assert_eq!(list["secrets"][0]["actions_run"], "9001");
     let (_, audit) = w.ask("GET", "/api/v1/tenants/acme/audit", &Value::Null);
+    let event = &audit["events"][0];
+    assert_eq!(event["action"], "deliver_import");
+    assert_eq!(event["via"], "actions_run");
+    assert_eq!(event["target"], import["id"]);
+    assert_eq!(
+        event["details"],
+        json!({"repository": "widget", "run": "9001", "names": ["API_TOKEN"]})
+    );
+    assert_eq!(audit["events"][1]["action"], "open_import");
     for text in [
         answer,
         read.to_string(),
@@ -289,7 +324,7 @@ fn a_run_brings_the_secrets_once_and_no_answer_has_a_value() {
         assert!(!found, "a value in {name}");
     }
 
-    let again = w.bring(&token, body.to_string().as_bytes());
+    let again = w.bring(&token, &body);
     assert_eq!(again.0, 401, "{}", again.1);
     assert_eq!(w.secrets(), [("acme".into(), "API_TOKEN".into(), 1)]);
 }
@@ -337,6 +372,14 @@ fn every_refusal_is_the_same() {
         ),
         ("another branch", with(json!({"ref": "refs/heads/main"}))),
         (
+            "another commit on the branch",
+            with(json!({"sha": "8".repeat(40), "workflow_sha": "8".repeat(40)})),
+        ),
+        (
+            "a workflow of another commit",
+            with(json!({"workflow_sha": "8".repeat(40)})),
+        ),
+        (
             "another issuer",
             with(json!({"iss": "https://token.example.com"})),
         ),
@@ -347,7 +390,6 @@ fn every_refusal_is_the_same() {
             format!("{header}.{changed}.{signature}"),
         ),
         ("another key", Signer::new("one").sign(&good)),
-        ("an unknown key", Signer::new("two").sign(&good)),
         ("none", format!("{none}.{payload}.")),
         (
             "none with a signature",
@@ -360,8 +402,8 @@ fn every_refusal_is_the_same() {
             format!("{text}{}.{signature}", "A".repeat(8 * 1024)),
         ),
     ];
-    let body = json!({"API_TOKEN": CANARY}).to_string();
-    let missing = w.send("POST", DELIVERY, &[], body.as_bytes());
+    let body = body(&[("API_TOKEN", CANARY)]);
+    let missing = w.send("POST", DELIVERY, &[], &body);
     assert_eq!(missing.0, 401, "{}", missing.1);
     for (n, (what, token)) in tokens.iter().enumerate() {
         // From an address each, as the limit of one is not what is asked here.
@@ -370,23 +412,30 @@ fn every_refusal_is_the_same() {
             ("authorization", proof.as_str()),
             ("x-forwarded-for", &address),
         ];
-        assert_eq!(
-            w.send("POST", DELIVERY, &headers, body.as_bytes()),
-            missing,
-            "{what}"
-        );
+        assert_eq!(w.send("POST", DELIVERY, &headers, &body), missing, "{what}");
     }
     assert!(w.secrets().is_empty());
 
     // An import that is over answers like one that never was.
     let path = format!("{IMPORTS}/{}?repo=widget", import["id"].as_str().unwrap());
     assert_eq!(w.ask("DELETE", &path, &Value::Null).1["state"], "ended");
-    assert_eq!(w.bring(&signed, body.as_bytes()), missing);
+    assert_eq!(w.bring(&signed, &body), missing);
 
     // The positive control: the same claims are taken as long as an import waits for them.
     let import = w.open(&json!({}));
     let token = w.signer.sign(&w.claims(&import));
-    assert_eq!(w.bring(&token, body.as_bytes()).0, 200);
+    assert_eq!(w.bring(&token, &body).0, 200);
+}
+
+/// GitHub may have begun to sign with a key that nobody has read yet, so this is not the last word, and curl tries again.
+#[test]
+fn a_key_that_may_not_be_looked_up_yet_is_worth_another_try() {
+    let w = world(Some(PUBLIC));
+    let claims = w.claims(&w.open(&json!({})));
+    let strange = Signer::new("two").sign(&claims);
+    assert_eq!(w.bring(&strange, b"").0, 401, "looked up for it");
+    let (status, answer) = w.bring(&strange, b"");
+    assert_eq!(status, 429, "{answer}");
 }
 
 #[test]
@@ -394,17 +443,17 @@ fn a_body_that_does_not_fit_leaves_the_import_open() {
     let w = world(Some(PUBLIC));
     let import = w.open(&json!({}));
     let token = w.signer.sign(&w.claims(&import));
-    let many: serde_json::Map<String, Value> = (0..202)
-        .map(|n| (format!("S{n}"), json!("value")))
-        .collect();
     for body in [
-        "[]".to_owned(),
-        r#"{"A":1}"#.into(),
-        r#"{"A":{"B":"value"}}"#.into(),
-        r#"{"A":"one value","A":"another"}"#.into(),
-        r#"{"A B":"value"}"#.into(),
-        format!(r#"{{"A":"{CANARY}"#),
-        Value::Object(many).to_string(),
+        String::new(),
+        "\0".into(),
+        "A\0".into(),
+        format!("A\0{CANARY}"),
+        format!("A\0{CANARY}\0B\0"),
+        "\0value\0".into(),
+        "A\0one value\0A\0another\0".into(),
+        "A B\0value\0".into(),
+        format!("{}\0value\0", "A".repeat(65)),
+        (0..201).map(|n| format!("S{n}\0value\0")).collect(),
     ] {
         let (status, answer) = w.bring(&token, body.as_bytes());
         assert_eq!(status, 400, "{answer}");
@@ -412,13 +461,13 @@ fn a_body_that_does_not_fit_leaves_the_import_open() {
     }
     // Refused by its length, before a byte of it is read.
     let proof = format!("Authorization: Bearer {token}\r\n");
-    let (status, answer) = announced(&w, &proof, (12 << 20) + 1);
+    let (status, answer) = announced(&w, &proof, (10 << 20) + 1);
     assert_eq!(status, 413, "{answer}");
     // And with a token that is refused, the length is not even looked at.
-    let (status, answer) = announced(&w, "Authorization: Bearer no\r\n", (12 << 20) + 1);
+    let (status, answer) = announced(&w, "Authorization: Bearer no\r\n", (10 << 20) + 1);
     assert_eq!(status, 401, "{answer}");
     assert!(w.secrets().is_empty());
-    assert_eq!(w.bring(&token, br#"{"A":"value"}"#).0, 200);
+    assert_eq!(w.bring(&token, &body(&[("A", "value")])).0, 200);
 }
 
 /// What a request with a body of `length` bytes, none of which are sent, is answered.
@@ -467,23 +516,24 @@ fn what_cannot_work_is_said_before_anything_is_opened() {
         )
     };
     let both = |why: &str| (Some(why.to_owned()), 409, Some(why.to_owned()));
-    let own = json!({"runner": "self-hosted"});
+    let own = json!({"names": ["A"], "runner": "self-hosted"});
+    let hosted = json!({"names": ["A"]});
 
     let w = world(None);
     assert_eq!(refused(&w, WIDGET, &own), both("no_public_url"));
     let plain = format!("{IMPORTS}?repo=plain");
     assert_eq!(
-        refused(&w, &plain, &json!({})).0.as_deref(),
+        refused(&w, &plain, &hosted).0.as_deref(),
         Some("not_connected")
     );
     let w = world(Some("http://ci.example.com"));
     assert_eq!(refused(&w, WIDGET, &own).2.as_deref(), Some("not_https"));
     // GitHub's machines do not reach it, but a runner of the repository's own may.
     let w = world(Some("https://10.0.0.5"));
-    assert_eq!(refused(&w, WIDGET, &json!({})), both("private_address"));
+    assert_eq!(refused(&w, WIDGET, &hosted), both("private_address"));
     assert_eq!(w.ask("POST", WIDGET, &own).0, 201);
     let w = world(Some(PUBLIC));
-    assert_eq!(refused(&w, &plain, &json!({})), both("not_connected"));
+    assert_eq!(refused(&w, &plain, &hosted), both("not_connected"));
     let (_, list) = w.ask("GET", WIDGET, &Value::Null);
     assert_eq!(
         (&list["github_id"], &list["refused"]),
@@ -497,7 +547,8 @@ fn steps(text: &str) -> Yaml {
     read.remove(0)
 }
 
-/// Runs both steps of the workflow as a runner does: each value is in the environment of its step as toJSON writes it.
+/// Runs both steps of the workflow as a runner does: each value is in the environment of its step, and one that GitHub does
+/// not have is empty there.
 fn run(w: &World, import: &Value, values: &HashMap<&str, &str>) -> Vec<std::process::Output> {
     let text = import["workflow"]["text"].as_str().unwrap();
     let workflow = steps(text);
@@ -527,13 +578,11 @@ fn run(w: &World, import: &Value, values: &HashMap<&str, &str>) -> Vec<std::proc
         if let Some(env) = step["env"].as_hash() {
             for (name, value) in env {
                 let value = value.as_str().unwrap();
+                // In any other form GitHub's runner may not know the value when it prints the variables of the step.
                 let secret = value
-                    .strip_circumfix("${{ toJSON(secrets", ") }}")
+                    .strip_circumfix("${{ secrets.", " }}")
                     .unwrap_or_else(|| panic!("{value}"));
-                let given = match secret.strip_prefix('.') {
-                    Some(name) => json!(values.get(name)).to_string(),
-                    None => serde_json::to_string_pretty(values).unwrap(),
-                };
+                let given = values.get(secret).copied().unwrap_or_default();
                 command.env(name.as_str().unwrap(), given);
             }
         }
@@ -548,36 +597,34 @@ fn run(w: &World, import: &Value, values: &HashMap<&str, &str>) -> Vec<std::proc
 fn the_workflow_brings_what_was_asked_for_and_prints_nothing_of_it() {
     let w = world(Some(PUBLIC));
     // What a shell, printf or JSON could spoil.
-    let hard = "two\nlines \"quoted\" \\n $HOME `id` %s é 'x'";
+    let hard = "two\nlines \"quoted\" \\n $HOME `id` %s é 'x'\n\n";
     let values = HashMap::from([("API_TOKEN", CANARY), ("HARD", hard), ("LEFT", "not asked")]);
-    for names in [json!(["API_TOKEN", "HARD", "GONE"]), Value::Null] {
-        let import = w.open(&json!({"names": names, "replace": true}));
-        let out = run(&w, &import, &values);
-        for out in &out {
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(out.status.success(), "{text}");
-            assert_eq!(text, "");
-        }
-        let (repo, key) = (w.widget, Arc::clone(&w.key));
-        let given = w
-            .store
-            .writer()
-            .write(move |tx| {
-                let now = UnixMillis::now();
-                secrets::registry_auth(tx, &key, repo, "any", "HARD", now)
-            })
-            .unwrap();
-        let secrets::Login::Given(given) = given else {
-            panic!("the job gets no value");
-        };
-        assert_eq!(given[..], *hard.as_bytes());
+    let import = w.open(&json!({"names": ["API_TOKEN", "HARD", "GONE"]}));
+    let out = run(&w, &import, &values);
+    for out in &out {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        assert_eq!(text, "");
     }
+    let (repo, key) = (w.widget, Arc::clone(&w.key));
+    let given = w
+        .store
+        .writer()
+        .write(move |tx| {
+            let now = UnixMillis::now();
+            secrets::registry_auth(tx, &key, repo, "any", "HARD", now)
+        })
+        .unwrap();
+    let secrets::Login::Given(given) = given else {
+        panic!("the job gets no value");
+    };
+    assert_eq!(given[..], *hard.as_bytes());
     let names: Vec<String> = w.secrets().into_iter().map(|(_, name, _)| name).collect();
-    assert_eq!(names, ["API_TOKEN", "HARD", "LEFT"]);
+    assert_eq!(names, ["API_TOKEN", "HARD"]);
 }
 
 #[test]
@@ -617,7 +664,8 @@ fn the_workflow_starts_for_its_branch_only_and_may_do_nothing_else() {
     assert_eq!(job["runs-on"].as_str(), Some("my, [runner]"));
     assert!(!text.contains("uses:"), "{text}");
     for injected in ["${{ github.token }}", "a\nb", ""] {
-        let (status, _) = w.ask("POST", WIDGET, &json!({"runner": injected}));
+        let body = json!({"names": ["A"], "runner": injected});
+        let (status, _) = w.ask("POST", WIDGET, &body);
         assert_eq!(status, 400, "{injected:?}");
     }
 }

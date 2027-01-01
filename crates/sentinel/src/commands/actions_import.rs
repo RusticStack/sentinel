@@ -66,6 +66,9 @@ pub fn run(client: &Client, output: Output, args: &ActionsImportArgs) -> Result<
         .map_err(|e| Error::remote(format!("Ctrl-C cannot be caught: {e}")))?;
     let github = Github::find(number)?;
     github.check(args.allow_delete_workflows)?;
+    for environment in &args.environment {
+        github.check_environment(environment)?;
+    }
     let plan = github.plan(args)?;
     let mut done = Done::default();
     for (name, why) in plan.unfit {
@@ -137,6 +140,12 @@ impl Imports<'_> {
     fn get(&self, id: &str) -> Result<Value, Error> {
         self.client.get(&self.path(Some(id)))
     }
+
+    /// Only a run of this commit may bring the secrets.
+    fn pin(&self, id: &str, commit: &str) -> Result<Value, Error> {
+        let path = self.path(Some(&format!("{id}/commit")));
+        self.client.put(&path, &json!({ "sha": commit }))
+    }
 }
 
 #[derive(Default)]
@@ -177,32 +186,64 @@ fn one(
     )?;
     let invalid = || Error::remote("controller returned an invalid import");
     let id = opened["id"].as_str().ok_or_else(invalid)?;
-    let branch = opened["branch"].as_str().ok_or_else(invalid)?;
+    // The branch of this name is removed at the end, so it must be one that nobody else has.
+    let branch = opened["branch"]
+        .as_str()
+        .filter(|branch| is_import_branch(branch))
+        .ok_or_else(invalid)?;
     let mut trace = Trace {
         branch,
+        commit: None,
         pushed: false,
         run: None,
     };
-    let result = bring(imports, github, &opened, id, environment, &mut trace);
-    github.clean(&trace, &mut done.left);
-    match result {
-        Ok(import) => {
-            for row in import["delivered"]["names"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let mut row = row.clone();
-                row["environment"] = json!(environment);
-                row["run"] = import["delivered"]["run"].clone();
-                done.names.push(row);
-            }
-            Ok(())
-        }
+    let (import, error) = match bring(imports, github, &opened, id, environment, &mut trace) {
+        Ok(import) => (import, None),
+        // First of all: from here on no run brings anything, and the answer says whether one already did.
         Err(error) => {
-            // It would end by itself within the hour.
-            let _ = imports.client.delete(&imports.path(Some(id)));
-            Err(error)
+            let ended = imports.client.delete(&imports.path(Some(id)));
+            (ended.unwrap_or_default(), Some(error))
+        }
+    };
+    github.clean(&trace, &mut done.left);
+    let brought = import["delivered"]["names"].as_array();
+    for row in brought.into_iter().flatten() {
+        let mut row = row.clone();
+        row["environment"] = json!(environment);
+        row["run"] = import["delivered"]["run"].clone();
+        done.names.push(row);
+    }
+    match error {
+        None => Ok(()),
+        Some(error) if brought.is_some() => Err(Error {
+            message: format!(
+                "{}. The secrets had come before that, and Sentinel keeps them",
+                error.message
+            ),
+            ..error
+        }),
+        Some(error) => Err(error),
+    }
+}
+
+fn is_import_branch(branch: &str) -> bool {
+    branch.strip_prefix(BRANCH_PREFIX).is_some_and(|rest| {
+        rest.len() == 16 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// How long a job has waited for a runner. A wait for somebody's approval is none, and begins it again.
+#[derive(Default)]
+struct Queue(Option<Instant>);
+
+impl Queue {
+    fn waited(&mut self, status: Option<&str>, now: Instant) -> Duration {
+        match status {
+            Some("queued" | "pending") => now.saturating_duration_since(*self.0.get_or_insert(now)),
+            _ => {
+                self.0 = None;
+                Duration::ZERO
+            }
         }
     }
 }
@@ -210,6 +251,8 @@ fn one(
 /// What is at GitHub because of us.
 struct Trace<'a> {
     branch: &'a str,
+    /// The commit that was made for it. A branch or a run of any other is not ours.
+    commit: Option<String>,
     /// Set before the branch is asked for: an answer that never came does not say that there is none.
     pushed: bool,
     run: Option<u64>,
@@ -223,13 +266,13 @@ fn bring(
     environment: Option<&str>,
     trace: &mut Trace<'_>,
 ) -> Result<Value, Error> {
-    github.push(opened, trace)?;
+    github.push(imports, id, opened, trace)?;
     let started = Instant::now();
-    let mut told = false;
+    let (mut told, mut queue) = (false, Queue::default());
     loop {
         pause(AGAIN)?;
         if trace.run.is_none() {
-            trace.run = github.find_run(trace.branch);
+            trace.run = github.find_run(trace);
         }
         let Some(run) = trace.run else {
             if started.elapsed() > STARTS {
@@ -249,6 +292,7 @@ fn bring(
             }
             continue;
         };
+        let waited = queue.waited(seen["status"].as_str(), Instant::now());
         match seen["status"].as_str() {
             Some("completed") => {
                 let import = imports.get(id)?;
@@ -265,7 +309,7 @@ fn bring(
                 );
                 told = true;
             }
-            Some("queued" | "pending") if started.elapsed() > TAKEN => {
+            _ if waited > TAKEN => {
                 return Err(Error::new(
                     Exit::Timeout,
                     "no runner took the job within ten minutes. Name one that is there with --runner LABEL",
@@ -319,6 +363,9 @@ struct Github {
     scopes: Option<String>,
 }
 
+const BRANCH_PREFIX: &str = "sentinel-import-";
+/// A name as the branch of an import has one, to ask for the rules before there is an import.
+const ANY_BRANCH: &str = "sentinel-import-0000000000000000";
 const WORKFLOW_SCOPE: &str = "gh may not put a workflow file on a branch yet. Allow it with: gh auth refresh -h github.com -s workflow";
 
 impl Github {
@@ -382,6 +429,7 @@ impl Github {
                 "Actions are off for the repository on GitHub (Settings, Actions, General)",
             ));
         }
+        self.check_branch()?;
         if allow_delete_workflows {
             return Ok(());
         }
@@ -398,12 +446,111 @@ impl Github {
         Ok(())
     }
 
+    /// Rules for branches that would keep the import's from being made or removed.
+    fn check_branch(&self) -> Result<(), Error> {
+        let refused = |what: &str, rule: &str| {
+            Error::new(
+                Exit::Conflict,
+                format!(
+                    "{rule} of the repository on GitHub lets nobody {what} the branch of the import. Except sentinel-import-* from it for that time, or store the values with sentinel secret import --env-file"
+                ),
+            )
+        };
+        // Neither is shown to everybody and on every plan; where it is not, GitHub's refusal comes later.
+        let rules = self.call(
+            "GET",
+            &format!("rules/branches/{ANY_BRANCH}?per_page=100"),
+            None,
+        )?;
+        for rule in rules.body.as_array().into_iter().flatten() {
+            let what = match rule["type"].as_str() {
+                Some("deletion") => "remove",
+                Some("creation") => "make",
+                _ => continue,
+            };
+            let set = self.call("GET", &format!("rulesets/{}", rule["ruleset_id"]), None)?;
+            let bypassed = set.body["current_user_can_bypass"].as_str();
+            if !matches!(bypassed, Some("always" | "exempt")) {
+                let name = set.body["name"]
+                    .as_str()
+                    .map_or_default(|name| format!(" {}", text(&json!(name))));
+                return Err(refused(what, &format!("The ruleset{name}")));
+            }
+        }
+        const QUERY: &str = "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { branchProtectionRules(first: 100) { nodes { pattern allowsDeletions } } } }";
+        let answer = self.graphql(QUERY)?;
+        let rules = &answer.body["data"]["repository"]["branchProtectionRules"]["nodes"];
+        for rule in rules.as_array().into_iter().flatten() {
+            let pattern = rule["pattern"].as_str().unwrap_or_default();
+            if rule["allowsDeletions"] == false && matches_branch(pattern) == Some(true) {
+                let rule = format!("The branch protection rule {}", text(&rule["pattern"]));
+                return Err(refused("remove", &rule));
+            }
+        }
+        Ok(())
+    }
+
+    /// What of an environment would end the run at once: its branch is a new one, and it makes no deployment.
+    fn check_environment(&self, name: &str) -> Result<(), Error> {
+        let path = environment_path(name);
+        let found = self.call("GET", &path, None)?;
+        let refused = |why: String| {
+            let name = printable(name);
+            Err(Error::new(
+                Exit::Conflict,
+                format!("the environment {name} on GitHub {why}"),
+            ))
+        };
+        let allows = &found.body["deployment_branch_policy"];
+        if allows["custom_branch_policies"] == true {
+            let path = format!("{path}/deployment-branch-policies?per_page=100");
+            let policies = self.call("GET", &path, None)?;
+            let taken = policies.body["branch_policies"]
+                .as_array()
+                .is_none_or(|all| {
+                    all.iter()
+                        .filter(|policy| policy["type"] != "tag")
+                        .any(|policy| {
+                            matches_branch(policy["name"].as_str().unwrap_or_default())
+                                != Some(false)
+                        })
+                });
+            if !taken {
+                return refused("takes only selected branches. Add the pattern sentinel-import-* to them for the time of the import (Settings, Environments, Deployment branches and tags)".into());
+            }
+        }
+        if allows["protected_branches"] == true {
+            // Without any protected branch GitHub lets every branch in.
+            let some = self.call("GET", "branches?protected=true&per_page=1", None)?;
+            if some.body.as_array().is_some_and(|some| !some.is_empty()) {
+                return refused("takes only protected branches, and the import's is none. Choose selected branches with the pattern sentinel-import-* for the time of the import (Settings, Environments, Deployment branches and tags)".into());
+            }
+        }
+        let rules = self.call("GET", &format!("{path}/deployment_protection_rules"), None)?;
+        let rules = rules.body["custom_deployment_protection_rules"].as_array();
+        let custom = rules
+            .into_iter()
+            .flatten()
+            .find(|rule| rule["enabled"] == true);
+        match custom {
+            Some(rule) => refused(format!(
+                "has a protection rule of the app {}, and with one GitHub fails a job that makes no deployment, as the import's does not. Turn the rule off for the time of the import",
+                text(&rule["app"]["slug"])
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn graphql(&self, query: &str) -> Result<Answer, Error> {
+        let (owner, name) = self.name.split_once('/').expect("checked");
+        let body = json!({"query": query, "variables": {"owner": owner, "name": name}});
+        call("POST", "graphql", Some(&body))
+    }
+
     /// Workflows of the default branch that run when a branch is deleted.
     fn started_by_deletion(&self) -> Result<Vec<String>, Error> {
         const QUERY: &str = "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { object(expression: \"HEAD:.github/workflows\") { ... on Tree { entries { name object { ... on Blob { text } } } } } } }";
-        let (owner, name) = self.name.split_once('/').expect("checked");
-        let body = json!({"query": QUERY, "variables": {"owner": owner, "name": name}});
-        let answer = call("POST", "graphql", Some(&body))?;
+        let answer = self.graphql(QUERY)?;
         if !answer.ok() || answer.body["data"]["repository"].is_null() {
             return Err(Error::remote(format!(
                 "GitHub did not show the workflows of the repository: {}",
@@ -436,9 +583,7 @@ impl Github {
             at.insert(name, None);
         }
         for environment in &args.environment {
-            let part: String = form_urlencoded::byte_serialize(environment.as_bytes()).collect();
-            let part = part.replace('+', "%20");
-            for name in self.names(&format!("environments/{part}/secrets"))? {
+            for name in self.names(&format!("{}/secrets", environment_path(environment)))? {
                 if let Some(Some(other)) = at.insert(name.clone(), Some(environment))
                     && other != environment
                 {
@@ -513,7 +658,15 @@ impl Github {
         Ok(names)
     }
 
-    fn push(&self, import: &Value, trace: &mut Trace<'_>) -> Result<(), Error> {
+    /// The commit first, then Sentinel learns of it, then the branch: from the moment others can read the branch, no commit
+    /// of theirs is taken for it.
+    fn push(
+        &self,
+        imports: &Imports<'_>,
+        id: &str,
+        import: &Value,
+        trace: &mut Trace<'_>,
+    ) -> Result<(), Error> {
         let made = |answer: Answer, what: &str| -> Result<Value, Error> {
             if answer.ok() {
                 return Ok(answer.body);
@@ -552,22 +705,35 @@ impl Github {
             "parents": [],
         });
         let commit = made(self.call("POST", "git/commits", Some(&commit))?, "commit")?;
+        let sha = commit["sha"]
+            .as_str()
+            .ok_or_else(|| Error::remote("GitHub returned no commit"))?;
+        imports.pin(id, sha)?;
         pause(Duration::ZERO)?;
+        trace.commit = Some(sha.to_owned());
         trace.pushed = true;
         // Creates a branch and never moves one: GitHub refuses a name that exists.
         let reference = json!({
             "ref": format!("refs/heads/{}", trace.branch),
-            "sha": commit["sha"],
+            "sha": sha,
         });
-        made(self.call("POST", "git/refs", Some(&reference))?, "branch")?;
+        let answer = self.call("POST", "git/refs", Some(&reference))?;
+        // Refused is refused: a branch of this name is somebody else's. Only after a failure of GitHub may it be ours.
+        trace.pushed = answer.ok() || answer.status >= 500;
+        made(answer, "branch")?;
         eprintln!("pushed the branch {}", trace.branch);
         Ok(())
     }
 
-    fn find_run(&self, branch: &str) -> Option<u64> {
-        let path = format!("actions/runs?branch={branch}&per_page=1");
+    fn find_run(&self, trace: &Trace<'_>) -> Option<u64> {
+        let commit = trace.commit.as_deref()?;
+        let path = format!(
+            "actions/runs?branch={}&head_sha={commit}&per_page=1",
+            trace.branch
+        );
         let answer = self.call("GET", &path, None).ok()?;
-        answer.body["workflow_runs"][0]["id"].as_u64()
+        let run = &answer.body["workflow_runs"][0];
+        (run["head_sha"] == commit).then(|| run["id"].as_u64())?
     }
 
     fn run(&self, run: u64) -> Option<Value> {
@@ -618,24 +784,37 @@ impl Github {
             return;
         }
         // An interruption can come between the push and the run.
-        let run = trace
-            .run
-            .or_else(|| tries(5, || self.find_run(trace.branch)));
+        let run = trace.run.or_else(|| tries(5, || self.find_run(trace)));
         if let Some(run) = run {
             // Refused for one that has ended.
             let _ = self.call("POST", &format!("actions/runs/{run}/cancel"), None);
         }
-        let gone = tries(3, || {
-            let path = format!("git/refs/heads/{}", trace.branch);
-            let answer = self.call("DELETE", &path, None).ok()?;
-            // GitHub refuses in the same way for a branch that is not there and for one that a rule protects.
-            let absent = || {
-                let path = format!("git/ref/heads/{}", trace.branch);
-                self.call("GET", &path, None).is_ok_and(|a| a.status == 404)
-            };
-            (answer.ok() || absent()).then_some(())
+        // Where the branch is: nowhere, or at a commit.
+        let at = || {
+            let path = format!("git/ref/heads/{}", trace.branch);
+            let answer = self.call("GET", &path, None).ok()?;
+            match answer.status {
+                404 => Some(None),
+                _ => Some(Some(answer.body["object"]["sha"].as_str()?.to_owned())),
+            }
+        };
+        let gone = tries(3, || match at()? {
+            None => Some(true),
+            Some(sha) if Some(&sha) != trace.commit.as_ref() => Some(false),
+            Some(_) => {
+                let path = format!("git/refs/heads/{}", trace.branch);
+                let answer = self.call("DELETE", &path, None).ok()?;
+                // GitHub refuses in the same way for a branch that is not there and for one that a rule protects.
+                (answer.ok() || at() == Some(None)).then_some(true)
+            }
         });
-        if gone.is_none() {
+        if gone == Some(false) {
+            eprintln!(
+                "somebody pushed another commit to the branch {}, so it was left as it is",
+                trace.branch
+            );
+        }
+        if gone != Some(true) {
             left.push(format!(
                 "gh api -X DELETE repos/{}/git/refs/heads/{}",
                 self.name, trace.branch
@@ -669,6 +848,31 @@ struct Plan<'a> {
     /// The names of each environment, and under none those of the repository and its organization.
     parts: BTreeMap<Option<&'a str>, BTreeSet<String>>,
     unfit: BTreeMap<String, &'static str>,
+}
+
+fn environment_path(name: &str) -> String {
+    let part: String = form_urlencoded::byte_serialize(name.as_bytes()).collect();
+    format!("environments/{}", part.replace('+', "%20"))
+}
+
+/// Whether a pattern for branches, which GitHub reads with Ruby's File.fnmatch, takes the branch of an import. `None` where
+/// it has more than the signs * and ?.
+fn matches_branch(pattern: &str) -> Option<bool> {
+    fn fits(pattern: &[u8], name: &[u8]) -> bool {
+        match (pattern, name) {
+            ([], []) => true,
+            ([b'*', rest @ ..], _) => (0..=name.len()).any(|at| fits(rest, &name[at..])),
+            ([b'?', rest @ ..], [_, name @ ..]) => fits(rest, name),
+            ([sign, rest @ ..], [first, name @ ..]) => sign == first && fits(rest, name),
+            _ => false,
+        }
+    }
+    let mut signs = pattern.as_bytes().to_vec();
+    // Several are as good as one, and would each be tried at every place.
+    signs.dedup_by(|a, b| *a == b'*' && *b == b'*');
+    let plain = !pattern.contains(['[', ']', '{', '}', '\\'])
+        && signs.iter().filter(|sign| **sign == b'*').count() <= 4;
+    plain.then(|| fits(&signs, ANY_BRANCH.as_bytes()))
 }
 
 fn tries<T>(times: u32, mut f: impl FnMut() -> Option<T>) -> Option<T> {
@@ -843,6 +1047,55 @@ mod tests {
         let empty = parse("HTTP/2.0 204 No Content\nServer: github.com\r\n\r\n").unwrap();
         assert!(empty.ok() && empty.body.is_null() && empty.scopes.is_none());
         assert!(parse("").is_none());
+    }
+
+    #[test]
+    fn only_a_wait_for_a_runner_is_counted_and_it_begins_again_after_an_approval() {
+        let (mut queue, start) = (Queue::default(), Instant::now());
+        let mut waited = |status: &str, minutes: u64| {
+            let now = start + Duration::from_secs(minutes * 60);
+            queue.waited(Some(status), now) > TAKEN
+        };
+        assert!(!waited("queued", 0));
+        assert!(!waited("waiting", 9));
+        assert!(!waited("waiting", 40));
+        assert!(!waited("queued", 41));
+        assert!(!waited("queued", 50));
+        assert!(waited("queued", 52));
+        assert!(!waited("in_progress", 53));
+    }
+
+    #[test]
+    fn only_a_name_that_sentinel_makes_is_taken_for_the_branch() {
+        assert!(is_import_branch(ANY_BRANCH));
+        for name in [
+            "main",
+            "sentinel-import-",
+            "sentinel-import-main",
+            "sentinel-import-0123456789ABCDEF",
+            "sentinel-import-0123456789abcdef0",
+            "sentinel-import-0123456789abcde/",
+            "x/sentinel-import-0123456789abcdef",
+        ] {
+            assert!(!is_import_branch(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_for_branches_is_read_as_github_reads_it() {
+        for (pattern, taken) in [
+            ("sentinel-import-*", Some(true)),
+            ("*", Some(true)),
+            ("**", Some(true)),
+            ("sentinel-*-????????????????", Some(true)),
+            ("main", Some(false)),
+            ("release/*", Some(false)),
+            ("sentinel-import-", Some(false)),
+            ("", Some(false)),
+            ("sentinel-import-[0-9]*", None),
+        ] {
+            assert_eq!(matches_branch(pattern), taken, "{pattern}");
+        }
     }
 
     #[test]

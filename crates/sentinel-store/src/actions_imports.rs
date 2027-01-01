@@ -9,20 +9,23 @@ use sentinel_core::{
     auth::{Permissions, Principal},
 };
 use sentinel_protocol::redact::MIN_SECRET_BYTES;
+use serde_json::json;
 
 use crate::{
     Error, Result, auth,
+    operations::{self, Action, Actor},
     secrets::{self, Binding, MAX_VALUE, Update},
 };
 
 pub const LIFETIME_MS: i64 = 60 * 60 * 1000;
-/// GitHub gives a workflow up to 100 secrets of the repository and 100 of the organization, and an environment has 100 more
-/// that take the place of others: one import carries what fits one job's answer.
+/// GitHub gives a workflow up to 100 secrets of the repository and 100 of the organization. Those of an environment, up to
+/// 100, are an import of their own.
 pub const MAX_NAMES: usize = 200;
-/// The longest name that is told of when it does not fit.
-pub const MAX_TOLD_NAME: usize = 255;
+/// Delivered imports that no secret has its value from any more are kept as long as what became of a schedule's times.
+pub const RETENTION_MS: i64 = crate::schedule::OCCURRENCE_RETENTION_MS;
 /// What the branches of imports begin with.
 pub const BRANCH_PREFIX: &str = "sentinel-import-";
+
 /// Whether a ref is the branch of an import, which comes and goes with it.
 pub fn is_branch(git_ref: &str) -> bool {
     git_ref
@@ -37,8 +40,7 @@ const SERVER: &str = "https://github.com";
 const LISTED: u32 = 10;
 
 pub struct Opening {
-    /// `None` for every secret that the run is given.
-    pub names: Option<Vec<String>>,
+    pub names: Vec<String>,
     /// Of the repository on GitHub.
     pub environment: Option<String>,
     /// The label of the machine the workflow asks for; `None` for GitHub's own.
@@ -67,18 +69,16 @@ pub enum Fate {
     Kept,
     /// The organization gives the repository one of that name, and nobody asked to replace it.
     KeptOrganization,
-    BadName,
     /// Empty, too short or too long. Which of them is not said: it would tell the length of a value.
     BadValue,
 }
 
 impl Fate {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 5] = [
         Self::Stored,
         Self::Replaced,
         Self::Kept,
         Self::KeptOrganization,
-        Self::BadName,
         Self::BadValue,
     ];
 
@@ -88,7 +88,6 @@ impl Fate {
             Self::Replaced => "replaced",
             Self::Kept => "kept",
             Self::KeptOrganization => "kept_organization",
-            Self::BadName => "bad_name",
             Self::BadValue => "bad_value",
         }
     }
@@ -115,7 +114,9 @@ pub struct Import {
     pub forge_repo: u64,
     pub audience: String,
     pub branch: String,
-    pub names: Option<Vec<String>>,
+    /// The commit that has the workflow, once it is known.
+    pub commit: Option<String>,
+    pub names: Vec<String>,
     pub environment: Option<String>,
     pub runner: Option<String>,
     pub replace: bool,
@@ -139,6 +140,9 @@ impl Import {
 pub struct Claims<'a> {
     pub audience: &'a str,
     pub git_ref: &'a str,
+    /// The commit that was pushed, and the one the workflow was read from.
+    pub commit: &'a str,
+    pub workflow_commit: &'a str,
     pub repository: u64,
     pub owner: u64,
     pub run: u64,
@@ -173,6 +177,7 @@ pub fn connected(
 pub fn open(
     tx: &Transaction<'_>,
     principal: Principal,
+    actor: Actor,
     repo: RepoId,
     opening: &Opening,
     now: UnixMillis,
@@ -186,30 +191,43 @@ pub fn open(
     if !fits(&opening.environment, 255) || !fits(&opening.runner, 256) {
         return Err(Error::InvalidInput("environment or runner"));
     }
-    if let Some(names) = &opening.names {
-        let unique: std::collections::HashSet<&String> = names.iter().collect();
-        if !(1..=MAX_NAMES).contains(&names.len())
-            || unique.len() != names.len()
-            || !names.iter().all(|name| secrets::name_valid(name))
-        {
-            return Err(Error::InvalidInput("secret names"));
-        }
+    let names = &opening.names;
+    let unique: std::collections::HashSet<&String> = names.iter().collect();
+    // GitHub keeps names that begin so for itself: GITHUB_TOKEN is the run's own, which every job has.
+    let fits = |name: &String| secrets::name_valid(name) && !name.starts_with("GITHUB_");
+    if !(1..=MAX_NAMES).contains(&names.len())
+        || unique.len() != names.len()
+        || !names.iter().all(fits)
+    {
+        return Err(Error::InvalidInput("secret names"));
     }
     let forge_repo = match connected(tx, tenant, repo)? {
         Ok(forge_repo) => forge_repo,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let held: Option<(UserIdBytes, i64)> = tx
+    let held: Option<([u8; 16], UserIdBytes, i64)> = tx
         .prepare_cached(
-            "SELECT opened_by, expires_ms FROM actions_imports
+            "SELECT id, opened_by, expires_ms FROM actions_imports
              WHERE repo_id = ?1 AND delivered_ms IS NULL AND closed_ms IS NULL AND expires_ms > ?2",
         )?
         .query_row(params![repo.as_bytes(), now.0], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?;
-    if let Some((_, expires_ms)) = held.filter(|(by, _)| by != principal.user.as_bytes()) {
-        return Ok(Err(Refusal::Open { expires_ms }));
+    if let Some((id, by, expires_ms)) = held {
+        if by != *principal.user.as_bytes() {
+            return Ok(Err(Refusal::Open { expires_ms }));
+        }
+        let details = about(tx, repo, None, None)?;
+        operations::record_with(
+            tx,
+            tenant,
+            Action::EndImport,
+            id,
+            actor,
+            Some(&details),
+            now,
+        )?;
     }
     tx.prepare_cached("DELETE FROM actions_imports WHERE repo_id = ?1 AND delivered_ms IS NULL")?
         .execute([repo.as_bytes()])?;
@@ -221,10 +239,6 @@ pub fn open(
     };
     let audience = format!("sentinel-{}", text());
     let branch = format!("{BRANCH_PREFIX}{}", &text()[..16]);
-    let names = opening
-        .names
-        .as_ref()
-        .map(|names| serde_json::to_string(names).expect("strings serialize"));
     tx.prepare_cached(
         "INSERT INTO actions_imports(id, tenant_id, repo_id, forge_repo_id, audience, branch, names, environment, runner,
              replaces, binds, opened_by, opened_ms, expires_ms)
@@ -237,7 +251,7 @@ pub fn open(
         forge_repo.cast_signed(),
         audience,
         branch,
-        names,
+        json!(names).to_string(),
         opening.environment,
         opening.runner,
         opening.replace,
@@ -246,17 +260,83 @@ pub fn open(
         now.0,
         now.0 + LIFETIME_MS
     ])?;
+    let asked: Vec<&str> = names.iter().map(String::as_str).collect();
+    let details = about(tx, repo, Some(&asked), None)?;
+    let target = *id.as_bytes();
+    operations::record_with(
+        tx,
+        tenant,
+        Action::OpenImport,
+        target,
+        actor,
+        Some(&details),
+        now,
+    )?;
     get(tx, principal, repo, id).map(Ok)
 }
 
 type UserIdBytes = [u8; 16];
+
+/// What the organization's administrators read beside the import's number. The import itself goes one day.
+fn about(
+    conn: &Connection,
+    repo: RepoId,
+    names: Option<&[&str]>,
+    run: Option<u64>,
+) -> Result<String> {
+    let repository: String = conn
+        .prepare_cached("SELECT name FROM repos WHERE id = ?1")?
+        .query_row([repo.as_bytes()], |r| r.get(0))?;
+    let run = run.map(|run| run.to_string());
+    Ok(json!({"repository": repository, "names": names, "run": run}).to_string())
+}
+
+/// Says which commit has the workflow of an open import. Only a run of that commit may deliver: the branch and the
+/// audience can be read by everybody who may push to the repository, and they could push a workflow of their own.
+pub fn pin(
+    tx: &Transaction<'_>,
+    principal: Principal,
+    repo: RepoId,
+    id: ActionsImportId,
+    commit: &str,
+    now: UnixMillis,
+) -> Result<Import> {
+    auth::require_repo(tx, principal, repo, Permissions::WRITE_SECRETS)?;
+    if commit.len() != 40
+        || !commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Error::InvalidInput("commit"));
+    }
+    let import = get(tx, principal, repo, id)?;
+    // What the run brings is stored in the name of who opened the import, so nobody else says which run that is.
+    let pinned = tx
+        .prepare_cached(
+            "UPDATE actions_imports SET commit_sha = ?3
+             WHERE id = ?1 AND opened_by = ?2 AND delivered_ms IS NULL AND closed_ms IS NULL AND expires_ms > ?4",
+        )?
+        .execute(params![
+            id.as_bytes(),
+            principal.user.as_bytes(),
+            commit,
+            now.0
+        ])?;
+    match pinned {
+        1 => Ok(Import {
+            commit: Some(commit.to_owned()),
+            ..import
+        }),
+        _ => Err(Error::Conflict),
+    }
+}
 
 macro_rules! import_query {
     ($rest:literal) => {
         concat!(
             "SELECT i.id, i.repo_id, i.forge_repo_id, i.audience, i.branch, i.names, i.environment, i.runner, i.replaces,
                  i.binds, u.display_name, i.opened_ms, i.expires_ms, i.closed_ms, i.delivered_ms, i.forge_run_id,
-                 i.forge_run_attempt, i.outcome
+                 i.forge_run_attempt, i.outcome, i.commit_sha
              FROM actions_imports i JOIN users u ON u.id = i.opened_by WHERE i.repo_id = ?1 ",
             $rest
         )
@@ -268,7 +348,6 @@ const DELIVERED_SQL: &str =
     import_query!("AND i.delivered_ms IS NOT NULL ORDER BY i.delivered_ms DESC LIMIT ?2");
 
 fn decode(row: &rusqlite::Row<'_>) -> Result<Import> {
-    let names: Option<String> = row.get(5)?;
     let delivered_ms: Option<i64> = row.get(14)?;
     let delivered = delivered_ms
         .map(|at_ms| -> Result<Delivered> {
@@ -295,9 +374,8 @@ fn decode(row: &rusqlite::Row<'_>) -> Result<Import> {
         forge_repo: row.get::<_, i64>(2)?.cast_unsigned(),
         audience: row.get(3)?,
         branch: row.get(4)?,
-        names: names
-            .map(|names| serde_json::from_str(&names))
-            .transpose()
+        commit: row.get(18)?,
+        names: serde_json::from_str(&row.get::<_, String>(5)?)
             .map_err(|_| Error::Corrupt("actions_imports.names"))?,
         environment: row.get(6)?,
         runner: row.get(7)?,
@@ -347,16 +425,31 @@ pub fn list(conn: &Connection, principal: Principal, repo: RepoId) -> Result<Vec
 pub fn close(
     tx: &Transaction<'_>,
     principal: Principal,
+    actor: Actor,
     repo: RepoId,
     id: ActionsImportId,
     now: UnixMillis,
 ) -> Result<Import> {
-    auth::require_repo(tx, principal, repo, Permissions::WRITE_SECRETS)?;
-    tx.prepare_cached(
-        "UPDATE actions_imports SET closed_ms = ?3
+    let tenant = auth::require_repo(tx, principal, repo, Permissions::WRITE_SECRETS)?;
+    let ended = tx
+        .prepare_cached(
+            "UPDATE actions_imports SET closed_ms = ?3
          WHERE id = ?1 AND repo_id = ?2 AND delivered_ms IS NULL AND closed_ms IS NULL",
-    )?
-    .execute(params![id.as_bytes(), repo.as_bytes(), now.0])?;
+        )?
+        .execute(params![id.as_bytes(), repo.as_bytes(), now.0])?;
+    if ended == 1 {
+        let details = about(tx, repo, None, None)?;
+        let target = *id.as_bytes();
+        operations::record_with(
+            tx,
+            tenant,
+            Action::EndImport,
+            target,
+            actor,
+            Some(&details),
+            now,
+        )?;
+    }
     get(tx, principal, repo, id)
 }
 
@@ -367,7 +460,7 @@ pub struct Expected {
     pub tenant: TenantId,
     repo: RepoId,
     opener: UserId,
-    names: Option<Vec<String>>,
+    names: Vec<String>,
     replace: bool,
     bind: bool,
 }
@@ -379,7 +472,7 @@ const EXPECTED_SQL: &str =
          AND b.forge_repo_id = i.forge_repo_id
      JOIN installations n ON n.id = b.installation_id AND n.tenant_id = i.tenant_id
      JOIN github_apps a ON a.id = n.app_id AND a.web_url = ?6
-     WHERE i.audience = ?1 AND i.branch = ?2 AND i.forge_repo_id = ?3 AND n.account_id = ?4
+     WHERE i.audience = ?1 AND i.branch = ?2 AND i.commit_sha = ?7 AND i.forge_repo_id = ?3 AND n.account_id = ?4
          AND i.delivered_ms IS NULL AND i.closed_ms IS NULL AND i.expires_ms > ?5";
 
 /// The import these claims answer; `None` when there is none, whatever it is that does not fit. Who opened it must still
@@ -392,12 +485,16 @@ pub fn expected(
     let Some(branch) = claims.git_ref.strip_prefix("refs/heads/") else {
         return Ok(None);
     };
+    // For a push they are the same. A run that took its workflow from elsewhere is not ours.
+    if claims.commit != claims.workflow_commit {
+        return Ok(None);
+    }
     type Row = (
         [u8; 16],
         [u8; 16],
         [u8; 16],
         UserIdBytes,
-        Option<String>,
+        String,
         bool,
         bool,
     );
@@ -410,7 +507,8 @@ pub fn expected(
                 claims.repository.cast_signed(),
                 claims.owner.cast_signed(),
                 now.0,
-                SERVER
+                SERVER,
+                claims.commit
             ],
             |r| {
                 Ok((
@@ -433,10 +531,7 @@ pub fn expected(
         tenant: TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("import tenant"))?,
         repo: RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("import repo"))?,
         opener: UserId::from_bytes(opener).map_err(|_| Error::Corrupt("import opener"))?,
-        names: names
-            .map(|names| serde_json::from_str(&names))
-            .transpose()
-            .map_err(|_| Error::Corrupt("actions_imports.names"))?,
+        names: serde_json::from_str(&names).map_err(|_| Error::Corrupt("actions_imports.names"))?,
         replace,
         bind,
     };
@@ -454,7 +549,7 @@ pub fn expected(
 }
 
 /// Stores what the run brought and uses the import up, both or neither. `None` when the claims no longer answer an open
-/// import. `values` has each name once.
+/// import. What was not asked for is passed over, and what was asked for and did not come is told of.
 pub fn deliver(
     tx: &Transaction<'_>,
     claims: &Claims<'_>,
@@ -462,35 +557,14 @@ pub fn deliver(
     key: &Key,
     now: UnixMillis,
 ) -> Result<Option<Vec<(String, Fate)>>> {
-    if values.len() > MAX_NAMES + 1 || values.iter().any(|(name, _)| name.len() > MAX_TOLD_NAME) {
-        return Err(Error::InvalidInput("imported secrets"));
-    }
     let Some(import) = expected(tx, claims, now)? else {
         return Ok(None);
     };
-    let mut fates = Vec::with_capacity(values.len());
-    let mut put = |name: &str, value: Option<&[u8]>| -> Result<()> {
-        let fate = put_one(tx, &import, name, value, key, now)?;
-        fates.push((name.to_owned(), fate));
-        Ok(())
-    };
-    match &import.names {
-        // What was not asked for is passed over, and what was asked for and did not come is told of.
-        Some(names) => {
-            for name in names {
-                let value = values.iter().find(|(given, _)| given == name);
-                put(name, value.map(|(_, value)| *value))?;
-            }
-        }
-        None => {
-            // The run's own short-lived token, which every job has.
-            let values = values
-                .iter()
-                .filter(|(name, _)| !name.eq_ignore_ascii_case("github_token"));
-            for (name, value) in values {
-                put(name, Some(value))?;
-            }
-        }
+    let mut fates = Vec::with_capacity(import.names.len());
+    for name in &import.names {
+        let value = values.iter().find(|(given, _)| given == name);
+        let fate = put_one(tx, &import, name, value.map(|(_, value)| *value), key, now)?;
+        fates.push((name.clone(), fate));
     }
     let outcome: Vec<(&str, &str)> = fates
         .iter()
@@ -511,6 +585,21 @@ pub fn deliver(
     if used != 1 {
         return Err(Error::Conflict);
     }
+    let stored: Vec<&str> = fates
+        .iter()
+        .filter(|(_, fate)| matches!(fate, Fate::Stored | Fate::Replaced))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let details = about(tx, import.repo, Some(&stored), Some(claims.run))?;
+    operations::record_with(
+        tx,
+        import.tenant,
+        Action::DeliverImport,
+        *import.id.as_bytes(),
+        Actor::ActionsRun(import.opener),
+        Some(&details),
+        now,
+    )?;
     Ok(Some(fates))
 }
 
@@ -522,9 +611,6 @@ fn put_one(
     key: &Key,
     now: UnixMillis,
 ) -> Result<Fate> {
-    if !secrets::name_valid(name) {
-        return Ok(Fate::BadName);
-    }
     let value = match value {
         Some(value) if (MIN_SECRET_BYTES..=MAX_VALUE).contains(&value.len()) => value,
         _ => return Ok(Fate::BadValue),
@@ -611,9 +697,48 @@ fn give(
     Ok(())
 }
 
+const PURGE_SQL: &str = "WITH old AS MATERIALIZED (
+        SELECT i.id FROM actions_imports i WHERE i.delivered_ms <= ?1 AND NOT EXISTS(
+            SELECT 1 FROM secret_versions v JOIN secrets s ON s.id = v.secret_id AND s.current_version = v.version
+            WHERE v.import_id = i.id)
+        ORDER BY i.delivered_ms LIMIT ?2)
+    DELETE FROM actions_imports WHERE id IN (SELECT id FROM old)";
+
+/// Removes imports that were delivered before `before`, but none that a secret has its value from: the list of secrets
+/// says which run brought that.
+pub fn purge(store: &crate::Store, before: UnixMillis, limit: u32) -> Result<usize> {
+    store.writer().write(move |tx| {
+        Ok(tx
+            .prepare_cached(PURGE_SQL)?
+            .execute(params![before.0, limit])?)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A foreign key has SQLite look for the versions of an import that goes.
+    #[test]
+    fn an_import_that_goes_reads_no_version_of_others() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO actions_imports(id,tenant_id,repo_id,forge_repo_id,audience,branch,replaces,binds,opened_by,opened_ms,expires_ms)
+             VALUES(zeroblob(16),zeroblob(16),zeroblob(16),1,hex(zeroblob(16)),'b',0,0,zeroblob(16),1,2);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO secret_versions(secret_id,version,sealed,created_ms) SELECT zeroblob(16),i,CAST(x'01'||zeroblob(45) AS BLOB),1 FROM n;
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare("DELETE FROM actions_imports WHERE repo_id = ?1 AND delivered_ms IS NULL")
+            .unwrap();
+        assert_eq!(stmt.execute([[0_u8; 16]]).unwrap(), 1);
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 500, "{steps} steps");
+    }
 
     #[test]
     fn reads_of_growing_tables_use_their_index() {
@@ -623,6 +748,7 @@ mod tests {
             (OPEN_SQL, "actions_imports_open"),
             (DELIVERED_SQL, "actions_imports_delivered"),
             (EXPECTED_SQL, "sqlite_autoindex_actions_imports"),
+            (PURGE_SQL, "actions_imports_old"),
         ] {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
@@ -633,8 +759,10 @@ mod tests {
                 .collect();
             assert!(plan.iter().any(|p| p.contains(index)), "{plan:?}");
             assert!(
-                plan.iter()
-                    .all(|p| !p.starts_with("SCAN ") && !p.contains("TEMP B-TREE")),
+                // "old" are the few rows that one pass takes.
+                plan.iter().all(|p| {
+                    (p == "SCAN old" || !p.starts_with("SCAN ")) && !p.contains("TEMP B-TREE")
+                }),
                 "{plan:?}"
             );
         }
