@@ -96,6 +96,37 @@ export interface Secret {
   updated_by: string | null;
   /** When a job last got it; null for never. */
   last_used_ms: number | null;
+  /** GitHub's number of the workflow run that brought this version; null when somebody wrote it. */
+  actions_run: string | null;
+}
+
+/** One time that a workflow run brings secrets from GitHub Actions. */
+export interface ActionsImport {
+  id: string;
+  state: "open" | "expired" | "ended" | "delivered";
+  /** The only branch a run may be of. */
+  branch: string;
+  /** Null for all that the run sees. */
+  names: string[] | null;
+  environment: string | null;
+  runner: string | null;
+  replace: boolean;
+  bind: boolean;
+  opened_by: string;
+  opened_ms: number;
+  expires_ms: number;
+  /** What became of each name; values are told nowhere. */
+  delivered: { at_ms: number; run: string; attempt: number; names: { name: string; result: string; message: string }[] } | null;
+  /** While it is open, for who may write the secrets. */
+  workflow?: { path: string; text: string };
+}
+
+export interface ActionsImports {
+  /** GitHub's number of the repository. */
+  github_id: number | null;
+  /** Why a run on a machine of GitHub's could bring nothing. */
+  refused: { reason: string; message: string } | null;
+  imports: ActionsImport[];
 }
 
 export interface Secrets {
