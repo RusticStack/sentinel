@@ -75,7 +75,7 @@ function lineOf(need: Exclude<Need, { kind: "failed"; run: RunSummary }>, at: nu
     case "release":
       return need.failed
         ? { mark: "warning", title: `The update to Sentinel ${need.version} failed`, line: "The version before runs again", href: platformHref("updates") }
-        : { mark: "warning", title: `Sentinel ${need.version} can be installed`, line: "What is new in it, and the button that installs it", href: platformHref("updates") };
+        : { mark: "warning", title: `Sentinel ${need.version} can be installed`, line: need.able ? "What is new in it, and the button that installs it" : "What is new in it, and how this installation gets it", href: platformHref("updates") };
     case "storage": {
       const { organization, care } = need;
       return {

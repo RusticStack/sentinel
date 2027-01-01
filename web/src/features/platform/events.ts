@@ -66,6 +66,8 @@ const EVENTS: Record<string, string> = {
   "windows-key-set": "Product key for Windows stored",
   "windows-key-removed": "Product key for Windows removed",
   "windows-activation-asked": "Had a Windows image activated",
+  "update-asked": "Asked for an update of Sentinel",
+  "workers-update-asked": "Had the workers follow to the controller's version",
 };
 
 export function eventWords(event: string): string {

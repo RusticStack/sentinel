@@ -90,7 +90,7 @@ test("the sentence never says that all is well when something was not read", () 
 });
 
 test("a release to install, and one that did not come up, are told of", () => {
-  const needs = (newer: string, failed: string) => needsOf(work({ updates: { ok: true, value: { newer, failed } } })).map((need) => need.kind === "release" && [need.version, need.failed]);
+  const needs = (newer: string, failed: string) => needsOf(work({ updates: { ok: true, value: { newer, able: true, failed } } })).map((need) => need.kind === "release" && [need.version, need.failed]);
   assert.deepEqual(needs("", ""), []);
   assert.deepEqual(needs("2.0.0", ""), [["2.0.0", false]]);
   assert.deepEqual(needs("", "2.0.0"), [["2.0.0", true]]);

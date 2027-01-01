@@ -104,9 +104,11 @@ type hosts struct {
 	Outdated int `json:"outdated"`
 }
 
-// releases names the release that a platform administrator may install, and the one that did not come up.
+// releases names the release that a platform administrator may install, and the one that did not come up. Able says
+// whether the page installs it, or only how it is done.
 type releases struct {
 	Newer  string `json:"newer"`
+	Able   bool   `json:"able"`
 	Failed string `json:"failed"`
 }
 
@@ -223,6 +225,7 @@ func (r *reader) releases() Part[releases] {
 			Newer   bool   `json:"is_newer"`
 			Avoided bool   `json:"avoided"`
 		} `json:"newest"`
+		Able    bool      `json:"able"`
 		Running *struct{} `json:"running"`
 		Last    *struct {
 			Version string `json:"version"`
@@ -235,8 +238,9 @@ func (r *reader) releases() Part[releases] {
 		if all.Last != nil && all.Last.Phase == "failed" {
 			out.Failed = all.Last.Version
 		}
-		if all.Mode == "tell" && all.Newest != nil && all.Newest.Newer && !all.Newest.Avoided {
-			out.Newer = all.Newest.Version
+		// Nothing installs it by itself where the machine has nothing that could.
+		if (all.Mode == "tell" || all.Mode == "auto" && !all.Able) && all.Newest != nil && all.Newest.Newer && !all.Newest.Avoided {
+			out.Newer, out.Able = all.Newest.Version, all.Able
 		}
 	}
 	return Part[releases]{answer.OK, out, answer.Error}

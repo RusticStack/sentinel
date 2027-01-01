@@ -628,6 +628,8 @@ export interface Updates {
   clock: string | null;
   newest: {
     version: string;
+    /** The day it was made on, as "2027-01-31". Its signature covers that, and not when it was published. */
+    date: string;
     notes: string;
     published_ms: number | null;
     page: string | null;
@@ -644,7 +646,8 @@ export interface Updates {
   able: boolean;
   /** The workers can check what this controller would give them. */
   workers_follow: boolean;
-  command: string;
+  /** Null where the installer did not put the controller, as in a container: it is not updated from here. */
+  command: string | null;
   workers_command: string;
   workers: WorkerUpdate[];
 }

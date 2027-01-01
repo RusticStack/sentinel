@@ -119,8 +119,8 @@ export interface Work {
   capacity?: Loaded<WorkersCount>;
   care?: OfOrganization<Care>[];
   hosts?: Loaded<{ outdated: number }>;
-  /** A release to tell of, and one that did not come up. Either is empty when there is none. */
-  updates?: Loaded<{ newer: string; failed: string }>;
+  /** A release to tell of, and one that did not come up. Either is empty when there is none. `able`: the page installs it. */
+  updates?: Loaded<{ newer: string; able: boolean; failed: string }>;
 }
 
 /** `one`: the organization of several that the page is about. `slugs`: all that it is about. `admin`: those the reader looks after. */

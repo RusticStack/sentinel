@@ -403,6 +403,7 @@ export function office(now = Date.now()): Office {
       clock: "14:05",
       newest: {
         version: "0.3.0",
+        date: new Date(now - 2 * DAY).toISOString().slice(0, 10),
         notes: "### Faster\n\n- A job starts while the last image is still unpacked.\n- Logs of finished runs open at once.\n\n### Fixed\n\n- A worker that lost its network for a minute keeps its jobs.",
         published_ms: now - 2 * DAY,
         page: "https://github.com/account/sentinel/releases/tag/v0.3.0",

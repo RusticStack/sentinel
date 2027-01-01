@@ -481,7 +481,7 @@ test("backups made more often reach back less far, which asks like fewer of them
   expect((await fake("changes")).at(-1).body).toEqual({ backup: { interval_secs: 3600 }, proof: { confirm: "platform", password: "correct horse" } });
 });
 
-const NEWEST = { version: "0.4.0", notes: "", published_ms: 1, page: null, is_newer: true, avoided: true };
+const NEWEST = { version: "0.4.0", date: "2027-01-31", notes: "", published_ms: 1, page: null, is_newer: true, avoided: true };
 const UPDATES = { installed: "0.3.0", mode: "tell", from_hour: 0, to_hour: 0, clock: "14:05", checked_ms: 1, check_error: null, checking: false, running: null, able: true, workers_follow: true, command: "sudo sentinel server update", workers_command: "sudo sentinel-worker upgrade" };
 const workerAt = (name: string, state: string, detail: string | null = null) => ({ id: `wrk_${name}`, name, version: "0.2.0", state, detail, connected: true });
 
@@ -541,6 +541,26 @@ test("without the means to update itself the page has the command", async ({ pag
   await expect(page.getByRole("button", { name: "Update now" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Update workers" })).toHaveCount(0);
   await expect(page.getByText("its workers are upgraded by hand")).toBeVisible();
+});
+
+test("an installation in containers is told how it is updated, and promised no button", async ({ page, fake }) => {
+  const last = { version: "0.3.0", phase: "done", ended_ms: 1, message: "the web interface does not start" };
+  await fake("office", { set: { updates: { ...UPDATES, able: false, command: null, newest: { ...NEWEST, avoided: false }, last, workers: [] } } });
+  await page.goto("/");
+  const told = page.getByRole("listitem").filter({ hasText: "Sentinel 0.4.0 can be installed" });
+  await expect(told).toContainText("how this installation gets it");
+  await told.getByRole("link").first().click();
+  await expect(page.getByText("Sentinel 0.4.0 of 31 Jan 2027 is there")).toBeVisible();
+  await expect(page.getByText("In containers, build the images from the new release's package")).toBeVisible();
+  await expect(page.getByText("sudo sentinel server update")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Update now" })).toHaveCount(0);
+  await expect(page.getByText("The web interface does not start.")).toBeVisible();
+});
+
+test("the newest release that is known has its day", async ({ page, fake }) => {
+  await fake("office", { set: { updates: { ...UPDATES, newest: { ...NEWEST, version: "0.3.0", is_newer: false, avoided: false }, last: null, workers: [] } } });
+  await page.goto("/platform/updates");
+  await expect(page.getByText("There is no newer release than 0.3.0 of 31 Jan 2027.")).toBeVisible();
 });
 
 test("the service log has what went wrong, how often and since when", async ({ page, fake }) => {

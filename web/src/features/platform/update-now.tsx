@@ -8,6 +8,7 @@ import { StateGlyph } from "@/components/state";
 import { Ago } from "@/components/time/elapsed";
 import { Button } from "@/components/ui/button";
 import { Command } from "@/features/workers/command";
+import { day } from "@/lib/format";
 import { later } from "@/lib/later";
 
 const Final = later(() => import("@/components/form/final"));
@@ -53,7 +54,7 @@ export function UpdateNow({ of }: { of: Updates }) {
         <div className="flex flex-wrap items-start gap-x-6 gap-y-2.5 border-t px-(--gutter) py-3">
           <div className="min-w-0 flex-1 basis-72">
             <p className="font-medium break-words">
-              Sentinel {newer.version} is there
+              Sentinel {newer.version} of {day(newer.date)} is there
               {newer.published_ms ? (
                 <>
                   , published <Ago ms={newer.published_ms} />
@@ -69,8 +70,14 @@ export function UpdateNow({ of }: { of: Updates }) {
             ) : null}
             {of.able ? null : (
               <div className="mt-2 text-muted-foreground">
-                This installation cannot update itself yet. Run this once on the controller&apos;s machine:
-                <Command text={of.command} />
+                {of.command ? (
+                  <>
+                    This installation cannot update itself yet. Run this once on the controller&apos;s machine:
+                    <Command text={of.command} />
+                  </>
+                ) : (
+                  "The installer did not make this installation, so it is updated where it was set up. In containers, build the images from the new release's package, with its version as their tag, and start them in place of these. The data stays in its volume."
+                )}
               </div>
             )}
           </div>
@@ -82,11 +89,11 @@ export function UpdateNow({ of }: { of: Updates }) {
         </div>
       ) : null}
       {last ? (
-        <Line state={last.phase === "done" ? "passed" : last.phase === "failed" ? "failed" : "warning"}>
+        <Line state={last.phase === "done" && !last.message ? "passed" : last.phase === "failed" ? "failed" : "warning"}>
           <p>
             {last.phase === "done" ? `Sentinel ${last.version} was installed` : last.phase === "failed" ? `Sentinel ${last.version} did not come up, and the version before runs again` : `Sentinel ${last.version} was not installed`} <Ago ms={last.ended_ms} />.
           </p>
-          {last.message && last.phase !== "done" ? <p className="max-w-[80ch] text-xs [overflow-wrap:anywhere] whitespace-pre-wrap text-muted-foreground">{sentence(last.message)}</p> : null}
+          {last.message ? <p className="max-w-[80ch] text-xs [overflow-wrap:anywhere] whitespace-pre-wrap text-muted-foreground">{sentence(last.message)}</p> : null}
         </Line>
       ) : null}
       {asking && newer ? (
@@ -122,7 +129,7 @@ function Looked({ of }: { of: Updates }) {
     );
   return (
     <>
-      {newest?.is_newer ? "There is a newer release." : "There is no newer release."} Looked <Ago ms={checked_ms} />.
+      {newest?.is_newer ? "There is a newer release." : newest ? `There is no newer release than ${newest.version} of ${day(newest.date)}.` : "There is no release yet."} Looked <Ago ms={checked_ms} />.
     </>
   );
 }
