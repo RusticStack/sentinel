@@ -5,10 +5,12 @@
 //! from the image; its snapshots are those of [`snapshot`], one for each shape.
 
 mod build;
+mod change;
 mod licence;
 mod paid;
 
 pub use build::Order;
+pub use change::{Changed, Seen};
 pub use licence::Key;
 pub use sentinel_protocol::windows::Licence;
 

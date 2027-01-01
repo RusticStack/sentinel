@@ -3,7 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,7 @@ use sentinel_worker::{
     microvm::{
         Setup,
         net::Guard,
-        windows::{Order, Windows},
+        windows::{Changed, Order, Windows},
     },
     podman::Network,
     runner::Sandbox,
@@ -223,6 +223,7 @@ fn windows(config: &WorkerConfig) -> Option<Windows> {
 pub fn windows_image(
     config: &WorkerConfig,
     args: &crate::cli::WindowsImageArgs,
+    interrupted: &AtomicBool,
 ) -> Result<(), Error> {
     let windows = windows(config).ok_or_else(|| {
         Error::config("the worker's configuration has no [microvm.windows], which names the files and the image")
@@ -241,7 +242,7 @@ pub fn windows_image(
         );
         return Ok(());
     }
-    if !args.accept_microsoft_terms {
+    if !args.accept_microsoft_terms && (!args.change || args.windows_updates || args.build_tools) {
         return Err(Error::config(
             "this installs Microsoft's software: read its terms, then add --accept-microsoft-terms",
         ));
@@ -249,6 +250,7 @@ pub fn windows_image(
     let order = Order {
         name: args.name.clone().unwrap_or_else(|| windows.image.clone()),
         medium: args.medium.clone(),
+        updates: args.windows_updates,
         build_tools: args.build_tools,
         rust: args.rust.clone(),
         more: args.script.clone(),
@@ -265,13 +267,45 @@ pub fn windows_image(
             Network::None => Arc::default(),
         },
     };
-    let image = windows
-        .build(&config.common.data_dir, &order, &guard, &mut |line| {
+    let mut say = |line: &str| sentinel::outln!("{line}");
+    let root = &config.common.data_dir;
+    if args.change {
+        let done = windows
+            .change(root, &order, &guard, &mut say, interrupted)
+            .map_err(|error| Error::runtime(format!("the image is as it was: {error}")))?;
+        for line in changed(&done) {
             sentinel::outln!("{line}");
-        })
+        }
+        return Ok(());
+    }
+    let image = windows
+        .build(root, &order, &guard, &mut say)
         .map_err(|error| Error::runtime(error.to_string()))?;
     sentinel::outln!("image {} is ready", image.name);
     Ok(())
+}
+
+/// What a change of an image did.
+fn changed(done: &Changed) -> Vec<String> {
+    let (before, after) = (&done.before, &done.after);
+    let list = |items: &[String]| match items {
+        [] => "none".to_owned(),
+        items => items.join(", "),
+    };
+    vec![
+        format!("licence   {}", after.licence),
+        format!("build     {}, before {}", after.build, before.build),
+        format!("updates   {}", list(&done.updates)),
+        format!(
+            "tools     {}, before {}",
+            list(&after.tools),
+            list(&before.tools)
+        ),
+        format!(
+            "image {} is changed: the next job starts from it, and the worker needs no restart",
+            done.image.name
+        ),
+    ]
 }
 
 /// Detects the machine's virtualization and picks the default executor.

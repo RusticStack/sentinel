@@ -1165,9 +1165,15 @@ pub enum WorkerHostCommand {
     WindowsImage(WindowsImageArgs),
 }
 
-/// Takes half an hour or more and 70 GiB of the worker's disk. What was fetched is kept for the next build.
+/// Takes half an hour or more and 70 GiB of the worker's disk. What was fetched is kept for the next build. With `--change`
+/// the image that is there is changed instead, and keeps its activation.
 #[derive(Args)]
 pub struct WindowsImageArgs {
+    /// Change the image that is there, in a copy that takes its place when everything is done. Needs at least one of
+    /// --windows-updates, --build-tools, --rust and --script
+    #[arg(long, conflicts_with = "medium")]
+    pub change: bool,
+
     /// The image, as `[microvm.windows]` names it; one of that name is replaced [default: the one named there]
     #[arg(long)]
     pub name: Option<String>,
@@ -1176,7 +1182,11 @@ pub struct WindowsImageArgs {
     #[arg(long, value_name = "ISO")]
     pub medium: Option<PathBuf>,
 
-    /// Add Microsoft's Build Tools with the C++ workload
+    /// Install the updates Microsoft offers for Windows, without drivers, previews and optional ones
+    #[arg(long)]
+    pub windows_updates: bool,
+
+    /// Add Microsoft's Build Tools with the C++ workload, or update them with `--change`
     #[arg(long)]
     pub build_tools: bool,
 
@@ -1184,15 +1194,16 @@ pub struct WindowsImageArgs {
     #[arg(long, value_name = "VERSION")]
     pub rust: Option<String>,
 
-    /// Run this PowerShell script as administrator when everything else is in the image
+    /// Run this PowerShell script when everything else is in the image, as administrator, or as SYSTEM with `--change`
     #[arg(long, value_name = "FILE")]
     pub script: Option<PathBuf>,
 
     /// Build nothing: give up the copy of an image that Microsoft may have activated, and with it that activation
-    #[arg(long, conflicts_with_all = ["medium", "build_tools", "rust", "script", "name"])]
+    #[arg(long, conflicts_with_all = ["change", "medium", "windows_updates", "build_tools", "rust", "script", "name"])]
     pub discard_activation: bool,
 
-    /// You have read and accept Microsoft's terms for Windows Server, and for the Build Tools if you add them
+    /// You have read and accept Microsoft's terms for Windows Server, and for the Build Tools if you add them. A change
+    /// needs this only with --windows-updates and --build-tools
     #[arg(long)]
     pub accept_microsoft_terms: bool,
 

@@ -1,5 +1,7 @@
 # The Build Tools, from what an earlier build has kept: the second disk holds Microsoft's own layout, whose files their
-# installer checks against the signed catalog of the release.
+# installer checks against the signed catalog of the release. In an image that is changed they come from Microsoft's servers
+# (-Online), where only what differs is fetched.
+param([switch]$Online)
 $ErrorActionPreference = 'Stop'
 $add = '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended'
 # Microsoft gives no digest for its newest installer, and whatever runs here changes the image of every job. A valid signature
@@ -32,6 +34,20 @@ function Run($program, $arguments) {
     Get-ChildItem "$env:TEMP\dd_*_errors.log" | Sort-Object LastWriteTime | Select-Object -Last 2 | ForEach-Object { Get-Content $_ -Tail 15 }
     throw "$program $arguments ended with $($p.ExitCode)"
   }
+}
+if ($Online) {
+  New-Item -ItemType Directory -Force C:\sentinel | Out-Null
+  [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+  (New-Object Net.WebClient).DownloadFile('https://aka.ms/vs/17/release/vs_BuildTools.exe', 'C:\sentinel\vs_BuildTools.exe')
+  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+  $there = if (Test-Path $vswhere) { & $vswhere -products Microsoft.VisualStudio.Product.BuildTools -version '[17,18)' -latest -property installationPath }
+  # Without the channel they would be looked for in the layout they came from, which is not there any more
+  # (learn.microsoft.com/visualstudio/install/update-a-network-installation-of-visual-studio).
+  $do = if ($there) { 'update', '--installPath', "`"$there`"", '--channelUri', 'https://aka.ms/vs/17/release/channel' } else { @('--nocache') + $add }
+  Run 'C:\sentinel\vs_BuildTools.exe' (@($do) + @('--quiet', '--wait', '--norestart'))
+  Remove-Item C:\sentinel\vs_BuildTools.exe
+  'build tools done'
+  return
 }
 # Windows Server leaves a disk that has a file system already offline.
 Get-Disk | Where-Object IsOffline | Set-Disk -IsOffline $false
