@@ -19,11 +19,14 @@ use crate::{
 
 pub const ACCOUNT: &str = "sentinel-worker";
 const SERVICE: &str = "sentinel-worker.service";
+const UPDATE_SERVICE: &str = "sentinel-worker-update.service";
+const UPDATE_PATH: &str = sentinel_protocol::update::WORKER_UNIT;
 pub const PRODUCT: Product = Product {
     what: "worker",
     name: "sentinel-worker",
     accounts: &[ACCOUNT],
     services: &[SERVICE],
+    helpers: &[UPDATE_SERVICE, UPDATE_PATH],
     installer: "sentinel-worker",
 };
 

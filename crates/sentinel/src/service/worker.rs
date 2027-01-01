@@ -329,6 +329,77 @@ fn capacity() -> Capacity {
     }
 }
 
+/// How the worker has root's updater work, and hears of it.
+struct Requests {
+    /// The directory that the unit gives the service. None without the unit.
+    dir: Option<std::path::PathBuf>,
+    said: std::path::PathBuf,
+    unit: std::path::PathBuf,
+    heard: std::sync::Mutex<Heard>,
+}
+
+#[derive(Default)]
+struct Heard {
+    /// When root wrote what `ended` is from.
+    at: Option<std::time::SystemTime>,
+    ended: Option<sentinel_protocol::update::Ended>,
+}
+
+impl Requests {
+    fn new() -> Requests {
+        Requests {
+            dir: std::env::var_os("RUNTIME_DIRECTORY").map(Into::into),
+            said: "/var/lib/sentinel-worker-update/status.json".into(),
+            unit: std::path::Path::new("/etc/systemd/system")
+                .join(sentinel_protocol::update::WORKER_UNIT),
+            heard: std::sync::Mutex::default(),
+        }
+    }
+
+    fn is_there(&self) -> bool {
+        self.dir.is_some() && self.unit.exists()
+    }
+}
+
+impl sentinel_worker::executor::Updater for Requests {
+    fn ask(&self, number: u64, version: sentinel_protocol::update::Version) {
+        let Some(dir) = &self.dir else { return };
+        tracing::info!(event = "update_asked", %version, "the controller wants this release here");
+        let request = sentinel_protocol::update::Request { number, version };
+        if let Err(error) =
+            crate::update::ask::leave(&dir.join(crate::update::ask::REQUEST), &request)
+        {
+            tracing::warn!(event = "update_not_asked", %error);
+            let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+            heard.ended = Some(sentinel_protocol::update::Ended {
+                number,
+                reason: format!("the worker cannot ask its machine for it: {error}"),
+            });
+        }
+    }
+
+    fn ended(&self) -> Option<sentinel_protocol::update::Ended> {
+        use sentinel_protocol::update::{Ended, Phase};
+        let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+        let at = fs::metadata(&self.said)
+            .and_then(|found| found.modified())
+            .ok();
+        if at.is_some() && at != heard.at {
+            heard.at = at;
+            let said = self.said.parent().and_then(crate::update::ask::read);
+            heard.ended = said.and_then(|status| {
+                let failed = matches!(status.phase, Phase::Refused | Phase::Failed);
+                let number = status.request.filter(|_| failed)?;
+                Some(Ended {
+                    number,
+                    reason: status.message,
+                })
+            });
+        }
+        heard.ended.clone()
+    }
+}
+
 fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let data_dir = &config.common.data_dir;
     let identity = identity(data_dir, "worker")?;
@@ -364,6 +435,10 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let setup = setup(config);
     let selection = select(config, setup.as_ref())?;
     capabilities = capabilities.union(sentinel_worker::host::capabilities(&selection));
+    let updater = Requests::new();
+    if updater.is_there() {
+        capabilities = capabilities.union(sentinel_protocol::negotiate::Capabilities::UPDATES);
+    }
     if selection.microvm && matches!(config.runner, Some((_, Sandbox::Microvm))) {
         capabilities =
             capabilities.union(sentinel_protocol::negotiate::Capabilities::MICROVM_RUNNERS);
@@ -419,6 +494,7 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
         &metrics,
         Arc::clone(&status),
     )?;
+    executor.set_updater(Box::new(updater));
     if let Some(listen) = config.metrics_listen {
         let bound =
             crate::worker_metrics::serve(listen, Arc::clone(&metrics), data_dir.clone(), disk_free)

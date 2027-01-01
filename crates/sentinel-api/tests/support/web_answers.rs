@@ -163,6 +163,7 @@ const READS: &[(&str, &str, &str)] = &[
     ),
     ("administration", "Backups", "/admin/backups"),
     ("administration", "Windows", "/admin/windows"),
+    ("administration", "Updates", "/admin/updates"),
     ("administration", "PlatformAudit", "/admin/audit?limit=5"),
     ("administration", "ServiceLog", "/admin/service-log"),
     (
@@ -346,6 +347,31 @@ impl World {
                         now,
                     ),
                 )?;
+                let version = |text: &str| text.parse::<sentinel_protocol::update::Version>().unwrap();
+                let found = sentinel_store::updates::Found {
+                    version: version("99.0.0"),
+                    notes: "Faster.".into(),
+                    published_ms: Some(now),
+                    page: Some("https://github.com/account/widget/releases/tag/v99.0.0".into()),
+                };
+                let newest = sentinel_store::updates::Look::Newest(Some(found), None);
+                sentinel_store::updates::looked(tx, newest, UnixMillis(now))?;
+                let status = |request, phase| sentinel_protocol::update::Status {
+                    request,
+                    version: version("98.0.0"),
+                    phase,
+                    started_ms: now,
+                    at_ms: now,
+                    message: "the service did not start".into(),
+                    avoid: None,
+                };
+                let failed = status(None, sentinel_protocol::update::Phase::Failed);
+                sentinel_store::updates::said(tx, &failed)?;
+                let who = sentinel_store::updates::Wants::Somebody(
+                    sentinel_store::registration::Authority::HostLocal,
+                );
+                let (wanted, runs) = (version("99.0.0"), version("1.0.0"));
+                sentinel_store::updates::ask(tx, who, &wanted, &runs, UnixMillis(now))?;
                 sentinel_store::cleanup::request(
                     tx,
                     &sentinel_store::registration::Authority::HostLocal,

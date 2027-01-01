@@ -1,0 +1,32 @@
+# Updates the controller of this machine to the release it asked for, if that is signed and newer (docs/upgrades.md).
+# `sentinel server install` and `sentinel server upgrade` write this file as /etc/systemd/system/sentinel-update.service.
+#
+# It is root, because it replaces programs and units. The controller is not, and can only leave a file that names a version.
+[Unit]
+Description=Sentinel controller update
+Documentation=https://github.com/RusticStack/sentinel/blob/main/docs/upgrades.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sentinel/current/bin/sentinel server update --asked
+# A download, a copy of the database, its migration, and if that fails the way back.
+TimeoutStartSec=7200s
+# Stopped in the middle, it starts the release before again.
+TimeoutStopSec=300s
+StateDirectory=sentinel-update
+StateDirectoryMode=0755
+UMask=0022
+
+# What an installer can do without. The options that filter system calls or turn NoNewPrivileges on are not here: where
+# SELinux is on, the programs it runs could then not change into their own domains.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE CAP_SYS_RESOURCE
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/opt/sentinel /etc/systemd/system /var/lib/sentinel
+ProtectHome=yes
+PrivateTmp=yes
+PrivateMounts=yes
+DevicePolicy=closed
+LimitCORE=0

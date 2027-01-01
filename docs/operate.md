@@ -1,6 +1,6 @@
 # Operate a controller
 
-For whoever keeps Sentinel running: is it healthy, what to watch, how much it stores, how to back it up and get it back, and what to do when something is wrong. Installing and upgrading are in [deployment](deployment.md); machines that run jobs in [workers](workers.md).
+For whoever keeps Sentinel running: is it healthy, what to watch, how much it stores, how to back it up and get it back, and what to do when something is wrong. Installing is in [deployment](deployment.md), [updates](upgrades.md) have a page of their own; machines that run jobs in [workers](workers.md).
 
 ## Is it healthy
 

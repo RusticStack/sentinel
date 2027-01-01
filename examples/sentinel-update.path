@@ -1,0 +1,12 @@
+# Waits until the controller asks for an update of itself, and then starts sentinel-update.service (docs/upgrades.md).
+# `sentinel server install` and `sentinel server upgrade` write this file as /etc/systemd/system/sentinel-update.path.
+[Unit]
+Description=Waits for the Sentinel controller to ask for an update
+Documentation=https://github.com/RusticStack/sentinel/blob/main/docs/upgrades.md
+
+[Path]
+# Exists, not changed: what was asked while this unit did not run is found too. The update takes the file away first.
+PathExists=/var/lib/sentinel/update-request
+
+[Install]
+WantedBy=paths.target

@@ -78,12 +78,15 @@ while (my $client = $server->accept) {
     close $client;
 }
 "#;
-const PATHS: [&str; 7] = [
+const PATHS: [&str; 10] = [
     "/opt/sentinel",
     "/etc/sentinel",
     "/var/lib/sentinel",
     "/etc/systemd/system/sentinel-server.service",
     "/etc/systemd/system/sentinel-web.service",
+    "/etc/systemd/system/sentinel-update.service",
+    "/etc/systemd/system/sentinel-update.path",
+    "/var/lib/sentinel-update",
     "/usr/local/bin/sentinel",
     "/etc/caddy/sentinel.caddyfile",
 ];
@@ -270,6 +273,10 @@ fn an_upgrade_keeps_the_data_and_goes_back_when_it_does_not_work_and_data_outliv
     assert_eq!(same.code, Some(2), "{}", same.text);
     assert!(same.text.contains("Unpack the package"), "{}", same.text);
 
+    // An installation from before there were units of the updater.
+    let units =
+        "/etc/systemd/system/sentinel-update.path /etc/systemd/system/sentinel-update.service";
+    machine.ok(&format!("rm {units}"));
     machine.put_package("two");
     machine.write("/stub/only-with", first.trim());
     let failed = machine.sh("/stub/two/bin/sentinel server upgrade");
@@ -277,13 +284,16 @@ fn an_upgrade_keeps_the_data_and_goes_back_when_it_does_not_work_and_data_outliv
     assert!(failed.text.contains("runs again"), "{}", failed.text);
     assert_eq!(current(), first);
     assert!(admins());
-    machine.ok("rm /stub/only-with");
+    assert_eq!(machine.sh(&format!("ls {units}")).code, Some(2));
+    machine.ok("rm /stub/only-with; : >/stub/log");
 
     let done = machine.sh("/stub/two/bin/sentinel server upgrade");
     assert_eq!(done.code, Some(0), "{}", done.text);
     let second = current();
     assert_ne!(second, first);
     assert!(admins());
+    machine.ok(&format!("ls {units}"));
+    machine.ok("grep -x 'systemctl restart sentinel-update.path' /stub/log");
     machine.ok("sentinel server rollback");
     assert_eq!(current(), first);
     assert!(admins());
@@ -371,6 +381,14 @@ fn the_units_run_what_the_installer_puts_in_place() {
             "/opt/sentinel/current/bin/sentinel",
         ),
         ("sentinel-web.service", "/opt/sentinel/current/web/bin/node"),
+        (
+            "sentinel-update.service",
+            "/opt/sentinel/current/bin/sentinel",
+        ),
+        (
+            "sentinel-worker-update.service",
+            "/opt/sentinel-worker/current/sentinel",
+        ),
     ] {
         let text = fs::read_to_string(examples.join(unit)).unwrap();
         assert!(text.contains(&format!("\nExecStart={program} ")), "{unit}");

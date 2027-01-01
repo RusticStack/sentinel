@@ -5,6 +5,7 @@
 //! send and must not reach the key and the database of the first.
 
 mod proxy;
+mod update;
 
 use std::{
     fs, io,
@@ -24,28 +25,36 @@ use crate::{
         release::{self, Service},
         remove, replace, say,
     },
+    update::manifest,
 };
 
 const ACCOUNT: &str = "sentinel-server";
 const WEB_ACCOUNT: &str = "sentinel-web";
 const SERVICE: &str = "sentinel-server.service";
 const WEB_SERVICE: &str = "sentinel-web.service";
+const UPDATE_SERVICE: &str = "sentinel-update.service";
+const UPDATE_PATH: &str = sentinel_protocol::update::SERVER_UNIT;
 const PRODUCT: Product = Product {
     what: "controller",
     name: "sentinel",
     accounts: &[ACCOUNT, WEB_ACCOUNT],
     services: &[SERVICE, WEB_SERVICE],
+    helpers: &[UPDATE_SERVICE, UPDATE_PATH],
     installer: "sentinel server",
 };
 const UNIT: &str = include_str!("../../../examples/sentinel-server.service");
 const WEB_UNIT: &str = include_str!("../../../examples/sentinel-web.service");
-/// What a release is made of. The controller finds the worker packages beside the directory of its program.
+const UPDATE_UNIT: &str = include_str!("../../../examples/sentinel-update.service");
+const UPDATE_PATH_UNIT: &str = include_str!("../../../examples/sentinel-update.path");
+/// What a release is made of. An update adds the manifest and its signature, for the workers. The controller finds the worker packages beside the directory of its program.
 const PACKAGE: &[(&str, &str)] = &[
     ("bin/sentinel", "bin/sentinel"),
     ("LICENSE", "LICENSE"),
     ("THIRD-PARTY-LICENSES.md", "THIRD-PARTY-LICENSES.md"),
     ("web", "web"),
     ("workers", "workers"),
+    (manifest::FILE, manifest::FILE),
+    (manifest::SIGNATURE, manifest::SIGNATURE),
 ];
 const API: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7080);
 const WEB: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7081);
@@ -56,8 +65,11 @@ const WEB_LIMIT: u32 = 60;
 pub fn run(command: ServerHostCommand) -> Result<()> {
     let layout = Layout::under(Path::new("/"), &PRODUCT);
     let mut host = System;
-    let _lock = host::claim(&layout, &host, true)?;
+    // An update leaves the lock to the installer in the release it fetches.
+    let updates = matches!(command, ServerHostCommand::Update(_));
+    let _lock = host::claim(&layout, &host, !updates)?;
     match command {
+        ServerHostCommand::Update(args) => update::update(&layout, &host, &args),
         ServerHostCommand::Install(args) => install(&layout, &mut host, &source(&layout)?, &args),
         ServerHostCommand::Upgrade => {
             release::installed(&layout)?;
@@ -283,6 +295,7 @@ fn install(
             &["systemctl", "enable", "--quiet", SERVICE, WEB_SERVICE],
         )?;
         Controller.start(layout, host)?;
+        release::await_requests(layout, host)?;
         if args.caddy {
             state.set(layout, State::PROXY, "caddy")?;
             proxy::set_up(layout, host, &site)?;
@@ -364,6 +377,8 @@ fn units() -> Vec<(&'static str, String)> {
     vec![
         (SERVICE, UNIT.to_owned()),
         (WEB_SERVICE, WEB_UNIT.to_owned()),
+        (UPDATE_SERVICE, UPDATE_UNIT.to_owned()),
+        (UPDATE_PATH, UPDATE_PATH_UNIT.to_owned()),
     ]
 }
 

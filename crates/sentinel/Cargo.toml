@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-server = ["dep:sentinel-store", "dep:sentinel-link", "sentinel-link/controller", "dep:sentinel-api", "dep:sentinel-github", "dep:sentinel-intake", "dep:sentinel-checks", "dep:sentinel-mail", "dep:toml", "dep:tracing", "dep:tracing-subscriber"]
+server = ["dep:aws-lc-rs", "dep:uuid", "dep:sentinel-store", "dep:sentinel-link", "sentinel-link/controller", "dep:sentinel-api", "dep:sentinel-github", "dep:sentinel-intake", "dep:sentinel-checks", "dep:sentinel-mail", "dep:toml", "dep:tracing", "dep:tracing-subscriber"]
 worker = ["dep:aws-lc-rs", "dep:sentinel-link", "dep:sentinel-worker", "dep:toml", "dep:tracing", "dep:tracing-subscriber", "dep:uuid"]
 
 [dependencies]
@@ -34,7 +34,7 @@ rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-# aws-lc-rs: the digest of a downloaded worker release.
+# aws-lc-rs: the digest of a downloaded release.
 aws-lc-rs = { workspace = true, optional = true }
 sentinel-github = { path = "../sentinel-github", optional = true }
 sentinel-intake = { path = "../sentinel-intake", optional = true }

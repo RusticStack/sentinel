@@ -1,0 +1,11 @@
+# Waits until the worker asks for an update of itself, and then starts sentinel-worker-update.service (docs/upgrades.md).
+# `sentinel-worker upgrade` and the installation write this file as /etc/systemd/system/sentinel-worker-update.path.
+[Unit]
+Description=Waits for the Sentinel worker to ask for an update
+Documentation=https://github.com/RusticStack/sentinel/blob/main/docs/upgrades.md
+
+[Path]
+PathExists=/run/sentinel-worker/update-request
+
+[Install]
+WantedBy=paths.target

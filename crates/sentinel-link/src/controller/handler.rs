@@ -16,7 +16,9 @@ use sentinel_protocol::{
     logs::Frame,
     negotiate::{CACHE_CREDIT, FETCH_CREDIT, Profile},
 };
-use sentinel_store::{artifacts, classes, dispatch, objects, retention, windows_images, workers};
+use sentinel_store::{
+    artifacts, classes, dispatch, objects, retention, updates, windows_images, workers,
+};
 
 use super::{
     Inner,
@@ -283,6 +285,18 @@ impl SessionHandler for Inner {
 
     fn windows_image(&self, worker: WorkerId, image: sentinel_protocol::windows::Image) {
         let _ = self.write(move |tx| windows_images::said(tx, worker, &image, UnixMillis::now()));
+    }
+
+    fn update_ended(&self, worker: WorkerId, ended: sentinel_protocol::update::Ended) {
+        let _ = self.write(move |tx| {
+            updates::worker_failed(
+                tx,
+                worker,
+                ended.number,
+                &ended.reason,
+                UnixMillis::steady(),
+            )
+        });
     }
 
     fn abandoned(&self, worker: WorkerId, attempt: AttemptId, fence: Fence) {

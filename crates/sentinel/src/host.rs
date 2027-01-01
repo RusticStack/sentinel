@@ -31,6 +31,8 @@ pub struct Product {
     pub accounts: &'static [&'static str],
     /// In the order they start.
     pub services: &'static [&'static str],
+    /// The units that update it, the one that waits for a request last. An update runs in them, so an upgrade stops none.
+    pub helpers: &'static [&'static str],
     /// How an operator calls its installer.
     pub installer: &'static str,
 }
@@ -133,6 +135,12 @@ impl Layout {
 
     pub fn unit(&self, service: &str) -> PathBuf {
         self.units.join(service)
+    }
+
+    /// Where root writes how updates went, for the service to read.
+    pub fn updates(&self) -> PathBuf {
+        self.data
+            .with_file_name(format!("{}-update", self.product.name))
     }
 
     pub fn state(&self) -> PathBuf {
@@ -242,7 +250,9 @@ pub fn leftovers(layout: &Layout, host: &mut dyn Host, adopts: bool) -> Result<V
         layout.conf.clone(),
         layout.command.clone(),
     ];
-    paths.extend(layout.product.services.iter().map(|s| layout.unit(s)));
+    let units = layout.product.services.iter().chain(layout.product.helpers);
+    paths.extend(units.map(|unit| layout.unit(unit)));
+    paths.push(layout.updates());
     if !adopts {
         paths.push(layout.data.clone());
         #[cfg(feature = "worker")]

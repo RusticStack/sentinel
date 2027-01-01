@@ -14,7 +14,9 @@ pub fn everything(
 ) -> Result<()> {
     let mut left = Vec::new();
     let mut units = 0;
-    for service in layout.product.services.iter().rev() {
+    // What could start an update goes first.
+    let all = || layout.product.services.iter().chain(layout.product.helpers);
+    for service in all().rev() {
         if layout.unit(service).symlink_metadata().is_ok() {
             host.run(&["systemctl", "disable", "--now", service]);
             gone(&layout.unit(service), &mut left);
@@ -24,7 +26,7 @@ pub fn everything(
     }
     if units > 0 {
         host.run(&["systemctl", "daemon-reload"]);
-        for service in layout.product.services {
+        for service in all() {
             host.run(&["systemctl", "reset-failed", service]);
         }
     }
@@ -37,6 +39,7 @@ pub fn everything(
     }
     gone(&layout.command, &mut left);
     gone(&layout.conf, &mut left);
+    gone(&layout.updates(), &mut left);
     let keeps = keep_data || state.get(State::ADOPTED_DATA).is_some();
     if keeps {
         // Its account is gone, and another one may get that id one day.

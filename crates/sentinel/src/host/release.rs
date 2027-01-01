@@ -9,6 +9,7 @@ use std::{
 };
 
 use super::{Failure, Host, Layout, Result, State, at, must, rename, replace, say, staged, tail};
+use crate::update::{ask, version_of};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -208,7 +209,7 @@ pub fn upgrade(
         return Ok(());
     }
     let mut units: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for name in layout.product.services {
+    for name in layout.product.services.iter().chain(layout.product.helpers) {
         let path = layout.unit(name);
         units.push((path.clone(), fs::read(path).ok()));
     }
@@ -260,6 +261,15 @@ pub fn upgrade(
         }));
     }
     prune(layout, [new, &old]);
+    if let Err(failure) = await_requests(layout, host) {
+        say(
+            "updates",
+            format_args!(
+                "only by hand, because their unit does not start: {}",
+                failure.message
+            ),
+        );
+    }
     say(
         "upgraded",
         format_args!(
@@ -268,6 +278,16 @@ pub fn upgrade(
         ),
     );
     Ok(())
+}
+
+/// Starts the unit that waits for an update to be asked for. One that runs goes on with what it was told before, so it
+/// is started again.
+pub fn await_requests(layout: &Layout, host: &mut dyn Host) -> Result<()> {
+    let Some(unit) = layout.product.helpers.last() else {
+        return Ok(());
+    };
+    must(host, &["systemctl", "enable", "--quiet", unit])?;
+    must(host, &["systemctl", "restart", unit]).map(drop)
 }
 
 /// Removes a release that was tried in vain, unless it is the one before.
@@ -316,6 +336,11 @@ pub fn rollback(layout: &Layout, host: &mut dyn Host, service: &dyn Service) -> 
             failure.message
         )));
     }
+    ask::went_back(
+        &layout.updates(),
+        version_of(&current),
+        version_of(&previous),
+    );
     say(
         "rolled",
         format_args!("back to {previous}; {current} is kept"),

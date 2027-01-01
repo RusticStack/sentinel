@@ -179,7 +179,7 @@ fn setup(state: &State, request: &Request) -> Route {
 }
 
 /// What an administrator runs on a worker that is behind the controller's release.
-const UPGRADE_COMMAND: &str = "sudo sentinel-worker upgrade";
+pub(super) const UPGRADE_COMMAND: &str = "sudo sentinel-worker upgrade";
 
 fn issue(state: &State, request: &mut Request) -> Route {
     let who = super::admin::platform(state, request, true)?;
@@ -577,6 +577,8 @@ fn release(state: &State) -> Route {
             "sha256": a.sha256,
             "url": a.url,
         })).collect::<Vec<_>>(),
+        "manifest": setup.manifest().map(|(text, _)| text),
+        "signature": setup.manifest().map(|(_, signature)| signature),
     }))
 }
 

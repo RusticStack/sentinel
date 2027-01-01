@@ -19,6 +19,7 @@ use sentinel_protocol::{
         MAX_PREFETCH_REFERENCE_BYTES, Negotiated, Profile,
     },
     summary::MAX_SUMMARY_BYTES,
+    update::SELF_UPDATE,
     windows::WINDOWS_IMAGES,
 };
 use serde::Serialize;
@@ -75,6 +76,7 @@ pub struct Link {
     exposed: Option<bool>,
     /// What was last said of the Windows image.
     windows: Option<sentinel_protocol::windows::Image>,
+    update_ended: Option<sentinel_protocol::update::Ended>,
 }
 
 impl std::fmt::Debug for Link {
@@ -167,6 +169,7 @@ pub fn connect(
             availability_sent: 0,
             exposed: None,
             windows: None,
+            update_ended: None,
         }),
         ServerMessage::Reject(why) => Err(Error::Rejected(why)),
         ServerMessage::Pong { .. }
@@ -198,6 +201,7 @@ pub fn connect(
         | ServerMessage::Cancel { .. }
         | ServerMessage::ContextOutputs { .. }
         | ServerMessage::ActivateWindows { .. }
+        | ServerMessage::Update { .. }
         | ServerMessage::ContextUsual { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
@@ -544,6 +548,12 @@ pub trait Executor: Send + Sync {
         _key: sentinel_protocol::secrets::SecretBytes,
     ) {
     }
+    /// The controller wants this worker to run that version. Nothing runs here any more.
+    fn update(&self, _number: u64, _version: sentinel_protocol::update::Version) {}
+    /// How the last update ended, if not with the new release.
+    fn update_ended(&self) -> Option<sentinel_protocol::update::Ended> {
+        None
+    }
 }
 
 impl Link {
@@ -573,6 +583,19 @@ impl Link {
         {
             self.tx.send(&ClientMessage::WindowsImage(image.clone()))?;
             self.windows = Some(image);
+        }
+        Ok(())
+    }
+
+    fn state_update(&mut self, executor: &dyn Executor) -> Result<()> {
+        if self.negotiated.protocol < SELF_UPDATE {
+            return Ok(());
+        }
+        if let Some(ended) = executor.update_ended()
+            && self.update_ended.as_ref() != Some(&ended)
+        {
+            self.tx.send(&ClientMessage::UpdateEnded(ended.clone()))?;
+            self.update_ended = Some(ended);
         }
         Ok(())
     }
@@ -655,6 +678,7 @@ impl Link {
     fn ping(&mut self, executor: &dyn Executor) -> Result<()> {
         self.refresh_profile(executor, false)?;
         self.state_windows(executor)?;
+        self.state_update(executor)?;
         self.seq += 1;
         let held: Vec<[u8; 16]> = executor
             .held()
@@ -779,6 +803,10 @@ impl Link {
                 key,
             } => {
                 executor.activate_windows(image, edition, key);
+                Ok(false)
+            }
+            ServerMessage::Update { number, version } => {
+                executor.update(number, version);
                 Ok(false)
             }
             ServerMessage::Cancel { attempts } => {
@@ -1160,6 +1188,7 @@ fn handle_bulk_message(
         | ServerMessage::Prefetch { .. }
         | ServerMessage::Exposed(_)
         | ServerMessage::ActivateWindows { .. }
+        | ServerMessage::Update { .. }
         | ServerMessage::Cancel { .. } => return Err(Error::Protocol("control message on bulk")),
     }
     Ok(())

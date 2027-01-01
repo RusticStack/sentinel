@@ -49,12 +49,15 @@ const FALLOCATE: &str = "#!/bin/sh\necho 'not in a container'\nexit 1\n";
 const JOURNALCTL: &str = "#!/bin/sh\necho 'the last words of the worker'\n";
 const CONNECTED: &str =
     "printf 'ActiveState=active\\nStatusText=connected to it\\nNRestarts=0\\n'\n";
-const SETTLED: [&str; 8] = [
+const SETTLED: [&str; 11] = [
     "/opt/sentinel-worker",
     "/var/lib/sentinel-worker.img",
     "/etc/sentinel-worker",
     "/var/lib/sentinel-worker",
     "/etc/systemd/system/sentinel-worker.service",
+    "/etc/systemd/system/sentinel-worker-update.service",
+    "/etc/systemd/system/sentinel-worker-update.path",
+    "/var/lib/sentinel-worker-update",
     "/usr/local/bin/sentinel-worker",
     "/run/user/*/bus",
     "/var/tmp/sentinel-worker.*",

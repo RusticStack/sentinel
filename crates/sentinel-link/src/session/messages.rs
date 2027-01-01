@@ -192,6 +192,9 @@ pub enum ClientMessage {
     /// The image of this worker's Windows jobs, first of all after the profile and on every change
     /// ([`sentinel_protocol::windows::WINDOWS_IMAGES`]).
     WindowsImage(sentinel_protocol::windows::Image),
+    /// The update it was told of ended and it still runs what it ran, said after the profile and when it comes to know
+    /// ([`sentinel_protocol::update::SELF_UPDATE`]).
+    UpdateEnded(sentinel_protocol::update::Ended),
 }
 
 pub(super) struct LogRef<'a> {
@@ -457,6 +460,11 @@ pub enum ServerMessage {
         image: String,
         edition: String,
         key: sentinel_protocol::secrets::SecretBytes,
+    },
+    /// Update yourself to this version, now that nothing runs. What it is made of, the worker's machine checks itself.
+    Update {
+        number: u64,
+        version: sentinel_protocol::update::Version,
     },
 }
 

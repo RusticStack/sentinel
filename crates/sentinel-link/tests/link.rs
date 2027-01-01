@@ -3077,3 +3077,135 @@ fn the_product_key_goes_once_to_the_worker_whose_image_is_activated() {
     }
     assert!(shown(old).is_none());
 }
+
+/// A worker whose machine can update it, what it was told, and how it says that went.
+#[derive(Default)]
+struct Follows {
+    told: Mutex<Vec<(u64, String)>>,
+    ended: Mutex<Option<sentinel_protocol::update::Ended>>,
+}
+
+impl Executor for Follows {
+    fn offered(&self, _: &Offer) -> bool {
+        false
+    }
+    fn stop(&self, _: AttemptId) {}
+    fn cancel(&self, _: AttemptId) {}
+    fn held(&self) -> Vec<AttemptId> {
+        Vec::new()
+    }
+    fn renewed(&self, _: UnixMillis) {}
+    fn attached(&self, _: session::Reporter) {}
+    fn detached(&self) {}
+    fn spec(&self, _: AttemptId, _: session::JobContext, _: Vec<u8>) {}
+    fn no_spec(&self, _: AttemptId) {}
+    fn log_acked(&self, _: AttemptId, _: u64) {}
+    fn log_refused(&self, _: AttemptId) {}
+    fn update(&self, number: u64, version: sentinel_protocol::update::Version) {
+        self.told
+            .lock()
+            .unwrap()
+            .push((number, version.to_string()));
+    }
+    fn update_ended(&self) -> Option<sentinel_protocol::update::Ended> {
+        self.ended.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn workers_are_told_to_update_one_after_another_and_none_after_one_that_failed() {
+    use sentinel_store::updates::{self, Progress};
+    let d = deployment();
+    let connect = |name: &str, protocol: ProtocolVersion, capabilities: Capabilities| {
+        let (worker, identity) = (WorkerId::new(), Identity::generate(name).unwrap());
+        let secret = d.enrollment(60_000);
+        sentinel_link::testing::enroll(&d.store, &secret, worker, &identity).unwrap();
+        let config = tls::client(identity, d.controller().fingerprint()).unwrap();
+        let hello = Hello {
+            protocol_max: protocol,
+            capabilities: hello().capabilities.union(capabilities),
+            software: "sentinel 1.0.0".into(),
+            ..hello()
+        };
+        let mut link = session::connect(
+            &d.controller().local_addr().into(),
+            &Default::default(),
+            &config,
+            worker,
+            hello,
+            CAPACITY,
+        )
+        .unwrap();
+        link.send_profile(&Default::default()).unwrap();
+        (worker, link, Follows::default())
+    };
+    let progress = |worker: WorkerId| {
+        let all = d.store.read(updates::followers).unwrap();
+        let follower = all.into_iter().find(|f| f.worker == worker).unwrap();
+        follower.progress
+    };
+    let mut workers = [
+        connect("one", SUPPORTED_MAX, Capabilities::UPDATES),
+        connect("two", SUPPORTED_MAX, Capabilities::UPDATES),
+        // It knows the message, and nothing on its machine would do it.
+        connect("unable", SUPPORTED_MAX, Capabilities::default()),
+        connect("old", ProtocolVersion(4), Capabilities::UPDATES),
+    ];
+    for (_, link, executor) in &mut workers {
+        link.beat(executor).unwrap();
+    }
+    assert!(
+        d.store
+            .read(updates::followers)
+            .unwrap()
+            .iter()
+            .all(|f| f.progress.is_none())
+    );
+
+    d.controller()
+        .set_release("1.1.0".parse().unwrap(), Duration::ZERO);
+    let told = |all: &[(WorkerId, session::Link, Follows)]| -> Vec<(usize, u64, String)> {
+        let of = |(at, (_, _, executor)): (usize, &(WorkerId, session::Link, Follows))| {
+            let told = executor.told.lock().unwrap().clone();
+            told.into_iter()
+                .map(move |(number, version)| (at, number, version))
+        };
+        all.iter().enumerate().flat_map(of).collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while told(&workers).is_empty() {
+        assert!(Instant::now() < deadline, "no worker was told");
+        d.controller().wake();
+        for (_, link, executor) in &mut workers {
+            link.beat(executor).unwrap();
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let first = told(&workers);
+    let (at, number, version) = first[0].clone();
+    assert!(at < 2, "told one that cannot");
+    assert_eq!(version, "1.1.0");
+    assert_matches!(progress(workers[at].0), Some((Progress::Told, _)));
+
+    let ended = sentinel_protocol::update::Ended {
+        number,
+        reason: "it does not start".into(),
+    };
+    *workers[at].2.ended.lock().unwrap() = Some(ended);
+    let worker = workers[at].0;
+    eventually("the failure", || {
+        let (_, link, executor) = &mut workers[at];
+        link.beat(executor).unwrap();
+        progress(worker) == Some((Progress::Failed, Some("it does not start".into())))
+    });
+    // Longer than the controller rests between two looks.
+    let until = Instant::now() + Duration::from_secs(7);
+    while Instant::now() < until {
+        d.controller().wake();
+        for (_, link, executor) in &mut workers {
+            link.beat(executor).unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(told(&workers), first, "the series ended");
+}

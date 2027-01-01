@@ -12,6 +12,8 @@ mod maintenance;
 #[cfg(feature = "server")]
 mod server;
 mod supervisor;
+#[cfg(feature = "server")]
+mod updates;
 #[cfg(feature = "worker")]
 mod worker;
 
@@ -31,6 +33,8 @@ use config::Common;
 use sentinel::diagnostics::Diagnostics;
 use supervisor::Supervisor;
 
+#[cfg(feature = "server")]
+pub use updates::installed;
 #[cfg(feature = "worker")]
 pub use worker::CONNECTED;
 

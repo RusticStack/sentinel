@@ -20,6 +20,9 @@ mod pipeline;
 mod server_host;
 #[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
 mod service;
+#[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
+#[cfg_attr(not(all(feature = "server", feature = "worker")), allow(dead_code))]
+mod update;
 #[cfg(all(target_os = "linux", feature = "worker"))]
 mod worker_host;
 #[cfg(all(target_os = "linux", feature = "worker"))]

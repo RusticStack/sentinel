@@ -601,6 +601,11 @@ impl Fixture {
             },
             sentinel_api::Options {
                 worker_setup: Some(worker_setup),
+                updater: Some(sentinel_api::Updater {
+                    able: true,
+                    signed: true,
+                    clock: || "14:05".into(),
+                }),
                 ..options
             },
         )
