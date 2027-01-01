@@ -4,6 +4,8 @@
 //! a secret this attempt, and the controller stores what it accepts as plain text in the run's record, where every
 //! member of the tenant reads it.
 
+use std::borrow::Cow;
+
 pub use sentinel_pipeline::schema::MAX_OUTPUT_BYTES;
 use sentinel_pipeline::schema::MAX_OUTPUT_NAME_BYTES;
 
@@ -116,8 +118,8 @@ pub fn parse(bytes: &[u8], declared: &[String]) -> Result<Vec<(String, String)>,
     if bytes.is_empty() {
         return Ok(out);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| Violation::Malformed)?;
-    for line in text.split('\n') {
+    let text = text(bytes).ok_or(Violation::Malformed)?;
+    for line in lines(&text) {
         if line.is_empty() {
             continue;
         }
@@ -144,9 +146,29 @@ pub fn parse(bytes: &[u8], declared: &[String]) -> Result<Vec<(String, String)>,
     Ok(out)
 }
 
+/// What a shell wrote with its own `>>`: UTF-8, or the UTF-16 behind a mark that Windows PowerShell writes.
+pub(crate) fn text(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    let Some(wide) = bytes.strip_prefix(b"\xff\xfe") else {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        return std::str::from_utf8(bytes).ok().map(Cow::Borrowed);
+    };
+    let (units, []) = wide.as_chunks::<2>() else {
+        return None;
+    };
+    let units = units.iter().map(|&unit| u16::from_le_bytes(unit));
+    let text: Result<String, _> = char::decode_utf16(units).collect();
+    text.ok().map(Cow::Owned)
+}
+
+/// The lines of it, however the shell ends one.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
 /// Text as the run's record holds it: UTF-8 without a control byte that would break the line or the file it is
 /// stored in.
-fn is_text(value: &str) -> bool {
+pub(crate) fn is_text(value: &str) -> bool {
     value
         .chars()
         .all(|c| !c.is_control() && c != '\u{7f}' && c != '\0')
@@ -241,6 +263,34 @@ mod tests {
         assert_eq!(
             parse(b"version=1\nversion=2\n", &declared(&["version"])),
             Err(Violation::Duplicate("version".to_owned()))
+        );
+    }
+
+    #[test]
+    fn what_the_shells_of_windows_write_is_read_as_well() {
+        let wide = |text: &str| -> Vec<u8> {
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            [0xff, 0xfe].into_iter().chain(units).collect()
+        };
+        let declared = declared(&["version", "name"]);
+        let expected = vec![
+            ("version".to_owned(), "1.4.0".to_owned()),
+            ("name".to_owned(), "Zoë".to_owned()),
+        ];
+        let lines = "version=1.4.0\r\nname=Zoë\r\n";
+        for bytes in [
+            lines.as_bytes().to_vec(),
+            format!("\u{feff}{lines}").into_bytes(),
+            wide(lines),
+        ] {
+            assert_eq!(parse(&bytes, &declared).as_ref(), Ok(&expected));
+        }
+        let mut cut = wide(lines);
+        cut.pop();
+        assert_eq!(parse(&cut, &declared), Err(Violation::Malformed));
+        assert_eq!(
+            parse(b"version=1\r0\n", &declared),
+            Err(Violation::NotText("version".to_owned()))
         );
     }
 
