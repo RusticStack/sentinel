@@ -13,6 +13,10 @@ pub(crate) enum Kind {
     Dir,
     File,
     /// What the upper layer of an overlay holds where the job removed something of the lower one.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only Linux has overlays")
+    )]
     Whiteout,
     Other,
 }
