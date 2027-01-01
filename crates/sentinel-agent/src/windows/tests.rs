@@ -289,7 +289,8 @@ fn a_step_can_write_its_summary_without_making_a_directory_first() {
 fn links_come_back_as_they_were_and_lead_where_they_led() {
     use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
     let mut worker = Worker::new();
-    let tree = worker.root.path().join("workspace/tree");
+    // mklink takes a slash for a switch.
+    let tree = worker.root.path().join(r"workspace\tree");
     fs::create_dir_all(tree.join("shared/locales")).unwrap();
     fs::create_dir_all(tree.join("tool")).unwrap();
     fs::create_dir_all(tree.join("empty")).unwrap();
