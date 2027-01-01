@@ -132,6 +132,7 @@ pub enum Event {
     WindowsKeyRemoved = 109,
     PoolBounded = 110,
     WindowsActivationAsked = 111,
+    UpdateAsked = 120,
 }
 
 impl Event {
@@ -225,6 +226,7 @@ impl Event {
             Event::WindowsKeySet => "windows-key-set",
             Event::WindowsKeyRemoved => "windows-key-removed",
             Event::WindowsActivationAsked => "windows-activation-asked",
+            Event::UpdateAsked => "update-asked",
         }
     }
 
@@ -318,6 +320,7 @@ impl Event {
             109 => Event::WindowsKeyRemoved,
             110 => Event::PoolBounded,
             111 => Event::WindowsActivationAsked,
+            120 => Event::UpdateAsked,
             _ => return None,
         })
     }
@@ -1559,8 +1562,8 @@ mod tests {
                 assert!(names.insert(event.name()), "name {} reused", event.name());
             }
         }
-        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94 and 98..=111; a new event must be added to `from_code` too.
-        assert_eq!(known, 62 + 8 + 18, "an event is missing from from_code");
+        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94, 98..=111 and 120; a new event must be added to `from_code` too.
+        assert_eq!(known, 62 + 8 + 19, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
     }
 

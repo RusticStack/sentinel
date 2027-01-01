@@ -1030,7 +1030,7 @@ pub fn drain(
     if changed == 0 {
         return Err(Error::NotFound);
     }
-    Ok(())
+    crate::updates::drained_by_somebody(tx, worker)
 }
 
 /// Also ends what held the worker off: somebody has looked at it.

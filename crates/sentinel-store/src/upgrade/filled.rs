@@ -174,6 +174,21 @@ fn fill(store: &Store, dir: &std::path::Path) {
             crate::windows_images::ask(tx, local, Some(root), worker, false, NOW)?;
             let level = Level::Repo(tenant, repo);
             shorter::wait(tx, &local, level, Kind::Logs, Some(86_400_000), NOW)?;
+            let release = crate::updates::Found {
+                version: "1.1.0".parse().unwrap(),
+                notes: "Faster.".into(),
+                published_ms: Some(NOW.0),
+                page: Some("https://git.example/releases/1.1.0".into()),
+            };
+            let installed = "1.0.0".parse().unwrap();
+            let newest = crate::updates::Look::Newest(Some(release), Some("\"tag\"".into()));
+            crate::updates::looked(tx, newest, NOW)?;
+            tx.execute(
+                "INSERT INTO worker_updates(worker_id, version, state, since_ms, drained, detail) VALUES (?1, '1.0.0', 2, 1, 0, 'no')",
+                [worker.as_bytes()],
+            )?;
+            let who = crate::updates::Wants::Somebody(local);
+            crate::updates::ask(tx, who, &"1.1.0".parse().unwrap(), &installed, NOW)?;
             fill_imports(tx, owner, tenant, &key)
         })
         .unwrap();
@@ -339,6 +354,8 @@ fn an_upgrade_keeps_every_row_even_of_a_table_it_rebuilds() {
         "windows_key",
         "actions_imports",
         "secret_versions",
+        "updates",
+        "worker_updates",
     ] {
         let filled = before
             .iter()
