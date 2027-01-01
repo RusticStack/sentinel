@@ -303,7 +303,15 @@ fn payload_parts(path: &str) -> Option<(usize, &str)> {
 fn check_payload_tree(src: &Path, listed: &Tree<'_>) -> Result<(), Miss> {
     let files: HashMap<&str, u64> = listed.files.iter().map(|(p, e)| (*p, e.size)).collect();
     let dirs: HashSet<&str> = listed.dirs.iter().map(|(p, _)| *p).collect();
-    if files.len() != listed.files.len() || dirs.len() != listed.dirs.len() {
+    let links: HashMap<&str, &str> = listed
+        .links
+        .iter()
+        .map(|(p, l)| (*p, l.target.as_str()))
+        .collect();
+    if files.len() != listed.files.len()
+        || dirs.len() != listed.dirs.len()
+        || links.len() != listed.links.len()
+    {
         return Err(Miss::Invalid);
     }
     let mut stack = vec![(src.to_path_buf(), String::new(), 0usize)];
@@ -338,12 +346,17 @@ fn check_payload_tree(src: &Path, listed: &Tree<'_>) -> Result<(), Miss> {
                 stack.push((child.path(), key.clone(), depth + 1));
             } else if meta.is_file() && files.get(key.as_str()) == Some(&meta.len()) {
                 seen += 1;
+            } else if meta.is_symlink()
+                && let Some(target) = links.get(key.as_str())
+                && fs::read_link(child.path()).is_ok_and(|said| said.as_os_str() == *target)
+            {
+                seen += 1;
             } else {
                 return Err(Miss::Corrupt);
             }
         }
     }
-    if seen != files.len() {
+    if seen != files.len() + links.len() {
         return Err(Miss::Corrupt);
     }
     Ok(())
@@ -358,6 +371,10 @@ fn trees(blob: &FilesBlob, targets: usize) -> Option<Vec<Tree<'_>>> {
     for entry in &blob.entries {
         let (index, rel) = payload_parts(&entry.path).filter(|(_, rel)| !rel.is_empty())?;
         trees.get_mut(index)?.files.push((rel, entry));
+    }
+    for link in &blob.links {
+        let (index, rel) = payload_parts(&link.path).filter(|(_, rel)| !rel.is_empty())?;
+        trees.get_mut(index)?.links.push((rel, link));
     }
     Some(trees)
 }
@@ -411,7 +428,10 @@ pub(crate) fn materialize(
         match fs::symlink_metadata(&src) {
             Ok(meta) if meta.is_dir() => check_payload_tree(&src, tree)?,
             Ok(_) => return Err(Miss::Corrupt),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && tree.files.is_empty() => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && tree.files.is_empty()
+                    && tree.links.is_empty() => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Miss::Corrupt),
             Err(_) => return Err(Miss::Unavailable),
         }
@@ -421,7 +441,10 @@ pub(crate) fn materialize(
         Times::At(at) => Some(at),
         Times::Listed => {
             let files = blob.entries.iter().map(|e| e.mtime);
-            files.chain(blob.dirs.iter().map(|d| d.mtime)).max()
+            files
+                .chain(blob.dirs.iter().map(|d| d.mtime))
+                .chain(blob.links.iter().map(|l| l.mtime))
+                .max()
         }
     };
     if newest.is_some_and(|newest| times::from_ns(newest) > SystemTime::now() + CLOCK_AHEAD) {
@@ -759,6 +782,7 @@ mod tests {
         let blob = FilesBlob {
             dirs: dirs.collect(),
             entries,
+            links: Vec::new(),
             basis: s.basis.clone(),
         };
         fs::write(gdir.join(scope::FILES_NAME), blob.encode()).unwrap();

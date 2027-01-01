@@ -19,16 +19,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     attach::{self, Attached},
+    clone,
     lease::{self, Lease},
-    manifest::{FileEntry, FilesBlob, MAX_FILES_BLOB_BYTES, MAX_MANIFEST_BYTES, Manifest, Request},
+    manifest::{
+        FileEntry, FilesBlob, LinkEntry, MAX_FILES_BLOB_BYTES, MAX_MANIFEST_BYTES, Manifest,
+        Request,
+    },
     outcome::{Hit, Miss},
     publish,
     restore::{self, Context},
     scope::{self, Os, Platform, Scope},
+    times,
 };
 
 const STREAM_MAGIC: &[u8; 12] = b"snc.cache.b1";
-const STREAM_FORMAT: u8 = 1;
+const STREAM_FORMAT: u8 = 2;
 const STREAM_HEAD: usize = 40;
 const BLOCK_BYTES: usize = 256 << 10;
 /// What a job waits for copies of its caches at least, unless its timeout is short.
@@ -445,6 +450,10 @@ pub(crate) fn hydrate(
         return Hydro::Refused(Miss::TooSlow);
     }
     attached.stats.reflink = env.backend == crate::clone::Backend::Reflink;
+    if make_links(&stage, &layout.links).is_err() {
+        drop_stage();
+        return Hydro::Refused(Miss::Unavailable);
+    }
     // Every byte was checked against its digest as it arrived.
     crate::settled::mark(&stage);
     // A copy, because the stage moves to its place only after the job has what it asked for.
@@ -476,6 +485,20 @@ pub(crate) fn hydrate(
         generation,
         lease,
     }))
+}
+
+/// Only once every file is there: none is ever written where a link could lead it.
+fn make_links(stage: &Path, links: &[LinkEntry]) -> io::Result<()> {
+    for entry in links {
+        let path = stage.join(&entry.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // A stage that an earlier attempt left may have it.
+        clone::clear(&path)?;
+        clone::link(&path, &entry.target, times::from_ns(entry.mtime))?;
+    }
+    Ok(())
 }
 
 fn ns(started: Instant) -> u64 {
@@ -545,6 +568,7 @@ struct Req {
 struct Layout {
     manifest: Manifest,
     entries: Vec<FileEntry>,
+    links: Vec<LinkEntry>,
     bytes: u64,
     prefix: u64,
     payload: u64,
@@ -748,12 +772,14 @@ impl<'a> Stager<'a> {
         }
         let mut entries = blob.entries;
         entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let inside =
+            |path: &str| payload_index(path).is_some_and(|index| index < self.request.targets);
+        if !blob.links.iter().all(|link| inside(&link.path)) {
+            return Err(Miss::Invalid);
+        }
         let mut payload = 0u64;
         for entry in &entries {
-            if !sentinel_pipeline::schema::valid_relative_path(&entry.path) {
-                return Err(Miss::Invalid);
-            }
-            if !payload_index(&entry.path).is_some_and(|index| index < self.request.targets) {
+            if !inside(&entry.path) {
                 return Err(Miss::Invalid);
             }
             payload = payload.checked_add(entry.size).ok_or(Miss::Corrupt)?;
@@ -770,6 +796,7 @@ impl<'a> Stager<'a> {
         Ok(Layout {
             manifest,
             entries,
+            links: blob.links,
             bytes,
             prefix,
             payload,
@@ -1163,6 +1190,11 @@ fn content_digest(blob: &FilesBlob) -> [u8; 32] {
     for dir in &blob.dirs {
         path(&mut hasher, &dir.path);
     }
+    hasher.update(&(blob.links.len() as u64).to_be_bytes());
+    for link in &blob.links {
+        path(&mut hasher, &link.path);
+        path(&mut hasher, &link.target);
+    }
     if let Some(sources) = &blob.basis.sources {
         hasher.update(&sources.tree);
         for file in &sources.files {
@@ -1415,9 +1447,9 @@ impl Entry {
     fn stored(&self, root: &Path) -> Option<u64> {
         let entry = self.dir(root).ok()?;
         let id = read_current(&entry)?;
-        fs::metadata(bundle_path(&entry, &id))
-            .ok()
-            .map(|file| file.len())
+        let mut file = fs::File::open(bundle_path(&entry, &id)).ok()?;
+        let size = file.metadata().ok()?.len();
+        (!outdated(&mut file).ok()?).then_some(size)
     }
 
     fn dir(&self, root: &Path) -> Result<PathBuf, Refusal> {
@@ -1449,6 +1481,18 @@ fn read_current(entry: &Path) -> Option<[u8; 32]> {
     unhex32(raw.trim())
 }
 
+/// Whether no worker takes this bundle any more. As long as it counted as there, nobody would be asked for another.
+fn outdated(file: &mut fs::File) -> io::Result<bool> {
+    let mut head = [0u8; STREAM_MAGIC.len() + 1];
+    Ok(match file.read_exact(&mut head) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+        read => {
+            read?;
+            head.starts_with(STREAM_MAGIC) && head[STREAM_MAGIC.len()] != STREAM_FORMAT
+        }
+    })
+}
+
 fn bundle_path(entry: &Path, id: &[u8; 32]) -> PathBuf {
     entry.join(format!("{}.bundle", hex32(id)))
 }
@@ -1465,6 +1509,9 @@ impl Serving {
         let entry = Entry::of_need(need).dir(store_root)?;
         let id = read_current(&entry).ok_or(Refusal::NoBundle)?;
         let mut file = fs::File::open(bundle_path(&entry, &id)).map_err(|_| Refusal::NoBundle)?;
+        if outdated(&mut file).map_err(|_| Refusal::Store)? {
+            return Err(Refusal::NoBundle);
+        }
         let total = file.metadata().map_err(|_| Refusal::Store)?.len();
         if total > MAX_BUNDLE_BYTES {
             return Err(Refusal::Store);

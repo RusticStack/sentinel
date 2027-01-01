@@ -372,6 +372,77 @@ jobs:
     assert!(mine.contains("new tool"), "{mine}");
 }
 
+/// Keeps the sources of a tool, as a script does that looks only at the commit it checked out last, and builds the tool.
+/// Its build script leaves out the messages it does not find, and its messages lie behind a link.
+const LINKED_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  build:
+    image: docker.io/library/rust:1-alpine
+    resources: { cpu: 2, memory: 1GiB }
+    timeout: 10m
+    cache:
+      - { name: tools, class: compiler, key: tools, paths: [/cache/tools] }
+    steps:
+      - id: sync
+        run: |
+          [ "$(cat /cache/tools/pin 2>/dev/null)" != one ] || { echo there; exit 0; }
+          cp -a tool shared /cache/tools/
+          echo one >/cache/tools/pin
+      - { id: run, run: cd /cache/tools/tool && cargo run --offline }
+"#;
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_tool_built_from_cached_sources_has_what_lies_behind_their_links() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let files = [
+        (
+            "tool/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        ),
+        (
+            "tool/Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        ("shared/en", "invalid input"),
+        (
+            "tool/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let text = std::fs::read_to_string("messages/en").inspect(|_| println!("cargo:rerun-if-changed=messages/en"));
+    println!("cargo:rustc-env=TEXT={}", text.unwrap_or("its-key".into()));
+}
+"#,
+        ),
+        (
+            "tool/src/main.rs",
+            "fn main() { println!(\"it says: {}\", env!(\"TEXT\")); }\n",
+        ),
+    ];
+    commit(&origin, &files);
+    std::os::unix::fs::symlink("../shared", origin.join("tool/messages")).unwrap();
+    let sha = commit(&origin, &[]);
+    let recipe = Recipe {
+        digest: DIGEST,
+        pipeline: LINKED_PIPELINE,
+        hold: None,
+    };
+    let repo = RepoId::new();
+    let run = || build(&recipe, &worker, &origin, &sha, repo);
+    let cold = run();
+    assert!(cold.contains("it says: invalid input"), "{cold}");
+    let warm = run();
+    assert!(
+        warm.contains("there") && warm.contains("it says: invalid input"),
+        "{warm}"
+    );
+    assert!(!warm.contains("Compiling"), "{warm}");
+}
+
 /// The first job builds from a source it changed itself, and hides that from the file's own time.
 const PATCHING_PIPELINE: &str = r#"
 schema: 1

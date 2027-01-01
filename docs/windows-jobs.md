@@ -47,7 +47,7 @@ This takes about 45 minutes on a disk that writes 25 MB a second, and downloads 
 
 The build has the network of a job: it reaches the internet, but neither this machine, nor the controller, nor a private network that `job_network` does not name.
 
-Steps run as a user who is no administrator. That user may make symbolic links, and paths may be longer than 260 characters, both for programs that ask Windows for it as Git, Node.js and Python do.
+Steps run as a user who is no administrator. That user may make symbolic links, and paths may be longer than 260 characters, both for programs that ask Windows for it as Git, Node.js and Python do. Links in the repository and in [caches](cache.md#what-happens-in-a-job) arrive as links.
 
 Nothing of this is in Sentinel's packages. `--medium ISO` takes an installation medium of your own. What was downloaded is kept beside the images for the next build.
 
