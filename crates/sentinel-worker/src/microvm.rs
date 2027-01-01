@@ -174,11 +174,19 @@ impl Setup {
                 self.agent.display()
             ));
         }
+        if let Some(agent) = &self.guest_agent
+            && !fs::metadata(agent).is_ok_and(|m| m.is_file())
+        {
+            missing.push(format!(
+                "{}: no agent for the guest (docs/releasing.md#the-agent-for-windows-jobs)",
+                agent.display()
+            ));
+        }
         if missing.is_empty() {
             Ok(())
         } else {
             Err(format!(
-                "{} (the x86_64 worker package installs all three: docs/releasing.md#microvm-assets)",
+                "{} (the x86_64 worker package installs them: docs/releasing.md#microvm-assets)",
                 missing.join("; ")
             ))
         }
@@ -3756,6 +3764,15 @@ mod tests {
         assert!(error.contains("agent "), "{error}");
         put("sentinel-agent", 0o755);
         assert_eq!(setup.check(), Ok(()));
+        // Of Windows jobs, whose worker package can lack it.
+        let windows = Setup {
+            guest_agent: Some(dir.path().join("sentinel-agent.exe")),
+            ..setup
+        };
+        let error = windows.check().unwrap_err();
+        assert!(error.contains("sentinel-agent.exe: no agent"), "{error}");
+        put("sentinel-agent.exe", 0o644);
+        assert_eq!(windows.check(), Ok(()));
     }
 
     #[test]
