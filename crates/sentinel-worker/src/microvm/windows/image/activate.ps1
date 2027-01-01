@@ -58,16 +58,24 @@ $ErrorActionPreference = 'Continue'
 # The others: "If the activation server is temporarily unavailable, your copy of Windows will automatically be activated when
 # the service comes back online".
 $ours = '0x87E10BC6', '0xC004C012', '0xC004C013', '0xC004C014', '0xC0000272', '0xD0000272'
+# What Windows says when the connection broke or no answer came: 12002, 12007, 12029, 12030 and 12152 of
+# learn.microsoft.com/windows/win32/winhttp/error-messages. Microsoft may have granted an activation without Windows hearing of
+# it, so it is this machine that asks again and not another one, which Microsoft could take for a second computer.
+$unheard = '0x80072EE2', '0x80072EE7', '0x80072EFD', '0x80072EFE', '0x80072F78'
+Clear-DnsClientCache -ErrorAction SilentlyContinue
 $start = Get-Date
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $asked = 0
 do {
   if ($asked) { Start-Sleep 300 }
   $asked++
+  $last = [Diagnostics.Stopwatch]::StartNew()
   $said = cscript.exe //nologo C:\Windows\System32\slmgr.vbs /ato | Out-String
   # In every language of Windows a refusal has a code and a success has none.
   $code = if ($said -match '0x[0-9A-Fa-f]{8}') { $Matches[0] }
-} while ($code -in $ours -and $asked -lt 4 -and $watch.Elapsed.TotalMinutes -lt 25)
+  $took = $last.Elapsed.TotalSeconds
+  $names = (Get-DnsClientCache -ErrorAction SilentlyContinue).Entry | Where-Object { $_ -like '*.microsoft.com' -or $_ -like '*.live.com' } | Select-Object -Unique -First 6
+} while ($code -in ($ours + $unheard) -and $watch.Elapsed.TotalMinutes -lt 25)
 $said
 if ($code) { 'refused' }
 # What it learned is on the disk before anything else can go wrong.
@@ -78,6 +86,7 @@ try {
   $kind = (Get-CimInstance SoftwareLicensingProduct -Filter 'PartialProductKey IS NOT NULL AND ApplicationID=''55c92734-d682-4d71-983e-d6ec3f16059f''').ProductKeyChannel
   'Asked {0} times in {1:0} minutes with a key of the kind {2}.' -f $asked, $watch.Elapsed.TotalMinutes, $kind
 } catch { "Asked $asked times." }
+'The last took {0:0} seconds and looked for {1}.' -f $took, ($(if ($names) { $names -join ', ' } else { 'no server of Microsoft' }))
 foreach ($log in 'Application', 'Microsoft-Client-Licensing-Platform/Admin', 'Microsoft-Windows-Store/Operational') {
   $wanted = @{ LogName = $log; StartTime = $start }
   if ($log -eq 'Application') { $wanted.ProviderName = 'Microsoft-Windows-Security-SPP' }

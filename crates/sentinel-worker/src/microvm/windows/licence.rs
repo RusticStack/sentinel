@@ -996,6 +996,21 @@ mod tests {
         assert_eq!(list, sentinel_protocol::windows::SERVICE_ERRORS);
     }
 
+    /// 0x80072EE2 is ERROR_WINHTTP_TIMEOUT, 12002 (learn.microsoft.com/windows/win32/winhttp/error-messages).
+    #[test]
+    fn an_answer_that_never_came_is_asked_for_again_and_counts_as_unknown() {
+        let script = include_str!("image/activate.ps1");
+        let (_, list) = script.split_once("\n$unheard = ").unwrap();
+        let (list, _) = list.split_once('\n').unwrap();
+        let codes: Vec<_> = list.split(", ").map(|c| c.trim_matches('\'')).collect();
+        assert!(codes.contains(&"0x80072EE2"));
+        for code in codes {
+            let reason = format!("Error: {code} Security-SPP 8208: failed (hr=0x87E10BC6)");
+            assert!(!Licence::Refused { reason }.is_service_error(), "{code}");
+        }
+        assert!(script.contains("while ($code -in ($ours + $unheard) -and"));
+    }
+
     const SPARED: &str = "not asked\r\nError: the service ClipSVC is disabled\r\n";
 
     /// A machine that says `said` and then goes down or not, and the Windows that is looked at afterwards.
