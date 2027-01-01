@@ -34,6 +34,10 @@ pub struct Claims {
     pub audience: String,
     /// The whole ref, such as `refs/heads/main`.
     pub git_ref: String,
+    /// The commit that started the run: for a push the new tip of the branch.
+    pub commit: String,
+    /// The commit the workflow was read from.
+    pub workflow_commit: String,
     pub event: String,
     pub repository: u64,
     pub owner: u64,
@@ -253,6 +257,8 @@ fn claims(payload: &str, issuer: &str, now_s: i64) -> Option<Claims> {
     Some(Claims {
         audience: text("aud")?.to_owned(),
         git_ref: text("ref")?.to_owned(),
+        commit: text("sha")?.to_owned(),
+        workflow_commit: text("workflow_sha")?.to_owned(),
         event: text("event_name")?.to_owned(),
         repository: number("repository_id")?,
         owner: number("repository_owner_id")?,
@@ -291,6 +297,8 @@ mod tests {
             Claims {
                 audience: "sentinel-1".into(),
                 git_ref: "refs/heads/x".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                workflow_commit: "0123456789abcdef0123456789abcdef01234567".into(),
                 event: "push".into(),
                 repository: 74,
                 owner: 65,
@@ -321,6 +329,8 @@ mod tests {
             ("no end", "exp", Value::Null),
             ("an end that is text", "exp", json!("9999999999")),
             ("several audiences", "aud", json!(["sentinel-1"])),
+            ("no commit", "sha", Value::Null),
+            ("no commit of the workflow", "workflow_sha", Value::Null),
             ("no repository", "repository_id", Value::Null),
             (
                 "a repository that is no number",

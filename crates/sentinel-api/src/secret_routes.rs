@@ -44,6 +44,9 @@ pub(crate) fn route(
         ("secrets", "DELETE", ["actions-imports", id]) => {
             imports::close(state, request, slug, id, query)
         }
+        ("secrets", "PUT", ["actions-imports", id, "commit"]) => {
+            imports::pin(state, request, slug, id, query)
+        }
         ("secrets", "POST", ["import"]) => import(state, request, slug, query),
         ("secrets", "GET", [name]) => describe(state, request, slug, name, query),
         ("secrets", "PUT", [name]) => put(state, request, slug, name, query),

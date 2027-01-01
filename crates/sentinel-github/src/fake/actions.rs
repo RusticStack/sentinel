@@ -1,5 +1,5 @@
 //! Signs what GitHub's issuer of workflow tokens signs. The claims are those of the example in "OpenID Connect"
-//! (docs.github.com, Actions, concepts, security): all are strings, the numbers of GitHub's objects too, but the times.
+//! (docs.github.com, Actions, concepts, security) and `workflow_sha` of its reference: all are strings, the numbers of GitHub's objects too, but the times.
 
 use aws_lc_rs::{
     rand::SystemRandom,
@@ -46,6 +46,7 @@ impl Signer {
             "aud": audience,
             "ref": git_ref,
             "sha": "0123456789abcdef0123456789abcdef01234567",
+            "workflow_sha": "0123456789abcdef0123456789abcdef01234567",
             "repository": "octo-org/octo-repo",
             "repository_owner": "octo-org",
             "actor_id": "12",
