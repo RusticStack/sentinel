@@ -19,8 +19,9 @@ use super::{
     attempts::{LOST_ELSEWHERE_MS, LOST_PAUSE_MS},
     bound::{ANYTHING, Bounds, Scope},
     capacity::{
-        Capacity, Pick, WorkerFacts, caches_image, free_capacity, image_key, labels_subset,
-        largest_job, largest_vm_job, room_in_share, share_of, worker_facts, worker_runtime,
+        Abilities, Capacity, Pick, WorkerFacts, caches_image, free_capacity, image_key,
+        labels_subset, largest_job, largest_vm_job, room_in_share, share_of, worker_facts,
+        worker_runtime,
     },
     health,
     runners::OlderRunners,
@@ -1128,7 +1129,13 @@ fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWork
     Ok(out)
 }
 
-fn locality_hold(view: &[LocalityWorker], exclude: WorkerId, pick: &Pick, now: UnixMillis) -> bool {
+fn locality_hold(
+    view: &[LocalityWorker],
+    exclude: WorkerId,
+    facts: &WorkerFacts,
+    pick: &Pick,
+    now: UnixMillis,
+) -> bool {
     if now.0.saturating_sub(pick.queued_ms) >= LOCALITY_WAIT_MS {
         return false;
     }
@@ -1136,8 +1143,11 @@ fn locality_hold(view: &[LocalityWorker], exclude: WorkerId, pick: &Pick, now: U
         return false;
     };
     let bound = now.0.saturating_add(LOCALITY_WAIT_MS);
+    let own = Abilities::new(facts.runtime, &facts.labels);
     view.iter().any(|worker| {
         worker.id != exclude
+            // That one is kept for jobs only it can run.
+            && !Abilities::new(worker.runtime, &worker.labels).outdo(own)
             && pick
                 .arch
                 .as_deref()
@@ -1195,7 +1205,7 @@ impl LocalityCache {
                 self.views.len() - 1
             }
         };
-        Ok(locality_hold(&self.views[at].1, worker, pick, now))
+        Ok(locality_hold(&self.views[at].1, worker, facts, pick, now))
     }
 }
 

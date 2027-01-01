@@ -483,6 +483,9 @@ shift
 if [ -f "$dir/relay" ]; then
 	chroot "$dir" /relay relay /vsock.sock 10.211.0.2 &
 fi
+# When the kernel kills something in this scope for memory, systemd ends the rest of it with SIGTERM, and then nobody would
+# say how the VMM ended. With a handler the shell waits for the VMM and goes on; what it starts has none.
+trap : TERM
 code=0
 chroot "$dir" /vmm "$@" || code=$?
 # How the VMM ended, and whether the kernel killed something in this scope for memory: the scope is gone with this shell.
@@ -656,6 +659,36 @@ mod tests {
             assert_eq!(run.status.success(), starts, "{said}");
             assert_eq!(said.contains("nft did not read them"), !starts, "{said}");
         }
+    }
+
+    /// systemd ends the rest of a scope with SIGTERM once the kernel killed something in it for memory.
+    #[test]
+    fn a_scope_that_systemd_ends_still_says_how_its_vmm_ended() {
+        let (_, end) = NETNS_SCRIPT.split_once("2>/dev/null || true ;;").unwrap();
+        let (_, end) = end.split_once("\nfi\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vmm = dir.path().join("chroot");
+        fs::write(&vmm, "#!/bin/sh\n: > \"$1/up\"\nsleep 0.5\nkill -9 $$\n").unwrap();
+        fs::set_permissions(&vmm, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(dir.path().to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        );
+        let mut scope = std::process::Command::new("sh")
+            .args(["-c", &format!("set -eu\ndir=$1\nshift\n{end}"), "sh"])
+            .arg(dir.path())
+            .env("PATH", path.unwrap())
+            .spawn()
+            .unwrap();
+        while !dir.path().join("up").exists() {
+            assert!(scope.try_wait().unwrap().is_none(), "it did not start");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // SAFETY: a signal to the child this test started and has not waited for.
+        unsafe { libc::kill(i32::try_from(scope.id()).unwrap(), libc::SIGTERM) };
+        scope.wait().unwrap();
+        let ended = fs::read_to_string(dir.path().join("ended")).unwrap();
+        assert_eq!(ended, "137 0\n");
     }
 
     #[test]

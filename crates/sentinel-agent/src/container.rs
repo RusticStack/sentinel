@@ -260,11 +260,17 @@ fn start(exec: Exec, files: [OwnedFd; STEP_FILES], score: &OomScore) -> io::Resu
         ));
     }
     let [stdin, stdout, stderr] = files.map(Stdio::from);
+    let given = exec.env.iter().rfind(|(name, _)| name == "PATH");
+    let path = given
+        .map(|(_, path)| path.into())
+        .or_else(|| std::env::var_os("PATH"));
+    let path = exec.tools.onto(path.as_deref());
     let mut command = Command::new(program);
     command
         .args(args)
         // On top of the image's, which this process was started with.
         .envs(exec.env)
+        .envs(path.map(|path| ("PATH", path)))
         .current_dir(&exec.workdir)
         .stdin(stdin)
         .stdout(stdout)

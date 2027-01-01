@@ -33,6 +33,8 @@ use sentinel_protocol::{
 #[path = "attempt/output_exchange.rs"]
 mod output_exchange;
 use output_exchange::{OutputDirectory, OutputExchange};
+#[path = "attempt/added_path.rs"]
+mod added_path;
 #[path = "attempt/step_summaries.rs"]
 mod step_summaries;
 #[cfg(target_os = "linux")]
@@ -797,6 +799,7 @@ pub fn run(
                         executed.workspace.path(),
                         executed.secret_directory.as_ref(),
                         executed.outputs.as_ref(),
+                        executed.summaries.as_ref(),
                         executed.services.as_ref(),
                         unready,
                         &output,
@@ -1875,6 +1878,7 @@ fn execute(
     workspace: &Path,
     secret_directory: Option<&SecretDirectory>,
     exchange: Option<&OutputExchange>,
+    summaries: Option<&SummaryDirectory>,
     services: Option<&Services>,
     unready: Option<(FailureClass, String)>,
     output: &Arc<dyn Output>,
@@ -1924,8 +1928,10 @@ fn execute(
             )),
         ));
     }
-    // The last one, because every step gets its own value and the finalizer none.
-    extra.push((step_summary::FILE_VAR.to_owned(), String::new()));
+    // Every step gets its own two behind them, and the finalizer none.
+    let of_the_job = extra.len();
+    // What the steps put on the `PATH` of those after them.
+    let mut dirs: Vec<String> = Vec::new();
     let compiled = &job.spec.pipeline.jobs[job.job_index].spec;
     let token = match JobToken::of(&job.spec.source.repo, &compiled.permissions) {
         Ok(token) => token,
@@ -2153,12 +2159,13 @@ fn execute(
             let step_index = index as u32;
             Arc::new(move |stream, bytes: &[u8]| output.write(step_index, stream, bytes))
         };
-        if let Some((_, file)) = extra.last_mut() {
-            *file = at(&format!(
-                "{}/{}",
-                step_summary::MOUNT,
-                step_summary::file(index)
-            ));
+        extra.truncate(of_the_job);
+        for (variable, file) in [
+            (step_summary::FILE_VAR, step_summary::file(index)),
+            (added_path::FILE_VAR, added_path::file(index)),
+        ] {
+            let file = at(&format!("{}/{file}", step_summary::MOUNT));
+            extra.push((variable.to_owned(), file));
         }
         let with_given;
         let extra = if windows {
@@ -2168,7 +2175,12 @@ fn execute(
         } else {
             &extra
         };
-        let exec = container.exec_streaming(&command, extra, Some(output_sink));
+        let exec = container.exec_streaming(
+            &command,
+            extra,
+            &added_path::for_step(&dirs, secret_step),
+            Some(output_sink),
+        );
         ran.store(true, Ordering::Release);
         let cleared = if secret_step
             && exec.as_ref().is_ok_and(|exit| !exit.timed_out)
@@ -2306,6 +2318,25 @@ fn execute(
             );
             output.step_done(index as u32);
         }
+        if outcome == StepOutcome::Passed
+            && !cancel.load(Ordering::Acquire)
+            && (index + 1 < compiled.steps.len() || compiled.finalize.is_some())
+        {
+            match added_path::take(&mut dirs, container, summaries, index) {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    outcome = StepOutcome::Failed { code: -1 };
+                    why = Some((
+                        FailureClass::CommandFailed,
+                        format!("step {index} {reason}"),
+                    ));
+                }
+                Err(error) => {
+                    outcome = StepOutcome::Runtime;
+                    why = Some((FailureClass::Runtime, format!("step {index}: {error}")));
+                }
+            }
+        }
         // What the step declared and wrote is read as soon as it ends, so the steps after it see it. A value is
         // plain text and public within the tenant, so one that repeats a delivered secret fails the step instead.
         if outcome == StepOutcome::Passed
@@ -2428,7 +2459,8 @@ fn execute(
                 .map(|(_, value)| (name.clone(), value.clone()))
         })
         .collect();
-    extra.pop();
+    extra.truncate(of_the_job);
+    let tools = added_path::for_step(&dirs, false);
     summary.finalizer = finalize_step(
         job,
         |command| {
@@ -2436,7 +2468,7 @@ fn execute(
                 .map_err(|e| Error::Preparation(e.to_string()))?;
             if windows {
                 let extra = windows::variables(command, &extra, values);
-                return container.exec(command, &extra);
+                return container.exec_streaming(command, &extra, &tools, None);
             }
             if let Some(exchange) = exchange
                 && !values.is_empty()
@@ -2444,7 +2476,7 @@ fn execute(
                 exchange.prepare(container, &values)?;
                 command.argv = wrap_with_env(std::mem::take(&mut command.argv), None, true);
             }
-            container.exec(command, &extra)
+            container.exec_streaming(command, &extra, &tools, None)
         },
         cancel,
         course.deadline,

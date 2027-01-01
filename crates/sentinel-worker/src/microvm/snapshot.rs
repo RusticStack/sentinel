@@ -22,7 +22,10 @@ use std::{
     os::fd::AsRawFd,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -407,6 +410,16 @@ pub(super) fn sweep(root: &Path, has_image: impl Fn(&str) -> bool, max_age: Dura
 /// disk, as the memory mapping is in memory), else a copy of only the data extents, so a mostly empty scratch
 /// disk costs what it holds and not what it spans.
 pub(super) fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+    clone_file_unless(from, to, &AtomicBool::new(false))
+}
+
+/// The same for a file whose copy takes so long that nobody who gave it up should wait for the end.
+pub(super) fn clone_file_unless(from: &Path, to: &Path, canceled: &AtomicBool) -> io::Result<()> {
+    let going = || match canceled.load(Ordering::Acquire) {
+        true => Err(io::ErrorKind::Interrupted.into()),
+        false => Ok(()),
+    };
+    going()?;
     let src = fs::File::open(from)?;
     let dst = fs::OpenOptions::new()
         .create_new(true)
@@ -422,7 +435,7 @@ pub(super) fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
     let mut dst = Paced::new(&dst);
     let mut buf = vec![0u8; 1 << 20];
     for data in data_ranges(&src)? {
-        copy_extent(&src, &mut dst, data.start, data.end, &mut buf)?;
+        copy_extent(&src, &mut dst, data.start, data.end, &mut buf, &going)?;
     }
     Ok(())
 }
@@ -450,16 +463,18 @@ pub(super) fn data_ranges(file: &fs::File) -> io::Result<Vec<Range<u64>>> {
     Ok(ranges)
 }
 
-/// Writes `src[from..to]` into `dst` at the same offsets, in bounded reads.
+/// Writes `src[from..to]` into `dst` at the same offsets, in bounded reads, as long as `going` says nothing against it.
 fn copy_extent(
     src: &fs::File,
     dst: &mut Paced,
     from: u64,
     to: u64,
     buf: &mut [u8],
+    going: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let mut pos = from;
     while pos < to {
+        going()?;
         let want = buf.len().min((to - pos) as usize);
         let n = src.read_at(&mut buf[..want], pos)?;
         if n == 0 {
@@ -743,6 +758,8 @@ mod tests {
                 meta.blocks() * 512
             );
         }
+        let given_up = clone_file_unless(&from, &dir.path().join("other"), &true.into());
+        assert_eq!(given_up.unwrap_err().kind(), io::ErrorKind::Interrupted);
         // The clone is a new file: it refuses to overwrite one.
         assert!(clone_file(&from, &to).is_err());
         fs::write(&to, b"changed").unwrap();

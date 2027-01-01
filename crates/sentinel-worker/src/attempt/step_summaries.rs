@@ -2,7 +2,7 @@
 //! as an artifact of its own. It never decides a verdict.
 
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::{self, File, Permissions},
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -50,6 +50,11 @@ impl SummaryDirectory {
             overlay: None,
         };
         Ok((Self(held), mount))
+    }
+
+    /// The file `name` that the job left there, as [`output_exchange::read_left`] takes it.
+    pub(super) fn read(&self, name: &CStr, max: usize) -> std::result::Result<Vec<u8>, Unread> {
+        output_exchange::read_left(&self.0, name, max)
     }
 }
 
@@ -102,7 +107,7 @@ fn from_directory(directory: &SummaryDirectory, ran: &[&StepRecord]) -> Result<V
         .map(|record| {
             let name = CString::new(step_summary::file(record.index as usize))
                 .map_err(|_| Error::Runtime("summary name".into()))?;
-            match output_exchange::read_left(&directory.0, &name, MAX_STEP_SUMMARY_BYTES) {
+            match directory.read(&name, MAX_STEP_SUMMARY_BYTES) {
                 Ok(bytes) => Ok(Ok(bytes)),
                 Err(Unread::Violation(violation)) => Ok(Err(violation)),
                 Err(Unread::Runtime(error)) => Err(error),

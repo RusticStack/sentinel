@@ -16,7 +16,7 @@ use sentinel_core::{AttemptId, Event, Fence, UnixMillis};
 use sentinel_link::session::{
     ArtifactCode, Capacity, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
 };
-use sentinel_pipeline::RunSpec;
+use sentinel_pipeline::{RunSpec, schema::Os};
 use sentinel_protocol::negotiate::Capabilities;
 use sentinel_protocol::{
     limits::MAX_LIST_ITEMS,
@@ -27,11 +27,13 @@ use crate::{
     Result,
     artifacts::{self, REPLY_TIMEOUT},
     attempt::{self, CacheNote, Cancel, Job, Report, Verdict},
+    host::Isolation,
     images::Images,
     logpipe::{Courier, LogPipe, Word as LogWord},
     podman,
     recovery::{self, Leftover, Recovered},
     redact::Redactor,
+    room::{self, Bound, Promise, ROOM},
     seals::Seals,
     spool::{DEFAULT_SPOOL_QUOTA, DEFAULT_SPOOL_RESERVE, Refused, SpoolSpace},
 };
@@ -284,6 +286,8 @@ struct Live {
     /// What of its containers takes memory.
     footprint: Option<podman::Footprint>,
     store: podman::Store,
+    /// What it may take of this machine.
+    memory: Promise,
 }
 
 impl Live {
@@ -336,6 +340,7 @@ struct Awaiting {
     /// A cancel arrived before the spec did: the attempt starts canceled.
     canceled: bool,
     secrets: Vec<sentinel_protocol::secrets::SecretBytes>,
+    memory: Promise,
 }
 
 /// Why a delivery cannot be used, or `None`. It names the secret and never shows its value.
@@ -629,6 +634,8 @@ struct State {
     runners: HashMap<[u8; 16], HeldRunner>,
     /// The overdue attempts whose share the capacity of this session leaves out.
     withheld: HashSet<AttemptId>,
+    /// The memory it leaves out for machines that are no job's.
+    spared: u64,
 }
 
 impl State {
@@ -638,6 +645,14 @@ impl State {
         self.live
             .iter()
             .any(|(attempt, live)| live.overdue.is_some() && !self.withheld.contains(attempt))
+    }
+
+    /// What a job that asks for `memory` bytes may take, before it is known how it wants to run.
+    fn most(&self, memory: u64) -> u64 {
+        match self.runtime.default {
+            Some(Isolation::Microvm) => crate::microvm::most(memory, false),
+            _ => crate::memory::most(memory),
+        }
     }
 
     fn takes_offers(&self) -> bool {
@@ -657,6 +672,8 @@ struct HeldRunner {
     cpu_millis: u64,
     memory_bytes: u64,
     lifetime_secs: u64,
+    /// What it may take of this machine.
+    _memory: Promise,
     /// Set from the start of the sandbox until it is gone: stopping the lease stops it.
     running: Option<Arc<AtomicBool>>,
 }
@@ -816,6 +833,8 @@ pub struct Inner {
     /// When the Windows image was last looked at, and why it takes no jobs.
     windows_seen: Mutex<Option<(Instant, std::result::Result<(), String>)>>,
     activation: Mutex<Activation>,
+    /// The memory of an image build on this machine, as it was when the image was last looked at.
+    image_build: std::sync::atomic::AtomicU64,
     /// What this worker states about runner mode, set once at start (no image: no runners at all).
     runner_policy: std::sync::OnceLock<crate::runner::Policy>,
     /// The runner image is not ready to start from yet: every offer is declined.
@@ -1103,12 +1122,14 @@ impl Executor {
                 cleaning: Cleaning::Done,
                 runners: HashMap::new(),
                 withheld: HashSet::new(),
+                spared: 0,
             }),
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
             measured_disk: std::sync::atomic::AtomicBool::new(false),
             refusal_noted: Mutex::new(None),
             windows_seen: Mutex::new(None),
             activation: Mutex::default(),
+            image_build: std::sync::atomic::AtomicU64::new(0),
             runner_policy: std::sync::OnceLock::new(),
             runner_waits: AtomicBool::new(false),
             notify,
@@ -1392,6 +1413,7 @@ impl Executor {
                     },
                     footprint: None,
                     store: podman::Store::Shared,
+                    memory: waiting.memory,
                 },
             );
             (waiting.offer, cancel, logs)
@@ -1453,10 +1475,21 @@ impl Inner {
         }
         logs.open_spool(&self.spool)
             .map_err(|_| Unprepared::of(Publication))?;
+        let runs_on = &spec.pipeline.jobs[job_index].spec.runs_on;
         // One guard: a second `self.state()` inside the literal would wait on the first, which lives to the end of
         // the statement.
         let (prepare_hold, network, mut runtime, exposed) = {
-            let state = self.state();
+            let mut state = self.state();
+            // A job that this worker cannot run is refused later, with the reason.
+            if let Ok(isolation) = state.runtime.for_job(runs_on)
+                && let Some(live) = state.live.get_mut(&offer.attempt)
+            {
+                let windows = runs_on.os == Some(Os::Windows);
+                live.memory.becomes(match isolation {
+                    Isolation::Microvm => crate::microvm::most(offer.memory_bytes, windows),
+                    Isolation::Container => crate::memory::most(offer.memory_bytes),
+                });
+            }
             (
                 state.prepare_hold.clone(),
                 state.network.clone(),
@@ -1537,6 +1570,7 @@ impl Inner {
         let sink: Arc<dyn artifacts::Sink> = executor.clone();
         // A panic must not leave the attempt held and renewed: tear it down and report a runtime failure.
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::microvm::make_room(&executor.root);
             attempt::run(
                 &executor.root,
                 &mut job,
@@ -1752,6 +1786,7 @@ impl Inner {
         mut config: Vec<u8>,
         cancel: Arc<AtomicBool>,
     ) {
+        crate::microvm::make_room(&self.root);
         let outcome = self.runner_engine(&cancel).and_then(|()| {
             plan.start(&config, &cancel, &|start| {
                 (self.notify)(Notice::RunnerStarted {
@@ -2349,7 +2384,12 @@ impl Inner {
     }
 
     /// Takes an offer. From here on there is a lease to lose and a spec to ask for again.
-    fn await_spec(&self, mut state: std::sync::MutexGuard<'_, State>, offer: Offer) {
+    fn await_spec(
+        &self,
+        mut state: std::sync::MutexGuard<'_, State>,
+        offer: Offer,
+        memory: Promise,
+    ) {
         let now = Instant::now();
         let holds = !state.awaiting.is_empty() || state.live.values().any(|live| !live.settling);
         // A deadline that covers nothing may be from before the connection was lost, and the spec, which has a
@@ -2366,10 +2406,31 @@ impl Inner {
                 declining: false,
                 canceled: false,
                 secrets: Vec::new(),
+                memory,
             },
         );
         drop(state);
         self.wake_watchdog();
+    }
+
+    /// The memory of a job that was given to this worker, unless a machine that has to come to its end needs it.
+    fn promise(&self, state: &State, bytes: u64) -> Option<Promise> {
+        // The command that builds or changes an image is a process of its own.
+        let build = match &state.runtime.windows {
+            Some(_) => room::image_build(&self.root),
+            None => 0,
+        };
+        ROOM.promise(bytes, build, Bound::here)
+    }
+
+    /// The memory of machines that are no job's and come to their end whatever jobs there are.
+    fn spared(&self) -> u64 {
+        let activation = self.activation.lock().unwrap_or_else(|p| p.into_inner());
+        let takes = match activation.running {
+            true => crate::microvm::windows::activation_takes(),
+            false => 0,
+        };
+        takes.saturating_add(self.image_build.load(Ordering::Acquire))
     }
 
     fn wake_watchdog(&self) {
@@ -2880,6 +2941,8 @@ impl LinkExecutor for Executor {
                 (self.notify)(Notice::Windows(found.clone()));
             }
             *seen = Some((Instant::now(), found));
+            self.image_build
+                .store(room::image_build(&self.root), Ordering::Release);
         }
         match &*seen {
             Some((_, Err(_))) => Capabilities::OS_WINDOWS,
@@ -2950,10 +3013,15 @@ impl LinkExecutor for Executor {
             .map(|(attempt, live)| (*attempt, live.asked))
             .collect();
         state.withheld = overdue.iter().map(|(attempt, _)| *attempt).collect();
+        state.spared = self.spared();
+        let spared = Capacity {
+            cpu_millis: 0,
+            memory_bytes: state.spared,
+        };
         drop(state);
         overdue
             .into_iter()
-            .fold(Capacity::default(), |sum, (attempt, asked)| Capacity {
+            .fold(spared, |sum, (attempt, asked)| Capacity {
                 cpu_millis: sum.cpu_millis.saturating_add(asked.cpu_millis),
                 memory_bytes: sum.memory_bytes.saturating_add(
                     crate::microvm::reserved(&self.root, attempt, asked.memory_bytes)
@@ -2965,10 +3033,11 @@ impl LinkExecutor for Executor {
     fn withholds_otherwise(&self) -> bool {
         let state = self.state();
         let since = |attempt| state.live.get(attempt).and_then(|live| live.overdue);
-        state
-            .withheld
-            .iter()
-            .any(|attempt| since(attempt).is_none())
+        state.spared != self.spared()
+            || state
+                .withheld
+                .iter()
+                .any(|attempt| since(attempt).is_none())
             || state.live.iter().any(|(attempt, live)| {
                 live.overdue
                     .is_some_and(|since| since.elapsed() >= WITHHOLD_AFTER)
@@ -3070,12 +3139,20 @@ impl LinkExecutor for Executor {
         if policy.sandbox == crate::runner::Sandbox::Microvm && state.runtime.microvm.is_none() {
             return false;
         }
+        let most = match policy.sandbox {
+            crate::runner::Sandbox::Microvm => crate::microvm::most(lease.memory_bytes, false),
+            crate::runner::Sandbox::Container => crate::memory::most(lease.memory_bytes),
+        };
+        let Some(memory) = self.promise(&state, most) else {
+            return false;
+        };
         state.runners.insert(
             lease.lease,
             HeldRunner {
                 cpu_millis: lease.cpu_millis,
                 memory_bytes: lease.memory_bytes,
                 lifetime_secs: lease.lifetime_secs,
+                _memory: memory,
                 running: None,
             },
         );
@@ -3198,7 +3275,10 @@ impl LinkExecutor for Executor {
         if !state.takes_offers() {
             return false;
         }
-        self.await_spec(state, offer.clone());
+        let Some(memory) = self.promise(&state, state.most(offer.memory_bytes)) else {
+            return false;
+        };
+        self.await_spec(state, offer.clone(), memory);
         true
     }
 
@@ -4001,9 +4081,14 @@ mod bookkeeping_tests {
                 },
                 footprint: None,
                 store: podman::Store::Shared,
+                memory: no_memory(),
             },
         );
         cancel
+    }
+
+    fn no_memory() -> Promise {
+        ROOM.promise(0, 0, Bound::here).unwrap()
     }
 
     fn offer(attempt: AttemptId, tenant: TenantId) -> Offer {
@@ -4053,7 +4138,11 @@ mod bookkeeping_tests {
         let made = std::process::Command::new("mkfifo").arg(&marker).status();
         assert!(made.unwrap().success());
 
-        executor.await_spec(executor.state(), offer(attempt, TenantId::new()));
+        executor.await_spec(
+            executor.state(),
+            offer(attempt, TenantId::new()),
+            no_memory(),
+        );
         let spec = {
             let yaml = format!(
                 "schema: 1\non: [push]\njobs:\n  a:\n    image: alpine@sha256:{}\n    steps:\n      - id: s\n        run: 'true'\n",
@@ -4163,7 +4252,11 @@ mod bookkeeping_tests {
         );
 
         let attempt = AttemptId::new();
-        executor.await_spec(executor.state(), offer(attempt, TenantId::new()));
+        executor.await_spec(
+            executor.state(),
+            offer(attempt, TenantId::new()),
+            no_memory(),
+        );
         assert!(woken(), "an offer has a lease to watch");
         assert_eq!(executor.watchdog_rest(), WATCHDOG_INTERVAL);
         executor.state().awaiting.clear();
@@ -4281,10 +4374,18 @@ mod bookkeeping_tests {
         let (executor, _) = executor(dir.path());
         *executor.windows_seen.lock().unwrap() = Some((Instant::now(), Ok(())));
         assert_eq!(executor.unable(), Capabilities(0));
+        assert_eq!(executor.withhold(), Capacity::default());
         executor.activation.lock().unwrap().running = true;
         assert_eq!(executor.unable(), Capabilities::OS_WINDOWS);
+        // Its memory is not offered to other jobs meanwhile.
+        assert!(executor.withholds_otherwise());
+        let taken = crate::microvm::windows::activation_takes();
+        assert_eq!(executor.withhold().memory_bytes, taken);
+        assert!(!executor.withholds_otherwise());
         executor.activation.lock().unwrap().running = false;
         assert_eq!(executor.unable(), Capabilities(0));
+        assert!(executor.withholds_otherwise());
+        assert_eq!(executor.withhold(), Capacity::default());
     }
 
     fn said(executor: &Executor) -> Vec<Word> {
@@ -4397,7 +4498,7 @@ mod bookkeeping_tests {
         let (executor, _) = executor(dir.path());
         let first = AttemptId::new();
         executor.state().lease_deadline = Some(Instant::now());
-        executor.await_spec(executor.state(), offer(first, TenantId::new()));
+        executor.await_spec(executor.state(), offer(first, TenantId::new()), no_memory());
         executor.state().awaiting.clear();
         let cancel = live(&executor, first);
         executor.0.watch_lease();
@@ -4405,7 +4506,11 @@ mod bookkeeping_tests {
 
         // One that covers a job stays, whatever else is offered.
         executor.state().lease_deadline = Some(Instant::now());
-        executor.await_spec(executor.state(), offer(AttemptId::new(), TenantId::new()));
+        executor.await_spec(
+            executor.state(),
+            offer(AttemptId::new(), TenantId::new()),
+            no_memory(),
+        );
         executor.0.watch_lease();
         assert!(cancel.load(Ordering::Acquire));
     }
@@ -4475,6 +4580,7 @@ mod bookkeeping_tests {
                 cpu_millis: 1_000,
                 memory_bytes: 1 << 30,
                 lifetime_secs: 60,
+                _memory: no_memory(),
                 running: None,
             },
         );
@@ -4745,7 +4851,7 @@ mod bookkeeping_tests {
         let dir = tempfile::tempdir().unwrap();
         let (executor, _) = executor(dir.path());
         let (attempt, tenant) = (AttemptId::new(), TenantId::new());
-        executor.await_spec(executor.state(), offer(attempt, tenant));
+        executor.await_spec(executor.state(), offer(attempt, tenant), no_memory());
         // Registry credentials need the tenant's own store, and a file stands where its directory belongs.
         std::fs::write(dir.path().join(crate::podman::STORES_DIR), b"").unwrap();
         executor.accept_spec(
@@ -4804,7 +4910,7 @@ mod bookkeeping_tests {
             let dir = tempfile::tempdir().unwrap();
             let (executor, _) = executor(dir.path());
             let (attempt, tenant) = (AttemptId::new(), TenantId::new());
-            executor.await_spec(executor.state(), offer(attempt, tenant));
+            executor.await_spec(executor.state(), offer(attempt, tenant), no_memory());
             executor.accept_spec(
                 attempt,
                 context(tenant),
@@ -4843,7 +4949,7 @@ mod bookkeeping_tests {
         let dir = tempfile::tempdir().unwrap();
         let (executor, _) = executor(dir.path());
         let (attempt, tenant) = (AttemptId::new(), TenantId::new());
-        executor.await_spec(executor.state(), offer(attempt, tenant));
+        executor.await_spec(executor.state(), offer(attempt, tenant), no_memory());
         executor.shutdown(Duration::ZERO);
         executor.accept_spec(
             attempt,

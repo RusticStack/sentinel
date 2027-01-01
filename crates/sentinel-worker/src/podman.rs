@@ -23,7 +23,7 @@ use std::{
 use sentinel_auth::storage::StorageKey;
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
-use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
+use sentinel_protocol::agent::{HOST_NAME, HOSTS, Tools, container_args};
 
 use crate::{
     Error, Result,
@@ -2088,13 +2088,14 @@ impl Container {
     }
 
     pub fn exec(&self, step: &StepCommand, extra: &[(String, String)]) -> Result<Exit> {
-        self.exec_streaming(step, extra, None)
+        self.exec_streaming(step, extra, &Tools::default(), None)
     }
 
     pub fn exec_streaming(
         &self,
         step: &StepCommand,
         extra: &[(String, String)],
+        tools: &Tools,
         sink: Option<process::Sink>,
     ) -> Result<Exit> {
         let (agent, files, _) = self
@@ -2121,6 +2122,7 @@ impl Container {
                     .cloned()
                     .collect(),
                 workdir,
+                tools: tools.clone(),
                 input: None,
                 deadline: deadline(Duration::from_secs(step.timeout_secs.max(1))),
                 cancel: None,

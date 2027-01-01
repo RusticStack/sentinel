@@ -442,7 +442,7 @@ Platform admin.
 | `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |
 | `PUT /admin/workers/{wrk}/exposed` | `{exposed}`: whether [other people can get root](workers.md#a-machine-where-others-have-root) on it. Step-up |
 | `POST /admin/workers/{wrk}/uninstall` | `{proof}` with the worker's name ([last step](#the-last-step)): finish its jobs, then remove it |
-| `GET /admin/placement` | Which machine gets the next job, and why |
+| `GET /admin/placement` | Which machine gets the next job, and why: `ahead_because` is `priority`, `abilities` (the next one can do more, and is [kept for that](workers.md#limits-and-priority)), `expected_finish`, `best_fit` (the smaller one) or `identity` (all else is equal) |
 | `GET /admin/worker-setup` | Whether machines can be added, and what is missing |
 | `GET /admin/worker-enrollments?pool&before&limit` | |
 | `GET /admin/worker-enrollments/{tok}` | How far one is |

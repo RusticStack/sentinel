@@ -4,37 +4,54 @@
 
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::fs::PermissionsExt,
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::Stdio,
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use sentinel_core::UnixMillis;
+use sentinel_core::{AttemptId, UnixMillis};
 
 use super::{DISK, Image, Licence, META, Windows, dir, is_name, paid};
 use crate::{
     Error, Result, memory,
-    microvm::{net, snapshot::clone_file, stop_unit},
-    podman, sync_dir,
+    microvm::{
+        net, remove_named_with, scope_name, snapshot::clone_file, stop_unit, unit_name, vm_dir,
+    },
+    podman, room, sync_dir,
 };
 
 /// Below the images, which have names without a dot in front.
 const WORK: &str = ".build";
 const KEPT: &str = ".kept";
 const LOCK: &str = ".build.lock";
-const UNIT: &str = "sentinel-windows-build";
+const UNIT: &str = room::IMAGE_BUILD;
+/// In the directory of a build or a change that a worker has ended.
+const ENDED: &str = "ended-for-jobs";
+/// In the directory of a copy: the machine that runs over it.
+const MACHINE: &str = "machine";
+/// In the directory of a change: the bytes its machines may take. Locked as long as the command lives, and nobody but a
+/// worker that asks for that locks it, so asking does not get in the way of whoever wants [`LOCK`].
+const TAKES: &str = "memory";
+/// How long a job waits for a change that was ended for it. The command looks between two machines.
+const END_PATIENCE: Duration = Duration::from_secs(30);
+/// A test has no scopes, and may run where nobody can be asked for them.
+const SYSTEMCTL: &str = if cfg!(test) {
+    "no-systemctl-in-tests"
+} else {
+    "systemctl"
+};
 /// The rules of the network, for `build.sh`.
 const RULES: &str = "network.nft";
 /// The machine has 6 GiB; the rest is for preparing the medium.
-const MEMORY: &str = "MemoryMax=9G";
+const MEMORY: u64 = 9 << 30;
 const CPUS: &str = "CPUQuota=500%";
 const TASKS: &str = "TasksMax=2048";
-const TIME: &str = "RuntimeMaxSec=5h";
+const TIME: &str = "RuntimeMaxSec=8h";
 /// What a build takes at its largest, with what it keeps.
 const ROOM: u64 = 70 << 30;
 const MAX_SAID: u64 = 16 << 20;
@@ -44,12 +61,13 @@ const EVALUATION: &str = "windows-server-2025-evaluation.iso";
 const EVALUATION_URL: &str = "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso";
 const EVALUATION_SHA256: &str = "d0ef4502e350e3c6c53c15b1b3020d38a5ded011bf04998e950720ac8579b23d";
 
-const FILES: [(&str, &str); 20] = [
+const FILES: [(&str, &str); 23] = [
     ("Containerfile", include_str!("image/Containerfile")),
     ("bcd.py", include_str!("image/bcd.py")),
     ("box-in.sh", include_str!("image/box-in.sh")),
     ("box.sh", include_str!("image/box.sh")),
     ("build.sh", include_str!("image/build.sh")),
+    ("close.ps1", include_str!("image/close.ps1")),
     ("disk.txt", include_str!("image/disk.txt")),
     ("display.ps1", include_str!("image/display.ps1")),
     ("finish.ps1", include_str!("image/finish.ps1")),
@@ -57,6 +75,7 @@ const FILES: [(&str, &str); 20] = [
     ("hive.py", include_str!("image/hive.py")),
     ("pe.cmd", include_str!("image/pe.cmd")),
     ("pwsh.ps1", include_str!("image/pwsh.ps1")),
+    ("rest.ps1", include_str!("image/rest.ps1")),
     ("rust.ps1", include_str!("image/rust.ps1")),
     ("rust.py", include_str!("image/rust.py")),
     ("screen.ps1", include_str!("image/screen.ps1")),
@@ -64,6 +83,7 @@ const FILES: [(&str, &str); 20] = [
     ("SetupComplete.cmd", include_str!("image/SetupComplete.cmd")),
     ("tools.ps1", include_str!("image/tools.ps1")),
     ("unattend.xml", include_str!("image/unattend.xml")),
+    ("updates.ps1", include_str!("image/updates.ps1")),
     ("winpeshl.ini", include_str!("image/winpeshl.ini")),
 ];
 
@@ -73,15 +93,17 @@ pub struct Order {
     pub name: String,
     /// An installation medium of Windows Server 2025 instead of Microsoft's evaluation.
     pub medium: Option<PathBuf>,
+    /// The updates Microsoft offers for it.
+    pub updates: bool,
     pub build_tools: bool,
     /// The version of Rust.
     pub rust: Option<String>,
-    /// A script that runs as administrator when everything else is there.
+    /// A script that runs as administrator, or in a change as the system, when everything else is there.
     pub more: Option<PathBuf>,
 }
 
 impl Order {
-    fn check(&self) -> std::result::Result<(), String> {
+    pub(super) fn check(&self) -> std::result::Result<(), String> {
         if !is_name(&self.name) {
             return Err(format!("{:?} is no name for an image", self.name));
         }
@@ -98,13 +120,23 @@ impl Order {
     }
 }
 
-fn unprepared(why: impl Into<String>) -> Error {
+pub(super) fn unprepared(why: impl Into<String>) -> Error {
     Error::Preparation(why.into())
 }
 
 /// How long the licence lasts, from the last line of a build that worked.
 fn minutes(last: &str) -> Option<u64> {
     last.strip_prefix("built ")?.parse().ok()
+}
+
+/// Why a new evaluation may not take the place of the image `name`: an activation is paid for.
+fn replaces_activated(root: &Path, name: &str) -> Option<String> {
+    let image = Image::open(root, name).ok()?;
+    (matches!(image.licence, Licence::Activated { .. }) || image.licence.is_kept()).then(|| {
+        format!(
+            "Windows image {name} is activated or about to be, and a new image in its place would lose that. --change changes it in place, and another --name builds one beside it"
+        )
+    })
 }
 
 impl Windows {
@@ -119,7 +151,11 @@ impl Windows {
     ) -> Result<Image> {
         order.check().map_err(unprepared)?;
         self.setup().check().map_err(unprepared)?;
+        room::beside_worker(MEMORY).map_err(|short| unprepared(format!("not now: {short}")))?;
         let work = claim(root, ROOM)?;
+        if let Some(why) = replaces_activated(root, &order.name) {
+            return Err(unprepared(why));
+        }
         fs::create_dir(work.join("s"))?;
         for (name, text) in FILES {
             fs::write(work.join("s").join(name), text)?;
@@ -153,6 +189,7 @@ impl Windows {
             ]),
         }
         words.extend([
+            format!("UPDATES={}", u8::from(order.updates)),
             format!("BUILD_TOOLS={}", u8::from(order.build_tools)),
             format!("RUST={}", order.rust.as_deref().unwrap_or_default()),
             format!("MORE={}", u8::from(order.more.is_some())),
@@ -185,7 +222,16 @@ impl Windows {
         let mut child = crate::microvm::systemd_user("systemd-run")
             .args(["--scope", "--quiet", "--collect", "--unit", UNIT])
             .args([
-                "-p", MEMORY, "-p", CPUS, "-p", TASKS, "-p", TIME, "--", "bash",
+                "-p",
+                &format!("MemoryMax={MEMORY}"),
+                "-p",
+                CPUS,
+                "-p",
+                TASKS,
+                "-p",
+                TIME,
+                "--",
+                "bash",
             ])
             .arg(work.join("s/box.sh"))
             .args([work, kept])
@@ -203,7 +249,7 @@ impl Windows {
             let holding = scope.spawn(move || {
                 let held = memory::keep_writing_in_pieces(pid, &format!("{UNIT}.scope"), &ended);
                 if held.is_err() {
-                    let _ = stop_unit("systemctl".as_ref(), UNIT);
+                    let _ = stop_unit(SYSTEMCTL.as_ref(), UNIT);
                 }
                 held
             });
@@ -227,6 +273,11 @@ impl Windows {
         });
         let status = child.wait()?;
         held?;
+        if !status.success() && is_ended(work) {
+            return Err(unprepared(
+                "the worker has ended this, because its jobs need the memory: build the image when fewer of them run",
+            ));
+        }
         if !status.success() {
             return Err(unprepared(format!("the image was not built: {last}")));
         }
@@ -236,6 +287,7 @@ impl Windows {
 
 /// What is worked on, for one at a time, and removed when this goes.
 pub(super) struct Work {
+    root: PathBuf,
     path: PathBuf,
     _lock: fs::File,
 }
@@ -250,7 +302,7 @@ impl std::ops::Deref for Work {
 
 impl Drop for Work {
     fn drop(&mut self) {
-        let _ = clear(&self.path);
+        let _ = clear(&self.root, &self.path);
     }
 }
 
@@ -270,7 +322,25 @@ fn tidy(root: &Path) -> Result<()> {
     paid::tidy(root)?;
     let work = dir(root).join(WORK);
     settle(root, &work)?;
-    clear(&work)
+    clear(root, &work)
+}
+
+/// Before the machine `attempt` starts over the copy in `work`: it outlives a command that is killed, and whoever clears the
+/// directory ends it.
+pub(super) fn note_machine(work: &Path, attempt: AttemptId) -> io::Result<()> {
+    fs::write(work.join(MACHINE), attempt.to_string())
+}
+
+/// Whether there are `room` bytes, or will be within `patience`.
+fn has_room(mut free: impl FnMut() -> Option<u64>, room: u64, patience: Duration) -> bool {
+    let started = Instant::now();
+    while free().is_some_and(|free| free < room) {
+        if started.elapsed() >= patience {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    true
 }
 
 /// The empty directory for a new disk, if nobody else makes one and there are `room` bytes.
@@ -278,15 +348,93 @@ pub(super) fn claim(root: &Path, room: u64) -> Result<Work> {
     let lock = lock(root)?;
     fs::create_dir_all(dir(root).join(KEPT))?;
     let path = dir(root).join(WORK);
+    // The kernel gives back the disk of a machine that was ended some time after its last process is gone.
+    let patience = match path.exists() {
+        true => Duration::from_secs(60),
+        false => Duration::ZERO,
+    };
     tidy(root)?;
-    if crate::spool::free_bytes(root).is_some_and(|free| free < room) {
+    if !has_room(|| crate::spool::free_bytes(root), room, patience) {
         return Err(unprepared(format!(
             "this needs {} GiB of free space while it runs",
             room.div_ceil(1 << 30)
         )));
     }
     fs::create_dir(&path)?;
-    Ok(Work { path, _lock: lock })
+    Ok(Work {
+        root: root.to_owned(),
+        path,
+        _lock: lock,
+    })
+}
+
+/// What the machines of a change may take, one after the other: its worker leaves that out of what it offers until this goes,
+/// also while none of them runs.
+pub(super) fn hold_memory(work: &Path, bytes: u64) -> Result<fs::File> {
+    let mut held = fs::File::create_new(work.join(TAKES))?;
+    held.lock()?;
+    held.write_all(bytes.to_string().as_bytes())?;
+    Ok(held)
+}
+
+/// A change of an image, as its worker sees it.
+struct Change {
+    bytes: u64,
+    /// Its command lives.
+    goes_on: bool,
+    machine: Option<AttemptId>,
+}
+
+fn change(root: &Path) -> Option<Change> {
+    let work = dir(root).join(WORK);
+    let mut takes = fs::File::open(work.join(TAKES)).ok()?;
+    let mut bytes = String::new();
+    takes.read_to_string(&mut bytes).ok()?;
+    Some(Change {
+        bytes: bytes.parse().ok()?,
+        goes_on: matches!(takes.try_lock_shared(), Err(fs::TryLockError::WouldBlock)),
+        machine: fs::read_to_string(work.join(MACHINE))
+            .ok()
+            .and_then(|attempt| attempt.parse().ok()),
+    })
+}
+
+/// The memory that a change of an image beside this worker may take now. Of one that was killed a machine may be left, which
+/// `runs` tells by its scope.
+pub(crate) fn change_takes(root: &Path, runs: impl FnOnce(&str) -> bool) -> u64 {
+    change(root)
+        .filter(|change| {
+            change.goes_on
+                || change
+                    .machine
+                    .is_some_and(|attempt| runs(&scope_name(root, attempt)))
+        })
+        .map_or(0, |change| change.bytes)
+}
+
+/// Whether a worker has ended what is made in `work`.
+pub(super) fn is_ended(work: &Path) -> bool {
+    work.join(ENDED).exists()
+}
+
+/// Ends a build or a change that began before its worker could leave its memory out of what it offers.
+pub(crate) fn end_for_jobs(root: &Path) {
+    let _ = fs::write(dir(root).join(WORK).join(ENDED), "");
+    let _ = stop_unit(SYSTEMCTL.as_ref(), UNIT);
+    let until = Instant::now() + END_PATIENCE;
+    // A machine may be on its way into its scope, and the next one may follow before the command has looked.
+    while let Some(Change {
+        goes_on,
+        machine: Some(attempt),
+        ..
+    }) = change(root)
+    {
+        let stopped = stop_unit(SYSTEMCTL.as_ref(), &unit_name(root, attempt));
+        if Instant::now() >= until || !goes_on && stopped.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Finishes or removes what a worker or a command that was killed left of an image it made.
@@ -316,7 +464,7 @@ pub(super) fn put(root: &Path, work: &Path, mut image: Image) -> Result<Image> {
 }
 
 /// Puts the disk in `work` where the record beside it says, if there is one, which is written last. A power cut or the end of
-/// the worker at any step leaves something this goes on from, and no moment has a record beside the disk of another.
+/// the worker at any step leaves something this goes on from, and no moment has a record with the licence of another disk.
 pub(super) fn settle(root: &Path, work: &Path) -> Result<()> {
     let record = work.join(META);
     let text = match fs::read(&record) {
@@ -329,7 +477,10 @@ pub(super) fn settle(root: &Path, work: &Path) -> Result<()> {
     let there = dir(root).join(&image.name);
     fs::create_dir_all(&there)?;
     if work.join(DISK).exists() {
-        if let Err(error) = fs::remove_file(there.join(META))
+        let now = Image::open(root, &image.name);
+        if now.is_ok_and(|now| now.licence == image.licence && now.bytes == image.bytes) {
+            // Changed in place: what the old record says holds for the new disk, and jobs go on.
+        } else if let Err(error) = fs::remove_file(there.join(META))
             && error.kind() != io::ErrorKind::NotFound
         {
             return Err(error.into());
@@ -344,10 +495,16 @@ pub(super) fn settle(root: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ends a build that may still run and removes its directory, part of which belongs to the account's other users.
-fn clear(work: &Path) -> Result<()> {
-    stop_unit("systemctl".as_ref(), UNIT)?;
-    if !work.exists() {
+/// Ends a build or a machine that may still run and removes the directory, part of which belongs to the account's other users.
+fn clear(root: &Path, work: &Path) -> Result<()> {
+    stop_unit(SYSTEMCTL.as_ref(), UNIT)?;
+    if let Ok(attempt) = fs::read_to_string(work.join(MACHINE))
+        && let Ok(attempt) = attempt.parse()
+        && vm_dir(root, attempt).exists()
+    {
+        remove_named_with(SYSTEMCTL.as_ref(), root, attempt)?;
+    }
+    if fs::remove_dir_all(work).is_ok() || !work.exists() {
         return Ok(());
     }
     let removed = podman::command()
@@ -368,6 +525,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn space_that_comes_back_late_is_waited_for_and_no_other() {
+        let long = Duration::from_secs(60);
+        let mut seen = [1, 1, 5].into_iter();
+        assert!(has_room(|| seen.next(), 5, long));
+        assert_eq!(seen.next(), None);
+        assert!(!has_room(|| Some(4), 5, Duration::ZERO));
+        assert!(has_room(|| None, 5, Duration::ZERO));
+    }
+
+    #[test]
     fn an_order_names_an_image_and_a_version_and_nothing_a_shell_would_read() {
         let order = |name: &str, rust: Option<&str>| {
             let rust = rust.map(str::to_owned);
@@ -385,6 +552,38 @@ mod tests {
         }
         for name in ["", ".build", ".kept", "a b", "../a"] {
             assert!(order(name, None).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_new_evaluation_does_not_take_the_place_of_an_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let licences = [
+            (Licence::Trial { ends_ms: 7 }, false),
+            (Licence::kept(), true),
+            (
+                Licence::Activated {
+                    edition: "ServerDatacenter".into(),
+                    channel: "Retail".into(),
+                },
+                true,
+            ),
+        ];
+        assert_eq!(replaces_activated(root, "server"), None);
+        for (licence, refused) in licences {
+            let disk = dir(root).join("server").join(DISK);
+            fs::create_dir_all(disk.parent().unwrap()).unwrap();
+            fs::write(&disk, [1; 4096]).unwrap();
+            let image = Image {
+                name: "server".into(),
+                disk,
+                id: format!("sha256:{}", "a".repeat(64)),
+                bytes: 4096,
+                licence,
+            };
+            image.publish(root).unwrap();
+            assert_eq!(replaces_activated(root, "server").is_some(), refused);
         }
     }
 
@@ -526,7 +725,9 @@ mod tests {
         );
         for line in script.lines().filter(|l| l.contains("vs_BuildTools.exe")) {
             assert!(
-                line.contains("Run ") || line.starts_with("Remove-Item "),
+                line.contains("Run ")
+                    || line.trim_start().starts_with("Remove-Item ")
+                    || line.contains(".DownloadFile("),
                 "{line}"
             );
         }
@@ -543,7 +744,9 @@ mod tests {
             .collect();
         assert_eq!(
             ran,
-            ["display", "screen", "pwsh", "tools", "rust", "finish"]
+            [
+                "display", "screen", "pwsh", "updates", "tools", "rust", "finish"
+            ]
         );
         for name in ran {
             let said = format!("'{name} done'");

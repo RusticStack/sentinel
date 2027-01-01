@@ -9,6 +9,7 @@ use std::{
 
 use sentinel_core::AttemptId;
 use sentinel_pipeline::run::StepCommand;
+use sentinel_protocol::agent::Tools;
 
 use crate::{
     Result, microvm,
@@ -111,16 +112,17 @@ impl Sandbox {
         &self,
         step: &StepCommand,
         extra: &[(String, String)],
+        tools: &Tools,
         sink: Option<process::Sink>,
     ) -> Result<Exit> {
         match self {
-            Sandbox::Container(c) => c.exec_streaming(step, extra, sink),
-            Sandbox::Vm(vm) => vm.exec_streaming(step, extra, sink),
+            Sandbox::Container(c) => c.exec_streaming(step, extra, tools, sink),
+            Sandbox::Vm(vm) => vm.exec_streaming(step, extra, tools, sink),
         }
     }
 
     pub fn exec(&self, step: &StepCommand, extra: &[(String, String)]) -> Result<Exit> {
-        self.exec_streaming(step, extra, None)
+        self.exec_streaming(step, extra, &Tools::default(), None)
     }
 
     /// Why the virtual machine around the steps is gone, when neither they nor this worker ended it.

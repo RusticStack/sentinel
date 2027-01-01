@@ -272,7 +272,7 @@ fn serve(stream: TcpStream, machine: &Machine) -> io::Result<()> {
         other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
     }
     machine.steps.wait_for_user(SIGN_IN)?;
-    // Every step writes a file of its own here, and no program makes the directory first.
+    // Every step writes files of its own here, and no program makes the directory first.
     let summaries = place(&machine.root, &format!("{JOB_ROOT}{}", step_summary::MOUNT))?;
     machine.steps.as_user(|| fs::create_dir_all(summaries))?;
     send(

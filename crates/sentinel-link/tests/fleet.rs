@@ -1953,6 +1953,59 @@ fn priority_cannot_lend_a_host_the_kvm_architecture_or_os_it_lacks() {
     finish(d, processes);
 }
 
+/// The only worker with Windows is the fastest one, and it stays free for what only it can run as long as another has
+/// room. Once that is full no job waits for it.
+#[test]
+fn a_worker_that_can_do_more_is_taken_last_and_no_job_waits_for_that() {
+    let windows = LINUX_CONTAINER
+        .union(Capabilities::OS_WINDOWS)
+        .union(Capabilities::ISOLATION_MICROVM)
+        .union(Capabilities::KVM);
+    let d = deployment();
+    let (ids, recorders, processes) = start_hosts(
+        &d,
+        vec![
+            (
+                hello_with(Arch::X86_64, windows),
+                measured(150, 0, 4 << 30),
+                d.enrollment(),
+            ),
+            (
+                hello_with(Arch::X86_64, LINUX_CONTAINER),
+                measured(151, FIVE_CORES_NS / 2, 0),
+                d.enrollment(),
+            ),
+        ],
+    );
+    ranked(&d, &ids);
+    let ranking = d.controller().handle().placement_ranking();
+    assert_eq!(ranking[0].worker, ids[1]);
+    assert_eq!(ranking[0].ahead_because, Some(OrderFactor::Abilities));
+    assert!(ranking[0].expected_finish_ns > ranking[1].expected_finish_ns);
+
+    let run = |yaml: String| d.runs(vec![(d.tenant_a, d.repo_a, yaml)]).remove(0);
+    let leased = |jobs: &[JobId]| {
+        d.controller().wake();
+        eventually("every job leased", || {
+            (jobs.iter()).all(|job| d.state(d.tenant_a, *job) == JobState::Leased)
+        });
+    };
+    let on = |worker: usize| d.held(ids[worker]).len();
+    leased(&run(noise_of(4)));
+    assert_eq!((on(0), on(1)), (0, 4), "the other one had room for all");
+    let only_there = run(WINDOWS_MICROVM_JOB.to_owned());
+    leased(&only_there);
+    assert_eq!(d.held(ids[0])[0].job, only_there[0]);
+
+    // Five cores each, and a quarter for each of these.
+    leased(&run(noise_of(25)));
+    assert!(on(0) > 1, "{} and {}", on(0), on(1));
+    eventually("every offer delivered", || {
+        offered(&recorders).iter().sum::<usize>() == 30
+    });
+    finish(d, processes);
+}
+
 /// Without an override the fastest eligible host wins, and with the priority policy on the order
 /// changes only among the eligible hosts: the host that is both fastest and highest priority is
 /// never offered a microVM job it has no KVM for.

@@ -353,7 +353,10 @@ impl Steps {
                 *desktop = Some(processes_of(token)?.into_iter().map(|(p, _)| p).collect());
             }
         }
-        let environment = Environment::of(token.as_ref(), &exec.env)?;
+        let mut environment = Environment::of(token.as_ref(), &exec.env)?;
+        if let Some(path) = exec.tools.onto(environment.get("PATH")) {
+            environment.set("PATH".into(), path);
+        }
         let program = self.as_user(|| find(program, &workdir, environment.get("PATH")))?;
         let (out, out_end) = output_pipe()?;
         let (err, err_end) = output_pipe()?;

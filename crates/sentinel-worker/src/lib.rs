@@ -46,6 +46,8 @@ mod registries;
 pub mod reuse;
 /// The worker's own redactor is the protocol crate's: a stored log never holds a registered value.
 pub use sentinel_protocol::redact;
+#[cfg(target_os = "linux")]
+pub mod room;
 pub mod runner;
 #[cfg(target_os = "linux")]
 pub mod sandbox;

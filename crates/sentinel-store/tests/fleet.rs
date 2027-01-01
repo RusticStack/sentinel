@@ -2636,6 +2636,34 @@ fn locality_held_jobs_never_hide_a_placeable_one() {
     assert_eq!(offer.job, fresh);
 }
 
+/// A worker that has an image gets its jobs, but not one that is kept for what only it can run.
+#[test]
+fn a_job_does_not_wait_for_a_warm_worker_that_can_do_more() {
+    let linux = Capabilities::OS_LINUX.union(Capabilities::ISOLATION_CONTAINER);
+    let windows = linux
+        .union(Capabilities::OS_WINDOWS)
+        .union(Capabilities::ISOLATION_MICROVM);
+    for (warm, waits) in [(linux, true), (windows, false)] {
+        let f = fixture();
+        let on = |capabilities, images: &[[u8; 8]]| {
+            worker_with(
+                &f,
+                f.pool,
+                (8_000, 16 << 30, 20 << 30),
+                &[],
+                None,
+                images,
+                Capabilities::REQUIRED.union(capabilities),
+            )
+        };
+        let cold = on(linux, &[]);
+        let _warm = on(warm, &[[0xaa; 8]]);
+        run(&f, f.tenant, f.repo, &n_jobs(1, "1", ""), at(2_000));
+        let placed = place(&f, cold, f.pool, at(2_100));
+        assert_eq!(placed.is_none(), waits);
+    }
+}
+
 #[test]
 fn a_repository_backlog_does_not_starve_its_siblings() {
     let f = fixture();

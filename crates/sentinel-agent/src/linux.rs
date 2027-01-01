@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    ffi::CString,
+    ffi::{CString, OsString},
     fs::File,
     io::{self, BufReader, Write},
     os::{
@@ -945,7 +945,7 @@ fn resolve(program: &str, env: &[(String, String)]) -> io::Result<PathBuf> {
         .iter()
         .find(|(k, _)| k == "PATH")
         .map(|(_, v)| v.as_str())
-        .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        .unwrap_or(agent::DEFAULT_PATH);
     for dir in path.split(':').filter(|d| d.starts_with('/')) {
         let candidate = Path::new(dir).join(program);
         let inside = Path::new(JOB_ROOT).join(candidate.strip_prefix("/").unwrap_or(&candidate));
@@ -1054,11 +1054,19 @@ fn chown_tree(path: &Path, identity: &Identity, noted: &mut [(&Path, &mut touche
 }
 
 fn start(
-    exec: Exec,
+    mut exec: Exec,
     writer: &Writer,
     children: &Arc<Mutex<Children>>,
     noted: &mut HashMap<String, touched::Noted>,
 ) -> io::Result<()> {
+    let path = exec.env.iter_mut().find(|(name, _)| name == "PATH");
+    let given = path.as_ref().map(|(_, path)| path.as_ref());
+    if let Some(Ok(all)) = exec.tools.onto(given).map(OsString::into_string) {
+        match path {
+            Some((_, path)) => *path = all,
+            None => exec.env.push(("PATH".to_owned(), all)),
+        }
+    }
     let program = exec
         .argv
         .first()
@@ -1281,6 +1289,7 @@ mod tests {
                 root: "/".into(),
                 workdir: "/no/such/directory".into(),
                 user: String::new(),
+                tools: Default::default(),
             };
             assert!(start(exec, &writer, &children, &mut HashMap::new()).is_err());
         }
