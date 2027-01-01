@@ -5,6 +5,9 @@
 //! to what is waiting beside them for [`PATIENCE_MS`]. From then on a job's age decides within its turn, whatever its size:
 //! see [`Turns`]. No turn takes more of a worker than the [bounds](super::bound) let it.
 
+mod eligible;
+mod locality;
+
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
@@ -12,22 +15,29 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use sentinel_core::{
-    AttemptId, Fence, JobId, JobState, PoolId, RepoId, RunId, TenantId, UnixMillis, WorkerId,
+    AttemptId, Fence, JobId, PoolId, RepoId, RunId, TenantId, UnixMillis, WorkerId,
 };
 
 use super::{
     attempts::{LOST_ELSEWHERE_MS, LOST_PAUSE_MS},
     bound::{ANYTHING, Bounds, Scope},
     capacity::{
-        Abilities, Capacity, Pick, WorkerFacts, caches_image, free_capacity, image_key,
-        labels_subset, largest_job, largest_vm_job, room_in_share, share_of, worker_facts,
-        worker_runtime,
+        Capacity, Pick, WorkerFacts, free_capacity, largest_vm_job, room_in_share, share_of,
+        worker_facts,
     },
     health,
     runners::OlderRunners,
     waiting::{Bound, First},
 };
-use crate::{Error, Result, codec::TERMINAL_BASE, jobs, runs::ResolvedImage};
+use crate::{Error, Result, jobs, runs::ResolvedImage};
+
+pub(super) use eligible::group_free_sql;
+pub use locality::LOCALITY_WAIT_MS;
+pub(super) use locality::LocalityCache;
+
+use eligible::{
+    eligible_sql, in_microvm_sql, locks_free_sql, pool_access_sql, rested_sql, system_sql,
+};
 
 /// In thousandths of a core. A waiting job of at least this size reserves a path at once: a worker that could run it takes
 /// no younger, smaller job that would leave too little room for it.
@@ -37,8 +47,6 @@ pub const PR_RESERVE_DIVISOR: i64 = 4;
 /// How long a job gives way to pull requests and to large jobs, and is passed over by smaller ones that fit. Most jobs end
 /// sooner, so a preference that lasts as long has found a free place by then. A person who waits for a push notices more.
 pub const PATIENCE_MS: i64 = 3 * 60 * 1000;
-/// The longest a job waits for a worker that already has its image, so a warm cache never strands work.
-pub const LOCALITY_WAIT_MS: i64 = 30_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
@@ -53,120 +61,6 @@ pub struct Offer {
     pub image: ResolvedImage,
     pub job_index: u32,
 }
-
-/// Whether the worker runs the job in a microVM: `capacity::in_microvm` is the same rule.
-macro_rules! in_microvm_sql {
-    () => {
-        "CASE WHEN j.runtime & 896 = 0 THEN :worker_runtime & 8192 ELSE j.runtime & 256 END <> 0"
-    };
-}
-
-/// What a VM of the job is counted with beside what the job asked for: `capacity::system_bytes` is the same rule.
-macro_rules! system_sql {
-    () => {
-        "(j.runtime & 2048 <> 0) * 872415232"
-    };
-}
-
-/// What a worker must have to run a job, labels included. Filtered after the page limit instead, a page of jobs it cannot
-/// run would hide one it can.
-macro_rules! eligible_sql {
-    () => {
-        concat!(
-            "j.state_code = 1 AND j.cancel_requested = 0
-           AND j.image_digest IS NOT NULL AND j.image_platform IS NOT NULL
-           AND (j.arch IS NULL OR j.arch = :arch)
-           AND j.cpu_millis <= :cpu
-           AND j.memory_bytes <= CASE WHEN ",
-            in_microvm_sql!(),
-            " THEN :vm_memory - ",
-            system_sql!(),
-            " ELSE :memory END
-           AND (j.disk_bytes = 0 OR j.disk_bytes <= :disk)
-           AND (j.labels = X'' OR sentinel_labels_subset(j.labels, :labels))
-           AND (CASE WHEN j.runtime = 0 THEN (:worker_runtime & 1024) <> 0
-                ELSE (:worker_runtime & j.runtime) = j.runtime END)"
-        )
-    };
-}
-
-const _: () = assert!(
-    sentinel_protocol::negotiate::Capabilities::OS_LINUX.0 == 1024,
-    "eligible_sql hardcodes OS_LINUX; runtime_fits is the same rule"
-);
-const _: () = {
-    use sentinel_protocol::negotiate::Capabilities as C;
-    assert!(
-        C::ISOLATION_MICROVM.0 == 256
-            && C::ISOLATION_CONTAINER.0 | C::ISOLATION_MICROVM.0 | C::ISOLATION_NATIVE.0 == 896
-            && C::MICROVM_DEFAULT.0 == 8192,
-        "eligible_sql hardcodes the isolations; capacity::in_microvm is the same rule"
-    );
-    assert!(
-        C::OS_WINDOWS.0 == 2048 && sentinel_protocol::microvm::WINDOWS == 872_415_232,
-        "system_sql hardcodes both; capacity::system_bytes is the same rule"
-    );
-};
-
-/// A group is free when no other run has a job on a worker and no older run has a live one. Runs are ordered by
-/// `(created_ms, id)`, a total order, so two queued runs never wait for each other. What stands behind a question nobody
-/// has answered holds nothing.
-macro_rules! group_free_sql {
-    () => {
-        "(j.concurrency_group IS NULL OR NOT EXISTS (
-             SELECT 1 FROM jobs o JOIN runs ro ON ro.id = o.run_id
-             WHERE o.tenant_id = j.tenant_id AND o.repo_id = j.repo_id
-               AND o.concurrency_group = j.concurrency_group
-               AND o.run_id <> j.run_id AND o.state_code < 16
-               AND (o.state_code <> 0 OR NOT EXISTS (
-                    SELECT 1 FROM jobs w WHERE w.run_id = o.run_id AND w.approval = 2))
-               AND (o.state_code >= 2
-                    OR (ro.created_ms, ro.id)
-                       < (SELECT r.created_ms, r.id FROM runs r WHERE r.id = j.run_id))))"
-    };
-}
-
-/// A job that declares an external resource needs every one of them free, and a held row is free the
-/// moment the attempt that took it ends (see `crate::locks`). The guard makes a job that
-/// declares none cost one integer compare instead of a probe of two tables.
-macro_rules! locks_free_sql {
-    () => {
-        "(j.locks = 0 OR NOT EXISTS (
-             SELECT 1 FROM job_locks l
-             JOIN resource_locks r ON r.tenant_id = l.tenant_id AND r.name = l.name
-             JOIN attempts a ON a.id = r.attempt_id
-             WHERE l.job_id = j.id AND r.job_id <> j.id
-               AND a.released_ms IS NULL))"
-    };
-}
-
-/// A job that was lost rests, and leaves the worker that lost it to others for a while longer.
-macro_rules! rested_sql {
-    () => {
-        "(j.lost_reruns = 0
-              OR j.queued_ms + :lost_pause * j.lost_reruns * j.lost_reruns
-                 + CASE WHEN j.lost_worker IS :worker THEN :lost_elsewhere ELSE 0 END <= :now)"
-    };
-}
-
-macro_rules! pool_access_sql {
-    () => {
-        "JOIN tenants t ON t.id = j.tenant_id AND t.active = 1
-         JOIN pools p ON p.id = :pool
-         LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = j.tenant_id"
-    };
-}
-
-pub(super) use group_free_sql;
-
-const _: () = assert!(
-    TERMINAL_BASE == 16,
-    "group_free_sql hardcodes TERMINAL_BASE"
-);
-const _: () = assert!(
-    crate::codec::encode_state(JobState::Leased) == 2,
-    "group_free_sql hardcodes the first worker-owned state"
-);
 
 pub(super) const PAGE: usize = 16;
 /// Only the locality hold passes over a row the statement admitted, so this bounds how far one stream is read past held
@@ -1058,155 +952,6 @@ pub(super) fn fairness_hold(
         && pick.queued_ms > standing.fairness.overdue
         && left.cpu_millis < standing.fairness.pr_reserve)
         .then_some(First::PullRequest)
-}
-
-struct LocalityWorker {
-    id: WorkerId,
-    arch: String,
-    labels: Vec<u8>,
-    cpu_millis: i64,
-    memory_bytes: i64,
-    disk_bytes: i64,
-    runtime: i64,
-    avail_images: Vec<u8>,
-    /// An upper bound on completion, never the lease deadline: renewal would keep busy warm workers looking about to free.
-    frees_by: Option<i64>,
-}
-
-fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWorker>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT w.id, w.arch, w.labels, w.cpu_millis, w.memory_bytes, w.disk_bytes,
-                w.avail_images,
-                (SELECT MIN(a.offered_ms + j.timeout_ms) FROM attempts a
-                 JOIN jobs j ON j.id = a.job_id
-                 WHERE a.worker_id = w.id AND a.freed_ms IS NULL AND a.released_ms IS NULL),
-                w.capabilities
-         FROM workers w
-         JOIN pools p ON p.id = w.pool_id
-         JOIN tenants t ON t.id = ?1 AND t.active = 1
-         LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
-         WHERE w.revoked_ms IS NULL AND w.drain_ms IS NULL AND w.held_off_until_ms IS NULL AND w.avail_images <> X''
-           AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL)",
-    )?;
-    let rows = stmt.query_map([tenant.as_bytes()], |r| {
-        Ok((
-            r.get::<_, [u8; 16]>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Vec<u8>>(2)?,
-            (
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-            ),
-            r.get::<_, Vec<u8>>(6)?,
-            r.get::<_, Option<i64>>(7)?,
-            worker_runtime(r.get(8)?),
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (
-            id,
-            arch,
-            labels,
-            (cpu_millis, memory_bytes, disk_bytes),
-            avail_images,
-            frees_by,
-            runtime,
-        ) = row?;
-        out.push(LocalityWorker {
-            id: WorkerId::from_bytes(id).map_err(|_| Error::Corrupt("worker id"))?,
-            arch,
-            labels,
-            cpu_millis,
-            memory_bytes,
-            disk_bytes,
-            runtime,
-            avail_images,
-            frees_by,
-        });
-    }
-    Ok(out)
-}
-
-fn locality_hold(
-    view: &[LocalityWorker],
-    exclude: WorkerId,
-    facts: &WorkerFacts,
-    pick: &Pick,
-    now: UnixMillis,
-) -> bool {
-    if now.0.saturating_sub(pick.queued_ms) >= LOCALITY_WAIT_MS {
-        return false;
-    }
-    let Some(key) = image_key(&pick.image_digest) else {
-        return false;
-    };
-    let bound = now.0.saturating_add(LOCALITY_WAIT_MS);
-    let own = Abilities::new(facts.runtime, &facts.labels);
-    view.iter().any(|worker| {
-        worker.id != exclude
-            // That one is kept for jobs only it can run.
-            && !Abilities::new(worker.runtime, &worker.labels).outdo(own)
-            && pick
-                .arch
-                .as_deref()
-                .is_none_or(|arch| arch == worker.arch.as_str())
-            && labels_subset(&pick.labels, &worker.labels)
-            && worker.cpu_millis >= pick.cpu_millis
-            && largest_job(worker.memory_bytes, pick.runtime, worker.runtime) >= pick.memory_bytes
-            && worker.disk_bytes >= pick.disk_bytes
-            && caches_image(&worker.avail_images, &key)
-            && worker.frees_by.is_none_or(|until| until <= bound)
-    })
-}
-
-#[derive(Default)]
-pub(super) struct LocalityCache {
-    any_images: Option<bool>,
-    views: Vec<(TenantId, Vec<LocalityWorker>)>,
-}
-
-impl LocalityCache {
-    pub(super) fn holds(
-        &mut self,
-        conn: &Connection,
-        worker: WorkerId,
-        facts: &WorkerFacts,
-        pick: &Pick,
-        now: UnixMillis,
-    ) -> Result<bool> {
-        let cold = image_key(&pick.image_digest)
-            .is_some_and(|key| !caches_image(&facts.avail_images, &key));
-        if !cold {
-            return Ok(false);
-        }
-        let any = match self.any_images {
-            Some(any) => any,
-            None => {
-                let any: bool = conn
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM workers
-                          WHERE revoked_ms IS NULL AND avail_images <> X'')",
-                    )?
-                    .query_row([], |r| r.get(0))?;
-                self.any_images = Some(any);
-                any
-            }
-        };
-        if !any {
-            return Ok(false);
-        }
-        let at = match self.views.iter().position(|(t, _)| *t == pick.tenant) {
-            Some(at) => at,
-            None => {
-                self.views
-                    .push((pick.tenant, locality_view(conn, pick.tenant)?));
-                self.views.len() - 1
-            }
-        };
-        Ok(locality_hold(&self.views[at].1, worker, facts, pick, now))
-    }
 }
 
 pub fn place(
