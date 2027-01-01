@@ -104,6 +104,43 @@ jobs:
           ./target/release/sentinel --help > /dev/null
           ./target/release/sentinel server --help > /dev/null
           ./target/release/sentinel worker --help > /dev/null
+  # The agent that runs in the machines of Windows jobs, and the command line as somebody on Windows gets it.
+  windows:
+    runs_on: { os: windows, labels: [egress] }
+    resources: { cpu: 4, memory: "8GiB", disk: "30GiB" }
+    timeout: 1h
+    artifacts:
+      - { name: sentinel-windows, paths: [target/release/sentinel.exe], retain: 7d, required: true }
+    env:
+      CARGO_HOME: C:/cache/cargo
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    cache:
+      - name: crates-windows
+        class: downloads
+        key: "crates-windows-${{ hash_files('Cargo.lock') }}"
+        paths: [/cache/cargo]
+    steps:
+      # The version and the components are in rust-toolchain.toml.
+      - { id: toolchain, run: rustup toolchain install --no-self-update }
+      # Cargo finds it in the bin directory of its home.
+      - id: nextest
+        run: |
+          New-Item -ItemType Directory -Force C:/cache/cargo/bin | Out-Null
+          curl.exe -fsSL --retry 5 --retry-all-errors -o nextest.zip https://get.nexte.st/0.9.154/windows
+          C:/Windows/System32/tar.exe -xf nextest.zip -C C:/cache/cargo/bin
+          Remove-Item nextest.zip
+      - id: git
+        run: |
+          git config --global user.name "sentinel ci"
+          git config --global user.email "ci@sentinel.invalid"
+          git config --global init.defaultBranch main
+      - { id: clippy, run: cargo clippy --locked -p sentinel -p sentinel-agent --all-targets -- -D warnings }
+      - { id: agent, run: cargo nextest run --locked -p sentinel-agent --profile ci }
+      - { id: cli, run: cargo nextest run --locked -p sentinel --profile ci }
+      - { id: release, run: cargo build --locked --release -p sentinel }
+      - { id: starts, run: ./target/release/sentinel.exe --version }
   node:
     image: "node:26.15.1"
     runs_on: { labels: [egress] }
