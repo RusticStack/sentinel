@@ -5,13 +5,6 @@ use super::Objects;
 use crate::{Error, Result};
 
 impl Objects {
-    pub fn set_default_quota(&self, bytes: u64) {
-        self.deployment
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .tenant_quota_bytes = bytes;
-    }
-
     pub fn set_deployment(&self, deployment: crate::retention::Deployment) {
         *self.deployment.lock().unwrap_or_else(|p| p.into_inner()) = deployment;
     }
