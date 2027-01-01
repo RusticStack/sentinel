@@ -105,21 +105,21 @@ The whole burst was placed in 3.4 s over seven waves.
 
 ### At rest, and per running job
 
-From [`rest.jsonl`](../bench/records/rest.jsonl), taken on 2026-12-29 on `kvm-host` at commit `5ee7e01f`: a controller, one worker and the web interface, watched for a minute each with no job, one job and four jobs that only sleep.
+From [`rest.jsonl`](../bench/records/rest.jsonl), taken on 2027-01-01 on `reference-host` (AMD EPYC 9645, 12 threads of it, 30 GiB) at commit `2d95abf3`: a controller, one worker and the web interface, watched for a minute each with no job, one job and four jobs that only sleep.
 
 | | No job | One job | Four jobs |
 |---|---|---|---|
-| Controller: resident memory, of it its own | 21.5 MiB, 6.5 | 24.9 MiB, 8.4 | 25.6 MiB, 9.1 |
-| Controller: wake-ups per second | 4.5 | 6.7 | 6.9 |
-| Controller: CPU time per minute | 10 ms | 30 ms | 30 ms |
-| Worker: resident memory, of it its own | 11.8 MiB, 1.1 | 12.8 MiB, 1.1 | 13.1 MiB, 1.5 |
-| Worker: wake-ups per second | 1.4 | 3.4 | 9.4 |
-| Worker: CPU time per minute | under 10 ms | 50 ms | 190 ms |
-| Web interface: resident memory, of it its own | 93.3 MiB, 42.8 | 93.3 MiB, 42.8 | 93.3 MiB, 42.8 |
-| Web interface: wake-ups per second | 0.1 | 0.1 | under 0.1 |
+| Controller: resident memory, of it its own | 25.3 MiB, 9.1 | 29.4 MiB, 10.9 | 29.8 MiB, 11.3 |
+| Controller: wake-ups per second | 1.1 | 1.4 | 1.3 |
+| Controller: CPU time per minute | 20 ms | 20 ms | 20 ms |
+| Worker: resident memory, of it its own | 12.6 MiB, 1.7 | 15.0 MiB, 2.1 | 16.0 MiB, 3.1 |
+| Worker: wake-ups per second | 0.5 | 3.4 | 9.4 |
+| Worker: CPU time per minute | under 10 ms | 70 ms | 260 ms |
+| Web interface: resident memory, of it its own | 95.7 MiB, 43.5 | 95.7 MiB, 43.5 | 95.7 MiB, 43.5 |
+| Web interface: wake-ups per second | 0.1 | under 0.1 | under 0.1 |
 | Web interface: CPU time per minute | under 10 ms | under 10 ms | under 10 ms |
 
-What is not a process's own memory is mostly pages of the executable, which the kernel can drop and read again. A job costs the worker little. The agent that is the first process of each container took 0.7 MiB for one job and 1.0 MiB for four together, with pages they share counted once. The containers' monitors are not counted, and nobody had the web interface open: one page was fetched before it was watched.
+What is not a process's own memory is mostly pages of the executable, which the kernel can drop and read again. A job costs the worker little. The agent that is the first process of each container took 0.8 MiB for one job and 1.0 MiB for four together, with pages they share counted once. The containers' monitors are not counted, and nobody had the web interface open: one page was fetched before it was watched.
 
 ### While the disk stands still
 
