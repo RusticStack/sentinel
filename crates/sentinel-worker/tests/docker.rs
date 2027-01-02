@@ -7,7 +7,7 @@
 mod monitor;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -16,7 +16,7 @@ use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
 use sentinel_worker::{
     microvm::{ENGINE_IMAGE, Setup, Vm},
-    podman::{self, Exit, Limits, Network, Store},
+    podman::{self, Exit, Limits, Mount, Network, Store},
 };
 
 /// Has a shell and no Docker client.
@@ -60,7 +60,13 @@ fn job(image: &str, snapshots: bool) -> Job {
     Job { vm, _root: root }
 }
 
-fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
+fn start(root: &Path, image: &str, snapshots: bool) -> Vm {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("source"), "checked out").unwrap();
+    start_with(root, image, snapshots, workspace.path(), &[])
+}
+
+fn start_with(root: &Path, image: &str, snapshots: bool, workspace: &Path, mounts: &[Mount]) -> Vm {
     let path = |name: &str| {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is required")))
     };
@@ -72,8 +78,6 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
         warm_up: None,
         guest_agent: None,
     };
-    let workspace = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("source"), "checked out").unwrap();
     let vm = Vm::start_canceled(
         root,
         &setup,
@@ -88,8 +92,8 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
             disk_bytes: 8 << 30,
             lifetime_secs: 900,
         },
-        workspace.path(),
-        &[],
+        workspace,
+        mounts,
         &Store::Shared,
         Network::Egress(Default::default()),
         &AtomicBool::new(false),
@@ -202,6 +206,74 @@ rm -rf /cache/layers/now; mv /cache/layers/new /cache/layers/now; docker run --r
     );
     assert_eq!(job.run("docker run --rm app cat /source"), "changed");
     job.vm.destroy().unwrap();
+}
+
+/// The engine is there before the caches are, in a restored guest long before, and its containers have to see them like a
+/// step does.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn containers_see_the_sealed_caches_that_no_guest_gets_a_copy_of() {
+    let Job { vm, _root: root } = job(BUSYBOX, true);
+    vm.destroy().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (sealed, built) = (temp.path().join("sealed"), temp.path().join("built"));
+    for (dir, name) in [(&sealed, "kept"), (&sealed, "gone"), (&built, "lib")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), format!("{name}\n")).unwrap();
+    }
+    for (turn, snapshots) in [true, false].into_iter().enumerate() {
+        let own = temp.path().join(format!("attempt-{turn}"));
+        let (workspace, upper) = (own.join("workspace"), own.join("upper"));
+        let vendor = workspace.join("vendor");
+        for dir in [&vendor, &upper] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(workspace.join("source"), "checked out").unwrap();
+        let shown = |host: &Path, container: &str, lower: &Path| Mount {
+            host: host.to_owned(),
+            container: container.into(),
+            read_only: false,
+            overlay: Some(sentinel_cache::attach::Overlay {
+                lower: lower.to_owned(),
+                work: own.join("work"),
+            }),
+        };
+        let mounts = [
+            shown(&upper, "/cache/c", &sealed),
+            shown(&vendor, "/workspace/vendor", &built),
+        ];
+        let vm = start_with(root.path(), BUSYBOX, snapshots, &workspace, &mounts);
+        let report = vm.start_report();
+        assert_eq!(report.caches_copied, None);
+        assert_eq!(report.mode.as_str() == "restored", snapshots);
+        let job = Job {
+            vm,
+            _root: tempfile::tempdir().unwrap(),
+        };
+        assert_eq!(
+            job.run("grep -cE '^overlay (/cache/c|/workspace) ' /proc/mounts"),
+            "2"
+        );
+        job.run("docker pull -q $M/alpine:3");
+        let both = "docker run --rm -v /cache/c:/c -v $PWD:/w $M/alpine:3";
+        assert_eq!(
+            job.run(&format!("{both} cat /c/kept /w/vendor/lib /w/source")),
+            "kept\nlib\nchecked out"
+        );
+        job.run(&format!(
+            "{both} sh -ec 'echo made >/c/made; rm /c/gone; echo made >/w/vendor/made'"
+        ));
+        assert_eq!(
+            job.run("ls /cache/c vendor | xargs"),
+            "/cache/c: kept made vendor: lib made"
+        );
+        // The engine is started anew after a step that ran out of time, and sees them again.
+        assert!(job.exec("sleep 60", 1).timed_out);
+        assert_eq!(job.run(&format!("{both} cat /c/kept")), "kept");
+        job.vm.destroy().unwrap();
+        assert!(sealed.join("gone").exists() && !sealed.join("made").exists());
+        sentinel_worker::workspace::remove_attempt_dirs(&workspace).unwrap();
+    }
 }
 
 #[test]

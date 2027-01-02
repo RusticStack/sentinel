@@ -54,7 +54,7 @@ If two jobs store the same cache at the same time, one wins and the other's chan
 
 These do not come back, and the cache is stored without them:
 
-- The owner, the access and change times and the number of a file. Git notices that and compares contents again; its `status` is right.
+- The owner, the access and change times and the number of a file. Git notices that and compares contents again; its `status` is right. The data directory of a Docker or BuildKit daemon is useless without the owners: [let it write its layers out](recipes.md#docker-layers) instead.
 - Sockets, pipes and devices. Only the [result of a job](#reuse-the-result-of-a-whole-job) is not stored with one.
 - That several names are one file. In a copy each can be a file of its own.
 - In a [Windows job](windows-jobs.md) the hidden attribute, alternate data streams and permissions other than read-only. A junction comes back as a symbolic link.
