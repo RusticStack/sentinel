@@ -463,6 +463,8 @@ test("nothing moves while the log loads, and nothing is asked for at rest", asyn
   });
   await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`);
   await expect(log(page).getByText("case_030")).toBeVisible();
+  // Those of the work, of the run and of its log.
+  await expect.poll(async () => (await fake("seen")).filter((each: string) => /\/(events|stream)$/.test(each)).length).toBe(3);
   await page.waitForTimeout(1000);
   expect(await page.evaluate(() => (window as unknown as { shifts: number }).shifts)).toBeLessThan(0.02);
   const asked = (await fake("seen")).length;

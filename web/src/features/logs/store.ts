@@ -130,6 +130,8 @@ export class LogStore {
   #o: StoreOptions;
   #life = new AbortController();
   #started = false;
+  /** The reader scrolled before this ran. */
+  #moved = false;
   #busy = false;
   /** A jump that was overtaken by another gives up. */
   #jump = 0;
@@ -188,7 +190,8 @@ export class LogStore {
     this.#life = new AbortController();
     this.#started = true;
     const { start } = this.#o;
-    if (typeof start === "object") void this.show(start);
+    if (this.#moved) this.change(() => {});
+    else if (typeof start === "object") void this.show(start);
     else if (start === "end" && !this.doc.sections.some(({ tail }) => tail)) void this.toEnd();
     else this.change(() => {});
   }
@@ -279,6 +282,14 @@ export class LogStore {
     return { from, to, step: top?.section.step ?? null };
   }
 
+  /** The reader has scrolled the page that the server drew: the log opens there, and not where it was to open. */
+  moved(top: number, end: boolean) {
+    this.#moved = true;
+    this.top = top;
+    this.goal = null;
+    this.following = end && !this.complete && this.doc.sections.some(({ tail }) => tail);
+  }
+
   /** `end`: nothing is below. */
   scrolled(top: number, end = false) {
     if (Math.abs(top - this.top) > 1) {
@@ -315,7 +326,7 @@ export class LogStore {
         this.#phone = phone;
         this.doc.columns = columns;
       },
-      !this.#started ? () => this.#home() : held ? () => this.doc.topOf(found.section, found.index) - Math.min(y, viewport - 2 * ROW) : undefined,
+      !this.#started && !this.#moved ? () => this.#home() : held ? () => this.doc.topOf(found.section, found.index) - Math.min(y, viewport - 2 * ROW) : undefined,
     );
   }
 

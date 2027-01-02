@@ -3,7 +3,7 @@ import { LOG_WRAP_COOKIE } from "../../src/components/shell/cookies.ts";
 import { EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
 import { audit } from "./audit.ts";
-import { expect, shiftOf, test } from "./base.ts";
+import { expect, follows, listening, shiftOf, test } from "./base.ts";
 
 const heading = (page: Page) => page.getByRole("heading", { level: 1 });
 const row = (page: Page, name: string | RegExp) => page.getByRole("treegrid").getByRole("row", { name });
@@ -14,12 +14,11 @@ async function sized(page: Page, width: number) {
   await page.setViewportSize({ width, height: 900 });
   await page.context().addCookies([{ name: LOG_WRAP_COOKIE, value: width < 768 ? "1" : "0", url: "http://127.0.0.1" }]);
 }
-/** Presses until something opens: the first press may come before the page listens. Once it is open, it may cover what opened it. */
-const opens = (press: Locator, shown: Locator) =>
-  expect(async () => {
-    if (!(await shown.isVisible())) await press.click({ timeout: 1000 });
-    await expect(shown).toBeVisible({ timeout: 2000 });
-  }).toPass();
+/** One press, which does its work also when it comes before the page's script. */
+async function opens(press: Locator, shown: Locator) {
+  await press.click();
+  await expect(shown).toBeVisible();
+}
 /** On a phone the log is a screen of its own, below what is said about the job. */
 const toLog = (page: Page) => log(page).evaluate((port) => port.scrollIntoView({ block: "end" }));
 const still = async (page: Page, when: string) => {
@@ -114,10 +113,10 @@ test("another job opens in place, and the browser goes back to the one before", 
   await expect(log(page).getByText(REASON)).toBeInViewport();
   const documents: string[] = [];
   page.on("request", (request) => (request.isNavigationRequest() || request.url().includes("_rsc")) && documents.push(request.url()));
-  await expect(async () => {
-    await jobs(page).getByRole("link", { name: /build/ }).click();
-    await expect(log(page)).toHaveAccessibleName("Log of build", { timeout: 1000 });
-  }).toPass();
+  // Before that, a link opens its page by itself.
+  await listening(page, 'nav[aria-label="Jobs of this run"] a');
+  await jobs(page).getByRole("link", { name: /build/ }).click();
+  await expect(log(page)).toHaveAccessibleName("Log of build");
   await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}/jobs/${jobId(23)}$`));
   await expect(page.getByRole("region", { name: "Why it failed" })).toHaveCount(0);
   await jobs(page).getByRole("link", { name: /deploy/ }).click();
@@ -278,10 +277,8 @@ test("R asks first on a branch, because what runs there may deploy", async ({ pa
   await fake("ugly", { workers: 1 });
   await page.goto(`/runs/${UGLY.exitCode}`);
   const dialog = page.getByRole("alertdialog", { name: "Run the failed jobs again?" });
-  await expect(async () => {
-    await page.keyboard.press("r");
-    await expect(dialog).toBeVisible({ timeout: 500 });
-  }).toPass();
+  await page.keyboard.press("r");
+  await expect(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "Run failed jobs again" }).click();
   await expect(page.getByText("apply runs again.")).toBeVisible();
 });
@@ -299,10 +296,8 @@ test("what a step wrote is not drawn over the page around it", async ({ page }) 
 
 test("E opens the error from the summary", async ({ page }) => {
   await page.goto(summary(FAILED));
-  await expect(async () => {
-    await page.keyboard.press("e");
-    await expect(page).toHaveURL(new RegExp(`${TEST}$`), { timeout: 1500 });
-  }).toPass();
+  await page.keyboard.press("e");
+  await expect(page).toHaveURL(new RegExp(`${TEST}$`));
 });
 
 test("equal failures of a matrix are one, and lead to each log", async ({ page, fake }) => {
@@ -489,6 +484,8 @@ test("a live run is watched without anything moving", async ({ page, fake }) => 
 test("a live run in which nothing happens asks for nothing", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
   await expect(log(page).getByText("case_030")).toBeVisible();
+  // Those of the work, of the run and of its log.
+  await expect.poll(async () => (await fake("seen")).filter((each: string) => /\/(events|stream)$/.test(each)).length).toBe(3);
   await page.waitForTimeout(1500);
   const before = (await fake("seen")).length;
   await page.waitForTimeout(4000);
@@ -723,6 +720,7 @@ test("a finished run asks for nothing more", async ({ page, fake }) => {
   await page.goto(`/runs/${FAILED}`);
   await expect(log(page).getByText(REASON)).toBeVisible();
   // The sidebar asks once for itself when the page has begun.
+  await follows(fake);
   await page.waitForTimeout(500);
   const before = (await fake("seen")).filter((each: string) => each.includes("/runs/run_") || each.includes("/attempts/")).length;
   await page.waitForTimeout(2500);

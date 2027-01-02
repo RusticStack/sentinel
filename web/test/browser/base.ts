@@ -1,4 +1,4 @@
-import { test as base, type Page } from "@playwright/test";
+import { test as base, expect, type Page } from "@playwright/test";
 import { serving } from "../serving.ts";
 
 export { expect } from "@playwright/test";
@@ -10,6 +10,12 @@ export interface Fake {
 
 /** Keys do something once the page's script runs, which is after the page is drawn. A key of a part that is streamed waits for that `part`. */
 export const listening = (page: Page, part = '[aria-keyshortcuts="["]') => page.waitForFunction((part) => Object.keys(document.querySelector(part) ?? {}).some((key) => key.startsWith("__react")), part);
+
+/**
+ * Until the page hears of changes. All its other listeners are there by then. A change that is made before reaches it
+ * too, but a test that counts requests, moves a pointer or hides the tab has to know from when on.
+ */
+export const follows = (fake: Fake) => expect.poll(async () => ((await fake("seen")) as string[]).some((each) => each.includes("/api/v1/events"))).toBe(true);
 
 interface Fixtures {
   fake: Fake;

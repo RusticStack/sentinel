@@ -429,27 +429,29 @@ test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/audit");
   await expect(page.getByRole("row")).toHaveCount(51);
   await expect(page.getByRole("row", { name: /Acted as platform administrator/ }).first()).toContainText("covering for the administrator on leave");
-  for (const [section, match, what] of [
-    ["", "/admin/tenants", "the organizations"],
-    ["/applications", "/registrations", "the applications"],
-    ["/registration", "/admin/policy", "the registration policy"],
-    ["/pools", "/admin/pools", "the pools"],
-    ["/storage", "/admin/storage", "the controller's disk"],
-    ["/storage", "/admin/storage/usage", "what takes the space"],
-    ["/storage?organization=acme", "/admin/storage/usage", "the storage of acme"],
-    ["/storage", "/admin/backups", "the backups"],
-    ["/storage", "/admin/settings", "the limits"],
-    ["/servers", "/admin/settings", "the settings"],
-    ["/windows", "/admin/windows", "the product key"],
-    ["/updates", "/admin/updates", "the updates"],
-    ["/audit", "/admin/audit", "the audit"],
-  ] as const) {
-    await fake("mend");
+});
+
+for (const [section, match, what] of [
+  ["", "/admin/tenants", "the organizations"],
+  ["/applications", "/registrations", "the applications"],
+  ["/registration", "/admin/policy", "the registration policy"],
+  ["/pools", "/admin/pools", "the pools"],
+  ["/storage", "/admin/storage", "the controller's disk"],
+  ["/storage", "/admin/storage/usage", "what takes the space"],
+  ["/storage?organization=acme", "/admin/storage/usage", "the storage of acme"],
+  ["/storage", "/admin/backups", "the backups"],
+  ["/storage", "/admin/settings", "the limits"],
+  ["/servers", "/admin/settings", "the settings"],
+  ["/windows", "/admin/windows", "the product key"],
+  ["/updates", "/admin/updates", "the updates"],
+  ["/audit", "/admin/audit", "the audit"],
+] as const) {
+  test(`the page that could not read ${what} says so`, async ({ page, fake }) => {
     await fake("break", { match, times: 9 });
     await page.goto(`/platform${section}`);
     await expect(page.locator("#main").getByText(`Could not read ${what}.`)).toBeVisible();
-  }
-});
+  });
+}
 
 test("fewer backups are kept after saying which go, the typed word and the password, more at once", async ({ page, fake }) => {
   await page.goto("/platform/storage");
