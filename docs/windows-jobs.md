@@ -96,7 +96,7 @@ An activated image stays activated. No key is needed, and no activation is asked
 
 | Option | What it does in a change |
 |---|---|
-| `--windows-updates` | Installs what Windows is offered and starts it again, until nothing is offered, for at most five rounds. Drivers are left out, and so is what Microsoft calls optional: previews, and another version of Windows. An update that does not install fails the change |
+| `--windows-updates` | Installs what Windows is offered and starts it again, until nothing is offered, for at most five rounds. Drivers are left out, and so is what Microsoft calls optional: previews, and another version of Windows. A download that fails is tried three times. An update that does not install fails the change |
 | `--build-tools` | Updates the Build Tools to the newest of Visual Studio 2022, or adds them |
 | `--rust VERSION` | Makes this version the default. The former one stays beside it, as `cargo +1.101.0` |
 | `--script FILE` | Runs your PowerShell script after the others, as `SYSTEM`. An exit code other than 0 fails the change |

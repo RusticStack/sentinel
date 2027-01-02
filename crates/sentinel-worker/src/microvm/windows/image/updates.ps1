@@ -26,15 +26,25 @@ $said = & {
     # Impact 2 is an update that has to be installed alone.
     $some = @($found | Where-Object { $_.InstallationBehavior.Impact -ne 2 })
     if (!$some) { $some = @($found | Select-Object -First 1) }
-    $wanted = New-Object -ComObject Microsoft.Update.UpdateColl
-    foreach ($one in $some) {
-      if (!$one.EulaAccepted) { $one.AcceptEula() }
-      [void]$wanted.Add($one)
-    }
-    if ($wanted.Count) {
-      $from = $session.CreateUpdateDownloader(); $from.Updates = $wanted; [void]$from.Download()
+    foreach ($one in $some) { if (!$one.EulaAccepted) { $one.AcceptEula() } }
+    if ($some) {
+      # Gigabytes come over the network here, and a next round would be another installation and restart.
+      $why = @{}
+      foreach ($attempt in 1..3) {
+        $wanted = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($one in $some) { if (!$one.IsDownloaded) { [void]$wanted.Add($one) } }
+        if (!$wanted.Count) { break }
+        if ($attempt -gt 1) { Start-Sleep 30 }
+        $from = $session.CreateUpdateDownloader(); $from.Updates = $wanted
+        try {
+          $ended = $from.Download()
+          for ($i = 0; $i -lt $wanted.Count; $i++) { $why[$wanted.Item($i).Identity.UpdateID] = $ended.GetUpdateResult($i).HResult }
+        } catch { foreach ($one in $some) { if (!$one.IsDownloaded) { $why[$one.Identity.UpdateID] = $_.Exception.HResult } } }
+      }
       $ready = New-Object -ComObject Microsoft.Update.UpdateColl
-      foreach ($one in $some) { if ($one.IsDownloaded) { [void]$ready.Add($one) } else { "failed $(Get-Name $one) download" } }
+      foreach ($one in $some) {
+        if ($one.IsDownloaded) { [void]$ready.Add($one) } else { 'failed {0} download 0x{1:X8}' -f (Get-Name $one), $why[$one.Identity.UpdateID] }
+      }
       if ($ready.Count) {
         $to = $session.CreateUpdateInstaller(); $to.Updates = $ready; $ended = $to.Install()
         for ($i = 0; $i -lt $ready.Count; $i++) {
