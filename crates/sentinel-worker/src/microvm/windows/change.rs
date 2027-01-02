@@ -15,7 +15,7 @@ use sentinel_core::UnixMillis;
 use super::{
     DISK, Image, Licence, Windows,
     build::{self, Order, unprepared},
-    licence::{Over, RESTART, State, Step, room, state, taken},
+    licence::{Over, RESTART, State, Step, state, taken},
     paid::Paid,
 };
 use crate::{
@@ -25,8 +25,8 @@ use crate::{
     room::beside_worker,
 };
 
-/// What the largest of the machines writes beside the copy, and what the copy grows by.
-const WRITTEN: u64 = 40 << 30;
+/// What is written beside the copy, by the last machine, which only looks at it.
+const BESIDE: u64 = 4 << 30;
 const MAX_SCRIPT: u64 = 1 << 20;
 /// Everything together. Each step has its own limit as well.
 const TIME: Duration = Duration::from_secs(8 * 3600);
@@ -459,15 +459,7 @@ impl Windows {
             let empty = work.join("workspace");
             self.machine(root, &empty, over, image, &steps, None, cancel)
         };
-        beside(
-            root,
-            order,
-            script.as_deref(),
-            WRITTEN,
-            say,
-            cancel,
-            machine,
-        )
+        beside(root, order, script.as_deref(), BESIDE, say, cancel, machine)
     }
 }
 
@@ -476,7 +468,7 @@ fn beside(
     root: &Path,
     order: &Order,
     script: Option<&str>,
-    written: u64,
+    more: u64,
     say: &mut dyn FnMut(&str),
     cancel: &AtomicBool,
     mut machine: impl FnMut(&Path, &Image, Place, &[Step]) -> Result<Vec<Exit>>,
@@ -489,7 +481,8 @@ fn beside(
         }
     };
     let image = open()?;
-    let work = build::claim(root, room(&image.disk, written)?)?;
+    // Updates fill the copy, however little the image takes now.
+    let work = build::claim(root, image.bytes.saturating_add(more))?;
     let _memory = build::hold_memory(&work, taken())?;
     // One that was just finished there, or by whoever had the lock, is another.
     let image = open()?;
@@ -1049,15 +1042,23 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_without_room_for_a_copy_is_told_before_anything_is_copied() {
+    fn a_disk_without_room_for_all_a_copy_can_take_is_told_before_anything_is_copied() {
+        const SIZE: u64 = 8 << 40;
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        let before = image(root, activated());
+        let mut before = image(root, activated());
+        let disk = fs::OpenOptions::new()
+            .write(true)
+            .open(&before.disk)
+            .unwrap();
+        disk.set_len(SIZE).unwrap();
+        before.bytes = SIZE;
+        before.publish(root).unwrap();
         let ended = beside(
             root,
             &everything(),
             None,
-            1 << 60,
+            0,
             &mut |line| panic!("{line}"),
             &false.into(),
             |_, _, _, _| panic!("a machine"),

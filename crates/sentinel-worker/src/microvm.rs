@@ -131,11 +131,13 @@ const WARM_UP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Whether a guest waits until its disk has what it wrote.
+/// What becomes of what a guest writes, and whether it waits until its disk has it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Disk {
     /// As its system does by itself.
     AsItIs,
+    /// The same, and the guest writes into the file of its image, which nobody else uses. For Windows only.
+    Image,
     /// It does not: nobody wants the disk once the VM has ended. For Windows only; Firecracker keeps from the host what a
     /// Linux guest asks of its disk.
     Disposable,
@@ -146,7 +148,7 @@ fn boot_limit(system: System, disk: Disk) -> Duration {
     match (system, disk) {
         (System::Linux, _) => BOOT_TIMEOUT,
         (System::Windows, Disk::Disposable) => WINDOWS_BOOT_TIMEOUT,
-        (System::Windows, Disk::AsItIs) => WINDOWS_FINISH_TIMEOUT,
+        (System::Windows, Disk::AsItIs | Disk::Image) => WINDOWS_FINISH_TIMEOUT,
     }
 }
 
@@ -1789,6 +1791,9 @@ impl Plan<'_> {
         let path = dir.join(snapshot::SCRATCH);
         match self.shape.system {
             System::Linux => scratch_disk(&path, self.shape.scratch_bytes),
+            System::Windows if self.disk == Disk::Image => {
+                Ok(fs::hard_link(&self.guest.rootfs, &path)?)
+            }
             System::Windows => {
                 let bytes = self.shape.scratch_bytes;
                 Ok(qcow2::create(&path, bytes, JAIL_IMAGE, qcow2::Below::Raw)?)
@@ -1928,7 +1933,10 @@ impl Plan<'_> {
         let mut restarts = 0;
         let (mut vmm, client) = loop {
             self.open_door(self.dir, true, true)?;
-            let args = self.setup.monitor.boot(self.dir, &self.shape, false)?;
+            let args = self
+                .setup
+                .monitor
+                .boot(self.dir, &self.shape, self.disk, false)?;
             let mut vmm = self.spawn(
                 self.dir,
                 self.unit,
@@ -1944,7 +1952,7 @@ impl Plan<'_> {
                 // restart. What the machine wrote is on its disk, and the next one goes on from there.
                 Err(_)
                     if self.shape.system == System::Windows
-                        && self.disk == Disk::AsItIs
+                        && self.disk != Disk::Disposable
                         && restarts < WINDOWS_RESTARTS
                         && !self.cancel.load(Ordering::Acquire)
                         && vmm.ended_well =>
@@ -2052,7 +2060,7 @@ impl Plan<'_> {
         self.new_scratch(dir)?;
         // Each machine of the snapshot is claimed by its own attempt.
         self.open_door(dir, false, true)?;
-        let args = self.setup.monitor.boot(dir, &self.shape, true)?;
+        let args = self.setup.monitor.boot(dir, &self.shape, self.disk, true)?;
         // The template has the tap and the rules a VM of its shape has, but no uplink: it never runs a job.
         let rules = self.rules()?;
         let limits = Limits {

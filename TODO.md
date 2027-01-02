@@ -9,10 +9,6 @@ The four gates and their latest results are in [performance](docs/performance.md
 - [ ] **Against a GitHub runner** on the same host: record a current series. Needs GitHub runners on the verification host.
 - [ ] **Right verdicts** for 500 jobs on three machines. On one host with three workers it passes, in containers and in microVMs.
 
-## Under way
-
-- [ ] A new version of an activated Windows image without another activation: updates and tools go into a copy of it, which then takes its place.
-
 ## To prove outside the tests
 
 - [ ] Runner mode with a real private GitHub repository ([what it has to show](docs/runner-mode.md)).
