@@ -29,6 +29,8 @@ export function useForm(submit: (values: Record<string, string>, form: HTMLFormE
     form: {
       ref: element,
       noValidate: true,
+      // A browser that sends it without the page's script puts nothing of it into the address.
+      method: "post" as const,
       async onSubmit(event: SubmitEvent<HTMLFormElement>) {
         event.preventDefault();
         if (working.current) return;

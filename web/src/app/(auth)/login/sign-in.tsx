@@ -54,7 +54,7 @@ export function SignIn({ next, github, onLeave }: { next: string; /** Where sign
 
   return (
     <>
-      <form ref={form} onSubmit={submit} noValidate className="flex flex-col gap-4">
+      <form ref={form} method="post" onSubmit={submit} noValidate className="flex flex-col gap-4">
         <Field label="User name or email address" error={missing.username}>
           {(wiring) => <Input large {...wiring} name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} />}
         </Field>

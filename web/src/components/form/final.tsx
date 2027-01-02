@@ -60,6 +60,7 @@ export default function Final({ title, action, name, last, keep = "Keep it", onC
           </LastStep>
         ) : (
           <form
+            method="post"
             noValidate
             className="flex flex-col gap-4"
             onSubmit={(event) => {
