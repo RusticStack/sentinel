@@ -66,6 +66,10 @@ A read that failed is shown as a failure with a way to try again, never as an em
 
 While `GET /setup` says that setup is open, sign-in leads to the wizard: the [setup token](configuration.md#first-run-setup-without-a-shell), the administrator, who gets accounts, the deployment and its first organization, a test message, a review. Everything is created in one request at the end. The answers survive a reload in the tab's session storage; the token and the password are never stored. Afterwards the wizard offers to set up an authenticator app.
 
+### Before the page's script is there
+
+A page comes whole and can be read before its script runs, which takes seconds on a slow device. Links work from the start. Everything else that somebody does until then is kept and done as soon as the page can do it: a button that was pressed, once however often it was pressed; a choice, a text that was typed, a form that was sent; a single key, which waits for the part of the page that it is for. A log that was scrolled meanwhile stays there (`src/components/shell/early.tsx`).
+
 ### Live updates
 
 `src/api/live.ts` is the only module that knows how updates arrive. It offers three async generators, the changes in the lists, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#follow-a-run). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
@@ -129,7 +133,7 @@ The controller limits sign-in attempts per client address, so both ways to it mu
 - **Scripts.** Each page has its own nonce; `script-src` has no `unsafe-inline` and no `unsafe-eval`. A style element needs the nonce too; only style attributes are open (`style-src-attr`), because a bar on a time axis stands where its attribute puts it. Such an attribute can move things, but neither run a script nor reach another address. A nonce needs a page rendered per request, and pages are personal anyway, so `cacheComponents` stays off and every page is `private, no-store`.
 - **Job output.** Logs are drawn as text nodes. Artifact previews are fetched as downloads, never opened as documents. A log that is opened as plain text is `text/plain` and never guessed to be anything else.
 - **Return addresses** are paths on this origin, or `/`.
-- **Forms** may go to this origin and to `https://github.com`, where creating the GitHub App ends. The two pages GitHub returns to are answered with a reload when the visit starts on another site, because the session cookie is `SameSite=Strict`.
+- **Forms** that can hold a password, a code or a key are sent with `POST` when a browser sends them without the page's script, so nothing of them is in an address. The answer is the same page, empty; nothing is signed in or changed. Forms may go to this origin and to `https://github.com`, where creating the GitHub App ends. The two pages GitHub returns to are answered with a reload when the visit starts on another site, because the session cookie is `SameSite=Strict`.
 
 ## Go routes
 

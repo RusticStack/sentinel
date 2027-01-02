@@ -1,7 +1,7 @@
 import { FAILED, runId, world } from "../fake/data.ts";
 import { office } from "../fake/office.ts";
 import { audit } from "./audit.ts";
-import { expect, listening, test } from "./base.ts";
+import { expect, follows, listening, test } from "./base.ts";
 
 const heading = "main h1, main h2";
 
@@ -173,6 +173,8 @@ test("what no change is told of is read again when the page is shown again", asy
   const asked = async () => ((await fake("seen")) as string[]).filter((each) => each.includes("/storage?")).length;
   const before = await asked();
   expect(before).toBeGreaterThan(0);
+  // A page that is shown before that was read a moment ago.
+  await follows(fake);
   const show = (state: string) =>
     page.evaluate((state) => {
       Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
@@ -246,10 +248,9 @@ test("a press anywhere in a row opens its page, and so does Enter after J and K"
   await page.setViewportSize({ width: 1440, height: 800 });
   await page.goto("/queue");
   const rows = page.locator("main [data-opens]");
-  await expect(async () => {
-    await page.keyboard.press("j");
-    await expect(rows.first()).toBeFocused({ timeout: 500 });
-  }).toPass();
+  await expect(rows.first()).toBeVisible();
+  await page.keyboard.press("j");
+  await expect(rows.first()).toBeFocused();
   await page.keyboard.press("j");
   await expect(rows.nth(1)).toBeFocused();
   await page.keyboard.press("k");

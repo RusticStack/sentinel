@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { cookies, headers } from "next/headers";
 import type { ReactNode } from "react";
 import { THEME_COOKIE, themeOf } from "@/components/shell/cookies";
+import { Early } from "@/components/shell/early";
 import { FirstPaint } from "@/components/shell/first-paint";
 import { StyleNonce } from "@/components/shell/style-nonce";
 import { FONTS } from "./fonts";
@@ -29,6 +30,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   return (
     <html lang="en" className={`${FONTS} ${theme === "system" ? "" : theme}`} suppressHydrationWarning>
       <head>
+        <Early nonce={sent.get("x-nonce") ?? undefined} />
         <FirstPaint nonce={sent.get("x-nonce") ?? undefined} />
         <StyleNonce nonce={sent.get("x-nonce") ?? undefined} />
       </head>

@@ -171,10 +171,7 @@ test("a sign-in in another tab does not break the changes of this one", async ({
   await page.goto(`/runs/${LIVE}`);
   await page.getByRole("navigation", { name: "Jobs of this run" }).getByRole("link", { name: /^\D*test/ }).click();
   const cancel = async (opener: string, action: string) => {
-    await expect(async () => {
-      await page.getByRole("button", { name: opener }).click({ timeout: 500 });
-      await expect(page.getByRole("alertdialog")).toBeVisible({ timeout: 500 });
-    }).toPass();
+    await page.getByRole("button", { name: opener }).click();
     await page.getByRole("alertdialog").getByRole("button", { name: action }).click();
     await expect(page.getByRole("alertdialog")).toBeHidden();
   };

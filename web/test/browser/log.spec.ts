@@ -377,19 +377,27 @@ test("the whole log can be saved", async ({ page }) => {
   expect(text).toContain("case_020");
 });
 
+/**
+ * Reads what the link saves, and throws when it is cut off. Not with the browser: it syncs a file before it calls it
+ * saved, and 256 MiB on their way to the disk hold up the small files that other tests save meanwhile.
+ */
+async function saved(page: Page) {
+  const link = await page.getByRole("link", { name: "Download the log" }).getAttribute("href");
+  const answer = await fetch(new URL(link!, page.url()), { headers: { cookie: "__Host-sentinel_session=fake" } });
+  expect(answer.status).toBe(200);
+  let size = 0;
+  let end = "";
+  for await (const chunk of answer.body!) {
+    size += chunk.length;
+    end = (end + Buffer.from(chunk.subarray(-200)).toString()).slice(-200);
+  }
+  return { size, end };
+}
+
 test("a log of 257 pages is saved to its end", async ({ page }) => {
   test.setTimeout(WHOLE_LOG);
   await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}`);
-  const saving = page.waitForEvent("download");
-  await page.getByRole("link", { name: "Download the log" }).click();
-  const download = await saving;
-  expect(await download.failure()).toBeNull();
-  let size = 0;
-  let end = "";
-  for await (const chunk of await download.createReadStream()) {
-    size += (chunk as Buffer).length;
-    end = (end + (chunk as Buffer).subarray(-200).toString()).slice(-200);
-  }
+  const { size, end } = await saved(page);
   const { lines } = bulkLog(BULK_BYTES);
   expect(size).toBe(lines * (bulkLine(1).length + 1));
   expect(end.endsWith(`\n${bulkLine(lines)}\n`)).toBe(true);
@@ -398,22 +406,17 @@ test("a log of 257 pages is saved to its end", async ({ page }) => {
 test("a slow page and one that fails once do not cut a saved log off, one that keeps failing does", async ({ page, fake }) => {
   test.setTimeout(3 * WHOLE_LOG);
   await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}`);
-  const link = page.getByRole("link", { name: "Download the log" });
-  await expect(link).toBeVisible();
   const PAGE = /logs\?after=[1-9]\d*&limit=500$/;
-  const save = async () => {
-    const saving = page.waitForEvent("download");
-    await link.click();
-    return saving;
-  };
-  expect(await (await save()).failure()).toBeNull();
+  const { size } = await saved(page);
   const pages = ((await fake("seen")) as string[]).filter((each) => PAGE.test(each)).map((each) => each.split("?")[1]!);
   expect(pages.length).toBeGreaterThan(1);
   await fake("break", { match: pages[1], status: 503, times: 2 });
-  expect(await (await save()).failure()).not.toBeNull();
+  const saving = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download the log" }).click();
+  expect(await (await saving).failure()).not.toBeNull();
   await fake("break", { match: pages[1], status: 503 });
   await fake("slow", { match: pages[0], ms: 11_000 });
-  expect(await (await save()).failure()).toBeNull();
+  expect((await saved(page)).size).toBe(size);
 });
 
 test("a step has an address, which opens it", async ({ page, context }) => {
@@ -463,6 +466,8 @@ test("nothing moves while the log loads, and nothing is asked for at rest", asyn
   });
   await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`);
   await expect(log(page).getByText("case_030")).toBeVisible();
+  // Those of the work, of the run and of its log.
+  await expect.poll(async () => (await fake("seen")).filter((each: string) => /\/(events|stream)$/.test(each)).length).toBe(3);
   await page.waitForTimeout(1000);
   expect(await page.evaluate(() => (window as unknown as { shifts: number }).shifts)).toBeLessThan(0.02);
   const asked = (await fake("seen")).length;

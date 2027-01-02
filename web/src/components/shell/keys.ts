@@ -17,17 +17,28 @@ export interface PageKey {
 /** The keys of the page that is shown. */
 const keys = new Map<string, PageKey>();
 export const pageKeys: ReadonlyMap<string, PageKey> = keys;
+/** Keys that meant nothing yet. React takes over the parts of a page after its frame, and one of them may be for it. */
+const missed: string[] = [];
+const MOST_MISSED = 20;
+const never = () => () => {};
 
 /** Takes a key for as long as the component is on the page. `label` null: a second key for something listed already. */
 export function useShortcut(key: string, label: string | null, run: () => void, { on = true, action = true }: { on?: boolean; action?: boolean } = {}) {
   const latest = useRef(run);
+  // Only while a page that the server drew is taken over: what was pressed on one page is not for the next.
+  const takenOver = useSyncExternalStore(never, () => false, () => true);
   useEffect(() => {
     latest.current = run;
   });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `takenOver` ends by itself, which is no reason to do it again
   useEffect(() => {
     if (!on) return;
     const entry: PageKey = { label: label ?? "", run: () => latest.current(), action };
     keys.set(key, entry);
+    for (let at = missed.indexOf(key); takenOver && at >= 0; at = missed.indexOf(key)) {
+      missed.splice(at, 1);
+      entry.run();
+    }
     return () => {
       if (keys.get(key) === entry) keys.delete(key);
     };
@@ -96,7 +107,7 @@ export function useKeys({ go, palette, help, sidebar }: { go: (key: string) => b
       else if (key === "?") help();
       else if (key === "[") sidebar();
       else if (keys.has(key)) keys.get(key)!.run();
-      else return;
+      else return void (missed.length < MOST_MISSED && missed.push(key));
       event.preventDefault();
     };
     addEventListener("keydown", press);

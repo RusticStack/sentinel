@@ -8,10 +8,8 @@ const form = (page: Page) => page.getByRole("dialog", { name: "Start a run of ap
 
 async function open(page: Page) {
   await page.goto(APP);
-  await expect(async () => {
-    await page.getByRole("button", { name: "Start a run" }).click();
-    await expect(form(page)).toBeVisible({ timeout: 1000 });
-  }).toPass();
+  await page.getByRole("button", { name: "Start a run" }).click();
+  await expect(form(page)).toBeVisible();
   return form(page);
 }
 
@@ -76,10 +74,8 @@ test("another branch brings its own pipelines, and one without any says what to 
 test("S opens the form and Escape leaves it, on a phone it fits", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto(APP);
-  await expect(async () => {
-    await page.keyboard.press("s");
-    await expect(form(page)).toBeVisible({ timeout: 500 });
-  }).toPass();
+  await page.keyboard.press("s");
+  await expect(form(page)).toBeVisible();
   await expect(form(page).getByLabel("target")).toBeVisible();
   expect(await form(page).evaluate((dialog) => dialog.contains(document.activeElement))).toBe(true);
   const { x, width } = (await form(page).boundingBox())!;
@@ -107,10 +103,8 @@ test("a source that cannot be read says so in the form", async ({ page, fake }) 
 test("a passed run goes again as a whole, after a question", async ({ page }) => {
   await page.goto(`/runs/${runId(3)}`);
   const question = page.getByRole("alertdialog", { name: "Run every job again?" });
-  await expect(async () => {
-    await page.getByRole("button", { name: "Run again" }).click();
-    await expect(question).toBeVisible({ timeout: 1000 });
-  }).toPass();
+  await page.getByRole("button", { name: "Run again" }).click();
+  await expect(question).toBeVisible();
   await question.getByRole("button", { name: "Run again" }).click();
   await expect(page.getByText("test runs again.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
@@ -119,11 +113,9 @@ test("a passed run goes again as a whole, after a question", async ({ page }) =>
 test("a failed run goes again as a whole from its menu", async ({ page }) => {
   await page.goto(`/runs/${FAILED}`);
   const question = page.getByRole("alertdialog", { name: "Run every job again?" });
-  await expect(async () => {
-    await page.getByRole("button", { name: "More", exact: true }).click({ timeout: 1000 });
-    await page.getByRole("menuitem", { name: "Run all jobs again" }).click({ timeout: 1000 });
-    await expect(question).toBeVisible({ timeout: 1000 });
-  }).toPass();
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Run all jobs again" }).click();
+  await expect(question).toBeVisible();
   await question.getByRole("button", { name: "Run again" }).click();
   await expect(page.getByText(/^\d+ jobs run again\.$/)).toBeVisible();
 });

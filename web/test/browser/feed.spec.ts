@@ -1,7 +1,7 @@
 import { FAILED, jobId, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
 import { audit } from "./audit.ts";
-import { expect, test } from "./base.ts";
+import { expect, follows, test } from "./base.ts";
 
 const rows = "main li[data-run]";
 const ready = (page: import("@playwright/test").Page) => page.waitForFunction(() => Object.keys(document.querySelector("li[data-run]") ?? {}).some((key) => key.startsWith("__react")));
@@ -79,13 +79,10 @@ test("a press anywhere in a row opens the run, on every width", async ({ page })
 
 test("J and K move through the list and Enter opens", async ({ page }) => {
   await page.goto("/runs");
-  await ready(page);
   const links = page.locator(`${rows} a`);
-  // The keys are taken an instant after the rows are.
-  await expect(async () => {
-    await page.keyboard.press("j");
-    await expect(links.first()).toBeFocused({ timeout: 500 });
-  }).toPass();
+  await expect(links.first()).toBeVisible();
+  await page.keyboard.press("j");
+  await expect(links.first()).toBeFocused();
   await page.keyboard.press("j");
   await expect(links.nth(1)).toBeFocused();
   await page.keyboard.press("j");
@@ -287,11 +284,11 @@ test("a run that passes its usual time while the page loads is no error", async 
 test("a page that nobody touches asks for nothing, and reads once when something changed", async ({ page, fake }) => {
   test.setTimeout(90_000);
   await page.goto("/runs");
-  await ready(page);
   // What it fetches ahead once there is time, and the stream.
+  await follows(fake);
   await page.waitForTimeout(6_000);
   const asked: string[] = [];
-  page.on("request", (request) => asked.push(new URL(request.url()).pathname));
+  page.on("request", (request) => request.resourceType() === "script" || asked.push(new URL(request.url()).pathname));
   await page.waitForTimeout(35_000);
   expect(asked).toEqual([]);
 
@@ -304,8 +301,7 @@ test("a page that nobody touches asks for nothing, and reads once when something
 
 test("a tab that nobody sees asks for nothing and catches up when it is seen", async ({ page, fake }) => {
   await page.goto("/runs");
-  await ready(page);
-  await page.waitForTimeout(3_000);
+  await follows(fake);
   const show = (state: string) =>
     page.evaluate((to) => {
       Object.defineProperty(document, "visibilityState", { value: to, configurable: true });
@@ -313,7 +309,8 @@ test("a tab that nobody sees asks for nothing and catches up when it is seen", a
     }, state);
   await show("hidden");
   const asked: string[] = [];
-  page.on("request", (request) => asked.push(request.url()));
+  // The parts of the page that are fetched ahead come from the browser's own idle time.
+  page.on("request", (request) => request.resourceType() === "script" || asked.push(request.url()));
   await fake("settle", { run: runId(1), jobs: { test: "failed", build: "passed" }, state: "failed" });
   await page.waitForTimeout(7_000);
   expect(asked).toEqual([]);
@@ -393,7 +390,7 @@ test("from the overview the error of a failed run is three presses away at most,
 
 test("new runs are announced while a pointer moves over the list, and come in once it is gone", async ({ page, fake }) => {
   await page.goto("/runs");
-  await ready(page);
+  await follows(fake);
   const first = page.locator(rows).first();
   const id = await first.getAttribute("data-run");
   const place = (await first.boundingBox())!;
@@ -422,11 +419,13 @@ test("new runs are announced while a pointer moves over the list, and come in on
 
 test("no row of the overview or the queue moves away from a moving pointer", async ({ page, fake }) => {
   for (const [address, list] of [["/", "main ul[aria-label='Needs you'] > li"], ["/queue", "main section > ul > li"]] as const) {
+    // The stream of the page before would be taken for that of this one.
+    await page.goto("about:blank");
     await fake("reset");
     await page.goto(address);
     const first = page.locator(list).first();
     await expect(first).toBeVisible();
-    await page.waitForFunction((of) => Object.keys(document.querySelector(of) ?? {}).some((key) => key.startsWith("__react")), list);
+    await follows(fake);
     const says = (await first.innerText()).split("\n")[0]!;
     const place = (await first.boundingBox())!;
     const reads = async () => ((await fake("seen")) as string[]).filter((each) => each.includes("/queue")).length;

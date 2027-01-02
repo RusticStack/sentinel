@@ -19,6 +19,7 @@ Next.js 16.5 with React 19.3, Tailwind 4 and parts of shadcn/ui on UI SDK. `docs
 | a page of the server that has to follow | `<Refresh on={[…]} at={at} />` |
 | a change | `useChange`: asks for the proof, reads the page again, then reports. Do not call `toast` beside it: before the page shows the change, a row can still move away from under a menu |
 | a dialog, or anything else fetched when it is opened | `later` (`src/lib/later.tsx`), never `lazy`: its fallback, even an empty one, costs the same 300 ms |
+| a form | `form/use-form`, which also sends it with `POST` where the script does not run. Only a search may be a plain `<form>`: a browser puts that into the address |
 | a question before a change with consequences | `form/confirm`, with `later` |
 | what cannot be taken back: deletes for good or stops others at once | `form/final`, with `later`; the controller judges its proof (`routes/proof.rs`) |
 | a menu | `ui/menu-button`, which loads its script when a pointer comes near |
@@ -35,6 +36,8 @@ Next.js 16.5 with React 19.3, Tailwind 4 and parts of shadcn/ui on UI SDK. `docs
 
 In browser tests:
 
+- Press once. The page does what was pressed or typed before its script was there (`shell/early.tsx`), so a press that is repeated until it works hides a fault. Arrow keys are not kept.
+- A test that counts requests, hides the tab or moves a pointer waits for `follows` first: only then does the page listen for all of that.
 - `networkidle` never comes, because the event stream stays open. Wait for what a person would see.
 - A page that is streamed has its contents twice for a moment, once hidden. Wait for visibility, not for presence.
 - If all tests fail in `serving`, the build failed.
