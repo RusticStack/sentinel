@@ -66,6 +66,10 @@ A read that failed is shown as a failure with a way to try again, never as an em
 
 While `GET /setup` says that setup is open, sign-in leads to the wizard: the [setup token](configuration.md#first-run-setup-without-a-shell), the administrator, who gets accounts, the deployment and its first organization, a test message, a review. Everything is created in one request at the end. The answers survive a reload in the tab's session storage; the token and the password are never stored. Afterwards the wizard offers to set up an authenticator app.
 
+### Before the page's script is there
+
+A page comes whole and can be read before its script runs, which takes seconds on a slow device. Links work from the start. Everything else that somebody does until then is kept and done as soon as the page can do it: a button that was pressed, once however often it was pressed; a choice, a text that was typed, a form that was sent; a single key. A log that was scrolled meanwhile stays there (`src/components/shell/early.tsx`).
+
 ### Live updates
 
 `src/api/live.ts` is the only module that knows how updates arrive. It offers three async generators, the changes in the lists, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#follow-a-run). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.

@@ -35,6 +35,8 @@ Next.js 16.5 with React 19.3, Tailwind 4 and parts of shadcn/ui on UI SDK. `docs
 
 In browser tests:
 
+- Press once. The page does what was pressed or typed before its script was there (`shell/early.tsx`), so a press that is repeated until it works hides a fault. Arrow keys are not kept.
+- A test that counts requests, hides the tab or moves a pointer waits for `follows` first: only then does the page listen for all of that.
 - `networkidle` never comes, because the event stream stays open. Wait for what a person would see.
 - A page that is streamed has its contents twice for a moment, once hidden. Wait for visibility, not for presence.
 - If all tests fail in `serving`, the build failed.

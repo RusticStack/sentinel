@@ -219,11 +219,8 @@ test("on a narrow window the menu holds focus and gives it back", async ({ page 
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto("/runs");
   const opener = page.getByRole("button", { name: "Menu", exact: true });
-  await expect(async () => {
-    await opener.focus();
-    await page.keyboard.press("Enter");
-    await expect(page.getByRole("dialog", { name: "Menu" })).toBeVisible({ timeout: 500 });
-  }).toPass();
+  await opener.focus();
+  await page.keyboard.press("Enter");
   const menu = page.getByRole("dialog", { name: "Menu" });
   await expect(menu.getByRole("link", { name: /^Runs/ })).toBeVisible();
   for (let i = 0; i < 20; i++) {
