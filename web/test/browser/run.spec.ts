@@ -210,8 +210,8 @@ test.describe("on a phone", () => {
       await page.goto(`/runs/${run}`);
       const line = log(page).locator(".log-row.bg-fail-tint");
       await expect(line).toBeVisible();
-      const { y, height } = (await line.boundingBox())!;
-      expect(y + height, run).toBeLessThanOrEqual(664);
+      // Between the font's arrival and the next picture it is elsewhere, which nobody sees.
+      await expect.poll(() => line.boundingBox().then((box) => box!.y + box!.height), run).toBeLessThanOrEqual(664);
       expect(await page.evaluate(() => scrollY)).toBe(0);
     }
   });

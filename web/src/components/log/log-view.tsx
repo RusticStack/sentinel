@@ -38,9 +38,10 @@ export interface LogViewProps {
 
 /**
  * Puts the port of a page that comes from the server where the store will put it, before anything is painted. Otherwise
- * other lines are seen until the page listens.
+ * other lines are seen until the page listens. Again when the font comes, in which the lines above have another height,
+ * until somebody has scrolled or the page listens.
  */
-const OPENS = `(s=>{const p=s.previousElementSibling,l=p.querySelector('[data-spot="'+s.dataset.at+'"]');p.scrollTop=l?p.scrollTop+l.getBoundingClientRect().top-p.getBoundingClientRect().top-(${LEAD}):p.scrollHeight;s.at=p.scrollTop})(document.currentScript)`;
+const OPENS = `(s=>{const p=s.previousElementSibling,l=p.querySelector('[data-spot="'+s.dataset.at+'"]'),go=()=>{p.scrollTop=l?p.scrollTop+l.getBoundingClientRect().top-p.getBoundingClientRect().top-(${LEAD}):p.scrollHeight;s.at=p.scrollTop};go();new ResizeObserver((_,o)=>{p.scrollTop===s.at?go():o.disconnect()}).observe(p.lastElementChild)})(document.currentScript)`;
 const never = () => () => {};
 
 const useLayout = typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -51,7 +52,7 @@ const PADDING = 24;
 export function LogView({ opens, nonce, store, label, steps, stepAddress, running, error, wrap, times, since, needle, foot, ref }: LogViewProps) {
   const port = useRef<HTMLDivElement | null>(null);
   const probe = useRef<HTMLSpanElement>(null);
-  const opener = useRef<HTMLScriptElement & { /** Where it put the port. */ at?: number }>(null);
+  const opener = useRef<HTMLScriptElement & { /** Where it put the port, until the page listens. */ at?: number }>(null);
   const version = useSyncExternalStore(store.subscribe, store.version, store.version);
   const served = useSyncExternalStore(never, () => false, () => true);
   const zone = useZone();
@@ -88,6 +89,7 @@ export function LogView({ opens, nonce, store, label, steps, stepAddress, runnin
     if (!served) return;
     const { scrollTop, clientHeight, scrollHeight } = port.current!;
     if (Math.abs(scrollTop - (opener.current?.at ?? 0)) > 1) store.moved(scrollTop, scrollTop + clientHeight >= scrollHeight - 1);
+    if (opener.current) opener.current.at = undefined;
   }, [store]);
 
   useLayout(() => {
