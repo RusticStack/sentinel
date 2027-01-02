@@ -60,7 +60,6 @@ impl BulkDialer {
         Ok(BulkLink {
             rx,
             tx,
-            worker: self.worker,
             remote: Arc::clone(&self.remote),
         })
     }
@@ -80,21 +79,12 @@ impl BulkDialer {
 pub struct BulkLink {
     rx: Receiver,
     tx: Sender,
-    worker: WorkerId,
     remote: Arc<LinkRemote>,
 }
 
 impl BulkLink {
     pub fn sender(&self) -> Sender {
         self.tx.clone()
-    }
-
-    pub fn worker(&self) -> WorkerId {
-        self.worker
-    }
-
-    pub fn close(&self) {
-        self.tx.close();
     }
 
     pub fn run(&mut self, executor: &dyn Executor, mut until: impl FnMut() -> bool) -> Result<()> {

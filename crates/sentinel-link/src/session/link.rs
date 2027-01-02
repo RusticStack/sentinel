@@ -206,17 +206,9 @@ pub fn connect(
 }
 
 impl Link {
-    pub fn heartbeat_interval(&self) -> Duration {
-        self.interval
-    }
-
     pub fn report_transport(&mut self, stats: &TransportStats) -> Result<()> {
         self.transport = Some(stats.clone());
         self.tx.send(&ClientMessage::Transport(stats.clone()))
-    }
-
-    pub fn bytes(&self) -> (u64, u64) {
-        self.tx.bytes()
     }
 
     pub fn set_remote_cache(&mut self, enabled: bool) {
