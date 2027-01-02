@@ -1542,7 +1542,7 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
                 if not good:
                     took.append(self.states(f"stuck-{kind}")[:3000])
                     break
-            self.show(f"five jobs in a row write 6 GiB each with 4 GiB of memory for the worker, {kind}", good, "; ".join(took))
+            self.show(f"five jobs in a row write 6 GiB each with 5 GiB of memory for the worker, {kind}", good, "; ".join(took))
         self.show("the kernel had no trouble with it", not w.run("sudo dmesg | grep -iE 'hung|blocked for more'")[1].strip(), w.ok("cat /sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice/memory.events; sudo losetup -l"))
 
     def near(self):
@@ -1741,7 +1741,8 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         limited("when it is set")
         slowest = w.ok(commits.replace("seq 100", "seq 10")).split()
         self.show("the slowest commits are shown in seconds", len(slowest) == 6 and all(0 < float(n) < 60 for n in slowest[::2]), str(slowest))
-        w.ok("set -e\n" + limits.replace("1200%", "350%").replace("48G", "4G"))
+        # Some of it stays for what runs beside the jobs, and the rest has to do for a job that names no resources.
+        w.ok("set -e\n" + limits.replace("1200%", "350%").replace("48G", "5G"))
         w.ok("set -e\n" + encrypt.replace("sudo mount /var/lib/sentinel-worker", "sudo mount -o loop /var/lib/sentinel-worker.img /var/lib/sentinel-worker"))
         # The installer's own way again.
         w.ok("sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker).service; sudo umount /var/lib/sentinel-worker; sudo systemctl restart sentinel-worker-disk && sudo systemctl start sentinel-worker")
