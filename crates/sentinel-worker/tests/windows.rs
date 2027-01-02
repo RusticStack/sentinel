@@ -550,6 +550,30 @@ jobs:
 }
 
 /// Exit codes have 32 bits here. Whatever keeps only the lowest eight turns these into a success.
+/// On AMD processors a flush that KVM does for Windows can leave the old translation in use (scripts/release/pins.env).
+/// Bits 1 and 2 of EAX recommend such flushes, bit 5 is the recommendation every monitor for Windows gives.
+#[test]
+#[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn windows_is_not_told_to_leave_address_translation_flushes_to_the_host() {
+    let place = Place::new(podman::Network::None);
+    let (run, jobs) = place.start(
+        r#"schema: 1
+on: [push]
+jobs:
+  asks:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    steps:
+      - id: asks
+        shell: pwsh
+        run: '"hints $([Runtime.Intrinsics.X86.X86Base]::CpuId(0x40000004, 0).Item1 -band 0x26)"'
+"#,
+    );
+    let ended = place.ended(run, jobs[0].1, Duration::from_secs(600));
+    println!("{ended}");
+    assert_eq!(ended.stdout.trim(), "hints 32", "{ended}");
+}
+
 #[test]
 #[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
 fn a_program_that_ends_with_a_multiple_of_256_fails_its_windows_step() {

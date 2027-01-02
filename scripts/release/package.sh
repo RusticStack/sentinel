@@ -323,6 +323,7 @@ fetch_assets() {
     has "$name" "$sha" && continue
     mkdir -p "$(dirname "$assets/$name")"
     curl -fsSL -o "$assets/$name.part" "$url" || die "cannot download $url"
+    [ "$name" != windows/cloud-hypervisor ] || without_flush_hint "$assets/$name.part"
     check_digest "$assets/$name.part" "$sha" "$name"
     mv "$assets/$name.part" "$assets/$name"
   done < <(windows_files; [ $accepted = 0 ] || windows_libraries | sed 's,^windows/\([^ ]*\),\1 0644,')
@@ -331,6 +332,12 @@ fetch_assets() {
   check_digest "$assets/$kernel" "$KERNEL_SHA256" "the guest kernel"
   echo "$assets has $node.tar.gz, Firecracker, Cloud Hypervisor and $kernel"
   [ $accepted = 1 ] || echo "without Microsoft's libraries there is no agent for Windows jobs: read the terms (docs/releasing.md), then add --accept-microsoft-terms"
+}
+
+# without_flush_hint <file>: make the packaged Cloud Hypervisor of the released one (scripts/release/pins.env says why).
+without_flush_hint() {
+  check_digest "$1" "$CLOUD_HYPERVISOR_RELEASE_SHA256" "the released Cloud Hypervisor"
+  printf '\x28' | dd of="$1" bs=1 seek="$CLOUD_HYPERVISOR_FLUSH_HINT_AT" conv=notrunc status=none
 }
 
 # has <file> <sha256>: whether $assets holds exactly that file.
