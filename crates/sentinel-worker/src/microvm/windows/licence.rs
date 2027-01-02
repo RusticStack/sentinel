@@ -275,7 +275,7 @@ pub(super) fn wipe(disk: &Overlay, key: &[u8]) -> io::Result<usize> {
 }
 
 /// The free space for a copy of `disk` and `more` beside it. The disk is sparse, and so is its copy.
-pub(super) fn room(disk: &Path, more: u64) -> io::Result<u64> {
+fn room(disk: &Path, more: u64) -> io::Result<u64> {
     Ok(fs::metadata(disk)?.blocks() * 512 + more)
 }
 
@@ -538,8 +538,8 @@ impl Windows {
     }
 
     /// Runs `steps` as the system in a machine until one does not end with 0, and puts what the machine wrote into the disk it
-    /// ran over. How each that ran ended. Without a `key` nothing is overwritten, and what a failed step wrote goes with the
-    /// machine.
+    /// ran over. How each that ran ended. Without a `key` the machine writes into the copy itself, which is of no use any more
+    /// once a step has failed: that takes half the time of the disk, and no more room than the copy can grow to.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn machine(
         &self,
@@ -567,6 +567,11 @@ impl Windows {
             disk,
             ..image.clone()
         };
+        let disk = match over {
+            Over::Copy(..) if changes => Disk::Image,
+            // What Microsoft answers has to be on it.
+            _ => Disk::AsItIs,
+        };
         let limits = Limits {
             cpu_millis: CPU_MILLIS,
             memory_bytes: MEMORY,
@@ -590,8 +595,7 @@ impl Windows {
             empty,
             &[],
             network,
-            // What Microsoft answers has to be on it.
-            Disk::AsItIs,
+            disk,
             cancel,
         )?;
         vm.user = SYSTEM.to_owned();
@@ -700,16 +704,19 @@ impl Windows {
             return Ok(ran);
         }
         stop()?;
-        if changes && !vm.went_down() {
-            // Its disk may lack what Windows had written last.
-            return Err(Error::Preparation(
-                "the machine was ended from outside before Windows had shut down".into(),
-            ));
+        if changes {
+            if !vm.went_down() {
+                // Its disk may lack what Windows had written last.
+                return Err(Error::Preparation(
+                    "the machine was ended from outside before Windows had shut down".into(),
+                ));
+            }
+            vm.destroy()?;
+            fs::File::open(&copy.disk)?.sync_all()?;
+            return Ok(ran);
         }
         let wrote = Overlay::open(&vm.disk())?;
-        if !changes {
-            wipe(&wrote, key)?;
-        }
+        wipe(&wrote, key)?;
         if let Over::Kept(paid) = over {
             // The key is out of it, and whoever deletes the machine now must leave the other name what it holds.
             fs::remove_file(&scrub)?;

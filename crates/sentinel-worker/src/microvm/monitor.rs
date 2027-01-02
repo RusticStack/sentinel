@@ -12,9 +12,9 @@ use std::{
 };
 
 use super::{
-    CONTROL_TIMEOUT, CPU_CONFIG, GUEST_CID, JAIL_API, JAIL_CPU_CONFIG, JAIL_EMPTY, JAIL_ENGINE,
-    JAIL_IMAGE, JAIL_INITRD, JAIL_KERNEL, JAIL_SCRATCH, JAIL_SNAPSHOT, JAIL_VSOCK, RESTORE_TIMEOUT,
-    SNAPSHOT_TIMEOUT, System, fcapi, net, saved,
+    CONTROL_TIMEOUT, CPU_CONFIG, Disk, GUEST_CID, JAIL_API, JAIL_CPU_CONFIG, JAIL_EMPTY,
+    JAIL_ENGINE, JAIL_IMAGE, JAIL_INITRD, JAIL_KERNEL, JAIL_SCRATCH, JAIL_SNAPSHOT, JAIL_VSOCK,
+    RESTORE_TIMEOUT, SNAPSHOT_TIMEOUT, System, fcapi, net, saved,
     snapshot::{self, Shape},
 };
 use crate::Result;
@@ -88,7 +88,13 @@ impl Monitor {
 
     /// Prepares `dir`, the machine's chroot, for a cold boot, and returns the program's arguments. A `template` is to be
     /// saved.
-    pub(super) fn boot(&self, dir: &Path, shape: &Shape, template: bool) -> Result<Vec<OsString>> {
+    pub(super) fn boot(
+        &self,
+        dir: &Path,
+        shape: &Shape,
+        disk: Disk,
+        template: bool,
+    ) -> Result<Vec<OsString>> {
         let args = match self {
             Monitor::Firecracker(_) => {
                 let mut config = firecracker_config(shape, &self.boot_args(shape));
@@ -103,7 +109,7 @@ impl Monitor {
                 strings(&["--api-sock", JAIL_API, "--config-file", JAIL_CONFIG])
             }
             Monitor::CloudHypervisor(_) => {
-                cloud_hypervisor_args(shape, &self.boot_args(shape), template)
+                cloud_hypervisor_args(shape, &self.boot_args(shape), disk, template)
             }
         };
         Ok(args)
@@ -236,7 +242,12 @@ fn ends_with_the_guest() -> Vec<OsString> {
 /// of random numbers that reads the host's.
 ///
 /// Windows finds its firmware where a Linux guest has its kernel, and its disk where a Linux guest has its scratch disk.
-fn cloud_hypervisor_args(shape: &Shape, boot_args: &str, template: bool) -> Vec<OsString> {
+fn cloud_hypervisor_args(
+    shape: &Shape,
+    boot_args: &str,
+    disk: Disk,
+    template: bool,
+) -> Vec<OsString> {
     let windows = shape.system == System::Windows;
     let mut args = strings(&["--api-socket", JAIL_API]);
     let mut add = |name: &str, value: String| args.extend([name.into(), value.into()]);
@@ -265,10 +276,12 @@ fn cloud_hypervisor_args(shape: &Shape, boot_args: &str, template: bool) -> Vec<
     // One option with several values, in the order in which the guest names its disks.
     args.push("--disk".into());
     if windows {
-        // More queues than one do not work with files below the disk.
-        args.push(
-            format!("path={JAIL_SCRATCH},image_type=qcow2,backing_files=on,num_queues=1").into(),
-        );
+        let kind = match disk {
+            Disk::Image => "raw",
+            // More queues than one do not work with files below the disk.
+            _ => "qcow2,backing_files=on,num_queues=1",
+        };
+        args.push(format!("path={JAIL_SCRATCH},image_type={kind}").into());
         return args;
     }
     args.push(format!("path={JAIL_IMAGE},readonly=on,image_type=raw").into());
@@ -407,14 +420,15 @@ mod tests {
             engine: false,
         };
         let monitor = Monitor::CloudHypervisor("cloud-hypervisor".into());
-        let args = |shape: &Shape| {
-            let args = cloud_hypervisor_args(shape, &monitor.boot_args(shape), false);
+        let of = |shape: &Shape, disk| {
+            let args = cloud_hypervisor_args(shape, &monitor.boot_args(shape), disk, false);
             let args: Vec<_> = args
                 .iter()
                 .map(|a| a.to_str().unwrap().to_owned())
                 .collect();
             args
         };
+        let args = |shape: &Shape| of(shape, Disk::AsItIs);
         let names = |args: &[String]| {
             let mut names: Vec<_> = args
                 .iter()
@@ -475,5 +489,10 @@ mod tests {
             ]
         );
         assert!(windows.contains(&"boot=2,nested=off,kvm_hyperv=on".to_owned()));
+        let disk = |kind| of(&shape, kind).pop().unwrap();
+        for kind in [Disk::AsItIs, Disk::Disposable] {
+            assert!(disk(kind).contains("image_type=qcow2,backing_files=on"));
+        }
+        assert_eq!(disk(Disk::Image), "path=/scratch.ext4,image_type=raw");
     }
 }
