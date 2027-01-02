@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
+import { LOG_WRAP_COOKIE } from "../../src/components/shell/cookies.ts";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "../fake/data.ts";
-import { expect, test } from "./base.ts";
+import { expect, listening, test } from "./base.ts";
 
 /** Opens a page whose script does not come until the returned function is called, as on a slow line or a slow device. */
 async function drawn(page: Page, address: string) {
@@ -29,6 +30,22 @@ test.describe("signed out", () => {
     await expect(page).toHaveURL(/\/runs$/);
     expect(asked.filter((url) => /correct|dana/.test(url))).toEqual([]);
   });
+});
+
+test.describe("without the page's script", () => {
+  test.use({ signedIn: false, javaScriptEnabled: false });
+
+  for (const [name, address, user, button] of [["sign-in", "/login?next=/runs", "User name", "Sign in"], ["sign-up", "/register", "Email address", "Create account"]] as const) {
+    test(`a ${name} that the browser sends by itself has nothing of it in the address`, async ({ page, fake }) => {
+      await fake("session", { signedIn: false });
+      await page.goto(address);
+      await page.getByLabel(user).fill("dana@example.test");
+      await page.getByLabel("Password", { exact: true }).fill("correct horse");
+      const sent = page.waitForRequest((request) => request.isNavigationRequest());
+      await page.getByRole("button", { name: button, exact: true }).click();
+      for (const url of [(await sent).url(), page.url()]) expect(url).not.toMatch(/username|email|password|dana|correct/);
+    });
+  }
 });
 
 test("a button that was pressed again and again before the page's script was there does its work once", async ({ page, fake }) => {
@@ -73,10 +90,36 @@ test("keys that were pressed before the page's script was there are not lost", a
   await expect(page).toHaveURL(/\/runs$/);
 });
 
+test("a key of a part that the page takes over later than its frame is not lost", async ({ page, fake }) => {
+  await fake("slow", { match: "/runs", ms: 2_000 });
+  await page.goto("/runs", { waitUntil: "commit" });
+  await listening(page);
+  const links = page.locator("main li[data-run] a");
+  await page.keyboard.press("j");
+  await page.keyboard.press("j");
+  await expect(links.nth(1)).toBeFocused();
+});
+
 test("a link works before the page's script is there", async ({ page }) => {
   await drawn(page, "/");
   await page.getByRole("complementary", { name: "Sidebar" }).getByRole("link", { name: "Runs", exact: true }).click({ noWaitAfter: true });
   await expect(page).toHaveURL(/\/runs$/);
+});
+
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
+
+  test("the line of the error is on the first screen also in the font that comes after the page", async ({ page, context, fake }) => {
+    await fake("ugly", { workers: 1 });
+    await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
+    await drawn(page, `/runs/${FAILED}`);
+    const line = page.getByRole("region", { name: /^Log of/ }).locator(".log-row.bg-fail-tint");
+    await expect(line).toBeVisible();
+    await page.evaluate(() => document.fonts.ready.then(() => new Promise(requestAnimationFrame)));
+    expect(await page.evaluate(() => document.fonts.check("12px Geist Mono"))).toBe(true);
+    const { y, height } = (await line.boundingBox())!;
+    expect(y + height).toBeLessThanOrEqual(664);
+  });
 });
 
 test("a log that was scrolled or pressed before the page's script was there goes on from that", async ({ page, fake }) => {

@@ -11,14 +11,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
  * `useKeys` takes them; the others scroll, or move the focus.
  */
 const KEEP = `(()=>{
-const all=[],own=new AbortController,on=(type,hear)=>addEventListener(type,hear,{capture:true,signal:own.signal}),
+const all=[],own=new AbortController,keys=new AbortController,on=(type,hear,{signal}=own)=>addEventListener(type,hear,{capture:true,signal}),
 keep=e=>{e.preventDefault();e.stopImmediatePropagation();all.push(e)},
 field=e=>e.target.closest?.("label,select,textarea,summary,input:not([type=submit],[type=button],[type=reset])");
 on("click",e=>{if(field(e))e.stopImmediatePropagation();else if(!e.target.closest?.("a[href]"))keep(e)});
 on("submit",keep);
 for(const type of["input","change"])on(type,e=>{e.stopImmediatePropagation();all.push(e)});
-on("keydown",e=>{const k=e.ctrlKey||e.metaKey;if(!e.altKey&&!field(e)&&(k?e.key.toLowerCase()=="k"&&!e.shiftKey:e.key.length==1&&e.key!=" "))keep(e)});
-self.__early=()=>{own.abort();return all}
+on("keydown",e=>{const k=e.ctrlKey||e.metaKey;if(!e.altKey&&!field(e)&&(k?e.key.toLowerCase()=="k"&&!e.shiftKey:e.key.length==1&&e.key!=" "))keep(e)},keys);
+self.__early=end=>{own.abort();if(end)keys.abort();return all.splice(0)}
 })()`;
 
 type Control = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
@@ -67,8 +67,8 @@ function tell(control: Control, value: string, checked: boolean) {
 
 declare global {
   interface Window {
-    /** Ends the keeping, and gives what was kept. */
-    __early?: () => Event[];
+    /** Ends the keeping, of keys only with `end`, and gives what was kept since the last time. */
+    __early?: (end?: boolean) => Event[];
   }
 }
 
@@ -81,10 +81,11 @@ export function Early({ nonce }: { nonce: string | undefined }) {
   // In the moment from which on React hears everything itself.
   useLayout(() => {
     todo.current.push(...again(window.__early?.() ?? []));
-    delete window.__early;
   }, []);
-  // After every other effect of the page, for that is where it begins to listen for keys.
+  // The page begins to listen for keys in its effects, and what is done needs all of them: hence the timer.
   useEffect(() => {
+    todo.current.push(...again(window.__early?.(true) ?? []));
+    delete window.__early;
     // Each on its own: one can need what the last one has opened.
     const next = () => {
       todo.current.shift()?.();
