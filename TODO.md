@@ -22,7 +22,6 @@ The four gates and their latest results are in [performance](docs/performance.md
 
 ## Before the release
 
-- [ ] Split the largest modules of the worker link and the store.
 - [ ] Release qualification on a disposable machine ([how](docs/releasing.md#qualify-a-release)).
 
 ## Later

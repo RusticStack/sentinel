@@ -1,28 +1,17 @@
 //! The controller's end: it admits a connection, answers what the worker sends, and pushes what it has for it.
 
-use std::{
-    collections::HashMap,
-    mem::DropGuard,
-    net::{SocketAddr, TcpListener, TcpStream},
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicUsize},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, mem::DropGuard, thread};
 
 use sentinel_auth::secret::Digest;
-use sentinel_cache::remote::{Need, Pace, Refusal, Refused, Upload};
-use sentinel_core::{AttemptId, Event, Fence, RunnerLeaseId, UnixMillis, WorkerId};
+use sentinel_cache::remote::{Refusal, Refused};
+use sentinel_core::{AttemptId, Event, Fence, RunnerLeaseId, WorkerId};
 use sentinel_protocol::{
     limits::{
         MAX_ARTIFACT_BYTES, MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_NAME_BYTES,
         MAX_ARTIFACT_PATH_BYTES, MAX_LIST_ITEMS, MAX_LOG_FRAME_BYTES,
     },
     logs::{Frame, MAX_GAPS, Stream},
-    negotiate::{
-        Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, MAX_PREFETCH_REFERENCE_BYTES, Negotiated,
-        Profile,
-    },
+    negotiate::MAX_CANCEL_PUSH,
     summary::MAX_SUMMARY_BYTES,
 };
 
@@ -30,276 +19,26 @@ use super::{
     HEARTBEAT_DEADLINE, HEARTBEAT_INTERVAL,
     copies::Copies,
     fetches::Fetches,
-    handoff::{HandoffPlan, Handoffs},
+    handoff::Handoffs,
     inbox::{Arrival, Entry, Inbox, Taken},
-    messages::{
-        ArtifactCode, Capacity, ClientMessage, JobContext, Offer, Offered, Rejection,
-        SPEC_CHUNK_BYTES, ServerMessage, TransportStats,
-    },
-    transport::{Receiver, Sender, configure, handshake, is_busy, linger, split},
+    messages::{ArtifactCode, Capacity, ClientMessage, Offered, ServerMessage},
+    transport::{Receiver, Sender},
 };
-use crate::{Error, Result, identity::fingerprint_of, tls};
+use crate::{Error, Result};
+
+mod accept;
+mod handler;
+mod push;
+
+pub use accept::{
+    Accepted, Admission, Admitted, HANDSHAKE_DEADLINE, accept, accept_within, listen,
+};
+pub use handler::{
+    ArtifactOfferReply, ArtifactReply, Beat, CacheSource, LogVerdict, SessionHandler,
+};
+pub use push::{DISPATCH_WRITE_BOUND, cancel, exposed, offer, prefetch, push, send_context};
 
 pub(super) const MAX_CACHE_TRANSFERS: usize = 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogVerdict {
-    Acked(u64),
-    /// Not yet durable: the session calls log_sync before acknowledging, so one fsync covers a burst of frames.
-    Stored(u64),
-    /// For what no resend can repair: the worker stops sending this log. A fault that may pass is `Retry`, which
-    /// closes the connection and has the worker send again from its last acknowledgement.
-    Refused,
-    Retry,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArtifactReply {
-    /// Accepted. The number names this publication: the connection hands it back with every later frame, so a frame
-    /// of a publication that is over never reaches the attempt's next one.
-    Grant(u64),
-    Verdict(ArtifactCode),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ArtifactOfferReply {
-    /// Accepted: the offered entries of the whole offer whose bytes this tenant already holds, by index.
-    Held(Vec<u32>),
-    Verdict(ArtifactCode),
-}
-
-/// Sends a job's context, its outputs in as many frames as they need: a job that depends on many others can be owed
-/// more of them than one frame holds.
-pub fn send_context(sender: &Sender, context: &mut JobContext, attempt: AttemptId) -> Result<()> {
-    sender.send(&ServerMessage::Context(Box::new(context.to_wire(attempt))))?;
-    if let Some(usual) = context.usual {
-        sender.send(&ServerMessage::ContextUsual {
-            attempt: *attempt.as_bytes(),
-            ms: u64::try_from(usual.as_millis()).unwrap_or(u64::MAX),
-        })?;
-    }
-    let mut outputs = std::mem::take(&mut context.outputs).into_iter().peekable();
-    while outputs.peek().is_some() {
-        let mut batch = Vec::new();
-        let mut bytes = 0;
-        while let Some(output) = outputs.next_if(|(job, name, value)| {
-            bytes += job.len() + name.len() + value.len() + OUTPUT_FRAMING_BYTES;
-            batch.is_empty() || bytes <= SPEC_CHUNK_BYTES
-        }) {
-            batch.push(output);
-        }
-        sender.send(&ServerMessage::ContextOutputs {
-            attempt: *attempt.as_bytes(),
-            outputs: batch,
-        })?;
-    }
-    Ok(())
-}
-
-/// What the encoding adds to one output: a length before each of its three strings.
-const OUTPUT_FRAMING_BYTES: usize = 9;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Admitted {
-    pub worker: WorkerId,
-    pub pool: sentinel_core::PoolId,
-    pub negotiated: Negotiated,
-}
-
-pub trait Admission: Send + Sync {
-    /// Judges the hello of a worker whose certificate the handshake accepted.
-    fn admit(
-        &self,
-        fingerprint: &Digest,
-        worker: WorkerId,
-        hello: &Hello,
-        capacity: Capacity,
-    ) -> std::result::Result<Admitted, Rejection>;
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Beat {
-    pub lease_until: UnixMillis,
-    pub stop: Vec<AttemptId>,
-    /// Attempts the worker is done with, by not naming them any more, and has not said so.
-    pub unnamed: Vec<AttemptId>,
-}
-
-/// Where a cache a worker asked for is read from.
-pub struct CacheSource {
-    pub root: PathBuf,
-    /// Whether the worker says how fast it takes it ([`sentinel_protocol::negotiate::FETCH_CREDIT`]).
-    pub credited: bool,
-}
-
-pub trait SessionHandler: Send + Sync {
-    /// The worker is ready for the attempt's context, source, secrets and spec, which the handler sends through
-    /// `sender` when it has them, or `NoSpec`.
-    fn spec_requested(&self, worker: WorkerId, attempt: AttemptId, sender: Sender);
-    /// Renews the leases of what the worker holds. The worker's own clock runs on until this is answered, so it must
-    /// not wait for a write. What else a beat brings about is for [`SessionHandler::beat`].
-    fn ping(&self, worker: WorkerId, held: &[AttemptId]) -> Result<Beat>;
-    /// Follows an answered ping, in the order of the other messages, and answers which of `held` are to be canceled.
-    fn beat(
-        &self,
-        _worker: WorkerId,
-        _held: &[AttemptId],
-        _unnamed: Vec<AttemptId>,
-    ) -> Vec<AttemptId> {
-        Vec::new()
-    }
-    /// What the worker says of its Windows image.
-    fn windows_image(&self, _worker: WorkerId, _image: sentinel_protocol::windows::Image) {}
-    /// The worker's update ended without the new release.
-    fn update_ended(&self, _worker: WorkerId, _ended: sentinel_protocol::update::Ended) {}
-    /// A message that says how far the attempt is has arrived, and waits to be handled.
-    fn arrived(&self, _attempt: AttemptId) {}
-    /// It has been handled, or never will be.
-    fn handled(&self, _attempt: AttemptId) {}
-    /// What the messages of all workers that wait take together.
-    fn waiting_bytes(&self) -> Arc<AtomicUsize> {
-        Arc::default()
-    }
-    fn acknowledged(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
-    fn declined(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
-    fn reported(
-        &self,
-        worker: WorkerId,
-        attempt: AttemptId,
-        fence: Fence,
-        event: Event,
-        summary: Option<Vec<u8>>,
-    );
-    fn log(&self, worker: WorkerId, attempt: AttemptId, frame: Frame) -> LogVerdict;
-    /// Whether every frame up to `through` is on the disk.
-    fn log_sync(&self, _worker: WorkerId, _attempt: AttemptId, _through: u64) -> bool {
-        true
-    }
-    fn log_end(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _last_seq: u64,
-        _gaps: &[(u64, u64)],
-    ) -> LogVerdict {
-        LogVerdict::Refused
-    }
-    fn abandoned(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
-    /// The attempt ended, and the worker still holds what it reserved.
-    fn verdict(
-        &self,
-        worker: WorkerId,
-        attempt: AttemptId,
-        fence: Fence,
-        event: Event,
-        summary: Option<Vec<u8>>,
-    ) {
-        self.reported(worker, attempt, fence, event, summary);
-    }
-    /// The worker is done with an attempt whose verdict it sent.
-    fn settled(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _fence: Fence,
-        _settlement: Option<Vec<u8>>,
-    ) {
-    }
-    /// The worker's answer to a runner lease: it can host the runner, or it cannot.
-    fn runner_acked(&self, _worker: WorkerId, _lease: RunnerLeaseId, _accepted: bool) {}
-    /// Nothing of the lease is left on the worker.
-    fn runner_ended(&self, _worker: WorkerId, _lease: RunnerLeaseId) {}
-    /// Every runner lease the worker holds.
-    fn runner_held(&self, _worker: WorkerId, _leases: &[RunnerLeaseId]) {}
-    fn artifact_begin(&self, _worker: WorkerId, _attempt: AttemptId, _name: &str) -> ArtifactReply {
-        ArtifactReply::Verdict(ArtifactCode::Stale)
-    }
-    /// A batch of one artifact's offer. Only the batch that says `last` is answered, with the held set of the
-    /// whole offer, so a large artifact costs one round trip.
-    fn artifact_offer(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _grant: u64,
-        _name: &str,
-        _entries: &[Offered],
-        _last: bool,
-    ) -> ArtifactOfferReply {
-        ArtifactOfferReply::Verdict(ArtifactCode::Stale)
-    }
-    fn artifact_file(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _grant: u64,
-        _path: &str,
-        _len: u64,
-        _mode: u32,
-    ) -> Option<ArtifactCode> {
-        Some(ArtifactCode::Stale)
-    }
-    fn artifact_data(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _grant: u64,
-        _seq: u32,
-        _bytes: &[u8],
-    ) -> Option<ArtifactCode> {
-        Some(ArtifactCode::Stale)
-    }
-    fn artifact_end(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _grant: u64,
-        _name: &str,
-    ) -> ArtifactCode {
-        ArtifactCode::Stale
-    }
-    /// The publication's connection ended, or its worker moved on, before it was settled.
-    fn artifact_dropped(&self, _worker: WorkerId, _attempt: AttemptId, _grant: u64) {}
-    /// `grant` is the publication being given up, `None` for an artifact that was never begun.
-    fn artifact_absent(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _grant: Option<u64>,
-        _name: &str,
-        _reason: u8,
-    ) -> ArtifactCode {
-        ArtifactCode::Stale
-    }
-    fn profiled(&self, _worker: WorkerId, _profile: &Profile, _capacity: Capacity) -> Result<()> {
-        Ok(())
-    }
-    fn transport(&self, _worker: WorkerId, _stats: &TransportStats) {}
-    /// The need's tenant, repo and trust class must equal the attempt's, and the worker must hold the attempt.
-    fn cache_need(&self, _worker: WorkerId, _need: &Need) -> Option<CacheSource> {
-        None
-    }
-    fn cache_offer(&self, _worker: WorkerId, _upload: &Upload) -> Option<PathBuf> {
-        None
-    }
-    /// The store's byte budget: an offer past `remote::max_bundle_bytes` of it is refused before it is staged.
-    fn cache_budget(&self) -> u64 {
-        sentinel_cache::remote::STORE_BUDGET_BYTES
-    }
-    /// The one pace of every copy the controller writes.
-    fn cache_pace(&self) -> Arc<Pace> {
-        Arc::default()
-    }
-    /// The artifact a job this attempt needs published, ready to stream: its shape and a way to open each entry.
-    fn handoff_need(
-        &self,
-        _worker: WorkerId,
-        _attempt: AttemptId,
-        _from: &str,
-        _artifact: &str,
-    ) -> std::result::Result<HandoffPlan, sentinel_protocol::handoff::Refusal> {
-        Err(sentinel_protocol::handoff::Refusal::NotDeclared)
-    }
-}
 
 pub struct WorkerSession {
     rx: Receiver,
@@ -308,81 +47,6 @@ pub struct WorkerSession {
     pub fingerprint: Digest,
     capacity: Capacity,
     profiled: bool,
-}
-
-pub enum Accepted {
-    Control(WorkerSession),
-    Bulk(BulkSession),
-}
-
-pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
-
-pub fn accept(
-    socket: TcpStream,
-    server: &tls::Server,
-    admission: &dyn Admission,
-) -> Result<Accepted> {
-    let accepted = accept_within(socket, server, admission, HANDSHAKE_DEADLINE)?;
-    if let Accepted::Control(session) = &accepted {
-        session.welcome()?;
-    }
-    Ok(accepted)
-}
-
-/// Takes one connection to its hello, all of it within `deadline`. A control session still has to be welcomed.
-pub fn accept_within(
-    socket: TcpStream,
-    server: &tls::Server,
-    admission: &dyn Admission,
-    deadline: Duration,
-) -> Result<Accepted> {
-    let until = Instant::now() + deadline;
-    configure(&socket)?;
-    let mut conn = rustls::Connection::Server(server.greet(&socket, until)?);
-    if let Err(error) = handshake(&mut conn, &socket, until) {
-        linger(&socket, until);
-        return Err(error);
-    }
-    let fingerprint = conn
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-        .map(fingerprint_of)
-        .ok_or(Error::Protocol("no client certificate"))?;
-    let (tx, mut rx) = split(conn, socket)?;
-    let first = rx.recv_until::<ClientMessage>(until)?;
-    match first {
-        ClientMessage::Hello {
-            hello,
-            worker,
-            capacity,
-        } => {
-            let worker = WorkerId::from_bytes(worker).map_err(|_| Error::Protocol("worker id"))?;
-            match admission.admit(&fingerprint, worker, &hello, capacity) {
-                Ok(admitted) => Ok(Accepted::Control(WorkerSession {
-                    rx,
-                    tx,
-                    admitted,
-                    fingerprint,
-                    capacity,
-                    profiled: false,
-                })),
-                Err(rejection) => {
-                    let _ = tx.send(&ServerMessage::Reject(rejection));
-                    Err(Error::Rejected(rejection))
-                }
-            }
-        }
-        ClientMessage::BulkHello { worker } => {
-            let worker = WorkerId::from_bytes(worker).map_err(|_| Error::Protocol("worker id"))?;
-            Ok(Accepted::Bulk(BulkSession {
-                rx,
-                tx,
-                worker,
-                fingerprint,
-            }))
-        }
-        _ => Err(Error::Protocol("expected hello")),
-    }
 }
 
 pub struct BulkSession {
@@ -1100,72 +764,25 @@ pub(super) fn ids(raw: &[[u8; 16]]) -> Result<Vec<AttemptId>> {
         .collect()
 }
 
-pub fn offer(sender: &Sender, offer: &Offer) -> Result<()> {
-    push(sender, &ServerMessage::Offer(offer.to_wire()))
-}
-
-/// Write one control message that must not be dropped over a moment's contention — an offer of
-/// placed work, or the configuration a lease is waiting for. Another thread's write may be in
-/// progress, so it waits its turn; a turn that does not come within the bound is `BUSY`, because
-/// the caller serves the whole fleet and one worker's full socket must not hold it.
-pub fn push<M: serde::Serialize>(sender: &Sender, message: &M) -> Result<()> {
-    let give_up = Instant::now() + DISPATCH_WRITE_BOUND;
-    loop {
-        match sender.send_bounded(message, DISPATCH_WRITE_BOUND) {
-            Err(error) if is_busy(&error) && Instant::now() < give_up => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            outcome => return outcome,
-        }
-    }
-}
-
-pub const DISPATCH_WRITE_BOUND: Duration = Duration::from_millis(250);
-
-pub fn prefetch(sender: &Sender, images: &[String]) -> Result<()> {
-    if images.len() > MAX_PREFETCH_IMAGES
-        || images
-            .iter()
-            .any(|image| image.is_empty() || image.len() > MAX_PREFETCH_REFERENCE_BYTES)
-    {
-        return Err(Error::Protocol("prefetch hint"));
-    }
-    sender.send_bounded(
-        &ServerMessage::Prefetch {
-            images: images.to_vec(),
-        },
-        DISPATCH_WRITE_BOUND,
-    )
-}
-
-pub fn exposed(sender: &Sender, exposed: bool) -> Result<()> {
-    sender.send_bounded(&ServerMessage::Exposed(exposed), DISPATCH_WRITE_BOUND)
-}
-
-pub fn cancel(sender: &Sender, attempts: &[AttemptId]) -> Result<()> {
-    if attempts.is_empty() || attempts.len() > MAX_CANCEL_PUSH {
-        return Err(Error::Protocol("cancel push"));
-    }
-    sender.send_bounded(
-        &ServerMessage::Cancel {
-            attempts: attempts.iter().map(|a| *a.as_bytes()).collect(),
-        },
-        DISPATCH_WRITE_BOUND,
-    )
-}
-
-pub fn listen(addr: SocketAddr) -> Result<TcpListener> {
-    Ok(TcpListener::bind(addr)?)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, sync::atomic::Ordering};
+    use std::{
+        assert_matches,
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
-    use sentinel_protocol::limits::MAX_CONTROL_MESSAGE_BYTES;
+    use sentinel_core::UnixMillis;
+    use sentinel_protocol::{limits::MAX_CONTROL_MESSAGE_BYTES, negotiate::Hello};
 
     use super::*;
-    use crate::session::tests::{Raw, encoded, everyone, worker_hello};
+    use crate::session::{
+        messages::Rejection,
+        tests::{Raw, encoded, everyone, worker_hello},
+    };
 
     #[derive(Default)]
     struct Counted {
