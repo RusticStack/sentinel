@@ -199,7 +199,7 @@ The x86_64 worker package carries in `microvm/` what virtual machines need. The 
 |---|---|
 | `firecracker`, unchanged from its project | `[microvm] firecracker` |
 | `vmlinux`, the guest's kernel | `[microvm] kernel` |
-| `cloud-hypervisor`, unchanged from its project | `[microvm.windows] cloud_hypervisor` |
+| `cloud-hypervisor`, the release of its project with [one byte changed](../scripts/release/pins.env) | `[microvm.windows] cloud_hypervisor` |
 | `CLOUDHV.fd`, its firmware, unchanged from its project | `[microvm.windows] firmware` |
 | `sentinel-agent.exe`, [built from this repository](#the-agent-for-windows-jobs) | `[microvm.windows] agent` |
 
