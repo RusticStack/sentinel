@@ -38,6 +38,7 @@ import type {
   StorageLimits,
   StoragePolicy,
   WaitingRetention,
+  Updates,
   Windows,
   WorkerSetup,
 } from "../../src/api/administration.ts";
@@ -107,6 +108,7 @@ export interface Office {
   platformStorage: PlatformStorage;
   backups: Backups;
   windows: Windows;
+  updates: Updates;
   audit: PlatformAudit["events"];
   serviceLog: ServiceLog;
   flaky: FlakyTests;
@@ -392,6 +394,37 @@ export function office(now = Date.now()): Office {
       images: [
         { worker: id("wrk", 1), worker_name: "build-1", name: "server-2025", licence: { state: "trial", ends_ms: now + 171.5 * DAY }, refusal: "it is an evaluation, and this worker does not take jobs on one", failed: null, said_ms: now - 20_000, activation: null },
         { worker: id("wrk", 2), worker_name: "build-2", name: "server-2025", licence: { state: "activated", edition: "ServerDatacenter", channel: "Volume:MAK" }, refusal: null, failed: null, said_ms: now - 20_000, activation: null },
+      ],
+    },
+    updates: {
+      installed: "0.2.0",
+      mode: "tell",
+      from_hour: 0,
+      to_hour: 0,
+      clock: "14:05",
+      newest: {
+        version: "0.3.0",
+        date: new Date(now - 2 * DAY).toISOString().slice(0, 10),
+        notes: "### Faster\n\n- A job starts while the last image is still unpacked.\n- Logs of finished runs open at once.\n\n### Fixed\n\n- A worker that lost its network for a minute keeps its jobs.",
+        published_ms: now - 2 * DAY,
+        page: "https://github.com/account/sentinel/releases/tag/v0.3.0",
+        is_newer: true,
+        avoided: false,
+      },
+      checked_ms: now - 2 * HOUR,
+      check_error: null,
+      checking: false,
+      running: null,
+      last: { version: "0.2.0", phase: "done", ended_ms: now - 12 * DAY, message: "" },
+      able: true,
+      workers_follow: true,
+      command: "sudo sentinel server update",
+      workers_command: "sudo sentinel-worker upgrade",
+      workers: [
+        { id: id("wrk", 1), name: "build-1", version: "0.2.0", state: "current", detail: null, connected: true },
+        { id: id("wrk", 2), name: "build-2", version: "0.2.0", state: "current", detail: null, connected: true },
+        { id: id("wrk", 3), name: "arm-1", version: "0.1.9", state: "waits", detail: null, connected: false },
+        { id: id("wrk", 4), name: "spare-1", version: "0.1.7", state: "by_hand", detail: null, connected: true },
       ],
     },
     backups: {
@@ -869,6 +902,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       if (next.auto_join.some((entry) => entry.endsWith("=dana"))) return invalid("a personal space takes no members");
       if (new Set(next.auto_join.map((entry) => entry.split("=")[0])).size < next.auto_join.length) return invalid("domain listed earlier");
       it.deployment = next;
+      Object.assign(it.updates, next.updates);
       it.sources.destinations = next.source_destinations;
       return ok(shown());
     }
@@ -902,6 +936,15 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         it.windows.key = { edition: body.edition, ends_in: body.key.slice(-5).toUpperCase(), by: state.me.display_name, set_ms: now };
       }
       return ok(it.windows);
+    }
+    if (a === "updates") {
+      if (b === "now") {
+        if (wrong(it.updates.newest!.version)) return true;
+        it.updates.running = { version: it.updates.newest!.version, by: state.me.display_name, since_ms: now, phase: "waiting" };
+      }
+      if (b === "check") it.updates.checking = true;
+      if (b === "workers") for (const worker of it.updates.workers) if (worker.state === "failed" || worker.state === "later") Object.assign(worker, { state: "waits", detail: null });
+      return ok(it.updates);
     }
     if (a === "audit") return page(it.audit);
     if (a === "service-log") return ok(it.serviceLog);
@@ -995,6 +1038,7 @@ const DEFAULTS: PlatformSettings = {
   auto_join: [],
   runners: { classes: [], group_id: 1 },
   backup: { interval_secs: 3000, keep: 24 },
+  updates: { mode: "tell", from_hour: 0, to_hour: 0 },
   storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB, source_fetch_bytes: 2 ** 29 },
 };
 

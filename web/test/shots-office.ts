@@ -245,6 +245,8 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "platform-servers": { path: "/platform/servers", whole, before: platform },
     "platform-windows": { path: "/platform/windows", whole, before: platform },
     "platform-windows-key": { path: "/platform/windows", before: platform, then: press("Replace key") },
+    "platform-updates": { path: "/platform/updates", whole, before: platform },
+    "platform-updates-ask": { path: "/platform/updates", before: platform, then: press("Update now") },
     "platform-log": { path: "/platform/log", whole, before: platform },
     "platform-audit": { path: "/platform/audit", before: platform },
   };

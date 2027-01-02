@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 pub struct ProtocolVersion(pub u16);
 
 /// The worker protocol this build speaks. `SUPPORTED_MIN` trails `SUPPORTED_MAX` by what is still served.
-/// What a version added is said at its constant: [`CACHE_CREDIT`], [`FETCH_CREDIT`], [`USUAL_TIME`] and
-/// [`WINDOWS_IMAGES`](crate::windows::WINDOWS_IMAGES).
+/// What a version added is said at its constant: [`CACHE_CREDIT`], [`FETCH_CREDIT`], [`USUAL_TIME`],
+/// [`WINDOWS_IMAGES`](crate::windows::WINDOWS_IMAGES) and [`SELF_UPDATE`](crate::update::SELF_UPDATE).
 pub const SUPPORTED_MIN: ProtocolVersion = ProtocolVersion(1);
-pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(4);
+pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(5);
 
 /// From this version on a worker sends the copy of a cache only as fast as the controller takes it. No other worker may
 /// send one: what waits to be written would hold up the logs behind it on the same connection, or fill the memory.
@@ -60,6 +60,8 @@ impl Capabilities {
     pub const MICROVM_DEFAULT: Capabilities = Capabilities(1 << 13);
     /// Its GitHub runners each run in a microVM.
     pub const MICROVM_RUNNERS: Capabilities = Capabilities(1 << 14);
+    /// Its machine has the unit that updates it when it asks.
+    pub const UPDATES: Capabilities = Capabilities(1 << 15);
     /// The bits a worker states about what it can run. A worker that states no system is offered no job.
     pub const RUNTIME: Capabilities = Capabilities(
         Self::ISOLATION_CONTAINER.0
@@ -87,7 +89,7 @@ impl Capabilities {
     pub const fn difference(self, other: Capabilities) -> Capabilities {
         Capabilities(self.0 & !other.0)
     }
-    pub const KNOWN: Capabilities = Capabilities((1 << 15) - 1);
+    pub const KNOWN: Capabilities = Capabilities((1 << 16) - 1);
 
     /// The names of the host-runtime bits set here (`kvm`, `kvm.nested`, `isolation.*`, `os.*`, `docker`), as the plan
     /// and `worker --check` spell them.
@@ -304,6 +306,7 @@ mod tests {
             Capabilities::DOCKER,
             Capabilities::MICROVM_DEFAULT,
             Capabilities::MICROVM_RUNNERS,
+            Capabilities::UPDATES,
         ] {
             assert!(Capabilities::KNOWN.contains(bit));
         }

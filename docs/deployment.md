@@ -27,14 +27,16 @@ It needs Linux on x86_64 or arm64 with systemd and glibc 2.39 or newer, `git` an
 | `/etc/sentinel/server.toml` | The [configuration](configuration.md) |
 | `/etc/sentinel/proxy/` | The configuration of a reverse proxy for this site, for Caddy, for nginx and for [Coolify's proxy](coolify.md) |
 | `/var/lib/sentinel` | Database, `master.key`, logs, artifacts; readable to the account `sentinel-server` alone |
+| `/var/lib/sentinel-update` | How the last [update](upgrades.md#updates-from-github) went |
 | `/usr/local/bin/sentinel` | The command, for [administration](cli.md#host-administration) |
 | `sentinel-server.service`, `sentinel-web.service` | The controller and the web interface; change them with `systemctl edit` |
+| `sentinel-update.path`, `sentinel-update.service` | Install a release that the controller asks for, as root |
 
 The web interface parses what strangers send, so it has an account of its own, `sentinel-web`, which can read neither the database nor the key. Both services run without privileges, with a read-only file system and a filter on system calls; `MemoryMax=` and `TasksMax=` in them are starting points, not measurements. `systemctl status sentinel-server` shows whether the controller serves, or what it is doing before that.
 
 ### Upgrade
 
-Unpack the new package and run the program in it:
+Releases are installed [from the web interface, or by themselves](upgrades.md#updates-from-github); `sudo sentinel server update` does it from the machine. For a package that you have, such as a build of your own, unpack it and run the program in it:
 
 ```sh
 sudo sentinel-*/bin/sentinel server upgrade

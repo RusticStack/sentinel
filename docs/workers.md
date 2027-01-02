@@ -104,6 +104,7 @@ Two things Sentinel cannot see. Some providers put a public address in front of 
 | `/var/lib/sentinel-worker` | the machine's private key, caches, images and workspaces |
 | `/var/lib/sentinel-worker.img` | the [file system](#beside-other-services) that is mounted there |
 | `/etc/systemd/system/sentinel-worker.service` | the service; change it with `systemctl edit`. `sentinel-worker-disk.service` mounts the file system |
+| `sentinel-worker-update.path`, `sentinel-worker-update.service` | install the release of the controller when it says so, as root, if it is [signed](upgrades.md#what-is-installed); `/var/lib/sentinel-worker-update` has how that went |
 
 It runs as the account `sentinel-worker`, which has no login, its own range of subordinate ids and, on a machine with `/dev/kvm`, that group. Firewalls, sysctls, Docker, sshd and other services are not touched.
 
@@ -268,7 +269,7 @@ On a shared pool the losses have to be of different organizations, so that none 
 
 ## Upgrade
 
-Upgrade the controller first. The page marks workers of another release; on each one run:
+After an [update](upgrades.md#the-workers-follow) of the controller the workers follow by themselves. By hand, which a build of your own needs, upgrade the controller first. The page marks workers of another release; on each one run:
 
 ```sh
 sudo sentinel-worker upgrade

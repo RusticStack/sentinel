@@ -4,9 +4,10 @@
     scripts/verify/install-proof.py packages DIR [--tcg]
     scripts/verify/install-proof.py run DIR [--distro NAME]... [--proxy NAME] [--images REGISTRY] [--only STEP,..] [--tcg]
 
-"packages" builds the packages the proof installs, from the commit that is checked out: DIR/one is this release, DIR/two
+"packages" builds the packages the proof installs, from the commit that is checked out: DIR/one is this release, DIR/next
+the same under a later version, DIR/broken one of a version after that whose migration fails, DIR/two
 the next build of the same version, with a migration more, and DIR/half one whose second migration fails after the first was applied. --tcg
-leaves microVMs out. Where DIR/before holds the packages of an earlier build, "run" installs those and first updates them to DIR/one while
+leaves microVMs out. The step "update" serves DIR/next and DIR/broken as GitHub would, signed with a key it makes. Where DIR/before holds the packages of an earlier build, "run" installs those and first updates them to DIR/one while
 jobs run.
 
 "run" starts a controller's machine and a worker's machine per distribution and takes them through installation, a first
@@ -29,6 +30,7 @@ import argparse
 import contextlib
 import hashlib
 import http.client
+import http.server
 import json
 import os
 import platform
@@ -42,10 +44,12 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import traceback
 import urllib.request
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,6 +74,9 @@ RUN apt-get update && apt-get install --yes --no-install-recommends \\
 NAME = "ci.example.com"
 KVM = 3
 PASSWORD = "correct horse battery staple"
+# Later than any version of the checkout.
+NEXT, BROKEN = "99.0.0", "99.1.0"
+RELEASES = 8088
 
 
 def sh(*command, **options):
@@ -90,20 +97,37 @@ def packages(out: Path, microvm: bool):
     source = out / "source"
     shutil.rmtree(source, ignore_errors=True)
     sh("git", "clone", "--quiet", ROOT, source)
+    fails = "CREATE TABLE proof_too(id INTEGER) STRICT; INSERT INTO missing VALUES (1);"
+    begin = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source, check=True, text=True, capture_output=True).stdout.strip()
+    version(source, NEXT)
+    sh(*build, "--out", out / "next", cwd=source)
+    version(source, BROKEN)
+    change(source, "broken", fails)
+    other_program(source, out / "next", out / "broken", f"sentinel-{BROKEN}-{ARCH}-linux-server")
+    sh("git", "reset", "--quiet", "--hard", begin, cwd=source)
     change(source, "1", "CREATE TABLE proof(id INTEGER PRIMARY KEY) STRICT;")
     sh(*build, "--out", out / "two", cwd=source)
-    change(source, "2", "CREATE TABLE proof_too(id INTEGER) STRICT; INSERT INTO missing VALUES (1);")
-    sh("cargo", "build", "--locked", "--release", "-p", "sentinel", "--features", "server", cwd=source)
-    half = out / "half"
-    shutil.rmtree(half, ignore_errors=True)
-    half.mkdir()
-    name = next((out / "two").glob("*-linux-server.tar.gz")).name.removesuffix(".tar.gz")
-    sh("tar", "-xzf", out / "two" / f"{name}.tar.gz", "-C", half)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", source / "target"))
-    shutil.copy(target / "release/sentinel", half / name / "bin/sentinel")
-    sh("tar", "-czf", half / f"{name}.tar.gz", "-C", half, name)
-    shutil.rmtree(half / name)
+    change(source, "2", fails)
+    other_program(source, out / "two", out / "half")
     print("packages are in", out)
+
+
+def other_program(source: Path, like: Path, to: Path, name=None):
+    """The server package in `like` with the controller that `source` has now."""
+    sh("cargo", "build", "--locked", "--release", "-p", "sentinel", "--features", "server", cwd=source)
+    shutil.rmtree(to, ignore_errors=True)
+    to.mkdir()
+    was = next(like.glob("*-linux-server.tar.gz")).name.removesuffix(".tar.gz")
+    sh("tar", "-xzf", like / f"{was}.tar.gz", "-C", to)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", source / "target"))
+    shutil.copy(target / "release/sentinel", to / was / "bin/sentinel")
+    sh("tar", "-czf", to / f"{name or was}.tar.gz", "-C", to, was)
+    shutil.rmtree(to / was)
+
+
+def version(source: Path, number: str):
+    sh("scripts/release/set-version.sh", number, cwd=source)
+    sh("git", "-c", "user.name=proof", "-c", "user.email=proof@example.invalid", "commit", "--quiet", "--all", "-m", f"proof {number}", cwd=source)
 
 
 def change(source: Path, patch: str, sql: str):
@@ -226,12 +250,12 @@ class Machine:
         command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
         # The host has other work: both machines together move less than 100 MB/s, past its page cache, because throttled
         # data in there holds up everybody's fsync, and their own flushes stay here. A reset loses what the machine had
-        # not written, with or without those. In memory a disk has no direct I/O and holds nobody up.
+        # not written, with or without those. Zeros, which `full` writes by the ten GiB, take no room. In memory a disk has no direct I/O and holds nobody up.
         in_memory = subprocess.run(["stat", "-f", "-c", "%T", self.dir], capture_output=True, text=True, check=True).stdout.strip() == "tmpfs"
         pace = "cache=unsafe" if in_memory else "cache.direct=on,cache.no-flush=on,throttling.bps-total=48000000,throttling.iops-total=2000"
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
-            "-drive", f"file={disk},if=virtio,discard=unmap,{pace}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            "-drive", f"file={disk},if=virtio,discard=unmap,detect-zeroes=unmap,{pace}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
             "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
@@ -345,6 +369,70 @@ class Api:
         return value
 
 
+class Releases:
+    """Answers about releases as api.github.com does (docs.github.com/en/rest/releases/releases), and has their files."""
+
+    def __init__(self, work: Path):
+        self.key, self.work = work / "release.pem", work
+        tool = "/repo/scripts/release/signing-key.sh"
+        sh("bash", tool, "new", self.key, stdout=subprocess.DEVNULL)
+        self.public = subprocess.run(["bash", tool, "public", self.key], check=True, text=True, capture_output=True).stdout.strip()
+        self.release, self.files, self.asked = None, {}, []
+        outer = self
+
+        class Answer(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.asked.append(f"{self.path} {dict(self.headers)}")
+                release, base = outer.release, "/repos/proof/sentinel/releases"
+                name = self.path.rsplit("/", 1)[-1]
+                if release and self.path in (f"{base}/latest", f"{base}/tags/{release['tag_name']}"):
+                    self.answer(json.dumps(release).encode())
+                # A candidate, which a build of a checkout is, asks for all of them.
+                elif self.path.startswith(f"{base}?"):
+                    self.answer(json.dumps([release] if release else []).encode())
+                elif self.path.startswith("/files/") and name in outer.files:
+                    self.answer(outer.files[name])
+                else:
+                    self.send_error(404)
+
+            def answer(self, body):
+                size = body.stat().st_size if isinstance(body, Path) else len(body)
+                self.send_response(200)
+                self.send_header("content-length", str(size))
+                self.end_headers()
+                if isinstance(body, Path):
+                    with body.open("rb") as f:
+                        shutil.copyfileobj(f, self.wfile)
+                else:
+                    self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("0.0.0.0", RELEASES), Answer)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def publish(self, number: str, packages: list[Path]):
+        """A release as release.yml drafts it, two days old."""
+        artifacts = []
+        for package in packages:
+            with package.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+            kind = package.name.removesuffix(".tar.gz").rsplit("-", 1)[-1]
+            artifacts.append({"file": package.name, "kind": kind, "os": "linux", "arch": ARCH, "sha256": digest, "bytes": package.stat().st_size})
+        manifest, signature = self.work / "release-manifest.json", self.work / "release-manifest.sig"
+        manifest.write_text(json.dumps({"schema": "sentinel.release/1", "version": number, "date": time.strftime("%Y-%m-%d", time.gmtime()), "commit": "0" * 40, "artifacts": artifacts, "helpers": []}))
+        sh("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key, "-in", manifest, "-out", signature)
+        encoded = subprocess.run(["base64", "-w0", signature], check=True, capture_output=True).stdout + b"\n"
+        self.files = {package.name: package for package in packages} | {manifest.name: manifest.read_bytes(), manifest.name + ".sig": encoded}
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 86_400))
+        self.release = {
+            "tag_name": f"v{number}", "draft": False, "prerelease": False, "body": "What is new", "published_at": at,
+            "html_url": f"https://github.com/proof/sentinel/releases/tag/v{number}",
+            "assets": [{"name": name, "browser_download_url": f"http://10.0.2.2:{RELEASES}/files/{name}"} for name in self.files],
+        }
+
+
 # --- the proof --------------------------------------------------------------------------------------------------------
 
 
@@ -406,10 +494,11 @@ class Proof:
             both = (self.work, self.record, base)
             self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (7081, 7081)], memory=1536 if self.args.tcg else 2560)
             # A job that names no resources takes 4 GiB, and that of `full` 8.
-            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if not self.args.tcg and (not self.args.only or "full" in self.args.only) else {"memory": 6144}))
+            full = not self.args.tcg and (not self.args.only or "full" in self.args.only)
+            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if full else {"memory": 6144}))
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "selinux", "beside", "stress", "near", "inside", "marked", "together", "journal", "kept", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
+                    for name in ("job", "selinux", "beside", "stress", "near", "inside", "marked", "together", "journal", "kept", "coolify", "network", "microvm", "full", "restart", "reboot", "weekly", "power", "upgrade", "update", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -446,6 +535,17 @@ class Proof:
             # What the distribution does on its first boot ends by itself.
             machine.run("cloud-init status --wait >/dev/null 2>&1", timeout=600 * self.slow)
             say(f"{machine.name} answers {time.monotonic() - machine.started:.0f} s after its start")
+            # The upgrades that a distribution installs by itself, once a day, restart what uses a library they replace.
+            machine.run("sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer dnf-automatic.timer dnf-makecache.timer; sudo systemctl stop unattended-upgrades")
+            machine.ok(f"""sudo tee /usr/local/sbin/disk-wait >/dev/null <<'E'
+{self.DISK_WAIT}E
+sudo tee /etc/systemd/system/disk-wait.service >/dev/null <<'E'
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/disk-wait
+[Install]
+WantedBy=multi-user.target
+E
+sudo systemctl enable --quiet --now disk-wait""")
         self.system = self.server.ok("uname -r; systemctl --version | head -1; ldd --version 2>&1 | head -1; getenforce 2>/dev/null || true; systemd-detect-virt")
         self.show("a fresh machine, systemd as PID 1", self.server.ok("cat /proc/1/comm").strip() == "systemd", self.system)
         self.behind = self.args.proxy.removeprefix("coolify-") if self.args.proxy.startswith("coolify-") else None
@@ -1046,6 +1146,29 @@ $as run --rm --pull never --network none --security-opt label=level:{categories}
                   w.ok(f"sudo ls -lZ {data} {data}/registry-auth"))
         self.wait(running)
 
+    def restart(self):
+        """The controller stops and starts in order while a job runs, as an upgrade of a library makes it."""
+        count = json.dumps("for n in $(seq 60); do echo line $n of 60; sleep 1; done")
+        for kind in self.kinds():
+            run = self.push(self.pipeline(kind, "", count).replace("    steps:", self.SMALL + "    steps:"), f"a restart beside it, {kind}")
+            self.wait(run, ("running",))
+            before = self.retry(lambda: self.beginning(run), 60)
+            began = time.monotonic()
+            self.server.ok("sudo systemctl restart sentinel-server")
+            took = time.monotonic() - began
+            ended = self.wait(run, limit=180)
+            job, lines = ended["jobs"][0], re.findall(r"line (\d+) of 60", self.log(ended))
+            self.show(f"a job goes on while the controller restarts, and no line of it is lost, {kind}",
+                      ended["state"] == "passed" and lines == [str(n) for n in range(1, 61)] and job["attempt"] == before["attempt"],
+                      f"restarted in {took:.0f} s; {ended['state']}; {len(lines)} lines, {len(set(lines))} different; the same attempt: {job['attempt'] == before['attempt']}")
+
+    def beginning(self, run: str):
+        """The job of a run that has written its first lines and has more to write."""
+        seen = self.api.call("GET", f"/api/v1/runs/{run}")
+        if seen["jobs"][0]["state"] != "running" or "line 3 of" not in self.log(seen):
+            raise Failed(f"{run} is {seen['state']} and has not written yet")
+        return seen["jobs"][0]
+
     def reboot(self):
         s, w = self.server, self.worker
         finished = self.quick()
@@ -1181,6 +1304,9 @@ $as run --rm --pull never --network none --security-opt label=level:{categories}
             # One that the disk had before that stays. Podman makes the short link of a layer again when it is missing.
             older = not state["containers"] and state["links"] <= state["layers"] < first["layers"]
             self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or older), f"{facts}; with the jobs {busy}; after the start {state}")
+            if not same:
+                told = w.run("sudo journalctl -b --no-pager -o cat -u sentinel-worker | grep unwritten_images_removed")[1]
+                self.show(f"round {n}: the worker names the images it removed", "/busybox@sha256:" in told, told)
         ran = self.wait(self.push(pinned("echo it ran"), "after the last round"))
         self.show("a job after that", ran["state"] == "passed", self.ended(ran))
 
@@ -1483,6 +1609,9 @@ for group, most in seen.items():
     print("MiB at most in", group.rsplit("/", 1)[-1][:24], most)
 """
 
+    # In GiB. One cache may take a twentieth of the worker's disk, and the file system itself needs some of that.
+    FULL_CACHE = 7
+
     def full(self):
         """A guest whose memory is all in use while a step writes many times as much, on a slow disk."""
         w = self.worker
@@ -1669,6 +1798,33 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
         self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "350000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
 
+    # Since the start of the machine: when each second's write of 4 KiB was on its disk, and how long that took.
+    DISK_WAIT = """import os, time
+disk = os.open("/var/tmp/disk-wait", os.O_WRONLY | os.O_CREAT)
+with open("/run/disk-wait", "w", buffering=1) as told:
+    while True:
+        began = time.monotonic()
+        os.pwrite(disk, os.urandom(4096), 0)
+        os.fsync(disk)
+        told.write(f"{time.time():.0f} {time.monotonic() - began:.1f}\\n")
+        time.sleep(1)
+"""
+
+    def held_up(self, line: str) -> str | None:
+        """How long the disks of these machines, which have a limit, held a write when the line was written, if that is what it is about."""
+        late = {"write outcome unknown": 10, "write_ambiguous": 10, "peer stopped answering": 15}
+        wait, at = next((s for text, s in late.items() if text in line), None), re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", line)
+        if not wait or not at:
+            return None
+        at = datetime.fromisoformat(at[0] + "+00:00").timestamp()
+        for m in (self.server, self.worker):
+            for told in m.run("cat /run/disk-wait", quiet=True)[1].splitlines():
+                end, took = (float(n) for n in told.split())
+                # The write began before the one that gave up did, or while it waited.
+                if took >= wait / 2 and end - took < at < end + wait:
+                    return f"the disk of {m.name} held a write for {took} s then"
+        return None
+
     def kept(self):
         """The space of the worker's file system stays reserved, and what was lost comes back below a file system in use."""
         w, data = self.worker, "/var/lib/sentinel-worker"
@@ -1719,14 +1875,16 @@ done"""
         """What both machines write by themselves, for a reader to judge."""
         time.sleep(self.args.idle * 60)
         for m in (self.server, self.worker):
-            text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
+            text = m.ok("sudo journalctl -b --no-pager -o short-iso")
             (self.record / f"{m.name}.journal").write_text(text)
             loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -vE 'setup_required|cache_costly_hit' | tail -30; "
                          # The caches of these jobs save no work, and the worker is right to say so.
                          "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30; "
                          # Intended until somebody has set the controller up, and not after that.
                          f"sudo journalctl -b --no-pager -o short-iso --since @{self.set_up} -u 'sentinel*' | grep setup_required")[1]
-            self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
+            lines = [line for line in loud.splitlines() if line.strip() and line != "-- No entries --"]
+            told = [f"{line} ({self.held_up(line) or 'nothing explains it'})" for line in lines]
+            self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning but of a disk that stood still", not any("nothing explains it" in line for line in told), "; ".join(told) or "none")
 
     # "keep" copies the database, "compare" counts what the copy has and the database does not: nothing of these may go.
     DATABASE = """import contextlib, json, os, sqlite3, sys
@@ -1920,6 +2078,126 @@ print(json.dumps(seen))
         text = self.worker.ok("sudo sentinel-worker rollback")
         ran = self.quick()
         self.show("a job after the rollback of both", ran["state"] == "passed", f"{text}; {self.ended(ran)}")
+
+    def updates(self) -> dict:
+        return self.api.call("GET", "/api/v1/admin/updates")
+
+    def until(self, what: str, good, limit: int) -> dict:
+        """What the page of updates says once `good` is so. The controller starts again in between."""
+        seen = None
+
+        def look():
+            nonlocal seen
+            seen = self.updates()
+            if not good(seen):
+                raise Failed(what)
+            return seen
+
+        try:
+            return self.retry(look, limit)
+        except Exception as error:
+            raise Failed(f"{what}: {error}; {json.dumps(seen)[:2500]}; {self.server.run('sudo journalctl --no-pager -n 40 -u sentinel-update')[1][-2500:]}; "
+                         f"{self.worker.run('sudo journalctl --no-pager -n 40 -u sentinel-worker-update')[1][-1500:]}") from error
+
+    def update(self):
+        a, s, w = self.api, self.server, self.worker
+        for machine, unit in ((s, "sentinel-update.path"), (w, "sentinel-worker-update.path")):
+            state = machine.ok(f"systemctl show {unit} -p ActiveState,UnitFileState")
+            self.show(f"{unit} waits for a request", "ActiveState=active" in state and "UnitFileState=enabled" in state, state)
+        releases = Releases(self.work)
+        origin = f"repository = 'proof/sentinel'\napi = 'http://10.0.2.2:{RELEASES}'\nkey = '{releases.public}'\n"
+        s.ok("sudo tee /etc/sentinel/update.toml >/dev/null && sudo chmod 0644 /etc/sentinel/update.toml", origin)
+        w.ok("sudo tee /etc/sentinel-worker/update.toml >/dev/null", origin)
+        kept, one = self.quick()["id"], self.release()
+        w.ok("sudo mkdir -p /var/lib/sentinel-worker/microvm/windows && sudo touch /var/lib/sentinel-worker/microvm/windows/proof")
+        image = w.ok("sudo stat -c '%i %Y %Z' /var/lib/sentinel-worker/microvm/windows/proof")
+
+        def confirmed(number):
+            return {"proof": {"confirm": number, "password": PASSWORD}}
+
+        def found(number):
+            # A look is refused for a minute after the one before.
+            def look():
+                a.call("POST", "/api/v1/admin/updates/check", {})
+                if (self.updates()["newest"] or {}).get("version") != number:
+                    raise Failed(f"{number} was not found")
+            return self.retry(look, 120)
+
+        a.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+        a.call("PATCH", "/api/v1/admin/settings", {"updates": {"mode": "off"}})
+        answer = a.call("POST", "/api/v1/admin/updates/check", {}, want=None)
+        asked = len(releases.asked)
+        time.sleep(20)
+        self.show("switched off, nothing asks for releases", len(releases.asked) == asked and "off" in json.dumps(answer), f"{answer}; asked {releases.asked}")
+        a.call("PATCH", "/api/v1/admin/settings", {"updates": {"mode": "tell"}})
+
+        server, worker = (next((Path("/data") / "next").glob(f"*-linux-{kind}.tar.gz")) for kind in ("server", "worker"))
+        releases.publish(NEXT, [server, worker])
+        bad = self.work / server.name
+        shutil.copy(server, bad)
+        with bad.open("r+b") as f:
+            f.seek(-100, os.SEEK_END)
+            byte = f.read(1)
+            f.seek(-100, os.SEEK_END)
+            f.write(bytes([byte[0] ^ 1]))
+        releases.files[server.name] = bad
+        found(NEXT)
+        a.call("POST", "/api/v1/admin/updates/now", confirmed("sentinel"), want=range(400, 500))
+        a.call("POST", "/api/v1/admin/updates/now", confirmed(NEXT))
+        last = self.until("the refusal", lambda u: u["last"] and u["last"]["version"] == NEXT and not u["running"], 300)["last"]
+        self.show("a package that was tampered with is refused", last["phase"] == "refused" and "digest" in last["message"] and self.release() == one, f"{last}; now {self.release()}")
+
+        # A file that names more than a version, as a controller that somebody took over could leave it.
+        s.ok("sudo runuser -u sentinel-server -- sh -c 'ln -s /etc/shadow /var/lib/sentinel/update-request'")
+        self.retry(lambda: s.ok("! sudo test -L /var/lib/sentinel/update-request"), 60)
+        text = s.ok("sudo journalctl --no-pager -n 20 -u sentinel-update")
+        self.show("a link in place of a request is taken away unread", self.release() == one and "root:" not in text, text)
+        s.ok("sudo systemctl reset-failed sentinel-update.service || true")
+
+        releases.files[server.name] = server
+        job = self.push(self.pipeline("container", "", "echo begun; sleep 120; echo went on").replace("    steps:", self.SMALL + "    steps:"), "a job beside the update")
+        self.wait(job, states=("running",), limit=120)
+        attempt = a.call("GET", f"/api/v1/runs/{job}")["jobs"][0]["attempt"]
+        a.call("POST", "/api/v1/admin/updates/now", confirmed(NEXT))
+        now = self.until("the new controller", lambda u: u["installed"] == NEXT and u["last"] and u["last"]["phase"] == "done", 900)
+        state = a.call("GET", f"/api/v1/runs/{job}")["state"]
+        self.show("the controller updates itself from the page's request", self.release().startswith(NEXT) and self.intact(kept) and now["workers_follow"], f"{one} -> {self.release()}; the job was {state}")
+        ran = self.wait(job)
+        self.show("a job that ran meanwhile goes on", ran["state"] == "passed" and ran["jobs"][0]["attempt"] == attempt, self.ended(ran))
+        self.services()
+        now = self.until("the worker", lambda u: all(each["state"] == "current" and each["connected"] for each in u["workers"]), 1500)
+        linked = w.ok("readlink /opt/sentinel-worker/current").strip().rsplit("/", 1)[-1]
+        self.show("the worker follows by itself", linked.startswith(NEXT), f"now {linked}; {now['workers']}")
+        ran = self.quick()
+        self.show("and takes jobs again", ran["state"] == "passed", self.ended(ran))
+        after = w.ok("sudo stat -c '%i %Y %Z' /var/lib/sentinel-worker/microvm/windows/proof; sudo rm /var/lib/sentinel-worker/microvm/windows/proof")
+        self.show("the directory of Windows images is as it was", after == image, f"{image} {after}")
+
+        two = self.release()
+        releases.publish(BROKEN, [next((Path("/data") / "broken").glob("*-linux-server.tar.gz")), worker])
+        found(BROKEN)
+        a.call("POST", "/api/v1/admin/updates/now", confirmed(BROKEN))
+        last = self.until("the way back", lambda u: u["last"] and u["last"]["version"] == BROKEN and not u["running"], 900)["last"]
+        self.show("a release that does not come up is taken back", last["phase"] == "failed" and self.release() == two and self.intact(kept), f"{last}; now {self.release()}, schema {self.schema()}")
+        a.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+        a.call("PATCH", "/api/v1/admin/settings", {"updates": {"mode": "auto", "from_hour": 0, "to_hour": 0}})
+        found(BROKEN)
+        time.sleep(90)
+        now = self.updates()
+        self.show("and is not tried again by itself", now["last"] == last and not now["running"] and now["newest"]["avoided"], f"{now['last']}; {now['newest']}")
+        code, text = s.run("sudo sentinel server update --check")
+        self.show("the command says what there is", code == 0 and BROKEN in text, text)
+        code, text = s.run("sudo sentinel server update --version 0.0.1")
+        self.show("nothing older is installed, whoever asks", code == 2 and "older" in text and self.release() == two, text)
+        ran = self.quick()
+        self.show("a job after all that", ran["state"] == "passed", self.ended(ran))
+        told = [asked for asked in releases.asked if any(word in asked.lower() for word in ("authorization", "cookie", NAME))]
+        self.show("what GitHub was asked says nothing about who asks", not told, told or releases.asked[0])
+        s.ok("sudo rm /etc/sentinel/update.toml")
+        w.ok("sudo rm /etc/sentinel-worker/update.toml")
+        releases.server.shutdown()
+        denied = s.run("sudo journalctl -k --no-pager | grep -iE 'avc: +denied|type=1326|apparmor=\"DENIED\"' | grep -E 'sentinel' | tail -5")[1] + w.run("sudo journalctl -k --no-pager | grep -iE 'avc: +denied|type=1326' | grep -E 'sentinel' | tail -5")[1]
+        self.show("the kernel refused the updaters nothing", not denied.strip(), denied or "no denial in the kernel's log")
 
     def left(self, machine: Machine) -> list[str]:
         """What is there now and was not before, and the reverse."""

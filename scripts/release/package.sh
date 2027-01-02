@@ -229,12 +229,14 @@ assemble() {
   [ -d "$out" ] || die "$out does not exist"
   embed_agent
   embed_workers
-  local commit file base rest first=1 sha bytes kind os a
+  local commit date file base rest first=1 sha bytes kind os a
   commit=$(git -C "$root" rev-parse HEAD)
+  # Of the commit and not of the clock: the same commit makes the same manifest.
+  date=$(TZ=UTC git -C "$root" show -s --format=%cd --date=format-local:%Y-%m-%d HEAD)
   (cd "$out" && ls -1 | grep -E '^sentinel-.*\.(tar\.gz|zip)$' | LC_ALL=C sort | xargs sha256sum -- >SHA256SUMS) \
     || die "no release archives in $out"
   {
-    printf '{\n  "schema": "sentinel.release/1",\n  "version": "%s",\n  "commit": "%s",\n  "artifacts": [' "$version" "$commit"
+    printf '{\n  "schema": "sentinel.release/1",\n  "version": "%s",\n  "date": "%s",\n  "commit": "%s",\n  "artifacts": [' "$version" "$date" "$commit"
     while read -r sha file; do
       file=${file#\*}
       base=${file%.tar.gz}; base=${base%.zip}

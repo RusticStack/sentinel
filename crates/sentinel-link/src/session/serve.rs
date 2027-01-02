@@ -150,6 +150,8 @@ pub trait SessionHandler: Send + Sync {
     }
     /// What the worker says of its Windows image.
     fn windows_image(&self, _worker: WorkerId, _image: sentinel_protocol::windows::Image) {}
+    /// The worker's update ended without the new release.
+    fn update_ended(&self, _worker: WorkerId, _ended: sentinel_protocol::update::Ended) {}
     /// A message that says how far the attempt is has arrived, and waits to be handled.
     fn arrived(&self, _attempt: AttemptId) {}
     /// It has been handled, or never will be.
@@ -986,6 +988,15 @@ fn serve_connection(
                     return Err(Error::Protocol("windows image"));
                 }
                 handler.windows_image(worker, image);
+            }
+            ClientMessage::UpdateEnded(ended) => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                if ended.reason.len() > sentinel_protocol::update::MAX_MESSAGE_BYTES {
+                    return Err(Error::Protocol("update"));
+                }
+                handler.update_ended(worker, ended);
             }
             ClientMessage::Transport(stats) => {
                 if !control {

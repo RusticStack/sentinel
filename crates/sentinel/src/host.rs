@@ -31,6 +31,8 @@ pub struct Product {
     pub accounts: &'static [&'static str],
     /// In the order they start.
     pub services: &'static [&'static str],
+    /// The units that update it, the one that waits for a request last. An update runs in them, so an upgrade stops none.
+    pub helpers: &'static [&'static str],
     /// How an operator calls its installer.
     pub installer: &'static str,
 }
@@ -58,10 +60,12 @@ impl Failure {
         }
     }
 
-    /// The worker is installed and stays, but cannot take jobs yet.
+    pub const NOT_READY: u8 = 4;
+
+    /// It is installed and stays, but cannot do all of its work yet.
     pub fn not_ready(message: impl Into<String>) -> Self {
         Self {
-            code: 4,
+            code: Self::NOT_READY,
             message: message.into(),
         }
     }
@@ -83,14 +87,20 @@ pub fn claim(layout: &Layout, host: &dyn Host, alone: bool) -> Result<Option<fs:
     // What is installed is for every account to read and run; the few private files are given their mode explicitly.
     // SAFETY: `umask` has no preconditions and cannot fail.
     unsafe { libc::umask(0o022) };
+    let lock = if alone { lock(layout)? } else { None };
+    let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Release));
+    Ok(lock)
+}
+
+/// Nobody else installs, upgrades or removes this product until the file is closed.
+pub fn lock(layout: &Layout) -> Result<Option<fs::File>> {
     // The directory exists on every machine this can work on, so nothing is left behind.
-    let lock = alone.then(|| fs::File::open(&layout.units).ok()).flatten();
+    let lock = fs::File::open(&layout.units).ok();
     if let Some(Err(fs::TryLockError::WouldBlock)) = lock.as_ref().map(fs::File::try_lock) {
         return Err(Failure::refused(
             "another run of the installer is not finished",
         ));
     }
-    let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Release));
     Ok(lock)
 }
 
@@ -133,6 +143,12 @@ impl Layout {
 
     pub fn unit(&self, service: &str) -> PathBuf {
         self.units.join(service)
+    }
+
+    /// Where root writes how updates went, for the service to read.
+    pub fn updates(&self) -> PathBuf {
+        self.data
+            .with_file_name(format!("{}-update", self.product.name))
     }
 
     pub fn state(&self) -> PathBuf {
@@ -242,7 +258,9 @@ pub fn leftovers(layout: &Layout, host: &mut dyn Host, adopts: bool) -> Result<V
         layout.conf.clone(),
         layout.command.clone(),
     ];
-    paths.extend(layout.product.services.iter().map(|s| layout.unit(s)));
+    let units = layout.product.services.iter().chain(layout.product.helpers);
+    paths.extend(units.map(|unit| layout.unit(unit)));
+    paths.push(layout.updates());
     if !adopts {
         paths.push(layout.data.clone());
         #[cfg(feature = "worker")]
@@ -352,6 +370,8 @@ pub trait Host {
     fn is_root(&self) -> bool;
     fn run(&mut self, command: &[&str]) -> Ran;
     fn pause(&mut self, wait: Duration);
+    /// Whether a process of this program is at work, whoever started it.
+    fn running(&mut self, program: &str) -> bool;
     /// Whether the operator wants the run to end.
     fn interrupted(&self) -> bool;
     /// Whether nobody listens at an address of this machine.
@@ -396,6 +416,20 @@ impl Host for System {
 
     fn pause(&mut self, wait: Duration) {
         thread::sleep(wait);
+    }
+
+    fn running(&mut self, program: &str) -> bool {
+        // A process that has ended and that nobody has waited for is listed too, as a zombie.
+        let works = |stat: &str| {
+            stat.split_once('(')
+                .and_then(|(_, rest)| rest.rsplit_once(") "))
+                .is_some_and(|(name, state)| name == program && !state.starts_with(['Z', 'X']))
+        };
+        fs::read_dir("/proc").is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                fs::read_to_string(entry.path().join("stat")).is_ok_and(|stat| works(&stat))
+            })
+        })
     }
 
     fn interrupted(&self) -> bool {
@@ -447,6 +481,8 @@ pub mod testing {
         pub taken: Vec<u16>,
         /// The command with this number fails.
         pub fail_at: Option<usize>,
+        /// At the command with this number the machine goes off: nothing of ours runs any more.
+        pub dies_at: Option<usize>,
     }
 
     impl Fake {
@@ -466,6 +502,9 @@ pub mod testing {
         }
         fn run(&mut self, command: &[&str]) -> Ran {
             let line = command.join(" ");
+            if self.dies_at == Some(self.ran.len()) {
+                std::panic::resume_unwind(Box::new("the machine went off"));
+            }
             if self.fail_at == Some(self.ran.len()) {
                 self.ran.push(line);
                 return Ran {
@@ -482,6 +521,9 @@ pub mod testing {
             Ran { ok, out }
         }
         fn pause(&mut self, _: Duration) {}
+        fn running(&mut self, _: &str) -> bool {
+            false
+        }
         fn interrupted(&self) -> bool {
             self.interrupt_after.is_some_and(|n| self.ran.len() >= n)
         }

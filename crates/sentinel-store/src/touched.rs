@@ -91,6 +91,9 @@ const HELD_OFF: &str = "(SELECT CASE WHEN p.owner_tenant_id IS NOT NULL AND NOT 
 /// Its one kind is nobody's to see: it only makes the scope one that changed.
 const ASK_AGAIN: &str = "2, 128, NULL";
 
+/// Platform administrators alone hear of updates.
+const UPDATES: &str = "3, 4, NULL";
+
 const fn rule(table: &'static str, on: On, told: &'static str) -> Rule {
     Rule { table, on, told }
 }
@@ -236,6 +239,23 @@ const RULES: &[Rule] = &[
         ASK_AGAIN,
     ),
     rule("oauth_access_tokens", On::Delete, ASK_AGAIN),
+    rule("updates", On::Insert, UPDATES),
+    rule(
+        "updates",
+        On::Update(&[
+            "found",
+            "checked_ms",
+            "check_error",
+            "look",
+            "version",
+            "status",
+            "workers_asked",
+        ]),
+        UPDATES,
+    ),
+    rule("worker_updates", On::Insert, UPDATES),
+    rule("worker_updates", On::Delete, UPDATES),
+    rule("worker_updates", On::Update(&["state", "detail"]), UPDATES),
 ];
 
 fn trigger(index: usize, rule: &Rule) -> String {

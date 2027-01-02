@@ -152,10 +152,44 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The only job with the key releases are signed with, and a reviewer lets it begin (docs/releasing.md). Nobody else's code
+  # runs beside the key: no action, not even of GitHub's, nothing that was built, and only a script of the tagged commit.
+  sign:
+    name: signature
+    environment: release
+    needs: [check, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read # downloads the release this run has built
+      contents: read
+    outputs:
+      signature: ${{ steps.sign.outputs.signature }}
+    steps:
+      - name: get the tagged commit, and the release that was made of it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          git init --quiet .
+          git fetch --quiet --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --quiet FETCH_HEAD
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release --dir dist
+          python3 -I scripts/release/verify-manifest.py dist/release-manifest.json --dir dist --pins scripts/release/pins.env
+          made=$(jq -r '"v" + .version + " " + .commit' dist/release-manifest.json)
+          [ "$made" = "$GITHUB_REF_NAME $GITHUB_SHA" ] || { echo "::error::the manifest is of $made"; exit 1; }
+      - name: sign the manifest
+        id: sign
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          signature=$(scripts/release/sign.sh dist/release-manifest.json crates/sentinel/src/update/keys.txt)
+          echo "signature=$signature" >>"$GITHUB_OUTPUT"
+
   images:
     name: runner images (${{ matrix.arch }})
     # They are public as soon as they are pushed, so everything else has to be right by then.
-    needs: [check, assemble]
+    needs: [check, sign]
     strategy:
       matrix:
         # Only x86_64 workers have microVMs, which the guest image is for.
@@ -201,7 +235,7 @@ jobs:
   # The only job that can write to the repository. It has no checkout and runs nothing that was built.
   draft:
     name: draft
-    needs: [check, assemble, images]
+    needs: [check, assemble, sign, images]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -221,6 +255,12 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
+      - name: put the signature beside the manifest
+        env:
+          SIGNATURE: ${{ needs.sign.outputs.signature }}
+        run: |
+          [ -n "$SIGNATURE" ] || { echo "::error::there is no signature"; exit 1; }
+          printf '%s\n' "$SIGNATURE" >dist/release-manifest.json.sig
       - name: draft the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -239,4 +279,4 @@ jobs:
           kind=
           case $GITHUB_REF_NAME in *-*) kind=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag $kind --title "Sentinel ${GITHUB_REF_NAME#v}" \
-            --notes-file NOTES.md SHA256SUMS release-manifest.json sentinel-*
+            --notes-file NOTES.md SHA256SUMS release-manifest.json release-manifest.json.sig sentinel-*

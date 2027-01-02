@@ -54,12 +54,13 @@ mod setup;
 mod shorter;
 mod start;
 mod summaries;
+pub mod updates;
 mod uploads;
 mod views;
 mod waiting;
 mod waits;
 mod webhooks;
-mod windows;
+pub mod windows;
 mod worker_enrollment;
 
 pub(crate) use admin::prove;
@@ -465,6 +466,9 @@ pub(crate) fn route(
         return reply;
     }
     if let Some(reply) = windows::route(state, request, method, &parts) {
+        return reply;
+    }
+    if let Some(reply) = updates::route(state, request, method, &parts) {
         return reply;
     }
     if let Some(reply) = shorter::route(state, request, method, &parts, query) {

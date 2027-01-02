@@ -798,6 +798,13 @@ impl Watch {
     }
 }
 
+/// What updates the program on this machine: not the worker, which has no right to.
+pub trait Updater: Send + Sync {
+    fn ask(&self, request: sentinel_protocol::update::Request);
+    /// How the last update ended, if not with the new release. Asked with every heartbeat.
+    fn ended(&self) -> Option<sentinel_protocol::update::Ended>;
+}
+
 /// How far the activation of the Windows image is that the controller asked for last.
 #[derive(Default)]
 struct Activation {
@@ -833,6 +840,7 @@ pub struct Inner {
     /// When the Windows image was last looked at, and why it takes no jobs.
     windows_seen: Mutex<Option<(Instant, std::result::Result<(), String>)>>,
     activation: Mutex<Activation>,
+    updater: std::sync::OnceLock<Box<dyn Updater>>,
     /// The memory of an image build on this machine, as it was when the image was last looked at.
     image_build: std::sync::atomic::AtomicU64,
     /// What this worker states about runner mode, set once at start (no image: no runners at all).
@@ -992,6 +1000,10 @@ impl Default for StorageBudgets {
 }
 
 impl Executor {
+    pub fn set_updater(&self, updater: Box<dyn Updater>) {
+        let _ = self.updater.set(updater);
+    }
+
     /// Starts the executor. A runtime that does not answer, or a leftover that cannot be removed, does not fail
     /// it: the executor then exists without being ready, takes no work and keeps trying.
     pub fn start(
@@ -1129,6 +1141,7 @@ impl Executor {
             refusal_noted: Mutex::new(None),
             windows_seen: Mutex::new(None),
             activation: Mutex::default(),
+            updater: std::sync::OnceLock::new(),
             image_build: std::sync::atomic::AtomicU64::new(0),
             runner_policy: std::sync::OnceLock::new(),
             runner_waits: AtomicBool::new(false),
@@ -2948,6 +2961,16 @@ impl LinkExecutor for Executor {
             Some((_, Err(_))) => Capabilities::OS_WINDOWS,
             _ => Capabilities(0),
         }
+    }
+
+    fn update(&self, request: sentinel_protocol::update::Request) {
+        if let Some(updater) = self.updater.get() {
+            updater.ask(request);
+        }
+    }
+
+    fn update_ended(&self) -> Option<sentinel_protocol::update::Ended> {
+        self.updater.get()?.ended()
     }
 
     fn windows_image(&self) -> Option<sentinel_protocol::windows::Image> {

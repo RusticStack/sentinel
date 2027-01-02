@@ -1,7 +1,7 @@
 import { FAILED, runId, world } from "../fake/data.ts";
 import { office } from "../fake/office.ts";
 import { audit } from "./audit.ts";
-import { expect, test } from "./base.ts";
+import { expect, listening, test } from "./base.ts";
 
 const heading = "main h1, main h2";
 
@@ -62,6 +62,7 @@ test("a scheduled run that fails is called that, and leads to that run", async (
   await expect(words).toHaveAttribute("href", /^\/runs\/run_u\d+$/);
   await page.goto("/");
   const needs = page.getByRole("list", { name: "Needs you" });
+  await listening(page, '[aria-label="Needs you"] > li > button');
   await page.getByRole("button", { name: /^\d+ more$/ }).click();
   await expect(needs.getByRole("listitem").filter({ hasText: "the scheduled run timed out" }).first().getByRole("link").first()).toHaveAttribute("href", /^\/runs\/run_u\d+$/);
 });

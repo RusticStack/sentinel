@@ -1328,6 +1328,35 @@ fn takes_a_backup(scheduler: &Arc<backup::Scheduler>) -> bool {
 }
 
 #[test]
+fn a_backup_of_the_schedule_does_not_begin_while_an_update_is_open() {
+    use sentinel_protocol::update::{Phase, Status};
+    let f = fixture();
+    let say = |phase| {
+        let status = Status {
+            request: None,
+            version: "1.1.0".parse().unwrap(),
+            phase,
+            started_ms: 1,
+            at_ms: 1,
+            message: String::new(),
+            avoid: None,
+        };
+        f.store
+            .writer()
+            .write(move |tx| sentinel_store::updates::said(tx, &status))
+            .unwrap();
+    };
+    say(Phase::Installing);
+    let second = Duration::from_secs(1);
+    assert!(
+        !takes_a_backup_within(&scheduler(&f), second),
+        "the update stops the controller, and the backup with it"
+    );
+    say(Phase::Done);
+    assert!(takes_a_backup(&scheduler(&f)));
+}
+
+#[test]
 fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_one() {
     let f = fixture();
     f.backup();

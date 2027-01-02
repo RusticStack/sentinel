@@ -131,7 +131,7 @@ if [ -n "$dist" ]; then
 else skip manifest "no --dist (the package.sh assemble output)"; fi
 
 if [ -n "$server_pkg" ] && [ -n "$worker_pkg" ] && [ "$(id -u)" != 0 ]; then
-  run_stage install-units plain sh -c "scripts/release/check-server-unit.sh '$server_pkg/bin/sentinel' && scripts/release/check-worker-unit.sh '$worker_pkg/bin/sentinel'"
+  run_stage install-units plain sh -c "scripts/release/check-server-unit.sh '$server_pkg/bin/sentinel' && scripts/release/check-worker-unit.sh '$worker_pkg/bin/sentinel' && scripts/release/check-update-units.sh"
 else skip install-units "needs --server-pkg, --worker-pkg and an unprivileged account"; fi
 
 if [ -n "$server_pkg" ] && [ -n "$worker_pkg" ] && [ $podman_ok = 1 ] && command -v unshare >/dev/null && unshare -rn true 2>/dev/null; then

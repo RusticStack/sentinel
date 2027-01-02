@@ -430,6 +430,11 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "deleted_ms",
         ],
     ),
+    ("updates", &["id", "etag", "number", "asked_ms", "asked_by"]),
+    (
+        "worker_updates",
+        &["worker_id", "version", "since_ms", "drained"],
+    ),
 ];
 
 struct Fx {

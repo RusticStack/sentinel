@@ -50,6 +50,7 @@ use sentinel_store::{Store, logs::LogStore, objects::Objects};
 
 pub use github_app::{GithubAppSetup, OnActivate, put_in_force};
 pub use oauth::limit::TrustedProxy;
+pub use routes::updates::{Updater, shown as updates_shown};
 pub use worker_setup::{
     Problem as WorkerSetupProblem, Settings as WorkerSetupSettings, WorkerSetup, archive_name,
 };
@@ -137,6 +138,8 @@ pub struct Options {
     pub sources: Option<Sources>,
     /// Where the process keeps its last warnings and errors.
     pub service_log: Option<Arc<ServiceLog>>,
+    /// What the machine has to update itself with.
+    pub updater: Option<Updater>,
 }
 
 /// The intake's reader of source files, with the policy and the credentials it fetches a pipeline with.
@@ -205,6 +208,7 @@ impl Drop for Share {
 pub(crate) struct State {
     pub mail: Option<Arc<sentinel_mail::Resend>>,
     pub worker_setup: Option<Arc<WorkerSetup>>,
+    pub updater: Option<Updater>,
     pub worker_downloads: Arc<AtomicUsize>,
     pub setup_mail: Outbound,
     pub setup_closed: AtomicBool,
@@ -412,6 +416,7 @@ impl Server {
         let state = Arc::new(State {
             mail: options.mail,
             worker_setup: options.worker_setup,
+            updater: options.updater,
             worker_downloads: Arc::default(),
             setup_mail: Outbound::default(),
             setup_closed: AtomicBool::new(false),

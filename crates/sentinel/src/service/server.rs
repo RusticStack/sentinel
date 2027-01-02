@@ -12,6 +12,7 @@ use super::{
     lanes::{self, GithubSlot},
     maintenance::Maintenance,
     supervisor::{self, Part, Supervisor},
+    updates,
 };
 use crate::{
     admin::socket::{Listener, Live},
@@ -23,6 +24,8 @@ use crate::{
 const STOP_LIMIT: Duration = Duration::from_secs(15);
 const SESSIONS_LIMIT: Duration = Duration::from_secs(2);
 const STORE_LIMIT: Duration = Duration::from_secs(10);
+/// An upgrade that somebody started by hand may still take this release back, which it does sooner than this.
+const FOLLOW_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// A configuration whose every file was read and accepted. Nothing was changed for it.
 pub struct Checked {
@@ -303,6 +306,20 @@ fn start(
         controller.local_addr(),
         fingerprint,
     );
+    let (places, signed) = (
+        updates::Places::installed(data_dir),
+        updates::signed(&workers),
+    );
+    let updater = sentinel_api::Updater {
+        able: places.unit.exists(),
+        command: updates::command(),
+        signed: signed.is_some(),
+        clock: updates::clock,
+    };
+    if let Some(version) = signed {
+        controller.set_release(version, FOLLOW_AFTER);
+    }
+    let updates = updates::start(Arc::clone(&store), Arc::clone(&objects), places);
     for problem in workers.problems() {
         tracing::warn!(
             event = "worker_enrollment_unavailable",
@@ -340,6 +357,7 @@ fn start(
             outcomes_every: None,
             sources: Some(sentinel_api::Sources(resolver)),
             service_log: Some(log),
+            updater: Some(updater),
         },
     )
     .map_err(|error| Error::runtime(format!("cannot start the API: {error}")))?;
@@ -368,6 +386,7 @@ fn start(
             drop(slot.lock().unwrap_or_else(|p| p.into_inner()).take());
         }),
         Part::new("maintenance", move || maintenance.stop()),
+        Part::held("updates", updates),
     ]);
     store.starting(false);
     Ok(Running { parts, store })

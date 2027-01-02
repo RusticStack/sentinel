@@ -263,6 +263,43 @@ pub enum AdminCommand {
     Storage(StorageArgs),
     /// The product key for the Windows images of this deployment
     Windows(WindowsArgs),
+    /// New releases of Sentinel: which one there is, when it is installed, and installing it now
+    Updates(UpdatesArgs),
+}
+
+#[derive(Args)]
+pub struct UpdatesArgs {
+    #[command(subcommand)]
+    pub command: UpdatesCommand,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum UpdatesMode {
+    /// Ask nobody and install nothing
+    Off,
+    /// Look for a release and say so
+    Tell,
+    /// Install a release that is a day old, in the hours of the window
+    Auto,
+}
+
+#[derive(Subcommand)]
+pub enum UpdatesCommand {
+    /// What is installed, the newest release, how the last update went, and how far the workers are
+    Show,
+    /// When a release is installed
+    Mode {
+        mode: UpdatesMode,
+        /// The hours of `auto` in the time of the controller's machine, for example 2-5; the same hour twice is the whole day
+        #[arg(long, value_name = "FROM-TO")]
+        hours: Option<String>,
+    },
+    /// Install the newest release now. Jobs go on
+    Now,
+    /// Look for a release now
+    Check,
+    /// Update the workers now, one after another, also one that failed before
+    Workers,
 }
 
 #[derive(Args)]
@@ -1084,6 +1121,8 @@ pub enum ServerHostCommand {
     Install(ServerInstallArgs),
     /// Switch to the release this program came with. Run it from the unpacked new package
     Upgrade,
+    /// Download the newest release, check its signature, and upgrade to it
+    Update(UpdateArgs),
     /// Switch back to the release before the last upgrade
     Rollback(RollbackArgs),
     /// Remove the services, files and accounts from this machine
@@ -1107,6 +1146,26 @@ pub struct ServerInstallArgs {
     /// Install what is missing with the distribution's package manager
     #[arg(long)]
     pub with_packages: bool,
+}
+
+#[derive(Args)]
+#[command(disable_version_flag = true)]
+pub struct UpdateArgs {
+    /// This release instead of the newest, for example 1.2.3. It has to be newer than what is installed
+    #[arg(long, value_name = "VERSION", value_parser = version)]
+    pub version: Option<sentinel_protocol::update::Version>,
+
+    /// Say what would be installed, and change nothing
+    #[arg(long)]
+    pub check: bool,
+
+    /// Do what the controller asked for; its systemd unit runs this
+    #[arg(long, hide = true, conflicts_with_all = ["version", "check"])]
+    pub asked: bool,
+}
+
+fn version(text: &str) -> Result<sentinel_protocol::update::Version, &'static str> {
+    text.parse()
 }
 
 #[derive(Args)]
@@ -1286,6 +1345,10 @@ pub struct UpgradeArgs {
     /// An unpacked worker archive to use instead of downloading the controller's
     #[arg(long, value_name = "DIR")]
     pub source: Option<PathBuf>,
+
+    /// Do what the controller asked for; the worker's systemd unit runs this
+    #[arg(long, hide = true, conflicts_with = "source")]
+    pub asked: bool,
 }
 
 #[derive(Args)]

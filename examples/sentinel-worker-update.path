@@ -1,0 +1,14 @@
+# Waits until the worker asks for an update of itself, and then starts sentinel-worker-update.service (docs/upgrades.md).
+# `sentinel-worker upgrade` and the installation write this file as /etc/systemd/system/sentinel-worker-update.path.
+[Unit]
+Description=Waits for the Sentinel worker to ask for an update
+Documentation=https://github.com/RusticStack/sentinel/blob/main/docs/upgrades.md
+
+[Path]
+PathExists=/run/sentinel-worker/update-request
+# An upgrade that was cut off, for example by a power cut: the update ends it, one way or the other, at the next start of
+# the machine. An installer stops this unit while it is at work itself.
+PathExists=/opt/sentinel-worker/switch.json
+
+[Install]
+WantedBy=paths.target

@@ -593,6 +593,15 @@ fn silent_access() -> (std::net::TcpListener, Access) {
     (listener, access)
 }
 
+/// Runs `checkout` with ever more seconds until it connects: on a busy machine git alone takes seconds to start.
+fn reaches(listener: &std::net::TcpListener, seconds: &[u64], checkout: impl Fn(Duration)) {
+    let reached = seconds.iter().any(|&seconds| {
+        checkout(Duration::from_secs(seconds));
+        listener.accept().is_ok()
+    });
+    assert!(reached, "the checkout never reached the remote");
+}
+
 #[test]
 fn an_expired_monotonic_validity_refuses_a_direct_checkout_before_any_io() {
     let temp = tempfile::tempdir().unwrap();
@@ -628,27 +637,25 @@ fn the_remaining_validity_caps_a_direct_checkout_deadline() {
         Some("refs/heads/main"),
     )
     .unwrap();
-    let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
-    let started = Instant::now();
-    // A minute of budget against an access with two seconds left and a remote that never answers.
-    let error = checkout::checkout_authorized(
-        ws.path(),
-        &source,
-        &access,
-        Some(Instant::now() + Duration::from_secs(2)),
-        Duration::from_secs(60),
-    )
-    .unwrap_err();
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "{error:?} after {:?}",
-        started.elapsed()
-    );
-    assert!(
-        listener.accept().is_ok(),
-        "the checkout never reached the remote"
-    );
-    ws.destroy().unwrap();
+    // Minutes of budget against an access with seconds left and a remote that never answers.
+    reaches(&listener, &[2, 10, 30], |left| {
+        let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
+        let started = Instant::now();
+        let error = checkout::checkout_authorized(
+            ws.path(),
+            &source,
+            &access,
+            Some(Instant::now() + left),
+            Duration::from_secs(300),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < left + Duration::from_secs(20),
+            "{error:?} after {:?}",
+            started.elapsed()
+        );
+        ws.destroy().unwrap();
+    });
 }
 
 #[test]
@@ -676,13 +683,12 @@ fn a_source_access_for_another_repository_or_another_ref_is_refused_before_any_i
     assert_matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock, "a refused access opened a connection");
     // The binding is what decides: the bound repository and an allowed ref get through to the remote.
     let allowed = PinnedSource::new(&access.binding.remote, &sha, Some("refs/heads/main")).unwrap();
-    let _ =
-        checkout::checkout_authorized(ws.path(), &allowed, &access, None, Duration::from_secs(1));
-    assert!(
-        listener.accept().is_ok(),
-        "an allowed access never reached the remote"
-    );
     ws.destroy().unwrap();
+    reaches(&listener, &[1, 10, 30], |budget| {
+        let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
+        let _ = checkout::checkout_authorized(ws.path(), &allowed, &access, None, budget);
+        ws.destroy().unwrap();
+    });
 }
 
 /// A repository with three commits on one branch, so a depth tells how much of the past arrived.

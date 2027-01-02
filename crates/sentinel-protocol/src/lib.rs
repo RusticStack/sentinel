@@ -22,6 +22,7 @@ pub mod secrets;
 pub mod source;
 pub mod step_summary;
 pub mod summary;
+pub mod update;
 pub mod windows;
 
 pub use cache::{Class, Trust};

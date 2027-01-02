@@ -1,6 +1,6 @@
 //! Taking a product off this machine: everything the installer makes, and nothing else.
 
-use std::{fs, io, path::Path};
+use std::{fs, io, path::Path, time::Duration};
 
 use super::{Account, Failure, Host, Layout, Result, State, hand_over, staged};
 
@@ -14,7 +14,9 @@ pub fn everything(
 ) -> Result<()> {
     let mut left = Vec::new();
     let mut units = 0;
-    for service in layout.product.services.iter().rev() {
+    // What could start an update goes first.
+    let all = || layout.product.services.iter().chain(layout.product.helpers);
+    for service in all().rev() {
         if layout.unit(service).symlink_metadata().is_ok() {
             host.run(&["systemctl", "disable", "--now", service]);
             gone(&layout.unit(service), &mut left);
@@ -24,9 +26,16 @@ pub fn everything(
     }
     if units > 0 {
         host.run(&["systemctl", "daemon-reload"]);
-        for service in layout.product.services {
+        for service in all() {
             host.run(&["systemctl", "reset-failed", service]);
         }
+    }
+    // What a killed run had started goes on, and would add the account after its removal.
+    for _ in 0..100 {
+        if !host.running("useradd") {
+            break;
+        }
+        host.pause(Duration::from_millis(100));
     }
     let lingers = state.get(State::ENABLED_LINGER).is_some();
     for account in state.get(State::ACCOUNTS).unwrap_or("").split(' ') {
@@ -37,6 +46,7 @@ pub fn everything(
     }
     gone(&layout.command, &mut left);
     gone(&layout.conf, &mut left);
+    gone(&layout.updates(), &mut left);
     let keeps = keep_data || state.get(State::ADOPTED_DATA).is_some();
     if keeps {
         // Its account is gone, and another one may get that id one day.

@@ -67,6 +67,7 @@ pub mod switch;
 pub mod tenancy;
 pub mod tokens;
 pub mod touched;
+pub mod updates;
 pub mod upgrade;
 mod usual;
 pub mod views;

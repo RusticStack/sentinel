@@ -126,6 +126,8 @@ struct Peer {
     addr: SocketAddr,
     pool: PoolId,
     generation: u64,
+    /// When the session began, by the steady clock.
+    since: UnixMillis,
     cpu_millis: i64,
     memory_bytes: i64,
     disk_bytes: AtomicI64,
@@ -187,6 +189,9 @@ struct Inner {
     warned: [AtomicI64; 2],
     prefetch_at: Mutex<Option<Instant>>,
     disk_asked_at: Mutex<Option<Instant>>,
+    /// The release of this controller that the workers follow to.
+    release: std::sync::OnceLock<sentinel_protocol::update::Version>,
+    followed_at: Mutex<Instant>,
     cancel_hint: AtomicBool,
     deferred: Mutex<DeferredQueue>,
     next_deferred: AtomicU64,
@@ -313,6 +318,15 @@ impl Controller {
             .source_key
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(key);
+    }
+    /// Has the workers follow to `version`, after `rest`. This controller runs it, and hands out its signed packages.
+    pub fn set_release(&self, version: sentinel_protocol::update::Version, rest: Duration) {
+        *self
+            .inner
+            .followed_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Instant::now() + rest;
+        let _ = self.inner.release.set(version);
     }
     pub fn set_admission_limits(&self, pending: usize, handshake: Duration) {
         self.inner
@@ -479,6 +493,8 @@ impl Controller {
             warned: [AtomicI64::new(i64::MIN), AtomicI64::new(i64::MIN)],
             prefetch_at: Mutex::new(None),
             disk_asked_at: Mutex::new(None),
+            release: std::sync::OnceLock::new(),
+            followed_at: Mutex::new(Instant::now()),
             cancel_hint: AtomicBool::new(false),
             deferred: Mutex::new(DeferredQueue::default()),
             next_deferred: AtomicU64::new(0),

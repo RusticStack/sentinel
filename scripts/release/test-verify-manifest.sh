@@ -30,6 +30,7 @@ cat >"$base/release-manifest.json" <<EOF
 {
   "schema": "sentinel.release/1",
   "version": "0.0.0",
+  "date": "2027-01-31",
   "commit": "$(printf '%040d' 1)",
   "artifacts": [
     {"file": "$w", "kind": "worker", "os": "linux", "arch": "x86_64", "sha256": "$(sha "$base/$w")", "bytes": $(wc -c <"$base/$w" | tr -d ' ')},
@@ -81,6 +82,10 @@ import json,sys
 p=sys.argv[1]; m=json.load(open(p)); m['schema']=1; json.dump(m,open(p,'w'))
 " "$work/old/release-manifest.json"
 expect_reject "$work/old" "the retired numeric schema" "unknown manifest version"
+
+variant undated
+sed -i 's/"date": "2027-01-31"/"date": "today"/' "$work/undated/release-manifest.json"
+expect_reject "$work/undated" "a manifest without its day" "date is not a day"
 
 variant helper
 python3 -I -c "

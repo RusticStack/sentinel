@@ -33,6 +33,41 @@ pub struct Settings {
     pub runners: Runners,
     pub backup: Backup,
     pub storage: Storage,
+    pub updates: Updates,
+}
+
+/// What becomes of a new release of Sentinel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    pub mode: UpdateMode,
+    /// The hours in which a release is installed by itself, in the time of the controller's machine: from the first up to
+    /// the second, past midnight if that is smaller, and all day if they are the same.
+    pub from_hour: u8,
+    pub to_hour: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    /// Nobody is asked, and nothing is installed.
+    Off,
+    /// A release is looked for and shown.
+    #[default]
+    Tell,
+    /// It is installed too.
+    Auto,
+}
+
+impl Updates {
+    pub fn is_open(&self, hour: u8) -> bool {
+        let (from, to) = (self.from_hour, self.to_hour);
+        match from.cmp(&to) {
+            std::cmp::Ordering::Less => (from..to).contains(&hour),
+            std::cmp::Ordering::Equal => true,
+            std::cmp::Ordering::Greater => hour >= from || hour < to,
+        }
+    }
 }
 
 /// How free workers are ordered once it is decided what each of them may take.
@@ -241,6 +276,9 @@ impl Settings {
         }
         if !(16 << 20..=64 << 30).contains(&s.source_fetch_bytes) {
             return refuse("storage.source_fetch_bytes: 16 MiB to 64 GiB");
+        }
+        if self.updates.from_hour > 23 || self.updates.to_hour > 23 {
+            return refuse("updates.from_hour and updates.to_hour: 0 to 23");
         }
         let joins = auto_join::parse(&self.auto_join.join(","));
         match joins.ignored.first() {
@@ -531,6 +569,21 @@ mod tests {
     }
 
     #[test]
+    fn the_hours_of_updates_go_past_midnight() {
+        let open = |from_hour, to_hour| {
+            let updates = Updates {
+                mode: UpdateMode::Auto,
+                from_hour,
+                to_hour,
+            };
+            (0..24).filter(|h| updates.is_open(*h)).collect::<Vec<u8>>()
+        };
+        assert_eq!(open(2, 5), [2, 3, 4]);
+        assert_eq!(open(22, 1), [0, 22, 23]);
+        assert_eq!(open(4, 4).len(), 24);
+    }
+
+    #[test]
     fn what_cannot_be_in_force_is_refused_whole_and_names_the_setting() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("m.sqlite"), Durability::Normal).unwrap();
@@ -573,6 +626,11 @@ mod tests {
                 "source_fetch_bytes",
             ),
             (json!({ "storage": { "quota_bytes": u64::MAX } }), "quotas"),
+            (
+                json!({ "updates": { "from_hour": 24 } }),
+                "updates.from_hour",
+            ),
+            (json!({ "updates": { "mode": "always" } }), "wrong type"),
             (
                 json!({ "auto_join": ["example.com", "example.com"] }),
                 "listed earlier",

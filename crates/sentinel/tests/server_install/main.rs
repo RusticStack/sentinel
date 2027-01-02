@@ -78,12 +78,15 @@ while (my $client = $server->accept) {
     close $client;
 }
 "#;
-const PATHS: [&str; 7] = [
+const PATHS: [&str; 10] = [
     "/opt/sentinel",
     "/etc/sentinel",
     "/var/lib/sentinel",
     "/etc/systemd/system/sentinel-server.service",
     "/etc/systemd/system/sentinel-web.service",
+    "/etc/systemd/system/sentinel-update.service",
+    "/etc/systemd/system/sentinel-update.path",
+    "/var/lib/sentinel-update",
     "/usr/local/bin/sentinel",
     "/etc/caddy/sentinel.caddyfile",
 ];
@@ -229,13 +232,18 @@ fn a_failed_or_killed_installation_is_taken_back() {
     assert_eq!(machine.state(), before);
     machine.ok("pkill perl; sleep 0.2");
 
-    // Killed as soon as the accounts exist; the next run clears what is there and goes on.
+    // Killed while it makes an account, which goes on without it; the next run clears what is there and goes on.
+    machine.write(
+        "/usr/local/sbin/useradd",
+        "#!/bin/sh\ntouch /stub/adds\nsleep 2\nexec /usr/sbin/useradd \"$@\"\n",
+    );
     machine.ok(&format!(
-        "setsid {INSTALL} >/stub/said 2>&1 </dev/null & \
-         for i in $(seq 200); do getent passwd sentinel-web >/dev/null && break; sleep 0.02; done; pkill -KILL -x sentinel"
+        "chmod +x /usr/local/sbin/useradd; setsid {INSTALL} >/stub/said 2>&1 </dev/null & \
+         for i in $(seq 600); do [ -e /stub/adds ] && break; sleep 0.1; done; pkill -KILL -x sentinel"
     ));
     machine.ok("test -s /opt/sentinel/install.state");
     let done = machine.sh(INSTALL);
+    machine.ok("rm /usr/local/sbin/useradd");
     assert_eq!(done.code, Some(0), "{}", done.text);
     assert!(
         done.text.contains("unfinished installation"),
@@ -270,6 +278,10 @@ fn an_upgrade_keeps_the_data_and_goes_back_when_it_does_not_work_and_data_outliv
     assert_eq!(same.code, Some(2), "{}", same.text);
     assert!(same.text.contains("Unpack the package"), "{}", same.text);
 
+    // An installation from before there were units of the updater.
+    let units =
+        "/etc/systemd/system/sentinel-update.path /etc/systemd/system/sentinel-update.service";
+    machine.ok(&format!("rm {units}"));
     machine.put_package("two");
     machine.write("/stub/only-with", first.trim());
     let failed = machine.sh("/stub/two/bin/sentinel server upgrade");
@@ -277,13 +289,16 @@ fn an_upgrade_keeps_the_data_and_goes_back_when_it_does_not_work_and_data_outliv
     assert!(failed.text.contains("runs again"), "{}", failed.text);
     assert_eq!(current(), first);
     assert!(admins());
-    machine.ok("rm /stub/only-with");
+    assert_eq!(machine.sh(&format!("ls {units}")).code, Some(2));
+    machine.ok("rm /stub/only-with; : >/stub/log");
 
     let done = machine.sh("/stub/two/bin/sentinel server upgrade");
     assert_eq!(done.code, Some(0), "{}", done.text);
     let second = current();
     assert_ne!(second, first);
     assert!(admins());
+    machine.ok(&format!("ls {units}"));
+    machine.ok("grep -x 'systemctl restart sentinel-update.path' /stub/log");
     machine.ok("sentinel server rollback");
     assert_eq!(current(), first);
     assert!(admins());
@@ -353,7 +368,11 @@ fn root_restores_and_changes_the_key_as_the_owner_of_the_data() {
     assert_eq!(machine.ok("cat /root/target"), "");
     assert_eq!(foreign(), "");
     machine.ok("cmp /var/lib/sentinel/master.key /root/keys/now");
-    machine.ok("systemctl start sentinel-server.service");
+    // The stand-in does not wait as systemd does, and a controller that is starting takes no commands.
+    machine.ok(
+        "systemctl start sentinel-server.service; for i in $(seq 300); do \
+         curl -fsS http://127.0.0.1:7080/api/v1/health >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1",
+    );
     assert!(
         machine
             .ok("sentinel admin status")
@@ -371,6 +390,14 @@ fn the_units_run_what_the_installer_puts_in_place() {
             "/opt/sentinel/current/bin/sentinel",
         ),
         ("sentinel-web.service", "/opt/sentinel/current/web/bin/node"),
+        (
+            "sentinel-update.service",
+            "/opt/sentinel/current/bin/sentinel",
+        ),
+        (
+            "sentinel-worker-update.service",
+            "/opt/sentinel-worker/current/sentinel",
+        ),
     ] {
         let text = fs::read_to_string(examples.join(unit)).unwrap();
         assert!(text.contains(&format!("\nExecStart={program} ")), "{unit}");

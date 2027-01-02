@@ -76,6 +76,8 @@ A change is checked as a whole, recorded in the audit log and in force when the 
 | `auto_join` | none | [Domain auto-join](#domain-auto-join) |
 | `runners.classes`, `runners.group_id` | none, 1 | [Runner classes](#runner-classes) |
 | `backup.interval_secs`, `backup.keep` | 3000, 24 | When the controller backs up to `[backup] dir`: every 300 to 604,800 seconds, the newest 1 to 1,000 kept. Those [made by hand](operate.md#back-up) are not counted |
+| `updates.mode` | `tell` | What becomes of a new release: `off`, `tell` or `auto` ([updates](upgrades.md#updates-from-github)) |
+| `updates.from_hour`, `updates.to_hour` | 0, 0 | The hours of `auto` by the clock of the controller's machine, from the first up to the second, also past midnight. The same hour twice is the whole day |
 | `storage.quota_bytes` | 0 | What all organizations may store together; 0 is unlimited |
 | `storage.tenant_quota_bytes`, `storage.personal_quota_bytes` | from the disk | What an organization and a personal namespace inherit: a 20th of the disk (8 to 50 GiB) and a 100th (2 to 10 GiB); 0 is unlimited |
 | `storage.soft_percent`, `storage.hard_percent` | 80, 100 | Of a quota: where an organization is warned, and where its caches go and its artifacts are refused |
@@ -109,6 +111,18 @@ image = "ghcr.io/rusticstack/sentinel-runner@sha256:0f2c…"
 ```
 
 This is in the worker's file, because it is the code that runs there. The image is pinned by digest; a tag is refused. A worker without the section starts no runner and is offered none. `sandbox = "microvm"` boots a guest per runner instead of a container, needs `[microvm]`, and takes the runner guest image ([runner images](runner-images.md), [runner mode](runner-mode.md)).
+
+## Where updates come from
+
+`/etc/sentinel/update.toml` is optional. It belongs to root, and the controller's account has to be able to read it (mode 0644). A fork, or an installation for tests, states there whose releases it takes:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `repository` | `RusticStack/sentinel` | `owner/name` on GitHub |
+| `key` | those in the program | The public half of the key that signs its releases, as [`signing-key.sh`](releasing.md#make-the-first-key) prints it |
+| `api` | `https://api.github.com` | Another address that answers like GitHub's API. Plain `http://` is taken too, for tests: what is installed is checked by its signature |
+
+A worker that takes its releases from such a controller needs the same `key` in `/etc/sentinel-worker/update.toml`.
 
 ## Email delivery
 

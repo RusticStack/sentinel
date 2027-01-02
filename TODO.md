@@ -11,7 +11,6 @@ The four gates and their latest results are in [performance](docs/performance.md
 
 ## Under way
 
-- [ ] An installation that updates itself from the releases of this repository, signed by the release workflow.
 - [ ] A new version of an activated Windows image without another activation: updates and tools go into a copy of it, which then takes its place.
 - [ ] MicroVMs for jobs with a Docker engine: their caches are still copied into the guest, which takes minutes for large ones.
 

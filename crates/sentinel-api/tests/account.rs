@@ -782,6 +782,66 @@ fn an_image_is_activated_only_after_the_whole_proof_and_asked_for_once() {
 }
 
 #[test]
+fn an_update_is_asked_for_by_the_version_somebody_read_about_and_names_nothing_else() {
+    use sentinel_store::updates;
+    let f = Fixture::new(1);
+    let root = session(&f, "root");
+    let shown = || send(&f, "GET", "/api/v1/admin/updates", None, &root).2;
+    let now = |body: Value| post(&f, "/api/v1/admin/updates/now", body, &root);
+    let proof = |version: &str, password: &str| json!({ "proof": { "confirm": version, "password": password } });
+    assert_eq!(shown()["mode"], "tell");
+    assert_eq!(now(proof("99.0.0", PASSWORD)).0, 404);
+
+    f.store
+        .writer()
+        .write(|tx| {
+            let found = updates::Found {
+                version: "99.0.0".parse().unwrap(),
+                date: "2027-01-31".into(),
+                notes: String::new(),
+                published_ms: None,
+                page: None,
+            };
+            let newest = updates::Look::Newest(Some(found), None);
+            updates::looked(tx, newest, sentinel_core::UnixMillis::now())
+        })
+        .unwrap();
+    // The session has just signed in, which is proof enough for everything else.
+    assert_eq!(now(json!({})).0, 400);
+    assert_eq!(now(proof("99.0.1", PASSWORD)).0, 400);
+    assert_eq!(now(proof("99.0.0", "not it at all")).0, 403);
+    // Where it comes from is root's to say.
+    for field in ["version", "url", "sha256"] {
+        let mut body = proof("99.0.0", PASSWORD);
+        body[field] = json!("https://example.com/other");
+        assert_eq!(now(body).0, 400, "{field}");
+    }
+    assert_eq!(shown()["running"], Value::Null);
+
+    let (status, body) = now(proof("99.0.0", PASSWORD));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["running"]["version"], "99.0.0");
+    assert_eq!(body["running"]["phase"], "waiting");
+    let audit = send(&f, "GET", "/api/v1/admin/audit?limit=5", None, &root).2;
+    assert!(audit.to_string().contains("update-asked"), "{audit}");
+    // One at a time.
+    let (status, body) = now(proof("99.0.0", PASSWORD));
+    assert!((400..500).contains(&status), "{status} {body}");
+
+    // Switched off, nobody asks GitHub, whoever wants it.
+    let (status, _, body) = send(
+        &f,
+        "PATCH",
+        "/api/v1/admin/settings",
+        Some(json!({ "updates": { "mode": "off" } })),
+        &root,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(&f, "/api/v1/admin/updates/check", json!({}), &root);
+    assert!((400..500).contains(&status), "{status} {body}");
+}
+
+#[test]
 fn what_cannot_be_taken_back_wants_the_name_and_the_password_whatever_was_proved_before() {
     let f = Fixture::new(1);
     let shorter = json!({ "log_retention_secs": 86_400 });

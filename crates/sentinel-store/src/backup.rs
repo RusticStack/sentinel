@@ -1401,6 +1401,9 @@ pub trait Control: Send + Sync {
     fn target(&self) -> &Path;
 }
 
+/// How often a waiting scheduler looks at its interval, and whether an update is over.
+const LOOKS: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct Scheduler {
     store: std::sync::Weak<Store>,
     objects: std::sync::Weak<Objects>,
@@ -1509,6 +1512,15 @@ impl Scheduler {
         Ok(report)
     }
 
+    /// Whether an update of this controller is open. Each has an end, so a backup waits for no more than that.
+    fn updating(&self) -> bool {
+        self.store.upgrade().is_some_and(|store| {
+            store
+                .read(crate::updates::state)
+                .is_ok_and(|state| state.is_busy())
+        })
+    }
+
     fn schedule(&self) -> crate::settings::Backup {
         self.store
             .upgrade()
@@ -1533,8 +1545,9 @@ impl Scheduler {
                         return;
                     }
                     let wait = interval().saturating_sub(passed + since.elapsed());
-                    // What is due goes first, for the same reason.
-                    if wait.is_zero() {
+                    let due = wait.is_zero();
+                    // What is due goes first, for the same reason. An update stops the controller, and a backup with it.
+                    if due && !self.updating() {
                         break Made::BySchedule;
                     }
                     if state.requested {
@@ -1542,7 +1555,7 @@ impl Scheduler {
                         break Made::ByHand;
                     }
                     // Not longer, because the interval can change meanwhile.
-                    let wait = wait.min(std::time::Duration::from_secs(60));
+                    let wait = if due { LOOKS } else { wait.min(LOOKS) };
                     state = self
                         .wake
                         .wait_timeout(state, wait)

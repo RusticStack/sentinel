@@ -95,6 +95,7 @@ impl Inner {
             addr,
             pool,
             generation,
+            since: UnixMillis::steady(),
             cpu_millis: i64::try_from(capacity.cpu_millis).unwrap_or(i64::MAX),
             memory_bytes: i64::try_from(capacity.memory_bytes).unwrap_or(i64::MAX),
             disk_bytes: AtomicI64::new(0),

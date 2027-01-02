@@ -11,21 +11,46 @@ For whoever builds a release, and for whoever wants to check one. There has been
 | `sentinel-VERSION-ARCH-linux-cli.tar.gz` | the command line alone |
 | `sentinel-VERSION-x86_64-windows-cli.zip` | the command line for Windows |
 | `SHA256SUMS`, `release-manifest.json` | the digests, for people and for programs |
+| `release-manifest.json.sig` | the [signature](#the-signature) of the manifest, for which installations take the release |
 
 `ARCH` is `x86_64` or `aarch64`. The packages are different binaries: a worker's machine carries no controller code. Every archive has `LICENSE`, `THIRD-PARTY-LICENSES.md` and a `BUILD-INFO` with the version, commit and compiler.
 
 ## Make a release
 
-A tag `v0.1.0` starts [`release.yml`](../.github/workflows/release.yml). It builds the packages of both architectures and the Windows command line, puts them together, attests where they were built and leaves a **draft** on GitHub. The packages are not public until somebody publishes the draft. The [runner images](runner-images.md), the one with toolchains for both architectures and the one for microVMs for x86_64, are pushed to `ghcr.io` when everything else is built, and the draft names their digests; GitHub makes a new package private, so its owner has to make the first ones public.
+A tag `v0.1.0` starts [`release.yml`](../.github/workflows/release.yml). It builds the packages of both architectures and the Windows command line, puts them together, attests where they were built, waits for a person to let the manifest be [signed](#the-signature), and leaves a **draft** on GitHub. Installations [update themselves](upgrades.md#updates-from-github) to what is published: the newest release that is no pre-release. The packages are not public until somebody publishes the draft. The [runner images](runner-images.md), the one with toolchains for both architectures and the one for microVMs for x86_64, are pushed to `ghcr.io` when everything else is built, and the draft names their digests; GitHub makes a new package private, so its owner has to make the first ones public.
 
 1. Write `docs/releases/0.1.0.md`: the text of the release, the same for its candidates.
 2. See that every migration is [frozen](#install-a-build-of-your-own).
 3. `scripts/release/set-version.sh 0.1.0` writes the version everywhere it stands. Merge that to `main` and wait for CI, which the tag asks for.
 4. [Build](#build) the packages by hand and [qualify](#qualify-a-release) them.
-5. Push the tag of a candidate first, such as `v0.1.0-rc.1`. Then push the tag, look at the draft, and publish it.
+5. Push the tag of a candidate first, such as `v0.1.0-rc.1`, and publish it as the pre-release it is. Take it to one installation with `sudo sentinel server update --version 0.1.0-rc.1`. Then push the tag, look at the draft, and publish it.
 6. `scripts/release/set-version.sh 0.2.0-dev`.
 
 A version with a dash becomes a pre-release. To repeat a release that failed, run the failed jobs again; to change it, delete the draft and the tag.
+
+## The signature
+
+`release-manifest.json.sig` is an Ed25519 signature over the bytes of `release-manifest.json`, in base64 on one line. The public keys stand in [`crates/sentinel/src/update/keys.txt`](../crates/sentinel/src/update/keys.txt) and are compiled into the program. An installation takes a release only if one of the keys in the program it runs has signed it.
+
+The private key is the secret `RELEASE_SIGNING_KEY` of the GitHub environment `release`. Only the job `sign` of the release workflow has it. That job takes the tagged commit and the finished packages, checks them against each other, and runs neither an action nor anything that was built. It stops when the secret is missing, or when its public half is not among the keys of the release.
+
+The manifest states the day of its commit as `date`, and the page of updates and `sentinel server update --check` show it. Who can only keep an installation from seeing newer releases cannot make the old one look new.
+
+### Make the first key
+
+1. In the repository's settings make the environment `release`, let only tags that match `v*` use it, and name a required reviewer. GitHub runs the workflow as it stands in the tagged commit, so whoever may push such a tag could change `release.yml` there and read the key. The reviewer looks at that commit before the job gets it.
+2. Make a ruleset for tags that match `v*`, and let only those who release create, move and delete them. Both are needed: the ruleset keeps others from asking, and the review notices when the account of one who may is used by somebody else.
+3. `scripts/release/signing-key.sh new /dev/shm/release.pem` makes a key and prints its public half. Store the file as the secret, as it says, keep a copy where only you can read it, and delete the file.
+4. Add the public half as a line to `keys.txt`, and merge that before the tag.
+
+### Replace it
+
+1. Make a new key, and keep the old one.
+2. Add the public half of the new one to `keys.txt` and release. The old key still signs, so every installation takes this release and knows both from then on.
+3. Store the new key as the secret. The releases after that are signed with it.
+4. Take the old line out of `keys.txt` with a later release. An installation that skipped the one of step 2 does not know the new key: it has to take that one first, with `sudo sentinel server update --version`.
+
+If the private key may be known to somebody else, do all four at once: release step 2, then steps 3 and 4 with the next. Until an installation has that one, whoever has the key and can publish in the repository can give it a program.
 
 ## Build
 
@@ -130,7 +155,7 @@ The installers are proven on virtual machines that start from a distribution's o
 scripts/verify/on-host.sh -H kvm NAME 'scripts/verify/install-proof.py packages ../proof && scripts/verify/install-proof.py run ../proof'
 ```
 
-It builds packages of this checkout, of a next release with another migration, and of one whose migration fails. Then it follows [onboarding](onboarding.md) with them: a controller, a worker from the pasted command, a real project whose dependencies come from the public registry, both kinds of isolation, a reboot, upgrades that work and that do not, rollback and removal. It needs rootless Podman and `/dev/kvm`, no root, and network. `--distro` picks distributions, `--proxy nginx` puts the controller behind a server that has ports 80 and 443 already, `--only` picks steps, `--tcg` goes without KVM. The transcript, the consoles and the minutes to the first green run are in `../proof/record`. Caddy uses its own authority there, so obtaining a public certificate is not covered, and neither is what a browser shows.
+It builds packages of this checkout, of later releases that it signs and serves itself, of a next build with another migration, and of builds whose migration fails. Then it follows [onboarding](onboarding.md) with them: a controller, a worker from the pasted command, a real project whose dependencies come from the public registry, both kinds of isolation, a reboot, upgrades that work and that do not, [updates](upgrades.md#updates-from-github) that somebody asks for on the page, rollback and removal. It needs rootless Podman and `/dev/kvm`, no root, and network. `--distro` picks distributions, `--proxy nginx` puts the controller behind a server that has ports 80 and 443 already, `--only` picks steps, `--tcg` goes without KVM. The transcript, the consoles and the minutes to the first green run are in `../proof/record`. Caddy uses its own authority there, so obtaining a public certificate is not covered, and neither is what a browser shows.
 
 ## Verifying a download
 
@@ -148,11 +173,19 @@ This finds a damaged file, but not one that somebody replaced together with its 
 gh attestation verify sentinel-VERSION-x86_64-linux-server.tar.gz --repo RusticStack/sentinel
 ```
 
-There is no other signature. The worker packages inside a server package are the ones that the release also lists by themselves.
+The [signature](#the-signature) of the manifest is the one installations check. By hand, with the line of `keys.txt` as `KEY`:
+
+```sh
+(printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; echo "$KEY" | base64 -d) >key.der
+base64 -d release-manifest.json.sig >manifest.sig
+openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey key.der -in release-manifest.json -sigfile manifest.sig
+```
+
+The worker packages inside a server package are the ones that the release also lists by themselves.
 
 ### The release manifest
 
-`release-manifest.json` holds the same digests for programs. Its `schema` is `sentinel.release/1`; `artifacts` lists the archives and `helpers` the third-party programs inside them, each with version, licence, source and digest. A reader refuses a schema it does not know. To check a set of archives against it and against the pinned helpers:
+`release-manifest.json` holds the same digests for programs. Its `schema` is `sentinel.release/1`; `date` is the day of the commit in UTC; `artifacts` lists the archives and `helpers` the third-party programs inside them, each with version, licence, source and digest. A reader refuses a schema it does not know. To check a set of archives against it and against the pinned helpers:
 
 ```sh
 python3 -I scripts/release/verify-manifest.py dist/release-manifest.json --dir dist --pins scripts/release/pins.env

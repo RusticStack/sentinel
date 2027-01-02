@@ -30,7 +30,8 @@ use crate::{
 };
 
 const SECRET_INPUT_MAX: u64 = 4096;
-const RESPONSE_MAX: u64 = 64 << 10;
+/// A release comes with its signed manifest.
+const RESPONSE_MAX: u64 = 128 << 10;
 const ATTEMPTS: u32 = 4;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const REFUSED: &str = "the controller refused the enrollment secret: it is wrong, already used, withdrawn or expired. Create a new one on the Workers page";

@@ -11,6 +11,7 @@ mod github;
 pub mod socket;
 mod sources;
 mod storage;
+mod updates;
 mod windows;
 
 use std::{
@@ -198,6 +199,7 @@ fn carry_out(command: &AdminCommand, host: &Host) -> Result<(), Error> {
         AdminCommand::Worker(args) => deployment::worker(host, args, now),
         AdminCommand::Storage(args) => storage::storage(host, args, now),
         AdminCommand::Windows(args) => windows::windows(host, args, now),
+        AdminCommand::Updates(args) => updates::updates(host, &args.command, now),
         AdminCommand::Source(args) => sources::source(host, args, now),
         AdminCommand::Github(args) => github::github(host, args, now),
         AdminCommand::Schedule(args) => sources::schedule(host, args, now),

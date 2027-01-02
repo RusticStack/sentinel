@@ -194,6 +194,7 @@ What is safe to repeat is tried three times before status 6, with the pause the 
 | `pool bound`, `source bound` | [How much of a machine](tenancy.md#what-one-repository-may-hold) one repository may hold |
 | `worker others-have-root` | Whether [other people have root](workers.md#a-machine-where-others-have-root) on a machine |
 | `windows show\|set-key\|activate\|remove-key` | The product key for [Windows images](windows-jobs.md#activate-an-image), and their activation |
+| `updates show\|mode\|check\|now\|workers` | [New releases](upgrades.md#updates-from-github) of Sentinel. `sudo sentinel server update` installs one without the controller |
 | `restore`, `key rotate\|reseal` | Only while the controller is stopped ([backup](operate.md#back-up), [sealed storage](operate.md#the-key)) |
 
 A refused command exits 2 and says why; `backup create` and the checks also exit 2 when they found something wrong.

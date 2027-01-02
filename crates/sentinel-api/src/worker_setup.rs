@@ -15,7 +15,7 @@ use std::{
     sync::Mutex,
 };
 
-use sentinel_auth::secret::Digest;
+use sentinel_auth::{release::MAX_SIGNATURE_BYTES, secret::Digest};
 use sentinel_core::{TokenId, UnixMillis, hex};
 use sentinel_link::address::{Endpoint, Host, canonical, is_private};
 use serde::Deserialize;
@@ -26,6 +26,7 @@ const TEMPLATE: &str = include_str!("worker_install.sh");
 const BEGIN: &str = "# --- settings begin ---\n";
 const END: &str = "# --- settings end ---\n";
 const MAX_SUMS_BYTES: u64 = 1 << 20;
+const MAX_MANIFEST_BYTES: u64 = 32 << 10;
 /// Longest value spliced into the script.
 const MAX_VALUE: usize = 512;
 const ARCHES: [&str; 2] = ["x86_64", "aarch64"];
@@ -156,6 +157,7 @@ pub struct WorkerSetup {
     archives: Vec<Archive>,
     script: Option<Script>,
     problems: Vec<Problem>,
+    manifest: Option<(String, String)>,
     installing: Mutex<VecDeque<(TokenId, UnixMillis)>>,
 }
 
@@ -204,6 +206,7 @@ impl WorkerSetup {
             archives,
             script,
             problems,
+            manifest: signed(&releases),
             installing: Mutex::default(),
         }
     }
@@ -241,6 +244,13 @@ impl WorkerSetup {
         &self.archives
     }
 
+    /// The manifest this release was published with, and its signature, as they are: a worker checks them itself. Absent in
+    /// a build of one's own, and in a release that somebody installed from its package.
+    pub fn manifest(&self) -> Option<(&str, &str)> {
+        let (text, signature) = self.manifest.as_ref()?;
+        Some((text, signature))
+    }
+
     /// Notes that a machine showed the secret of a pending enrollment.
     pub fn note_installing(&self, enrollment: TokenId, expires: UnixMillis) {
         let mut installing = self.installing.lock().unwrap_or_else(|p| p.into_inner());
@@ -262,6 +272,20 @@ impl WorkerSetup {
             .iter()
             .any(|(id, _)| *id == enrollment)
     }
+}
+
+/// An update puts them into the release, beside the directory with the archives.
+fn signed(releases: &Path) -> Option<(String, String)> {
+    let read = |name: &str, limit: u64| {
+        let mut text = String::new();
+        let file = File::open(releases.parent()?.join(name)).ok()?;
+        file.take(limit + 1).read_to_string(&mut text).ok()?;
+        (text.len() as u64 <= limit).then_some(text)
+    };
+    Some((
+        read("release-manifest.json", MAX_MANIFEST_BYTES)?,
+        read("release-manifest.json.sig", MAX_SIGNATURE_BYTES as u64)?,
+    ))
 }
 
 /// Where workers reach a link that listens on `listen`: an address of its own as it is, and every address under the

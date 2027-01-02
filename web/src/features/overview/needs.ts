@@ -17,7 +17,7 @@ export const PARTS: Record<Cause, (keyof Work)[]> = {
   workers: ["workers"],
   repositories: ["repositories"],
   // No change of these is told.
-  shown: ["care", "hosts"],
+  shown: ["care", "hosts", "updates"],
 };
 export const CAUSES = Object.keys(PARTS) as Cause[];
 
@@ -27,6 +27,7 @@ export type Need =
   | { kind: "stuck"; key: string; run: string; /** Null when the run is not among those in hand. */ known: RunSummary | null; jobs: { name: string; text: string }[]; age_ms: number }
   | { kind: "offline"; key: string; machines: Machine[] }
   | { kind: "outdated"; key: string; count: number }
+  | { kind: "release"; key: string; version: string; able: boolean; failed: boolean }
   | { kind: "storage"; key: string; organization: string; care: Care }
   | { kind: "refused"; key: string; organization: string; count: number }
   | { kind: "unstarted"; key: string; of: RepositorySummary; came: Unstarted }
@@ -81,6 +82,9 @@ export function needsOf(work: Work): Need[] {
   }
   const outdated = valueOf(work.hosts)?.outdated;
   if (outdated) needs.push({ kind: "outdated", key: "outdated", count: outdated });
+  const { newer, able = false, failed: broken } = valueOf(work.updates) ?? {};
+  if (broken) needs.push({ kind: "release", key: "release failed", version: broken, able, failed: true });
+  if (newer) needs.push({ kind: "release", key: "release", version: newer, able, failed: false });
   for (const answer of work.care ?? []) {
     if (!answer.ok) continue;
     const { organization, value: care } = answer;

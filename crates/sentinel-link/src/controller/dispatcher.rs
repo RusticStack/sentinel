@@ -9,9 +9,14 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, UnixMillis, WorkerId};
-use sentinel_protocol::{negotiate::MAX_CANCEL_PUSH, windows::WINDOWS_IMAGES};
+use sentinel_protocol::{
+    negotiate::MAX_CANCEL_PUSH,
+    update::{Request, SELF_UPDATE},
+    windows::WINDOWS_IMAGES,
+};
 use sentinel_store::{
-    Wake, approvals, dispatch, locks, sweep::Swept, windows_images, windows_key, workers,
+    Wake, approvals, dispatch, locks, settings::UpdateMode, sweep::Swept, updates, windows_images,
+    windows_key, workers,
 };
 
 use super::{Inner, Peer, deferred::shield};
@@ -23,6 +28,9 @@ const DISPATCH_REST: Duration = Duration::from_secs(60);
 
 /// How often it is looked whether a job waits for disk that a worker did not state. No part of placing a burst.
 const DISK_ASK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often it is looked whether a worker is to follow to the release of its controller.
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What the dispatcher waits at between two passes.
 #[derive(Default)]
@@ -151,6 +159,7 @@ impl Inner {
         self.placement_pass();
         self.disk_pass();
         self.activation_pass();
+        self.update_pass();
         self.prefetch_pass() && exposure_told
     }
 
@@ -300,6 +309,73 @@ impl Inner {
             if session::push(&peer.sender, &message).is_err_and(|e| session::is_busy(&e)) {
                 let _ = self.write_store(move |tx| windows_images::not_given(tx, worker));
             }
+        }
+    }
+
+    /// Has the workers follow to the release this controller runs, one after another.
+    fn update_pass(&self) {
+        let Some(version) = self.release.get() else {
+            return;
+        };
+        let mut at = self.followed_at.lock().unwrap_or_else(|p| p.into_inner());
+        if Instant::now() < *at {
+            return;
+        }
+        *at = Instant::now() + FOLLOW_INTERVAL;
+        drop(at);
+        let online: Vec<updates::Online> = self
+            .fleet
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, peer)| peer.protocol >= SELF_UPDATE)
+            .map(|(worker, peer)| updates::Online {
+                worker: *worker,
+                // One that cannot run jobs states no cores.
+                able: (peer.ranked() && peer.cpu_millis > 0).then_some(peer.since),
+            })
+            .collect();
+        let follow = self.store.settings().updates.mode != UpdateMode::Off;
+        let now = UnixMillis::steady();
+        let target = updates::Target {
+            version,
+            follow,
+            online: &online,
+        };
+        match self.store.read(|c| updates::is_due(c, target, now)) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(e) => return self.failed(false, "worker updates", &e),
+        }
+        let to = version.clone();
+        let told = self.write_store(move |tx| {
+            let target = updates::Target {
+                version: &to,
+                follow,
+                online: &online,
+            };
+            updates::advance(tx, target, now)
+        });
+        let updates::Tell {
+            worker,
+            number,
+            again,
+        } = match told {
+            Ok(Some(told)) => told,
+            Ok(None) => return,
+            Err(e) => return self.failed(false, "worker updates", &e),
+        };
+        let message = session::ServerMessage::Update(Request {
+            number,
+            version: version.clone(),
+            again,
+        });
+        // Any other failure may have come after the worker had it. Then it comes back with the version, or says why not.
+        let sent = self
+            .peer(worker)
+            .map(|peer| session::push(&peer.sender, &message));
+        if sent.is_none_or(|sent| sent.is_err_and(|e| session::is_busy(&e))) {
+            let _ = self.write_store(move |tx| updates::not_told(tx, worker));
         }
     }
 

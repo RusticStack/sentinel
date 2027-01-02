@@ -86,6 +86,7 @@ type work struct {
 	Capacity *Part[capacity]        `json:"capacity,omitzero"`
 	Care     []ofOrganization[care] `json:"care,omitzero"`
 	Hosts    *Part[hosts]           `json:"hosts,omitzero"`
+	Updates  *Part[releases]        `json:"updates,omitzero"`
 }
 
 // care is what only an administrator of an organization can put right.
@@ -101,6 +102,14 @@ type care struct {
 // hosts counts the workers that a platform administrator has to update.
 type hosts struct {
 	Outdated int `json:"outdated"`
+}
+
+// releases names the release that a platform administrator may install, and the one that did not come up. Able says
+// whether the page installs it, or only how it is done.
+type releases struct {
+	Newer  string `json:"newer"`
+	Able   bool   `json:"able"`
+	Failed string `json:"failed"`
 }
 
 // Work answers with the parts that a page about work names.
@@ -159,7 +168,8 @@ func (r *reader) work(a asked) (out work) {
 			}
 			group.Wait()
 		},
-		"hosts": func() { out.Hosts = new(outdatedOf(all())) },
+		"hosts":   func() { out.Hosts = new(outdatedOf(all())) },
+		"updates": func() { out.Updates = new(r.releases()) },
 	}
 	var group sync.WaitGroup
 	for name, read := range parts {
@@ -205,6 +215,35 @@ func (r *reader) care(slug string) Part[care] {
 		out.Refused += repository.Refused
 	}
 	return Part[care]{OK: true, Value: out}
+}
+
+func (r *reader) releases() Part[releases] {
+	answer := part[struct {
+		Mode   string `json:"mode"`
+		Newest *struct {
+			Version string `json:"version"`
+			Newer   bool   `json:"is_newer"`
+			Avoided bool   `json:"avoided"`
+		} `json:"newest"`
+		Able    bool      `json:"able"`
+		Running *struct{} `json:"running"`
+		Last    *struct {
+			Version string `json:"version"`
+			Phase   string `json:"phase"`
+		} `json:"last"`
+	}](r, "/api/v1/admin/updates")
+	var out releases
+	all := answer.Value
+	if all.Running == nil {
+		if all.Last != nil && all.Last.Phase == "failed" {
+			out.Failed = all.Last.Version
+		}
+		// Nothing installs it by itself where the machine has nothing that could.
+		if (all.Mode == "tell" || all.Mode == "auto" && !all.Able) && all.Newest != nil && all.Newest.Newer && !all.Newest.Avoided {
+			out.Newer, out.Able = all.Newest.Version, all.Able
+		}
+	}
+	return Part[releases]{answer.OK, out, answer.Error}
 }
 
 func outdatedOf(all Part[[]host]) Part[hosts] {

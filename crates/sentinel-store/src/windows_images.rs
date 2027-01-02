@@ -84,6 +84,7 @@ pub fn ask(
             "worker: other people can get root on its machine, so it is not given the product key",
         ));
     }
+    crate::updates::not_told_yet(tx, worker)?;
     let image = parse(&text)?;
     if open || image.activating {
         return Err(Error::InvalidInput("worker: its image is being activated"));
@@ -133,7 +134,12 @@ pub fn waiting(conn: &Connection) -> Result<Vec<(WorkerId, String)>> {
 }
 
 /// Notes that `worker` is sent the key now. False when it is not to have it, or had it before.
+///
+/// Nor while its machine may be exchanging its program: an activation that is cut off may have used one up.
 pub fn give(tx: &Transaction<'_>, worker: WorkerId, now: UnixMillis) -> Result<bool> {
+    if crate::updates::is_told(tx, worker)? {
+        return Ok(false);
+    }
     Ok(tx.execute(
         "UPDATE windows_images SET given_ms = ?2 WHERE worker_id = ?1 AND asked_ms IS NOT NULL AND given_ms IS NULL",
         params![worker.as_bytes(), now.0],
