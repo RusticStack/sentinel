@@ -7,7 +7,7 @@ Sentinel contains no Windows and fetches none by itself. You build the image fro
 ## What the worker needs
 
 - x86_64 with `/dev/kvm`, and [microVMs](workers.md) that work.
-- 70 GiB of free disk while an image is built, and 64 GiB for a [change](#keep-it-current). A finished one takes about 20 GiB with the Build Tools and Rust, and 10 GiB of downloads stay beside it.
+- 70 GiB of free disk while an image is built, and 64 GiB for a [change](#keep-it-current). A finished one takes about 20 GiB with the Build Tools and Rust, and 10 GiB of downloads stay beside it. Changes make it grow, up to 60 GiB.
 - Memory for a job's machine: what the job asks for, 4 GiB at least, and [what its virtual machine takes beside that](workers.md#limits-and-priority). For a short time as much again makes a [snapshot](#start-times), if jobs leave it. An image is built only while they leave 9 GiB, and changed or activated while they leave 5½.
 - `job_network = "egress"` for jobs that use the network, and for activation.
 - If you refuse private addresses to the worker's account, with `IPAddressDeny` of its slice for example, the exception `10.211.0.0/30`. The worker reaches a Windows machine there, in a network that exists for this machine alone:
@@ -107,4 +107,4 @@ The worker copies the image and changes the copy, in machines with the network o
 
 Jobs go on from the old image meanwhile. The next job after the change starts from the new one, without a restart of the worker, and a new [snapshot](#start-times) is made. A change needs 5½ GiB of memory that jobs leave, and 64 GiB of free disk, because updates fill the copy. It waits for neither: it is refused if they are not there. Until it ends, the worker offers jobs that much less memory. If jobs that it accepted before need it all the same, the worker ends the change, and the image and its licence stay as they were: start it again when fewer jobs run. If the worker itself is restarted during a change, the change fails; start it again. A change and an [activation](#activation) exclude each other, and so does a copy that is kept from one.
 
-At the end the command prints what Windows says about its licence, its build number and the versions of the tools before and after, and the updates it installed. How long all this takes has not been measured; on a slow disk, expect hours for updates.
+At the end the command prints what Windows says about its licence, its build number and the versions of the tools before and after, and the updates it installed. Expect hours on a slow disk: with one that takes 25 MB/s, a copy of 37 GiB, two updates, the Build Tools and one more feature of Windows took two hours, half of which was the first round of updates.
