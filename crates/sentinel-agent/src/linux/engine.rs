@@ -99,6 +99,8 @@ pub fn prepare() -> io::Result<()> {
     for dir in ["", "/job"] {
         hand_down(&format!("{CGROUP_ROOT}{dir}"))?;
     }
+    // The caches are mounted below it while the engine runs already, and have to reach the engine's namespace too.
+    mount("none", JOB_ROOT, "", libc::MS_REC | libc::MS_SHARED, "")?;
     let _ = ENGINE.set(Mutex::new(Engine { killed: false }));
     Ok(())
 }
@@ -300,14 +302,14 @@ impl Mounts {
 
     /// Makes the job's root the root of this process's mount namespace. A `chroot` alone is not enough: joining the mount
     /// namespace of a container, as `docker exec` and every health check do, begins at the namespace's root, and that
-    /// would be the guest's initramfs.
+    /// would be the guest's initramfs. What is mounted in the job's root later comes along, and nothing goes back.
     fn enter(&self) -> io::Result<()> {
         let none = std::ptr::null();
         // SAFETY: every pointer is null or a live NUL-terminated string of this structure.
         unsafe {
             let (here, slash) = (self.here.as_ptr(), self.slash.as_ptr());
-            let private = libc::MS_REC | libc::MS_PRIVATE;
-            check(libc::mount(none, slash, none, private, none.cast()))?;
+            let follows = libc::MS_REC | libc::MS_SLAVE;
+            check(libc::mount(none, slash, none, follows, none.cast()))?;
             check(libc::chdir(self.job.as_ptr()))?;
             check(libc::mount(here, slash, none, libc::MS_MOVE, none.cast()))?;
             check(libc::chroot(here))?;

@@ -2433,10 +2433,9 @@ impl Vm {
             return Err(canceled_start());
         }
         let unit = unit_name(root, attempt);
-        // The data of a Docker engine cannot lie on an overlay, and a job with one may keep it in a cache.
-        let (shown, copied): (Vec<&Mount>, Vec<&Mount>) = mounts.iter().partition(|mount| {
-            mount.overlay.is_some() && engine.is_none() && setup.monitor.shares_caches()
-        });
+        let (shown, copied): (Vec<&Mount>, Vec<&Mount>) = mounts
+            .iter()
+            .partition(|mount| mount.overlay.is_some() && setup.monitor.shares_caches());
         // Beside the workspace, because it links to the cached files, and gone with it.
         let links =
             (!shown.is_empty()).then(|| crate::workspace::overlays_beside(workspace).join("drive"));
